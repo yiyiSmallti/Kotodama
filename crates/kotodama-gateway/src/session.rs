@@ -90,8 +90,8 @@ struct State {
     barge_in: bool,
     /// Actions sent to the client and not yet reported, with dispatch time.
     in_flight: HashMap<String, u64>,
-    /// Actions waiting for a human yes/no.
-    awaiting_confirm: HashMap<String, Action>,
+    /// Actions waiting for a human yes/no, with the frame they were decided on.
+    awaiting_confirm: HashMap<String, (Action, Option<u32>)>,
     /// Ids already answered or cancelled, to ignore late duplicates.
     closed_ids: HashSet<String>,
     /// The model has produced output since the user last finished speaking.
@@ -512,7 +512,7 @@ async fn on_client(
             action_id,
             approved,
         } => {
-            let Some(action) = st.awaiting_confirm.remove(&action_id) else {
+            let Some((action, frame_seq)) = st.awaiting_confirm.remove(&action_id) else {
                 return;
             };
             if let Some(rec) = &st.rec {
@@ -523,7 +523,7 @@ async fn on_client(
                 });
             }
             if approved {
-                dispatch(st, action_id, action, out).await;
+                dispatch(st, action_id, action, frame_seq, out).await;
             } else {
                 st.closed_ids.insert(action_id.clone());
                 let r = ActionResult {
@@ -543,14 +543,24 @@ async fn on_client(
     }
 }
 
-async fn dispatch(st: &mut State, action_id: String, action: Action, out: &mpsc::Sender<Out>) {
+async fn dispatch(
+    st: &mut State,
+    action_id: String,
+    action: Action,
+    frame_seq: Option<u32>,
+    out: &mpsc::Sender<Out>,
+) {
     let now = st.clock.now_us();
     if let Some(t) = st.pending_speech_end_action.take() {
         st.lat.speech_end_to_action.push(now.saturating_sub(t));
     }
     st.in_flight.insert(action_id.clone(), now);
     let _ = out
-        .send(Out::Json(GatewayMsg::Action { action_id, action }))
+        .send(Out::Json(GatewayMsg::Action {
+            action_id,
+            action,
+            frame_seq,
+        }))
         .await;
 }
 
@@ -594,11 +604,11 @@ async fn on_model(
                 });
             }
             match d.verdict {
-                Verdict::Allow => dispatch(st, action_id, action, out).await,
+                Verdict::Allow => dispatch(st, action_id, action, frame_seq, out).await,
                 Verdict::Confirm => {
                     let reason = d.reason.unwrap_or_default();
                     st.awaiting_confirm
-                        .insert(action_id.clone(), action.clone());
+                        .insert(action_id.clone(), (action.clone(), frame_seq));
                     let _ = out
                         .send(Out::Json(GatewayMsg::ConfirmAction {
                             action_id,

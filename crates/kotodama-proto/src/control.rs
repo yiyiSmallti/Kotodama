@@ -54,6 +54,9 @@ pub enum ActionStatus {
     Cancelled,
     /// Blocked by the safety policy or declined by the user.
     Blocked,
+    /// Not run: the screen changed substantially after the frame the model
+    /// decided on (`frame_seq`), so the target may no longer be there.
+    Stale,
 }
 
 /// Outcome of one action, reported back to the model.
@@ -113,6 +116,10 @@ pub enum GatewayMsg {
     Action {
         action_id: String,
         action: Action,
+        /// Frame the model decided on; the client refuses the action as `stale`
+        /// if the screen changed substantially since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_seq: Option<u32>,
     },
     /// The safety policy wants a human to approve this action first.
     ConfirmAction {
@@ -230,6 +237,7 @@ mod tests {
             action: Action::MouseMove {
                 to: Point::new(1, 2),
             },
+            frame_seq: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert_eq!(

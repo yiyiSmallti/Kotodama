@@ -49,6 +49,10 @@ struct Args {
     idle_fps: f32,
     #[arg(long, default_value_t = 70)]
     jpeg_quality: u8,
+    /// Refuse queued actions as stale once this fraction of the screen changed
+    /// after the frame they were planned on (0 disables).
+    #[arg(long, default_value_t = 0.3)]
+    stale_threshold: f32,
     /// Standing instructions for the model.
     #[arg(long)]
     instructions: Option<String>,
@@ -162,7 +166,9 @@ async fn main() -> anyhow::Result<()> {
                     text,
                     is_final: true,
                 } => eprintln!("you: {text}"),
-                GatewayMsg::Action { action_id, action } => eprintln!(
+                GatewayMsg::Action {
+                    action_id, action, ..
+                } => eprintln!(
                     "action {action_id}: {}",
                     serde_json::to_string(&action).unwrap_or_default()
                 ),
@@ -220,6 +226,7 @@ async fn main() -> anyhow::Result<()> {
         max_fps: args.fps,
         idle_fps: args.idle_fps,
         jpeg_quality: args.jpeg_quality,
+        stale_change_fraction: args.stale_threshold,
         instructions: args.instructions.clone(),
         ..Default::default()
     };

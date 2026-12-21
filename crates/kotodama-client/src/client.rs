@@ -38,6 +38,9 @@ pub struct ClientConfig {
     pub max_fps: f32,
     pub idle_fps: f32,
     pub jpeg_quality: u8,
+    /// Fraction of the screen (0..=1) that must change at once for queued actions
+    /// planned on older frames to be refused as `stale`. 0 disables the guard.
+    pub stale_change_fraction: f32,
     pub instructions: Option<String>,
     pub platform: String,
 }
@@ -51,6 +54,7 @@ impl Default for ClientConfig {
             max_fps: 8.0,
             idle_fps: 1.0,
             jpeg_quality: 70,
+            stale_change_fraction: 0.3,
             instructions: None,
             platform: std::env::consts::OS.into(),
         }
@@ -93,6 +97,9 @@ fn capture_loop(
         match screen.capture() {
             Ok(frame) => {
                 let change = detector.observe(&frame);
+                if cfg.stale_change_fraction > 0.0 && change.fraction >= cfg.stale_change_fraction {
+                    hint.mark_large_change();
+                }
                 let force = hint.force.swap(false, Ordering::SeqCst);
                 let now = clock.now_us();
                 if sched.should_send(now, !change.is_static(), force) {
@@ -259,7 +266,7 @@ pub async fn run(
                             Err(e) => { warn!("bad gateway message: {e}: {t}"); continue; }
                         };
                         match &m {
-                            GatewayMsg::Action { action_id, action } => executor.submit(action_id.clone(), action.clone()),
+                            GatewayMsg::Action { action_id, action, frame_seq } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
                             GatewayMsg::Cancel { action_ids, reason } => {
                                 // The executor cancels by epoch; a targeted cancel still drops the whole queue,
                                 // since later actions were planned on top of the cancelled ones.

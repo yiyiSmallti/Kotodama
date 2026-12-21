@@ -5,6 +5,11 @@
 //! cancel bumps the epoch, and every job queued under an older epoch is
 //! reported as `cancelled` instead of being run. Long actions (`wait`,
 //! `hold_key`, long `type_text`) check the epoch while they run.
+//!
+//! Stale-frame guard: every action carries the `frame_seq` the model decided
+//! on. If the capture loop has since seen a large screen change (a dialog
+//! popped up, the page navigated), the action is refused as `stale` instead of
+//! clicking into whatever is there now.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -25,11 +30,34 @@ pub struct FrameHint {
     /// Sequence number the next sent frame will carry.
     pub next_seq: AtomicU32,
     pub force: AtomicBool,
+    /// `seq + 1` of the first frame showing the latest large screen change
+    /// (0 = none yet). Actions decided on an earlier frame are stale.
+    pub change_mark: AtomicU64,
+}
+
+impl FrameHint {
+    /// Records that the frame about to get `next_seq` shows a large change.
+    pub fn mark_large_change(&self) {
+        let seq = self.next_seq.load(Ordering::SeqCst) as u64;
+        self.change_mark.fetch_max(seq + 1, Ordering::SeqCst);
+    }
+
+    /// The frame that showed the last large change, if it is newer than `frame_seq`.
+    pub fn changed_since(&self, frame_seq: u32) -> Option<u32> {
+        match self.change_mark.load(Ordering::SeqCst) {
+            0 => None,
+            m => {
+                let changed_at = (m - 1) as u32;
+                (changed_at > frame_seq).then_some(changed_at)
+            }
+        }
+    }
 }
 
 struct Job {
     id: String,
     action: Action,
+    frame_seq: Option<u32>,
     epoch: u64,
 }
 
@@ -264,10 +292,23 @@ impl Executor {
                 };
                 for job in rx {
                     let current = ep.load(Ordering::SeqCst);
+                    let stale = match (&job.action, job.frame_seq) {
+                        (Action::Wait { .. }, _) | (_, None) => None,
+                        (_, Some(seen)) => hint.changed_since(seen).map(|at| (seen, at)),
+                    };
                     let (status, error) = if job.epoch != current {
                         (
                             ActionStatus::Cancelled,
                             Some("cancelled before running".to_string()),
+                        )
+                    } else if let Some((seen, at)) = stale {
+                        // Make sure the model gets to see what changed.
+                        hint.force.store(true, Ordering::SeqCst);
+                        (
+                            ActionStatus::Stale,
+                            Some(format!(
+                                "screen changed substantially at frame {at}, after frame {seen} the action was planned on"
+                            )),
                         )
                     } else {
                         let mut ctx = Ctx {
@@ -310,9 +351,16 @@ impl Executor {
         Ok(Self { tx, epoch })
     }
 
-    pub fn submit(&self, id: String, action: Action) {
+    /// Queues an action. `frame_seq` is the frame the model decided on (enables
+    /// the stale-frame guard).
+    pub fn submit(&self, id: String, action: Action, frame_seq: Option<u32>) {
         let epoch = self.epoch.load(Ordering::SeqCst);
-        let _ = self.tx.send(Job { id, action, epoch });
+        let _ = self.tx.send(Job {
+            id,
+            action,
+            frame_seq,
+            epoch,
+        });
     }
 
     /// Cancels everything queued or running.
@@ -348,29 +396,33 @@ mod tests {
         }
     }
 
-    fn setup() -> (
+    type Setup = (
         Executor,
         Arc<Mutex<DryRunDriver>>,
         tokio::sync::mpsc::UnboundedReceiver<ActionResult>,
-    ) {
+        Arc<FrameHint>,
+    );
+
+    fn setup() -> Setup {
         let log = Arc::new(Mutex::new(DryRunDriver::new(false)));
         let l2 = log.clone();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let g = StreamGeometry::new(Size::new(2000, 1000), Size::new(1000, 500));
+        let hint = Arc::new(FrameHint::default());
         let ex = Executor::spawn(
             move || Ok(Box::new(Shared(l2)) as Box<dyn InputDriver>),
             g,
             SessionClock::start(),
-            Arc::new(FrameHint::default()),
+            hint.clone(),
             tx,
         )
         .unwrap();
-        (ex, log, rx)
+        (ex, log, rx, hint)
     }
 
     #[tokio::test]
     async fn runs_in_order_with_mapping() {
-        let (ex, log, mut rx) = setup();
+        let (ex, log, mut rx, _) = setup();
         ex.submit(
             "1".into(),
             Action::Click {
@@ -379,6 +431,7 @@ mod tests {
                 count: 2,
                 modifiers: vec!["shift".into()],
             },
+            None,
         );
         ex.submit(
             "2".into(),
@@ -386,6 +439,7 @@ mod tests {
                 combo: "ctrl+s".into(),
                 repeat: 1,
             },
+            None,
         );
         ex.submit(
             "3".into(),
@@ -394,6 +448,7 @@ mod tests {
                 direction: ScrollDirection::Up,
                 amount: 3,
             },
+            None,
         );
         for id in ["1", "2", "3"] {
             let r = rx.recv().await.unwrap();
@@ -417,13 +472,14 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_drops_queue_and_interrupts_wait() {
-        let (ex, log, mut rx) = setup();
-        ex.submit("w".into(), Action::Wait { duration_ms: 5_000 });
+        let (ex, log, mut rx, _) = setup();
+        ex.submit("w".into(), Action::Wait { duration_ms: 5_000 }, None);
         ex.submit(
             "t".into(),
             Action::TypeText {
                 text: "never".into(),
             },
+            None,
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
         let t0 = std::time::Instant::now();
@@ -444,19 +500,51 @@ mod tests {
         );
         assert!(log.lock().unwrap().log.is_empty());
         // New work after the cancel runs normally.
-        ex.submit("n".into(), Action::TypeText { text: "ok".into() });
+        ex.submit("n".into(), Action::TypeText { text: "ok".into() }, None);
         assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
     }
 
     #[tokio::test]
+    async fn stale_frame_guard() {
+        let (ex, log, mut rx, hint) = setup();
+        // Frames 0..=4 sent; frame 5 shows a dialog popping up.
+        hint.next_seq.store(5, Ordering::SeqCst);
+        hint.mark_large_change();
+        hint.next_seq.store(6, Ordering::SeqCst);
+        let click = |x| Action::Click {
+            at: Some(Point::new(x, 1)),
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+        };
+        ex.submit("old".into(), click(1), Some(4));
+        ex.submit("wait".into(), Action::Wait { duration_ms: 1 }, Some(4));
+        ex.submit("fresh".into(), click(2), Some(5));
+        ex.submit("unknown".into(), click(3), None);
+        let r = rx.recv().await.unwrap();
+        assert_eq!(
+            (r.action_id.as_str(), r.status),
+            ("old", ActionStatus::Stale)
+        );
+        assert!(r.error.unwrap().contains("frame 5"));
+        for id in ["wait", "fresh", "unknown"] {
+            let r = rx.recv().await.unwrap();
+            assert_eq!((r.action_id.as_str(), r.status), (id, ActionStatus::Done));
+        }
+        assert_eq!(log.lock().unwrap().log[0], "move 4 2");
+        assert!(hint.force.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn bad_combo_fails_cleanly() {
-        let (ex, _log, mut rx) = setup();
+        let (ex, _log, mut rx, _) = setup();
         ex.submit(
             "k".into(),
             Action::Key {
                 combo: "ctrl+nope".into(),
                 repeat: 1,
             },
+            None,
         );
         let r = rx.recv().await.unwrap();
         assert_eq!(r.status, ActionStatus::Failed);
