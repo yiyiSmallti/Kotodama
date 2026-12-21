@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use kotodama_client::capture::SyntheticScreen;
 use kotodama_client::input::{Dir, DryRunDriver, InputDriver};
+use kotodama_client::takeover::{InputProbe, InputSample, TakeoverConfig};
 use kotodama_client::{run, ClientConfig, ClientIo, UserInput};
 use kotodama_gateway::{serve, BackendConfig, MockConfig, SessionConfig};
 use kotodama_proto::record::{self, RecordEvent, SessionMeta};
@@ -13,9 +14,13 @@ use kotodama_proto::{GatewayMsg, MouseButton, Point};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-struct Shared(Arc<Mutex<DryRunDriver>>);
+/// Fake physical devices: the driver moves the cursor like the OS would.
+type Devices = Arc<Mutex<InputSample>>;
+
+struct Shared(Arc<Mutex<DryRunDriver>>, Devices);
 impl InputDriver for Shared {
     fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
+        self.1.lock().unwrap().cursor = (p.x, p.y);
         self.0.lock().unwrap().move_to(p)
     }
     fn button(&mut self, b: MouseButton, d: Dir) -> anyhow::Result<()> {
@@ -32,7 +37,15 @@ impl InputDriver for Shared {
     }
 }
 
+struct Probe(Devices);
+impl InputProbe for Probe {
+    fn sample(&mut self) -> Option<InputSample> {
+        Some(*self.0.lock().unwrap())
+    }
+}
+
 struct Harness {
+    devices: Devices,
     user: mpsc::Sender<UserInput>,
     audio: mpsc::Sender<Vec<i16>>,
     events: mpsc::UnboundedReceiver<GatewayMsg>,
@@ -54,6 +67,11 @@ impl Harness {
 
         let log = Arc::new(Mutex::new(DryRunDriver::new(false)));
         let l2 = log.clone();
+        let devices: Devices = Arc::new(Mutex::new(InputSample {
+            cursor: (0, 0),
+            escape_down: false,
+        }));
+        let (d2, d3) = (devices.clone(), devices.clone());
         let (user, user_rx) = mpsc::channel(16);
         let (audio, audio_rx) = mpsc::channel(256);
         let (ev_tx, events) = mpsc::unbounded_channel();
@@ -63,19 +81,28 @@ impl Harness {
             max_pixels: 960 * 540,
             max_fps: 20.0,
             idle_fps: 2.0,
+            takeover: TakeoverConfig {
+                hold_ms: 300,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let client = tokio::spawn(run(
             cfg,
             Box::new(SyntheticScreen::new(1920, 1080)),
-            Box::new(move || Ok(Box::new(Shared(l2)) as Box<dyn InputDriver>)),
+            Box::new(move || Ok(Box::new(Shared(l2, d2)) as Box<dyn InputDriver>)),
             ClientIo {
                 audio: Some(audio_rx),
                 user: user_rx,
                 events: ev_tx,
+                takeover_probe: Some(Box::new(move || {
+                    Ok(Box::new(Probe(d3)) as Box<dyn InputProbe>)
+                })),
+                takeovers: None,
             },
         ));
         let mut h = Self {
+            devices,
             user,
             audio,
             events,
@@ -98,7 +125,7 @@ impl Harness {
             }
         })
         .await
-        .expect("timed out waiting for gateway message")
+        .unwrap_or_else(|_| panic!("timed out waiting for gateway message"))
     }
 
     async fn say(&self, text: &str) {
@@ -297,6 +324,48 @@ async fn escalation_reaches_the_client_and_the_recording() {
     assert!(events
         .iter()
         .any(|e| matches!(e, RecordEvent::Escalate { reason, .. } if reason == "login needs 2FA")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn physical_takeover_stops_the_model_locally() {
+    let mut h = Harness::start().await;
+    // The executor's own cursor moves are not mistaken for the user.
+    h.say("click 100 50; drag 10 10 300 200").await;
+    h.wait_for(|m| matches!(m, GatewayMsg::TurnDone)).await;
+    let log = h.log.clone();
+    wait_until(|| log.lock().unwrap().log.len() >= 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    h.say("wait 5000; type should-not-run").await;
+    h.wait_for(|m| matches!(m, GatewayMsg::Action { .. })).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The user grabs the mouse.
+    let t0 = std::time::Instant::now();
+    h.devices.lock().unwrap().cursor.0 += 40;
+    h.wait_for(|m| matches!(m, GatewayMsg::Cancel { reason, .. } if reason == "physical_takeover"))
+        .await;
+    assert!(t0.elapsed() < Duration::from_secs(1));
+
+    // While the user keeps the mouse, new actions are refused...
+    h.say("type during-hold").await;
+    h.wait_for(|m| matches!(m, GatewayMsg::TurnDone)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // ...and once they let go, the model can act again.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    h.say("type after").await;
+    wait_until(|| log.lock().unwrap().log.iter().any(|l| l == "text after")).await;
+
+    // Esc works too.
+    h.say("wait 5000").await;
+    h.wait_for(|m| matches!(m, GatewayMsg::Action { .. })).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.devices.lock().unwrap().escape_down = true;
+    h.wait_for(|m| matches!(m, GatewayMsg::Cancel { reason, .. } if reason == "physical_takeover"))
+        .await;
+
+    let (log, _) = h.quit().await;
+    assert!(!log.iter().any(|l| l.contains("should-not-run")), "{log:?}");
+    assert!(!log.iter().any(|l| l.contains("during-hold")), "{log:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

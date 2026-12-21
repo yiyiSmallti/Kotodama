@@ -603,7 +603,10 @@ async fn on_client(
                 to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
             }
         }
-        ClientMsg::Stop { .. } => interrupt(st, "user_stop", model_in, out).await,
+        ClientMsg::Stop { reason, .. } => {
+            let reason = reason.unwrap_or_else(|| "user_stop".into());
+            interrupt(st, &reason, model_in, out).await
+        }
         ClientMsg::Crop(info) => {
             let Some(asked) = st.crop_requests.remove(&info.req_id) else {
                 warn!(session = %st.session_id, "unsolicited crop {}", info.req_id);

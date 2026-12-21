@@ -16,6 +16,8 @@ default = []
 native = ["dep:xcap", "dep:enigo"]
 # Microphone capture (cpal).
 mic = ["dep:cpal"]
+# Local kill switch: physical mouse movement or Esc stops the model (device_query).
+kill-switch = ["dep:device_query"]
 
 [dependencies]
 kotodama-proto.workspace = true
@@ -31,6 +33,7 @@ clap.workspace = true
 xcap = { version = "0.10", optional = true }
 enigo = { version = "0.6", optional = true }
 cpal = { version = "0.18", optional = true }
+device_query = { version = "4", optional = true }
 
 [dev-dependencies]
 kotodama-gateway.workspace = true

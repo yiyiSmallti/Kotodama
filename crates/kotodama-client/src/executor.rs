@@ -23,6 +23,7 @@ use kotodama_proto::{
 use tracing::{debug, warn};
 
 use crate::input::{is_modifier, parse_combo, Dir, InputDriver};
+use crate::takeover::Takeover;
 
 /// Shared with the capture loop: lets the executor ask for a fresh frame right
 /// after an action so the model sees the effect without waiting a frame period.
@@ -277,13 +278,55 @@ impl Ctx<'_> {
     }
 }
 
+/// Marks every injected input on the kill switch's [`Takeover`], so the
+/// cursor moves and key presses we cause are not taken for the user. Waits
+/// and key holds are not marked: input during them is the user's.
+struct Marked {
+    inner: Box<dyn InputDriver>,
+    takeover: Arc<Takeover>,
+    clock: SessionClock,
+}
+
+impl Marked {
+    fn mark<T>(&mut self, f: impl FnOnce(&mut dyn InputDriver) -> T) -> T {
+        self.takeover.begin_inject();
+        let r = f(self.inner.as_mut());
+        self.takeover.end_inject(self.clock.now_us());
+        r
+    }
+}
+
+impl InputDriver for Marked {
+    fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
+        self.mark(|d| d.move_to(p))
+    }
+    fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
+        self.mark(|d| d.button(b, dir))
+    }
+    fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()> {
+        self.mark(|d| d.scroll(dx, dy))
+    }
+    fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()> {
+        self.mark(|d| d.key(key, dir))
+    }
+    fn text(&mut self, s: &str) -> anyhow::Result<()> {
+        self.mark(|d| d.text(s))
+    }
+    fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
+        self.inner.cursor()
+    }
+}
+
 impl Executor {
     /// Starts the executor thread. `make_driver` runs on that thread.
+    /// `takeover` is told when input is being injected (so the kill switch can
+    /// tell our moves from the user's) and, while it holds, actions are refused.
     pub fn spawn<F>(
         make_driver: F,
         geometry: StreamGeometry,
         clock: SessionClock,
         hint: Arc<FrameHint>,
+        takeover: Arc<Takeover>,
         results: tokio::sync::mpsc::UnboundedSender<ActionResult>,
     ) -> anyhow::Result<Self>
     where
@@ -299,7 +342,11 @@ impl Executor {
                 let mut driver = match make_driver() {
                     Ok(d) => {
                         let _ = ready_tx.send(Ok(()));
-                        d
+                        Box::new(Marked {
+                            inner: d,
+                            takeover: takeover.clone(),
+                            clock,
+                        }) as Box<dyn InputDriver>
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -316,6 +363,11 @@ impl Executor {
                         (
                             ActionStatus::Cancelled,
                             Some("cancelled before running".to_string()),
+                        )
+                    } else if takeover.held(clock.now_us()) {
+                        (
+                            ActionStatus::Cancelled,
+                            Some("the user took over the mouse/keyboard".to_string()),
                         )
                     } else if let Some((seen, at)) = stale {
                         // Make sure the model gets to see what changed.
@@ -453,6 +505,7 @@ mod tests {
             g,
             SessionClock::start(),
             hint.clone(),
+            Arc::new(Takeover::default()),
             tx,
         )
         .unwrap();

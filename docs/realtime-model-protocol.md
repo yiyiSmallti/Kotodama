@@ -74,7 +74,7 @@ offset size field
 {"type":"speech_start","ts_us":123}
 {"type":"speech_end","ts_us":456}
 {"type":"action_result","action_id":"a1","status":"done","ts_us":789,"after_frame_seq":42}
-{"type":"interrupt","ts_us":800,"reason":"barge_in"}      // 或 "user_stop" / "new_user_text"
+{"type":"interrupt","ts_us":800,"reason":"barge_in"}      // 或 "user_stop" / "new_user_text" / "physical_takeover"
 {"type":"frames_dropped","count":3}
 {"type":"crop","req_id":"c1","crop_seq":0,"rect":{"x":100,"y":50,"w":320,"h":320},
  "screen_rect":{"x":300,"y":150,"w":960,"h":960},"width":960,"height":960,"scale":1.0,

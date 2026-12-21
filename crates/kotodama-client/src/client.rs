@@ -32,6 +32,7 @@ use crate::audio::{CHUNK_MS, SAMPLE_RATE};
 use crate::capture::ScreenSource;
 use crate::executor::{Executor, FrameHint};
 use crate::input::InputDriver;
+use crate::takeover::{spawn_poller, ProbeFactory, Takeover, TakeoverConfig, Trip};
 
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -49,6 +50,8 @@ pub struct ClientConfig {
     /// Crops larger than this (long edge, physical pixels) are downscaled to fit.
     pub crop_max_edge: u32,
     pub crop_jpeg_quality: u8,
+    /// Kill-switch tuning (used when [`ClientIo::takeover_probe`] is set).
+    pub takeover: TakeoverConfig,
     pub instructions: Option<String>,
     pub platform: String,
 }
@@ -65,6 +68,7 @@ impl Default for ClientConfig {
             stale_change_fraction: 0.3,
             crop_max_edge: 1280,
             crop_jpeg_quality: 90,
+            takeover: TakeoverConfig::default(),
             instructions: None,
             platform: std::env::consts::OS.into(),
         }
@@ -87,6 +91,10 @@ pub struct ClientIo {
     pub user: mpsc::Receiver<UserInput>,
     /// Everything the gateway says, for the UI.
     pub events: mpsc::UnboundedSender<GatewayMsg>,
+    /// Physical input probe for the local kill switch; `None` disables it.
+    pub takeover_probe: Option<ProbeFactory>,
+    /// Kill-switch trips (the user grabbed the mouse / pressed Esc), for the UI.
+    pub takeovers: Option<mpsc::UnboundedSender<Trip>>,
 }
 
 /// The newest full-resolution capture, kept for crops.
@@ -237,6 +245,8 @@ pub async fn run(
         audio,
         mut user,
         events,
+        takeover_probe,
+        takeovers,
     } = io;
     let screen_size = screen.size();
     let stream_size = fit_stream_size(screen_size, cfg.max_edge, cfg.max_pixels);
@@ -275,7 +285,31 @@ pub async fn run(
 
     // Executor.
     let (res_tx, mut res_rx) = mpsc::unbounded_channel();
-    let executor = Executor::spawn(make_driver, geometry, clock, hint.clone(), res_tx)?;
+    let takeover = Arc::new(Takeover::default());
+    let executor = Executor::spawn(
+        make_driver,
+        geometry,
+        clock,
+        hint.clone(),
+        takeover.clone(),
+        res_tx,
+    )?;
+
+    // Kill switch: cancels locally first, tells the gateway afterwards.
+    let (trip_tx, mut trip_rx) = mpsc::unbounded_channel::<Trip>();
+    if let Some(make_probe) = takeover_probe {
+        spawn_poller(
+            make_probe,
+            cfg.takeover.clone(),
+            takeover,
+            executor.clone(),
+            clock,
+            trip_tx,
+            stop.clone(),
+        )?;
+    } else {
+        drop(trip_tx);
+    }
 
     // Capture thread.
     let video = LatestSlot::<VideoFrame>::new();
@@ -463,10 +497,15 @@ pub async fn run(
                     Some(UserInput::Confirm { action_id, approved }) => { send_ctl(ClientMsg::ConfirmReply { action_id, approved }).await; }
                     Some(UserInput::Stop) => {
                         executor.cancel_all();
-                        send_ctl(ClientMsg::Stop { ts_us: clock.now_us() }).await;
+                        send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: None }).await;
                     }
                     Some(UserInput::Quit) | None => break Ok(()),
                 }
+            }
+            Some(trip) = trip_rx.recv() => {
+                warn!(?trip, "user took over: actions stopped");
+                if let Some(t) = &takeovers { let _ = t.send(trip); }
+                send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some("physical_takeover".into()) }).await;
             }
             _ = ping.tick() => { send_ctl(ClientMsg::Ping { ts_us: clock.now_us() }).await; }
         }

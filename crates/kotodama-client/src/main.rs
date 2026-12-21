@@ -61,6 +61,10 @@ struct Args {
     /// Standing instructions for the model.
     #[arg(long)]
     instructions: Option<String>,
+    /// Local kill switch: moving the mouse or pressing Esc stops the model at once
+    /// (build with `--features kill-switch`; X11, macOS with accessibility permission, Windows).
+    #[arg(long)]
+    kill_switch: bool,
 }
 
 /// Screen source, its origin in the OS input space, and physical pixels per input unit.
@@ -150,6 +154,26 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+
+    let takeover_probe = if args.kill_switch {
+        #[cfg(feature = "kill-switch")]
+        {
+            Some(Box::new(|| {
+                Ok(Box::new(kotodama_client::takeover::NativeProbe::open()?)
+                    as Box<dyn kotodama_client::takeover::InputProbe>)
+            }) as kotodama_client::takeover::ProbeFactory)
+        }
+        #[cfg(not(feature = "kill-switch"))]
+        anyhow::bail!("--kill-switch needs a build with `--features kill-switch`")
+    } else {
+        None
+    };
+    let (trip_tx, mut trip_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(trip) = trip_rx.recv().await {
+            eprintln!("STOPPED: you took over ({trip:?}); the model is paused for a moment");
+        }
+    });
 
     let (user_tx, user_rx) = mpsc::channel(64);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<GatewayMsg>();
@@ -249,6 +273,8 @@ async fn main() -> anyhow::Result<()> {
             audio,
             user: user_rx,
             events: ev_tx,
+            takeover_probe,
+            takeovers: Some(trip_tx),
         },
     )
     .await

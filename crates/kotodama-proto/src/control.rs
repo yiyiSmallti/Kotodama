@@ -139,9 +139,13 @@ pub enum ClientMsg {
         action_id: String,
         approved: bool,
     },
-    /// The user hit the stop key: cancel everything in flight.
+    /// The user hit the stop key (or took over the mouse / keyboard): cancel
+    /// everything in flight. The client has already dropped its own queue.
     Stop {
         ts_us: u64,
+        /// Why, e.g. `"physical_takeover"`; default `"user_stop"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Answer to [`GatewayMsg::RequestCrop`]; the JPEG follows as a binary `crop` packet.
     Crop(CropInfo),

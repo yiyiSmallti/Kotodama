@@ -73,12 +73,16 @@ wait 5000; type later   ← 执行期间输入 /stop 可以取消
 ### 控制真实桌面
 
 ```bash
-cargo run --release -p kotodama-client --features native,mic --bin kotodama -- --screen native --live --mic
+cargo run --release -p kotodama-client --features native,mic,kill-switch --bin kotodama -- --screen native --live --mic --kill-switch
 ```
 
 - `--live` 才会真的操作鼠标键盘；不加就只打印。
+- `--kill-switch`（需要 `kill-switch` 编译特性）：本地物理接管熔断。只要你动了鼠标，或者按了 Esc，客户端就会**在本地立刻**清空动作队列，不经过网络；
+  之后 1.5 秒内（你还在操作的话会一直顺延）不执行新动作，然后再通知网关以 `physical_takeover` 为原因打断模型。
+  判断是不是你本人操作的依据是：执行器在注入鼠标/键盘事件的那一刻（加 150 ms 余量）之外出现的输入，都算你的。
+  实现方式是每 5 ms 轮询一次光标和 Esc（X11、macOS、Windows 都支持，macOS 需要"辅助功能"权限），不支持 Wayland。
 - macOS 需要给终端开"屏幕录制"和"辅助功能"权限。
-- Linux 编译 `native` / `mic` 需要这些系统库：`libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev`。
+- Linux 编译 `native` / `mic` / `kill-switch` 需要这些系统库：`libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev libx11-dev`。
 - `--audio-file x.wav` 可以用一个 16-bit WAV 文件代替麦克风，方便测 VAD 和打断。
 
 ## 接入你的实时视频流模型
@@ -107,7 +111,7 @@ cargo run -p kotodama-gateway -- --model ws://127.0.0.1:9000 --record sessions
 - **confirm**：关闭/锁屏类快捷键、含 `sudo` / `password` 的输入、配置里划定的屏幕区域。这些要用户在客户端按 `y` 同意才执行；
 - 其他动作直接放行。
 
-此外，客户端默认是演练模式，用户可以随时输入 `/stop` 打断，说话也会打断。
+此外，客户端默认是演练模式，用户可以随时输入 `/stop` 打断，说话也会打断；开了 `--kill-switch` 的话，动鼠标或按 Esc 会在本地立刻停下。
 `--unsafe-allow-all` 会关闭所有策略，只建议在沙箱里用。
 
 ## 训练管线
