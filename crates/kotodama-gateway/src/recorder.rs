@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use kotodama_proto::record::{self, LatencySummary, RecordEvent, SessionMeta};
-use kotodama_proto::{AudioChunk, VideoFrame};
+use kotodama_proto::{AudioChunk, CropInfo, VideoFrame};
 use tracing::warn;
 
 enum Job {
@@ -20,6 +20,11 @@ enum Job {
     Audio {
         gw_us: u64,
         chunk: AudioChunk,
+    },
+    Crop {
+        gw_us: u64,
+        info: CropInfo,
+        jpeg: Vec<u8>,
     },
     Event(RecordEvent),
     Finish {
@@ -78,6 +83,14 @@ impl Recorder {
         self.send(Job::Audio {
             gw_us,
             chunk: chunk.clone(),
+        });
+    }
+
+    pub fn crop(&self, gw_us: u64, info: &CropInfo, jpeg: &[u8]) {
+        self.send(Job::Crop {
+            gw_us,
+            info: info.clone(),
+            jpeg: jpeg.to_vec(),
         });
     }
 
@@ -154,6 +167,12 @@ fn writer(
                         },
                     )?;
                     audio_offset += n;
+                }
+                Job::Crop { gw_us, info, jpeg } => {
+                    let file = record::crop_file(info.crop_seq);
+                    fs::create_dir_all(dir.join(record::CROPS_DIR))?;
+                    fs::write(dir.join(&file), &jpeg)?;
+                    line(&mut events, &RecordEvent::Crop { gw_us, info, file })?;
                 }
                 Job::Event(e) => line(&mut events, &e)?,
                 Job::Finish {

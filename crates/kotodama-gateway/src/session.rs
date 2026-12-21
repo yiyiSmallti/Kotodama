@@ -8,12 +8,13 @@
 //!                            ├ confirm ─▶ client asks the human ─▶ client
 //!                            └ block ──▶ result(blocked) ─▶ model
 //!  client ──action_result──────────────────────────▶ model
+//!  model ──request_crop──▶ client ──crop (1:1 JPEG)──▶ model
 //! ```
 //!
 //! Everything runs in one `select!` loop, so state needs no locks and the
 //! ordering of events is deterministic.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,8 +22,8 @@ use futures_util::{SinkExt, StreamExt};
 use kotodama_media::{SessionClock, Vad, VadConfig, VadEvent};
 use kotodama_proto::record::{LatencySummary, Percentiles, RecordEvent, SessionMeta, Verdict};
 use kotodama_proto::{
-    Action, ActionResult, ActionStatus, ClientMsg, GatewayMsg, MediaPacket, ModelInput,
-    ModelOutput, PROTOCOL_VERSION,
+    Action, ActionResult, ActionStatus, ClientMsg, CropInfo, GatewayMsg, MediaPacket, ModelInput,
+    ModelOutput, StreamGeometry, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -62,6 +63,7 @@ struct Latency {
     speech_end_to_action: Vec<u64>,
     speech_end_to_first_output: Vec<u64>,
     action_roundtrip: Vec<u64>,
+    crop_roundtrip: Vec<u64>,
     frames_in: u64,
     frames_to_model: u64,
     frames_dropped: u64,
@@ -74,6 +76,7 @@ impl Latency {
             speech_end_to_action: Percentiles::from_us(&self.speech_end_to_action),
             speech_end_to_first_output: Percentiles::from_us(&self.speech_end_to_first_output),
             action_roundtrip: Percentiles::from_us(&self.action_roundtrip),
+            crop_roundtrip: Percentiles::from_us(&self.crop_roundtrip),
             frames_in: self.frames_in,
             frames_to_model: self.frames_to_model,
             frames_dropped: self.frames_dropped,
@@ -91,7 +94,7 @@ struct State {
     /// Actions sent to the client and not yet reported, with dispatch time.
     in_flight: HashMap<String, u64>,
     /// Actions waiting for a human yes/no, with the frame they were decided on.
-    awaiting_confirm: HashMap<String, (Action, Option<u32>)>,
+    awaiting_confirm: HashMap<String, (Action, Option<u32>, Option<String>)>,
     /// Ids already answered or cancelled, to ignore late duplicates.
     closed_ids: HashSet<String>,
     /// The model has produced output since the user last finished speaking.
@@ -100,6 +103,13 @@ struct State {
     pending_speech_end: Option<u64>,
     pending_speech_end_action: Option<u64>,
     last_frame_seq: Option<u32>,
+    geometry: StreamGeometry,
+    /// Crop requests sent to the client, with request time.
+    crop_requests: HashMap<String, u64>,
+    /// Crops whose metadata arrived and whose image is still expected, by `crop_seq`.
+    crop_images: HashMap<u32, CropInfo>,
+    /// Recent crops by arrival, for actions given in crop pixels.
+    crops: VecDeque<CropInfo>,
     lat: Latency,
     rec: Option<Recorder>,
 }
@@ -238,6 +248,10 @@ where
         pending_speech_end: None,
         pending_speech_end_action: None,
         last_frame_seq: None,
+        geometry: stream_cfg.geometry,
+        crop_requests: HashMap::new(),
+        crop_images: HashMap::new(),
+        crops: VecDeque::new(),
         lat: Latency::default(),
         rec,
     };
@@ -408,8 +422,39 @@ async fn on_media(
                 None => {}
             }
         }
+        MediaPacket::Crop(f) => {
+            let Some(info) = st.crop_images.remove(&f.seq) else {
+                warn!(session = %st.session_id, "unexpected crop image {}", f.seq);
+                return;
+            };
+            if let Some(r) = &st.rec {
+                r.crop(now, &info, &f.jpeg);
+            }
+            to_model(st, model_in, ModelIn::Crop(f)).await;
+        }
         MediaPacket::AudioOut(_) => debug!("client sent audio_out; ignored"),
     }
+}
+
+/// Number of recent crops an action may refer to.
+const KEEP_CROPS: usize = 32;
+
+/// Maps an action given in crop pixels to stream pixels, checking every point
+/// lies inside the crop.
+fn crop_to_stream(st: &State, crop_id: &str, action: &Action) -> Result<Action, String> {
+    let info = st
+        .crops
+        .iter()
+        .rev()
+        .find(|c| c.req_id == crop_id)
+        .ok_or_else(|| format!("unknown crop {crop_id:?}"))?;
+    if let Some(p) = action.points().into_iter().find(|p| !info.contains(*p)) {
+        return Err(format!(
+            "point ({}, {}) is outside crop {crop_id:?} ({}x{})",
+            p.x, p.y, info.width, info.height
+        ));
+    }
+    Ok(action.map_points(|p| st.geometry.to_stream(info.to_screen(p))))
 }
 
 /// Stops the model and drops everything queued on the client.
@@ -512,7 +557,7 @@ async fn on_client(
             action_id,
             approved,
         } => {
-            let Some((action, frame_seq)) = st.awaiting_confirm.remove(&action_id) else {
+            let Some((action, frame_seq, crop)) = st.awaiting_confirm.remove(&action_id) else {
                 return;
             };
             if let Some(rec) = &st.rec {
@@ -523,7 +568,7 @@ async fn on_client(
                 });
             }
             if approved {
-                dispatch(st, action_id, action, frame_seq, out).await;
+                dispatch(st, action_id, action, frame_seq, crop, out).await;
             } else {
                 st.closed_ids.insert(action_id.clone());
                 let r = ActionResult {
@@ -537,6 +582,29 @@ async fn on_client(
             }
         }
         ClientMsg::Stop { .. } => interrupt(st, "user_stop", model_in, out).await,
+        ClientMsg::Crop(info) => {
+            let Some(asked) = st.crop_requests.remove(&info.req_id) else {
+                warn!(session = %st.session_id, "unsolicited crop {}", info.req_id);
+                return;
+            };
+            st.lat.crop_roundtrip.push(now.saturating_sub(asked));
+            st.crop_images.insert(info.crop_seq, info.clone());
+            st.crops.push_back(info.clone());
+            if st.crops.len() > KEEP_CROPS {
+                st.crops.pop_front();
+            }
+            to_model(st, model_in, ModelIn::Control(ModelInput::Crop(info))).await;
+        }
+        ClientMsg::CropFailed { req_id, error } => {
+            if st.crop_requests.remove(&req_id).is_some() {
+                to_model(
+                    st,
+                    model_in,
+                    ModelIn::Control(ModelInput::CropFailed { req_id, error }),
+                )
+                .await;
+            }
+        }
         ClientMsg::Ping { ts_us } => {
             let _ = out.send(Out::Json(GatewayMsg::Pong { ts_us })).await;
         }
@@ -548,6 +616,7 @@ async fn dispatch(
     action_id: String,
     action: Action,
     frame_seq: Option<u32>,
+    crop: Option<String>,
     out: &mpsc::Sender<Out>,
 ) {
     let now = st.clock.now_us();
@@ -560,6 +629,7 @@ async fn dispatch(
             action_id,
             action,
             frame_seq,
+            crop,
         }))
         .await;
 }
@@ -577,7 +647,10 @@ async fn on_model(
             action_id,
             action,
             frame_seq,
+            crop,
         } => {
+            // Actions in crop pixels are checked (and recorded) in stream pixels.
+            let mapped = crop.as_deref().map(|c| crop_to_stream(st, c, &action));
             if let Some(r) = &st.rec {
                 r.event(RecordEvent::ModelAction {
                     gw_us: now,
@@ -585,6 +658,8 @@ async fn on_model(
                     action: action.clone(),
                     frame_seq,
                     last_frame_seq: st.last_frame_seq,
+                    crop: crop.clone(),
+                    stream_action: mapped.clone().and_then(Result::ok),
                 });
             }
             if st.in_flight.contains_key(&action_id)
@@ -594,7 +669,31 @@ async fn on_model(
                 warn!(session = %st.session_id, "model reused action id {action_id}; ignored");
                 return;
             }
-            let d = st.safety.check(&action, now);
+            let checked = match mapped {
+                None => action.clone(),
+                Some(Ok(a)) => a,
+                Some(Err(why)) => {
+                    if let Some(r) = &st.rec {
+                        r.event(RecordEvent::Verdict {
+                            gw_us: now,
+                            action_id: action_id.clone(),
+                            verdict: Verdict::Block,
+                            reason: Some(why.clone()),
+                        });
+                    }
+                    st.closed_ids.insert(action_id.clone());
+                    let r = ActionResult {
+                        action_id,
+                        status: ActionStatus::Blocked,
+                        error: Some(why),
+                        ts_us: now,
+                        after_frame_seq: st.last_frame_seq,
+                    };
+                    to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
+                    return;
+                }
+            };
+            let d = st.safety.check(&checked, now);
             if let Some(r) = &st.rec {
                 r.event(RecordEvent::Verdict {
                     gw_us: now,
@@ -604,15 +703,16 @@ async fn on_model(
                 });
             }
             match d.verdict {
-                Verdict::Allow => dispatch(st, action_id, action, frame_seq, out).await,
+                Verdict::Allow => dispatch(st, action_id, action, frame_seq, crop, out).await,
                 Verdict::Confirm => {
                     let reason = d.reason.unwrap_or_default();
                     st.awaiting_confirm
-                        .insert(action_id.clone(), (action.clone(), frame_seq));
+                        .insert(action_id.clone(), (action, frame_seq, crop));
+                    // The human sees the action in stream pixels, like every other one.
                     let _ = out
                         .send(Out::Json(GatewayMsg::ConfirmAction {
                             action_id,
-                            action,
+                            action: checked,
                             reason,
                         }))
                         .await;
@@ -629,6 +729,37 @@ async fn on_model(
                     to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
                 }
             }
+        }
+        ModelOutput::RequestCrop {
+            req_id,
+            rect,
+            frame_seq,
+        } => {
+            if let Some(r) = &st.rec {
+                r.event(RecordEvent::CropRequest {
+                    gw_us: now,
+                    req_id: req_id.clone(),
+                    rect,
+                    frame_seq,
+                });
+            }
+            if st.crop_requests.contains_key(&req_id) || st.crops.iter().any(|c| c.req_id == req_id)
+            {
+                let r = ModelInput::CropFailed {
+                    req_id,
+                    error: "duplicate req_id".into(),
+                };
+                to_model(st, model_in, ModelIn::Control(r)).await;
+                return;
+            }
+            st.crop_requests.insert(req_id.clone(), now);
+            let _ = out
+                .send(Out::Json(GatewayMsg::RequestCrop {
+                    req_id,
+                    rect,
+                    frame_seq,
+                }))
+                .await;
         }
         ModelOutput::Text { text, is_final } => {
             if is_final {

@@ -58,6 +58,7 @@ impl ModelState {
                         modifiers: vec![],
                     },
                     frame_seq: self.last_frame,
+                    crop: None,
                 });
             }
         }

@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 pub enum ModelIn {
     Control(ModelInput),
     Audio(AudioChunk),
+    /// Full-resolution crop image; always right after its `ModelInput::Crop`.
+    Crop(VideoFrame),
 }
 
 #[derive(Clone, Debug, PartialEq)]

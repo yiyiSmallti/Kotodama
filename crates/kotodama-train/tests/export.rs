@@ -81,6 +81,8 @@ fn write_session(root: &Path, id: &str) {
         action,
         frame_seq: Some(20),
         last_frame_seq: Some(20),
+        crop: None,
+        stream_action: None,
     };
     let allow = |id: &str, t: u64| RecordEvent::Verdict {
         gw_us: t,

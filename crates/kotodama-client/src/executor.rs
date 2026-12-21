@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use kotodama_media::SessionClock;
 use kotodama_proto::{
-    Action, ActionResult, ActionStatus, MouseButton, Point, ScrollDirection, StreamGeometry,
+    Action, ActionResult, ActionStatus, CropInfo, MouseButton, Point, ScrollDirection,
+    StreamGeometry,
 };
 use tracing::{debug, warn};
 
@@ -58,6 +59,8 @@ struct Job {
     id: String,
     action: Action,
     frame_seq: Option<u32>,
+    /// Points are in this crop's pixels.
+    crop: Option<CropInfo>,
     epoch: u64,
 }
 
@@ -72,6 +75,7 @@ const TEXT_CHUNK: usize = 48;
 struct Ctx<'a> {
     driver: &'a mut dyn InputDriver,
     geometry: StreamGeometry,
+    crop: Option<&'a CropInfo>,
     epoch: &'a AtomicU64,
     my_epoch: u64,
 }
@@ -95,7 +99,19 @@ impl Ctx<'_> {
     }
 
     fn map(&self, p: Point) -> Point {
-        self.geometry.to_screen(p)
+        match self.crop {
+            // Crop pixels map to the screen exactly, without going through the
+            // coarser stream grid.
+            Some(c) => {
+                let q = c.to_screen(p);
+                let s = self.geometry.screen;
+                Point::new(
+                    q.x.clamp(0, s.width as i32 - 1),
+                    q.y.clamp(0, s.height as i32 - 1),
+                )
+            }
+            None => self.geometry.to_screen(p),
+        }
     }
 
     fn with_keys<T>(
@@ -314,6 +330,7 @@ impl Executor {
                         let mut ctx = Ctx {
                             driver: driver.as_mut(),
                             geometry,
+                            crop: job.crop.as_ref(),
                             epoch: &ep,
                             my_epoch: job.epoch,
                         };
@@ -354,11 +371,33 @@ impl Executor {
     /// Queues an action. `frame_seq` is the frame the model decided on (enables
     /// the stale-frame guard).
     pub fn submit(&self, id: String, action: Action, frame_seq: Option<u32>) {
+        self.submit_job(id, action, frame_seq, None);
+    }
+
+    /// Queues an action whose points are pixels of `crop`.
+    pub fn submit_in_crop(
+        &self,
+        id: String,
+        action: Action,
+        frame_seq: Option<u32>,
+        crop: CropInfo,
+    ) {
+        self.submit_job(id, action, frame_seq, Some(crop));
+    }
+
+    fn submit_job(
+        &self,
+        id: String,
+        action: Action,
+        frame_seq: Option<u32>,
+        crop: Option<CropInfo>,
+    ) {
         let epoch = self.epoch.load(Ordering::SeqCst);
         let _ = self.tx.send(Job {
             id,
             action,
             frame_seq,
+            crop,
             epoch,
         });
     }
@@ -533,6 +572,34 @@ mod tests {
         }
         assert_eq!(log.lock().unwrap().log[0], "move 4 2");
         assert!(hint.force.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn crop_points_map_exactly() {
+        let (ex, log, mut rx, _) = setup();
+        let crop = CropInfo {
+            req_id: "c1".into(),
+            crop_seq: 0,
+            rect: kotodama_proto::Rect::new(100, 50, 100, 100),
+            screen_rect: kotodama_proto::Rect::new(200, 100, 200, 200),
+            width: 200,
+            height: 200,
+            scale: 1.0,
+            frame_seq: None,
+            changed_since_request: false,
+            ts_us: 0,
+        };
+        let mv = |x, y| Action::MouseMove {
+            to: Point::new(x, y),
+        };
+        ex.submit_in_crop("c".into(), mv(13, 7), None, crop);
+        ex.submit("s".into(), mv(13, 7), None);
+        for _ in 0..2 {
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        }
+        // In the crop: 1:1 screen pixels (odd coordinates are reachable).
+        // In the stream: 2x grid.
+        assert_eq!(log.lock().unwrap().log, vec!["move 213 107", "move 26 14"]);
     }
 
     #[tokio::test]

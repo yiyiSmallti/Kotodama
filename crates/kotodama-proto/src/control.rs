@@ -8,8 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::Action;
-use crate::geometry::StreamGeometry;
+use crate::action::{Action, Point};
+use crate::geometry::{Rect, StreamGeometry};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -73,6 +73,49 @@ pub struct ActionResult {
     pub after_frame_seq: Option<u32>,
 }
 
+/// A full-resolution crop of the screen, produced by the client for a
+/// `request_crop`. The JPEG follows as a binary packet of kind `crop` whose
+/// `seq` equals `crop_seq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CropInfo {
+    pub req_id: String,
+    pub crop_seq: u32,
+    /// Stream-frame rectangle the crop covers (the request, clamped to the frame).
+    pub rect: Rect,
+    /// Physical screen pixels the crop covers.
+    pub screen_rect: Rect,
+    /// Size of the crop image.
+    pub width: u32,
+    pub height: u32,
+    /// Crop pixels per physical screen pixel: 1.0 unless the region was larger
+    /// than the client's crop size limit.
+    pub scale: f64,
+    /// Stream frame that shows the same screen contents, if one was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_seq: Option<u32>,
+    /// The screen changed substantially after the frame named in the request.
+    #[serde(default)]
+    pub changed_since_request: bool,
+    /// Client clock at capture.
+    pub ts_us: u64,
+}
+
+impl CropInfo {
+    /// Crop-image pixel -> physical screen pixel (exact, no stream rounding).
+    pub fn to_screen(&self, p: Point) -> Point {
+        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        Point::new(
+            self.screen_rect.x + (p.x as f64 / s).round() as i32,
+            self.screen_rect.y + (p.y as f64 / s).round() as i32,
+        )
+    }
+
+    /// Whether a crop-image pixel lies inside the crop.
+    pub fn contains(&self, p: Point) -> bool {
+        Rect::new(0, 0, self.width, self.height).contains(p)
+    }
+}
+
 // ---------------------------------------------------------------- client link
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,6 +143,12 @@ pub enum ClientMsg {
     Stop {
         ts_us: u64,
     },
+    /// Answer to [`GatewayMsg::RequestCrop`]; the JPEG follows as a binary `crop` packet.
+    Crop(CropInfo),
+    CropFailed {
+        req_id: String,
+        error: String,
+    },
     Ping {
         ts_us: u64,
     },
@@ -118,6 +167,16 @@ pub enum GatewayMsg {
         action: Action,
         /// Frame the model decided on; the client refuses the action as `stale`
         /// if the screen changed substantially since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_seq: Option<u32>,
+        /// Points are in the pixels of this crop (`req_id`) instead of stream pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<String>,
+    },
+    /// Capture `rect` (stream pixels) at full resolution and send it back.
+    RequestCrop {
+        req_id: String,
+        rect: Rect,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_seq: Option<u32>,
     },
@@ -193,6 +252,12 @@ pub enum ModelInput {
     FramesDropped {
         count: u32,
     },
+    /// Answer to [`ModelOutput::RequestCrop`]; the JPEG follows as a binary `crop` packet.
+    Crop(CropInfo),
+    CropFailed {
+        req_id: String,
+        error: String,
+    },
     SessionEnd,
 }
 
@@ -204,7 +269,20 @@ pub enum ModelOutput {
     Action {
         action_id: String,
         action: Action,
-        /// Video frame the model was looking at when it decided (for latency metrics).
+        /// Video frame the model was looking at when it decided. Enables the
+        /// client's stale-frame guard; also used for latency metrics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_seq: Option<u32>,
+        /// Points are in the pixels of this crop (its `req_id`) instead of stream
+        /// pixels; the client maps them to the screen exactly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<String>,
+    },
+    /// Ask for a full-resolution (1:1) crop of `rect` (stream pixels). Answered
+    /// with a `crop` message plus a binary `crop` packet, or `crop_failed`.
+    RequestCrop {
+        req_id: String,
+        rect: Rect,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_seq: Option<u32>,
     },
@@ -238,6 +316,7 @@ mod tests {
                 to: Point::new(1, 2),
             },
             frame_seq: None,
+            crop: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert_eq!(
@@ -289,8 +368,43 @@ mod tests {
                     combo: "ctrl+s".into(),
                     repeat: 1
                 },
-                frame_seq: None
+                frame_seq: None,
+                crop: None,
             }
         );
+        let s = r#"{"type":"request_crop","req_id":"c1","rect":{"x":1,"y":2,"w":30,"h":40},"frame_seq":41}"#;
+        assert_eq!(
+            serde_json::from_str::<ModelOutput>(s).unwrap(),
+            ModelOutput::RequestCrop {
+                req_id: "c1".into(),
+                rect: Rect::new(1, 2, 30, 40),
+                frame_seq: Some(41)
+            }
+        );
+    }
+
+    #[test]
+    fn crop_maps_exactly() {
+        let c = CropInfo {
+            req_id: "c1".into(),
+            crop_seq: 0,
+            rect: Rect::new(100, 50, 320, 320),
+            screen_rect: Rect::new(300, 150, 960, 960),
+            width: 960,
+            height: 960,
+            scale: 1.0,
+            frame_seq: Some(3),
+            changed_since_request: false,
+            ts_us: 0,
+        };
+        assert_eq!(c.to_screen(Point::new(7, 11)), Point::new(307, 161));
+        let half = CropInfo {
+            scale: 0.5,
+            width: 480,
+            height: 480,
+            ..c
+        };
+        assert_eq!(half.to_screen(Point::new(7, 11)), Point::new(314, 172));
+        assert!(half.contains(Point::new(479, 0)) && !half.contains(Point::new(480, 0)));
     }
 }

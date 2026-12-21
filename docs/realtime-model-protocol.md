@@ -25,6 +25,8 @@ gateway                                   model
    │◀─ bin   audio_out (s16le) ────────────│   模型语音，原样转给客户端
    │── text  action_result ───────────────▶│   每个 action 都会有且只有一个结果
    │── text  interrupt ───────────────────▶│   用户插话 / 按了停止：立刻停下
+   │◀─ text  request_crop ─────────────────│   要一块原图 1:1 的高清裁剪
+   │── text  crop + bin crop (JPEG) ──────▶│   裁剪结果：先元数据，紧跟图片
    │◀─ text  turn_done ────────────────────│   本轮说完、做完
    │── text  session_end ─────────────────▶│
 ```
@@ -40,11 +42,11 @@ gateway                                   model
 offset size field
 0      2    magic   = "KT"
 2      1    version = 1
-3      1    kind    1 = video/jpeg   2 = audio_in   3 = audio_out
+3      1    kind    1 = video/jpeg   2 = audio_in   3 = audio_out   4 = crop/jpeg
 4      4    seq     u32，每种 kind 各自递增
 8      8    ts_us   u64，发送方单调时钟（微秒，从会话开始计）
-16     2    a       video: width        audio: sample_rate / 10
-18     2    b       video: height       audio: channels
+16     2    a       video/crop: width   audio: sample_rate / 10
+18     2    b       video/crop: height  audio: channels
 20     ..   payload video: 完整 JPEG     audio: 交错 i16 小端
 ```
 
@@ -54,6 +56,8 @@ offset size field
 - **麦克风音频**：默认 16 kHz、单声道、每包 20 ms（320 个采样）。不会丢，和控制消息共用一个有序队列，
   所以 `speech_end` 一定排在它结束的那段音频后面。
 - **模型语音**：`kind = 3`，采样率和声道数写在包头里，网关原样转发给客户端。
+- **高清裁剪**：`kind = 4`，是对 `request_crop` 的回应，`seq` 等于对应 `crop` 消息里的 `crop_seq`。
+  元数据 JSON 一定先于图片到达，按 `crop_seq` 配对即可。
 
 ## 3. 控制消息（Text, JSON）
 
@@ -70,6 +74,10 @@ offset size field
 {"type":"action_result","action_id":"a1","status":"done","ts_us":789,"after_frame_seq":42}
 {"type":"interrupt","ts_us":800,"reason":"barge_in"}      // 或 "user_stop" / "new_user_text"
 {"type":"frames_dropped","count":3}
+{"type":"crop","req_id":"c1","crop_seq":0,"rect":{"x":100,"y":50,"w":320,"h":320},
+ "screen_rect":{"x":300,"y":150,"w":960,"h":960},"width":960,"height":960,"scale":1.0,
+ "frame_seq":41,"changed_since_request":false,"ts_us":900}           // 后面紧跟 kind=4 的 JPEG
+{"type":"crop_failed","req_id":"c2","error":"no frame captured yet"}
 {"type":"session_end"}
 ```
 
@@ -87,6 +95,8 @@ offset size field
 
 ```jsonc
 {"type":"action","action_id":"a1","action":{…},"frame_seq":41}   // frame_seq 可选：做决定时看的是哪一帧
+{"type":"action","action_id":"a2","action":{…},"frame_seq":41,"crop":"c1"}   // 坐标用裁剪图 c1 的像素
+{"type":"request_crop","req_id":"c1","rect":{"x":100,"y":50,"w":320,"h":320},"frame_seq":41}
 {"type":"text","text":"好的，正在保存","is_final":true}
 {"type":"user_transcript","text":"把这个文件保存一下","is_final":true}
 {"type":"turn_done"}
@@ -94,6 +104,20 @@ offset size field
 ```
 
 `action_id` 在一个会话里必须唯一，重复的 id 会被忽略。
+
+### 高清裁剪（zoom-in crop）
+
+视频流默认缩到长边 1280，4K 屏上的小图标只剩几个像素。需要精确定位时，模型可以发
+`request_crop`，`rect` 用**视频帧像素**表示想放大的区域。客户端从**最新一次原始截屏**里按 1:1 物理像素切出这块
+（超过 `--crop-max-edge`，默认 1280，才会等比缩小，缩小比例写在 `scale` 里），回一条 `crop` 加一张 JPEG。
+
+- `rect` / `screen_rect`：实际覆盖的视频帧区域 / 物理屏幕区域（越界部分会被裁掉）；
+- `frame_seq`：和这张裁剪内容相同的那一帧视频；屏幕在发出那一帧后又变了的话为空；
+- `changed_since_request`：请求里的 `frame_seq` 之后屏幕是否发生过大面积突变（变了的话，裁到的已经是新画面）。
+
+之后的 action 可以带 `"crop":"c1"`，坐标直接用这张裁剪图上的像素。客户端会直接换算成物理屏幕像素，
+不经过视频帧那一层取整，所以 4K 屏上也能点到单个像素。网关会检查这些点都在裁剪图范围内，超出范围的回 `blocked`。
+安全检查和录制用的是换算回视频帧坐标后的动作。每个会话保留最近 32 张裁剪。
 
 ## 4. 动作 (`action`)
 

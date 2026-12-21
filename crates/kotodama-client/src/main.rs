@@ -53,6 +53,11 @@ struct Args {
     /// after the frame they were planned on (0 disables).
     #[arg(long, default_value_t = 0.3)]
     stale_threshold: f32,
+    /// Long-edge limit for full-resolution crops the model asks for (larger regions are downscaled).
+    #[arg(long, default_value_t = 1280)]
+    crop_max_edge: u32,
+    #[arg(long, default_value_t = 90)]
+    crop_jpeg_quality: u8,
     /// Standing instructions for the model.
     #[arg(long)]
     instructions: Option<String>,
@@ -227,6 +232,8 @@ async fn main() -> anyhow::Result<()> {
         idle_fps: args.idle_fps,
         jpeg_quality: args.jpeg_quality,
         stale_change_fraction: args.stale_threshold,
+        crop_max_edge: args.crop_max_edge,
+        crop_jpeg_quality: args.crop_jpeg_quality,
         instructions: args.instructions.clone(),
         ..Default::default()
     };

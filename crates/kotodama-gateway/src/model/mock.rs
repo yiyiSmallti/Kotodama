@@ -9,12 +9,14 @@
 //! click X Y [right|middle] [x2|x3]    move X Y          drag X1 Y1 X2 Y2
 //! scroll up|down|left|right N [X Y]   type TEXT         key COMBO [N]
 //! wait MS                             say TEXT
+//! crop X Y W H      request a 1:1 crop of a stream rectangle (waits for it)
+//! cclick X Y        click at crop pixels of the last crop received
 //! ```
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use kotodama_proto::{Action, ModelInput, ModelOutput, MouseButton, Point, ScrollDirection};
+use kotodama_proto::{Action, ModelInput, ModelOutput, MouseButton, Point, Rect, ScrollDirection};
 use tokio::time::Instant;
 
 use super::{BackendEnd, ModelEvent, ModelIn};
@@ -39,13 +41,43 @@ fn num(s: Option<&str>) -> Result<i32, String> {
         .map_err(|_| format!("not a number: {s:?}"))
 }
 
-/// Parses a command line into outputs (without ids).
-pub fn parse_commands(line: &str) -> Result<Vec<Result<Action, String>>, String> {
+/// One step of a mock plan.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Act(Action),
+    /// An action whose points are crop pixels of the last crop received.
+    ActInCrop(Action),
+    Say(String),
+    Crop(Rect),
+}
+
+/// Parses a command line into plan steps.
+pub fn parse_commands(line: &str) -> Result<Vec<Step>, String> {
     let mut out = Vec::new();
     for cmd in line.split(';').map(str::trim).filter(|c| !c.is_empty()) {
         let (head, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
         let mut it = rest.split_whitespace();
-        let item = match head.to_ascii_lowercase().as_str() {
+        let item: Result<Action, String> = match head.to_ascii_lowercase().as_str() {
+            "crop" => {
+                let (x, y) = (num(it.next())?, num(it.next())?);
+                let (w, h) = (num(it.next())?, num(it.next())?);
+                out.push(Step::Crop(Rect::new(
+                    x,
+                    y,
+                    w.max(1) as u32,
+                    h.max(1) as u32,
+                )));
+                continue;
+            }
+            "cclick" => {
+                out.push(Step::ActInCrop(Action::Click {
+                    at: Some(Point::new(num(it.next())?, num(it.next())?)),
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: vec![],
+                }));
+                continue;
+            }
             "click" | "dclick" => {
                 let at = Point::new(num(it.next())?, num(it.next())?);
                 let mut button = MouseButton::Left;
@@ -113,10 +145,13 @@ pub fn parse_commands(line: &str) -> Result<Vec<Result<Action, String>>, String>
             "wait" => Ok(Action::Wait {
                 duration_ms: num(it.next())?.max(0) as u64,
             }),
-            "say" => Err(rest.to_string()), // Err(text) = speak, not an action
+            "say" => {
+                out.push(Step::Say(rest.to_string()));
+                continue;
+            }
             other => return Err(format!("unknown command {other:?}")),
         };
-        out.push(item);
+        out.push(Step::Act(item?));
     }
     Ok(out)
 }
@@ -135,11 +170,14 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
         ModelInput::SessionStart { session_id, .. } => session_id.clone(),
         _ => "unknown".into(),
     };
-    let mut plan: VecDeque<ModelOutput> = VecDeque::new();
+    let mut plan: VecDeque<Step> = VecDeque::new();
     let mut due: Option<Instant> = None;
     let mut last_frame: Option<u32> = None;
     let mut next_id = 0u64;
     let mut speech_started_us = 0u64;
+    // A requested crop the plan waits for, and the last crop received.
+    let mut waiting_crop: Option<String> = None;
+    let mut last_crop: Option<String> = None;
 
     let send = |o: ModelOutput| {
         let events = events.clone();
@@ -151,39 +189,39 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
         tokio::select! {
             m = input.recv() => {
                 let Some(m) = m else { break };
-                let ModelIn::Control(c) = m else { continue }; // audio: no ASR in the mock
+                let ModelIn::Control(c) = m else { continue }; // audio / crop images: the mock is blind
                 match c {
                     ModelInput::UserText { text, .. } => {
                         match parse_commands(&text) {
-                            Ok(items) => {
-                                for item in items {
-                                    plan.push_back(match item {
-                                        Ok(action) => {
-                                            next_id += 1;
-                                            ModelOutput::Action { action_id: format!("{session}-m{next_id}"), action, frame_seq: last_frame }
-                                        }
-                                        Err(say) => ModelOutput::Text { text: say, is_final: true },
-                                    });
-                                }
-                                plan.push_back(ModelOutput::TurnDone);
-                            }
-                            Err(e) => {
-                                plan.push_back(ModelOutput::Text { text: format!("mock model: {e}"), is_final: true });
-                                plan.push_back(ModelOutput::TurnDone);
-                            }
+                            Ok(steps) => plan.extend(steps),
+                            Err(e) => plan.push_back(Step::Say(format!("mock model: {e}"))),
                         }
-                        due.get_or_insert(Instant::now() + cfg.step_delay);
+                        if waiting_crop.is_none() {
+                            due.get_or_insert(Instant::now() + cfg.step_delay);
+                        }
                     }
                     ModelInput::SpeechStart { ts_us } => speech_started_us = ts_us,
                     ModelInput::SpeechEnd { ts_us } => {
                         let ms = ts_us.saturating_sub(speech_started_us) / 1000;
-                        plan.push_back(ModelOutput::Text { text: format!("(mock model heard {ms} ms of speech; it has no ASR, type commands instead)"), is_final: true });
-                        plan.push_back(ModelOutput::TurnDone);
-                        due.get_or_insert(Instant::now() + cfg.step_delay);
+                        plan.push_back(Step::Say(format!("(mock model heard {ms} ms of speech; it has no ASR, type commands instead)")));
+                        if waiting_crop.is_none() {
+                            due.get_or_insert(Instant::now() + cfg.step_delay);
+                        }
+                    }
+                    ModelInput::Crop(info) if waiting_crop.as_deref() == Some(info.req_id.as_str()) => {
+                        waiting_crop = None;
+                        last_crop = Some(info.req_id);
+                        due = (!plan.is_empty()).then(|| Instant::now() + cfg.step_delay);
+                    }
+                    ModelInput::CropFailed { req_id, error } if waiting_crop.as_deref() == Some(req_id.as_str()) => {
+                        waiting_crop = None;
+                        if !send(ModelOutput::Text { text: format!("crop failed: {error}"), is_final: true }).await { return; }
+                        due = (!plan.is_empty()).then(|| Instant::now() + cfg.step_delay);
                     }
                     ModelInput::Interrupt { .. } => {
                         plan.clear();
                         due = None;
+                        waiting_crop = None;
                     }
                     ModelInput::SessionEnd => break,
                     _ => {}
@@ -196,13 +234,37 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
                 }
             }
             _ = tokio::time::sleep_until(sleep_until), if due.is_some() => {
-                if let Some(mut o) = plan.pop_front() {
-                    if let ModelOutput::Action { frame_seq, .. } = &mut o {
-                        *frame_seq = last_frame.or(*frame_seq);
+                let out = match plan.pop_front() {
+                    Some(step @ (Step::Act(_) | Step::ActInCrop(_))) => {
+                        next_id += 1;
+                        let (action, crop) = match step {
+                            Step::Act(a) => (a, None),
+                            Step::ActInCrop(a) => (a, last_crop.clone()),
+                            _ => unreachable!(),
+                        };
+                        Some(ModelOutput::Action { action_id: format!("{session}-m{next_id}"), action, frame_seq: last_frame, crop })
                     }
+                    Some(Step::Say(text)) => Some(ModelOutput::Text { text, is_final: true }),
+                    Some(Step::Crop(rect)) => {
+                        next_id += 1;
+                        let req_id = format!("{session}-c{next_id}");
+                        waiting_crop = Some(req_id.clone());
+                        Some(ModelOutput::RequestCrop { req_id, rect, frame_seq: last_frame })
+                    }
+                    None => None,
+                };
+                if let Some(o) = out {
                     if !send(o).await { return; }
                 }
-                due = if plan.is_empty() { None } else { Some(Instant::now() + cfg.step_delay) };
+                due = if waiting_crop.is_some() {
+                    None
+                } else if plan.is_empty() {
+                    // End of the plan: the turn is over.
+                    if !send(ModelOutput::TurnDone).await { return; }
+                    None
+                } else {
+                    Some(Instant::now() + cfg.step_delay)
+                };
             }
         }
     }
@@ -222,7 +284,7 @@ mod tests {
         assert_eq!(v.len(), 5);
         assert_eq!(
             v[0],
-            Ok(Action::Click {
+            Step::Act(Action::Click {
                 at: Some(Point::new(10, 20)),
                 button: MouseButton::Left,
                 count: 1,
@@ -231,25 +293,37 @@ mod tests {
         );
         assert_eq!(
             v[1],
-            Ok(Action::TypeText {
+            Step::Act(Action::TypeText {
                 text: "hello world".into()
             })
         );
         assert_eq!(
             v[2],
-            Ok(Action::Key {
+            Step::Act(Action::Key {
                 combo: "ctrl+s".into(),
                 repeat: 2
             })
         );
-        assert_eq!(v[3], Err("done".into()));
+        assert_eq!(v[3], Step::Say("done".into()));
         assert_eq!(
             v[4],
-            Ok(Action::Scroll {
+            Step::Act(Action::Scroll {
                 at: Some(Point::new(5, 6)),
                 direction: ScrollDirection::Down,
                 amount: 3
             })
+        );
+        assert_eq!(
+            parse_commands("crop 1 2 30 40; cclick 5 6").unwrap(),
+            vec![
+                Step::Crop(Rect::new(1, 2, 30, 40)),
+                Step::ActInCrop(Action::Click {
+                    at: Some(Point::new(5, 6)),
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: vec![]
+                })
+            ]
         );
         assert!(parse_commands("fly 1 2").is_err());
         assert!(parse_commands("click 1").is_err());

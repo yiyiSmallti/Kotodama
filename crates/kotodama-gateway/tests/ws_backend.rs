@@ -20,6 +20,8 @@ enum Seen {
     Audio(usize),
     Result(ActionResult),
     Text(String),
+    Crop(CropInfo),
+    CropImage(u32, usize),
 }
 
 /// Fake model: reports inputs on `seen`, sends whatever arrives on `say`.
@@ -51,6 +53,7 @@ async fn fake_model() -> (
                     ModelInput::FramesDropped { count } => Seen::Dropped(count),
                     ModelInput::ActionResult(r) => Seen::Result(r),
                     ModelInput::UserText { text, .. } => Seen::Text(text),
+                    ModelInput::Crop(info) => Seen::Crop(info),
                     _ => continue,
                 },
                 Message::Binary(b) => match MediaPacket::decode(&b).unwrap() {
@@ -59,6 +62,7 @@ async fn fake_model() -> (
                         Seen::Frame(f.seq)
                     }
                     MediaPacket::AudioIn(a) => Seen::Audio(a.samples.len()),
+                    MediaPacket::Crop(f) => Seen::CropImage(f.seq, f.jpeg.len()),
                     _ => continue,
                 },
                 _ => continue,
@@ -207,6 +211,7 @@ async fn external_model_roundtrip() {
             to: Point::new(x, y),
         },
         frame_seq: Some(29),
+        crop: None,
     };
     say.send(Message::Text(
         serde_json::to_string(&act("ok", 10, 10)).unwrap().into(),
@@ -273,6 +278,105 @@ async fn external_model_roundtrip() {
             assert_eq!(a, speech);
             break;
         }
+    }
+
+    // Crop: model asks, client answers with metadata + binary kind 4, model gets both in order.
+    let ask = ModelOutput::RequestCrop {
+        req_id: "c1".into(),
+        rect: Rect::new(10, 10, 100, 50),
+        frame_seq: Some(29),
+    };
+    say.send(Message::Text(serde_json::to_string(&ask).unwrap().into()))
+        .unwrap();
+    loop {
+        if let Ok(GatewayMsg::RequestCrop { req_id, rect, .. }) = next_client(&mut crx).await {
+            assert_eq!((req_id.as_str(), rect), ("c1", Rect::new(10, 10, 100, 50)));
+            break;
+        }
+    }
+    let info = CropInfo {
+        req_id: "c1".into(),
+        crop_seq: 0,
+        rect: Rect::new(10, 10, 100, 50),
+        screen_rect: Rect::new(20, 20, 200, 100),
+        width: 200,
+        height: 100,
+        scale: 1.0,
+        frame_seq: Some(29),
+        changed_since_request: false,
+        ts_us: 5,
+    };
+    ctx.send(Message::Text(
+        serde_json::to_string(&ClientMsg::Crop(info.clone()))
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let img = VideoFrame {
+        seq: 0,
+        ts_us: 5,
+        width: 200,
+        height: 100,
+        jpeg: vec![0xff, 0xd8, 9, 9],
+    };
+    ctx.send(Message::Binary(MediaPacket::Crop(img).encode().into()))
+        .await
+        .unwrap();
+    match next_seen(&mut seen, |s| {
+        matches!(s, Seen::Crop(_) | Seen::CropImage(..))
+    })
+    .await
+    {
+        Seen::Crop(got) => assert_eq!(got, info),
+        other => panic!("metadata must come first, got {other:?}"),
+    }
+    assert!(matches!(
+        next_seen(&mut seen, |s| matches!(s, Seen::CropImage(..))).await,
+        Seen::CropImage(0, 4)
+    ));
+
+    // Actions in crop pixels are forwarded with the crop reference; outside the crop is blocked.
+    let in_crop = |id: &str, x, y| ModelOutput::Action {
+        action_id: id.into(),
+        action: Action::MouseMove {
+            to: Point::new(x, y),
+        },
+        frame_seq: Some(29),
+        crop: Some("c1".into()),
+    };
+    say.send(Message::Text(
+        serde_json::to_string(&in_crop("c-ok", 199, 99))
+            .unwrap()
+            .into(),
+    ))
+    .unwrap();
+    say.send(Message::Text(
+        serde_json::to_string(&in_crop("c-out", 200, 0))
+            .unwrap()
+            .into(),
+    ))
+    .unwrap();
+    loop {
+        if let Ok(GatewayMsg::Action {
+            action_id, crop, ..
+        }) = next_client(&mut crx).await
+        {
+            assert_eq!((action_id.as_str(), crop.as_deref()), ("c-ok", Some("c1")));
+            break;
+        }
+    }
+    match next_seen(
+        &mut seen,
+        |s| matches!(s, Seen::Result(r) if r.action_id == "c-out"),
+    )
+    .await
+    {
+        Seen::Result(r) => {
+            assert_eq!(r.status, ActionStatus::Blocked);
+            assert!(r.error.unwrap().contains("outside crop"));
+        }
+        _ => unreachable!(),
     }
 }
 

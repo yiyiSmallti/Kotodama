@@ -8,11 +8,12 @@
 //! offset size field
 //! 0      2    magic  = b"KT"
 //! 2      1    version = 1
-//! 3      1    kind   (1 = video/jpeg, 2 = audio in pcm_s16le, 3 = audio out pcm_s16le)
+//! 3      1    kind   (1 = video/jpeg, 2 = audio in pcm_s16le, 3 = audio out pcm_s16le,
+//!                     4 = crop/jpeg: a 1:1 region of the screen requested by the model)
 //! 4      4    seq    (per-kind sequence number)
 //! 8      8    ts_us  (sender's monotonic clock, microseconds since session start)
-//! 16     2    a      (video: width,  audio: sample rate / 10)
-//! 18     2    b      (video: height, audio: channels)
+//! 16     2    a      (video/crop: width,  audio: sample rate / 10)
+//! 18     2    b      (video/crop: height, audio: channels)
 //! 20     ..   payload (JPEG bytes or interleaved i16 samples)
 //! ```
 
@@ -31,6 +32,9 @@ pub enum MediaKind {
     AudioIn = 2,
     /// Speech audio produced by the model.
     AudioOut = 3,
+    /// A full-resolution region of the screen (answer to `request_crop`).
+    /// `seq` is the crop's `crop_seq`; its metadata arrives as a `crop` JSON message just before.
+    Crop = 4,
 }
 
 impl MediaKind {
@@ -39,6 +43,7 @@ impl MediaKind {
             1 => Some(Self::Video),
             2 => Some(Self::AudioIn),
             3 => Some(Self::AudioOut),
+            4 => Some(Self::Crop),
             _ => None,
         }
     }
@@ -88,20 +93,25 @@ pub enum MediaPacket {
     Video(VideoFrame),
     AudioIn(AudioChunk),
     AudioOut(AudioChunk),
+    Crop(VideoFrame),
 }
 
 impl MediaPacket {
     pub fn ts_us(&self) -> u64 {
         match self {
-            MediaPacket::Video(v) => v.ts_us,
+            MediaPacket::Video(v) | MediaPacket::Crop(v) => v.ts_us,
             MediaPacket::AudioIn(a) | MediaPacket::AudioOut(a) => a.ts_us,
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let (kind, seq, ts, a, b, payload_len) = match self {
-            MediaPacket::Video(v) => (
-                MediaKind::Video,
+            MediaPacket::Video(v) | MediaPacket::Crop(v) => (
+                if matches!(self, MediaPacket::Crop(_)) {
+                    MediaKind::Crop
+                } else {
+                    MediaKind::Video
+                },
                 v.seq,
                 v.ts_us,
                 v.width,
@@ -134,7 +144,7 @@ impl MediaPacket {
         out.extend_from_slice(&a.to_le_bytes());
         out.extend_from_slice(&b.to_le_bytes());
         match self {
-            MediaPacket::Video(v) => out.extend_from_slice(&v.jpeg),
+            MediaPacket::Video(v) | MediaPacket::Crop(v) => out.extend_from_slice(&v.jpeg),
             MediaPacket::AudioIn(c) | MediaPacket::AudioOut(c) => {
                 for s in &c.samples {
                     out.extend_from_slice(&s.to_le_bytes());
@@ -161,13 +171,20 @@ impl MediaPacket {
         let b = u16::from_le_bytes(buf[18..20].try_into().unwrap());
         let payload = &buf[HEADER_LEN..];
         Ok(match kind {
-            MediaKind::Video => MediaPacket::Video(VideoFrame {
-                seq,
-                ts_us,
-                width: a,
-                height: b,
-                jpeg: payload.to_vec(),
-            }),
+            MediaKind::Video | MediaKind::Crop => {
+                let f = VideoFrame {
+                    seq,
+                    ts_us,
+                    width: a,
+                    height: b,
+                    jpeg: payload.to_vec(),
+                };
+                if kind == MediaKind::Crop {
+                    MediaPacket::Crop(f)
+                } else {
+                    MediaPacket::Video(f)
+                }
+            }
             MediaKind::AudioIn | MediaKind::AudioOut => {
                 if !payload.len().is_multiple_of(2) {
                     return Err(MediaError::OddAudio(payload.len()));
@@ -201,16 +218,29 @@ mod tests {
 
     #[test]
     fn video_roundtrip() {
-        let p = MediaPacket::Video(VideoFrame {
+        let f = VideoFrame {
             seq: 7,
             ts_us: 123_456_789,
             width: 1280,
             height: 720,
             jpeg: vec![0xff, 0xd8, 1, 2, 3],
-        });
-        let enc = p.encode();
-        assert_eq!(enc.len(), HEADER_LEN + 5);
-        assert_eq!(MediaPacket::decode(&enc).unwrap(), p);
+        };
+        for p in [MediaPacket::Video(f.clone()), MediaPacket::Crop(f)] {
+            let enc = p.encode();
+            assert_eq!(enc.len(), HEADER_LEN + 5);
+            assert_eq!(MediaPacket::decode(&enc).unwrap(), p);
+        }
+        assert_eq!(
+            MediaPacket::Crop(VideoFrame {
+                seq: 0,
+                ts_us: 0,
+                width: 1,
+                height: 1,
+                jpeg: vec![]
+            })
+            .encode()[3],
+            4
+        );
     }
 
     #[test]

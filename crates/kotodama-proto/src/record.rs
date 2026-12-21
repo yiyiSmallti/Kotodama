@@ -6,6 +6,7 @@
 //!   meta.json        SessionMeta
 //!   events.jsonl     one RecordEvent per line, ordered by gw_us
 //!   frames/00000042.jpg
+//!   crops/00000003.jpg   full-resolution crops the model asked for
 //!   audio_in.pcm     raw interleaved s16le at meta.stream.audio
 //! ```
 //!
@@ -15,15 +16,20 @@
 use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
-use crate::control::{ActionResult, StreamConfig};
+use crate::control::{ActionResult, CropInfo, StreamConfig};
 
 pub const META_FILE: &str = "meta.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
 pub const AUDIO_FILE: &str = "audio_in.pcm";
 pub const FRAMES_DIR: &str = "frames";
+pub const CROPS_DIR: &str = "crops";
 
 pub fn frame_file(seq: u32) -> String {
     format!("{FRAMES_DIR}/{seq:08}.jpg")
+}
+
+pub fn crop_file(crop_seq: u32) -> String {
+    format!("{CROPS_DIR}/{crop_seq:08}.jpg")
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,6 +84,9 @@ pub struct LatencySummary {
     pub speech_end_to_first_output: Percentiles,
     /// Action sent to client -> result received.
     pub action_roundtrip: Percentiles,
+    /// Crop requested by the model -> crop image forwarded to it.
+    #[serde(default)]
+    pub crop_roundtrip: Percentiles,
     pub frames_in: u64,
     pub frames_to_model: u64,
     pub frames_dropped: u64,
@@ -128,9 +137,29 @@ pub enum RecordEvent {
     ModelAction {
         gw_us: u64,
         action_id: String,
+        /// As the model emitted it (in crop pixels when `crop` is set).
         action: Action,
         frame_seq: Option<u32>,
         last_frame_seq: Option<u32>,
+        /// The crop (`req_id`) whose pixels `action` uses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<String>,
+        /// `action` mapped to stream pixels, when it was given in crop pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_action: Option<Action>,
+    },
+    /// The model asked for a full-resolution crop.
+    CropRequest {
+        gw_us: u64,
+        req_id: String,
+        rect: crate::geometry::Rect,
+        frame_seq: Option<u32>,
+    },
+    /// A crop the client produced, stored at `file`.
+    Crop {
+        gw_us: u64,
+        info: CropInfo,
+        file: String,
     },
     Verdict {
         gw_us: u64,
@@ -171,6 +200,8 @@ impl RecordEvent {
             | RecordEvent::UserText { gw_us, .. }
             | RecordEvent::UserTranscript { gw_us, .. }
             | RecordEvent::ModelAction { gw_us, .. }
+            | RecordEvent::CropRequest { gw_us, .. }
+            | RecordEvent::Crop { gw_us, .. }
             | RecordEvent::Verdict { gw_us, .. }
             | RecordEvent::Confirmation { gw_us, .. }
             | RecordEvent::ActionResult { gw_us, .. }

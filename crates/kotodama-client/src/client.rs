@@ -6,18 +6,23 @@
 //!  control (results, text, …) ───┘
 //!  gateway ─▶ reader ─┬ action  ─▶ executor thread ─▶ result ─▶ control
 //!                     ├ cancel  ─▶ executor.cancel_all()
+//!                     ├ request_crop ─▶ 1:1 crop of the newest raw frame ─▶ control
 //!                     └ confirm/text/vad ─▶ UI events
 //! ```
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use kotodama_media::{encode_jpeg, ChangeDetector, FrameScheduler, LatestSlot, SessionClock};
+use kotodama_media::{
+    encode_jpeg, ChangeDetector, FrameScheduler, LatestSlot, RawFrame, SessionClock,
+};
 use kotodama_proto::{
-    fit_stream_size, AudioChunk, AudioFormat, ClientMsg, GatewayMsg, MediaPacket, StreamConfig,
-    StreamGeometry, VideoFrame, PROTOCOL_VERSION,
+    fit_stream_size, ActionResult, ActionStatus, AudioChunk, AudioFormat, ClientMsg, CropInfo,
+    GatewayMsg, MediaPacket, Rect, Size, StreamConfig, StreamGeometry, VideoFrame,
+    PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -41,6 +46,9 @@ pub struct ClientConfig {
     /// Fraction of the screen (0..=1) that must change at once for queued actions
     /// planned on older frames to be refused as `stale`. 0 disables the guard.
     pub stale_change_fraction: f32,
+    /// Crops larger than this (long edge, physical pixels) are downscaled to fit.
+    pub crop_max_edge: u32,
+    pub crop_jpeg_quality: u8,
     pub instructions: Option<String>,
     pub platform: String,
 }
@@ -55,6 +63,8 @@ impl Default for ClientConfig {
             idle_fps: 1.0,
             jpeg_quality: 70,
             stale_change_fraction: 0.3,
+            crop_max_edge: 1280,
+            crop_jpeg_quality: 90,
             instructions: None,
             platform: std::env::consts::OS.into(),
         }
@@ -79,6 +89,18 @@ pub struct ClientIo {
     pub events: mpsc::UnboundedSender<GatewayMsg>,
 }
 
+/// The newest full-resolution capture, kept for crops.
+#[derive(Clone)]
+struct RawCapture {
+    frame: Arc<RawFrame>,
+    /// Stream frame showing the same contents, if any was sent.
+    frame_seq: Option<u32>,
+    ts_us: u64,
+}
+
+type LatestRaw = Arc<Mutex<Option<RawCapture>>>;
+
+#[allow(clippy::too_many_arguments)]
 fn capture_loop(
     mut screen: Box<dyn ScreenSource>,
     geometry: StreamGeometry,
@@ -86,6 +108,7 @@ fn capture_loop(
     clock: SessionClock,
     hint: Arc<FrameHint>,
     out: LatestSlot<VideoFrame>,
+    raw: LatestRaw,
     stop: Arc<AtomicBool>,
 ) {
     let mut sched = FrameScheduler::new(cfg.max_fps, cfg.idle_fps);
@@ -102,7 +125,7 @@ fn capture_loop(
                 }
                 let force = hint.force.swap(false, Ordering::SeqCst);
                 let now = clock.now_us();
-                if sched.should_send(now, !change.is_static(), force) {
+                let sent = if sched.should_send(now, !change.is_static(), force) {
                     let rgb = frame.to_rgb_scaled(geometry.stream);
                     let jpeg = encode_jpeg(&rgb, cfg.jpeg_quality);
                     let seq = hint.next_seq.fetch_add(1, Ordering::SeqCst);
@@ -113,7 +136,23 @@ fn capture_loop(
                         height: rgb.height() as u16,
                         jpeg,
                     });
-                }
+                    Some(seq)
+                } else {
+                    None
+                };
+                let mut latest = raw.lock().unwrap();
+                // A static frame still matches the last stream frame the model saw.
+                let frame_seq = sent.or_else(|| {
+                    change
+                        .is_static()
+                        .then(|| latest.as_ref().and_then(|r| r.frame_seq))
+                        .flatten()
+                });
+                *latest = Some(RawCapture {
+                    frame: Arc::new(frame),
+                    frame_seq,
+                    ts_us: now,
+                });
             }
             Err(e) => warn!("screen capture failed: {e}"),
         }
@@ -131,6 +170,61 @@ fn capture_loop(
         std::thread::sleep(wait);
     }
 }
+
+/// Cuts a stream-pixel rectangle out of the newest capture at full resolution.
+fn make_crop(
+    cap: &RawCapture,
+    geometry: StreamGeometry,
+    req_id: String,
+    rect: Rect,
+    crop_seq: u32,
+    max_edge: u32,
+    quality: u8,
+) -> Result<(CropInfo, Vec<u8>), String> {
+    // Map against the captured frame's real size (it can differ from the
+    // announced screen size if the display mode changed).
+    let g = StreamGeometry::new(cap.frame.size(), geometry.stream);
+    let sr = g.rect_to_screen(rect).ok_or_else(|| {
+        format!(
+            "rect {rect:?} is outside the {}x{} frame",
+            geometry.stream.width, geometry.stream.height
+        )
+    })?;
+    let region = cap.frame.crop(
+        sr.x as u32,
+        sr.y as u32,
+        sr.x as u32 + sr.w,
+        sr.y as u32 + sr.h,
+    );
+    let long = region.width.max(region.height);
+    let scale = if long > max_edge.max(1) {
+        max_edge.max(1) as f64 / long as f64
+    } else {
+        1.0
+    };
+    let target = Size::new(
+        ((region.width as f64 * scale).round() as u32).max(1),
+        ((region.height as f64 * scale).round() as u32).max(1),
+    );
+    let rgb = region.to_rgb_scaled(target);
+    let jpeg = encode_jpeg(&rgb, quality);
+    let info = CropInfo {
+        req_id,
+        crop_seq,
+        rect: g.rect_to_stream(sr),
+        screen_rect: sr,
+        width: target.width,
+        height: target.height,
+        scale,
+        frame_seq: cap.frame_seq,
+        changed_since_request: false,
+        ts_us: cap.ts_us,
+    };
+    Ok((info, jpeg))
+}
+
+/// Crops the client produced, newest last; actions may refer to them.
+const KEEP_CROPS: usize = 32;
 
 /// Runs one session until the gateway closes it or the user quits.
 pub async fn run(
@@ -185,12 +279,21 @@ pub async fn run(
 
     // Capture thread.
     let video = LatestSlot::<VideoFrame>::new();
+    let raw: LatestRaw = Arc::new(Mutex::new(None));
     {
-        let (video, hint, stop, cfg) = (video.clone(), hint.clone(), stop.clone(), cfg.clone());
+        let (video, hint, stop, cfg, raw) = (
+            video.clone(),
+            hint.clone(),
+            stop.clone(),
+            cfg.clone(),
+            raw.clone(),
+        );
         std::thread::Builder::new()
             .name("capture".into())
-            .spawn(move || capture_loop(screen, geometry, cfg, clock, hint, video, stop))?;
+            .spawn(move || capture_loop(screen, geometry, cfg, clock, hint, video, raw, stop))?;
     }
+    let crops: Arc<Mutex<VecDeque<CropInfo>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let crop_seq = Arc::new(AtomicU32::new(0));
 
     // Writer: control + audio (ordered), then newest video.
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(512);
@@ -266,7 +369,69 @@ pub async fn run(
                             Err(e) => { warn!("bad gateway message: {e}: {t}"); continue; }
                         };
                         match &m {
-                            GatewayMsg::Action { action_id, action, frame_seq } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
+                            GatewayMsg::Action { action_id, action, frame_seq, crop: None } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
+                            GatewayMsg::Action { action_id, action, frame_seq, crop: Some(crop_id) } => {
+                                let info = crops.lock().unwrap().iter().rev().find(|c| &c.req_id == crop_id).cloned();
+                                match info {
+                                    Some(info) => executor.submit_in_crop(action_id.clone(), action.clone(), *frame_seq, info),
+                                    None => {
+                                        let r = ActionResult {
+                                            action_id: action_id.clone(),
+                                            status: ActionStatus::Failed,
+                                            error: Some(format!("unknown crop {crop_id:?}")),
+                                            ts_us: clock.now_us(),
+                                            after_frame_seq: None,
+                                        };
+                                        send_ctl(ClientMsg::ActionResult(r)).await;
+                                    }
+                                }
+                            }
+                            GatewayMsg::RequestCrop { req_id, rect, frame_seq } => {
+                                let (req_id, rect, asked_frame) = (req_id.clone(), *rect, *frame_seq);
+                                let (raw, crops, hint, ctl) = (raw.clone(), crops.clone(), hint.clone(), ctl_tx.clone());
+                                let seq = crop_seq.fetch_add(1, Ordering::SeqCst);
+                                let (max_edge, quality) = (cfg.crop_max_edge, cfg.crop_jpeg_quality);
+                                tokio::spawn(async move {
+                                    let cap = raw.lock().unwrap().clone();
+                                    let id = req_id.clone();
+                                    let made = match cap {
+                                        None => Err("no frame captured yet".to_string()),
+                                        Some(cap) => tokio::task::spawn_blocking(move || {
+                                            make_crop(&cap, geometry, id, rect, seq, max_edge, quality)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("crop task failed: {e}"))),
+                                    };
+                                    let msgs = match made {
+                                        Ok((mut info, jpeg)) => {
+                                            info.changed_since_request = asked_frame
+                                                .is_some_and(|f| hint.changed_since(f).is_some());
+                                            {
+                                                let mut c = crops.lock().unwrap();
+                                                c.push_back(info.clone());
+                                                if c.len() > KEEP_CROPS { c.pop_front(); }
+                                            }
+                                            let bin = MediaPacket::Crop(VideoFrame {
+                                                seq: info.crop_seq,
+                                                ts_us: info.ts_us,
+                                                width: info.width as u16,
+                                                height: info.height as u16,
+                                                jpeg,
+                                            });
+                                            vec![
+                                                Message::Text(serde_json::to_string(&ClientMsg::Crop(info)).expect("serializable").into()),
+                                                Message::Binary(bin.encode().into()),
+                                            ]
+                                        }
+                                        Err(error) => vec![Message::Text(
+                                            serde_json::to_string(&ClientMsg::CropFailed { req_id, error }).expect("serializable").into(),
+                                        )],
+                                    };
+                                    for m in msgs {
+                                        if ctl.send(m).await.is_err() { break; }
+                                    }
+                                });
+                            }
                             GatewayMsg::Cancel { action_ids, reason } => {
                                 // The executor cancels by epoch; a targeted cancel still drops the whole queue,
                                 // since later actions were planned on top of the cancelled ones.

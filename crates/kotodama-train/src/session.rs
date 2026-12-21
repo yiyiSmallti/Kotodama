@@ -100,8 +100,11 @@ impl Session {
                     action_id,
                     action,
                     frame_seq,
+                    stream_action,
                     ..
                 } => {
+                    // Training targets live in stream pixels, whatever space the model used.
+                    let action = stream_action.as_ref().unwrap_or(action);
                     if !by_id.contains_key(action_id) {
                         order.push(action_id.clone());
                         by_id.insert(

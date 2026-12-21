@@ -202,6 +202,80 @@ async fn actions_flow_through_and_get_recorded() {
     );
 }
 
+fn only_session_dir(root: &std::path::Path) -> std::path::PathBuf {
+    std::fs::read_dir(root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+fn read_events(dir: &std::path::Path) -> Vec<RecordEvent> {
+    std::fs::read_to_string(dir.join(record::EVENTS_FILE))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crop_roundtrip_and_exact_click() {
+    let mut h = Harness::start().await;
+    // Let a frame through so the client has something to crop.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Stream (100,50)+(200x100) is screen (200,100)+(400x200): a 400x200 crop at 1:1.
+    // (11,21) in the crop is screen (211,121) — unreachable on the 2x stream grid.
+    h.say("crop 100 50 200 100; cclick 11 21; cclick 500 5; type after")
+        .await;
+    h.wait_for(|m| matches!(m, GatewayMsg::TurnDone)).await;
+    let log = h.log.clone();
+    wait_until(|| log.lock().unwrap().log.len() >= 3).await;
+    assert_eq!(
+        log.lock().unwrap().log,
+        vec!["move 211 121", "button left click", "text after"],
+        "the click outside the crop is blocked"
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, root) = h.quit().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let dir = only_session_dir(root.path());
+    let meta: SessionMeta =
+        serde_json::from_slice(&std::fs::read(dir.join(record::META_FILE)).unwrap()).unwrap();
+    assert_eq!(meta.latency.unwrap().crop_roundtrip.count, 1);
+
+    let events = read_events(&dir);
+    let crop = events
+        .iter()
+        .find_map(|e| match e {
+            RecordEvent::Crop { info, file, .. } => Some((info.clone(), file.clone())),
+            _ => None,
+        })
+        .expect("crop recorded");
+    assert_eq!((crop.0.width, crop.0.height, crop.0.scale), (400, 200, 1.0));
+    assert_eq!(
+        crop.0.screen_rect,
+        kotodama_proto::Rect::new(200, 100, 400, 200)
+    );
+    let img = kotodama_media::decode_jpeg(&std::fs::read(dir.join(&crop.1)).unwrap()).unwrap();
+    assert_eq!((img.width(), img.height()), (400, 200));
+
+    let stream_click = events.iter().find_map(|e| match e {
+        RecordEvent::ModelAction {
+            crop: Some(_),
+            stream_action: Some(a),
+            ..
+        } => Some(a.points()),
+        _ => None,
+    });
+    assert_eq!(stream_click, Some(vec![Point::new(106, 61)]));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RecordEvent::Verdict { reason: Some(r), .. } if r.contains("outside crop")
+    )));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn risky_action_needs_confirmation() {
     let mut h = Harness::start().await;
