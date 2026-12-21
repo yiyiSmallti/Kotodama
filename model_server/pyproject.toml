@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kotodama-model"
+version = "0.1.0"
+description = "Model-side server template for the Kotodama realtime computer-use protocol"
+requires-python = ">=3.10"
+dependencies = ["websockets>=13"]
+
+[project.optional-dependencies]
+image = ["pillow"]
+bridge = ["openai>=1.0", "funasr", "numpy", "pillow"]
+dev = ["pytest", "pillow"]
+
+[tool.setuptools]
+packages = ["kotodama_model"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

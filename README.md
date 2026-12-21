@@ -87,7 +87,8 @@ cargo run --release -p kotodama-client --features native,mic,kill-switch --bin k
 
 ## 接入你的实时视频流模型
 
-1. 让模型服务实现 [docs/realtime-model-protocol.md](docs/realtime-model-protocol.md) 里的协议。可以直接从
+1. 让模型服务实现 [docs/realtime-model-protocol.md](docs/realtime-model-protocol.md) 里的协议。Python 的话直接用
+   [`model_server/`](model_server/README.md) 里的模板（含一个 vLLM + SenseVoice 的桥接例子）；Rust 可以从
    `crates/kotodama-gateway/examples/model_server_stub.rs` 改，把 `on_frame` / `on_audio` / `on_text` 换成你的模型调用。
 2. 让网关连过去：
 

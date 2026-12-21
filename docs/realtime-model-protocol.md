@@ -9,7 +9,8 @@
 | Binary | 媒体包 `MediaPacket`（视频帧、麦克风音频、模型语音） | 双向 |
 
 Rust 里的类型定义在 `crates/kotodama-proto/src/{control,media,action}.rs`，以代码为准。
-最小可运行的模型端实现在 `crates/kotodama-gateway/examples/model_server_stub.rs`，可以从它改起。
+最小可运行的模型端实现在 `crates/kotodama-gateway/examples/model_server_stub.rs`（Rust）和
+[`model_server/`](../model_server/README.md)（Python 模板 + vLLM / SenseVoice 桥接例子），可以从它们改起。
 
 ## 1. 时序
 

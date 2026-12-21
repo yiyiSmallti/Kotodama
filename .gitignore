@@ -24,3 +24,5 @@ __pycache__/
 # Kotodama recordings / exported datasets
 sessions/
 dataset/
+*.egg-info/
+.pytest_cache/
