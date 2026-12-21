@@ -1,0 +1,94 @@
+//! Realtime model backends.
+//!
+//! The gateway talks to every backend through a [`ModelLink`]:
+//! * control messages and microphone audio share one ordered channel, so a
+//!   `speech_end` can never overtake the audio it closes;
+//! * video goes through a [`LatestSlot`], so a slow model always gets the
+//!   newest frame instead of a backlog.
+
+pub mod mock;
+pub mod ws;
+
+use kotodama_media::LatestSlot;
+use kotodama_proto::{AudioChunk, ModelInput, ModelOutput, VideoFrame};
+use tokio::sync::mpsc;
+
+/// Ordered (non-video) input to the model.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelIn {
+    Control(ModelInput),
+    Audio(AudioChunk),
+    /// Full-resolution crop image; always right after its `ModelInput::Crop`.
+    Crop(VideoFrame),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelEvent {
+    Output(ModelOutput),
+    /// Speech produced by the model, forwarded to the client as-is.
+    Audio(AudioChunk),
+    /// The backend went away; `Some` carries the reason if it failed.
+    Closed(Option<String>),
+}
+
+/// The gateway's handle on one model session.
+pub struct ModelLink {
+    pub input: mpsc::Sender<ModelIn>,
+    pub video: LatestSlot<VideoFrame>,
+    pub events: mpsc::Receiver<ModelEvent>,
+}
+
+/// The other end of a [`ModelLink`], held by a backend implementation.
+pub struct BackendEnd {
+    pub input: mpsc::Receiver<ModelIn>,
+    pub video: LatestSlot<VideoFrame>,
+    pub events: mpsc::Sender<ModelEvent>,
+}
+
+/// Creates a connected link/backend pair. `capacity` bounds the ordered input
+/// channel (control + audio); at 20 ms chunks, 1024 is ~20 s of audio.
+pub fn link_pair(capacity: usize) -> (ModelLink, BackendEnd) {
+    let (in_tx, in_rx) = mpsc::channel(capacity);
+    let (ev_tx, ev_rx) = mpsc::channel(capacity);
+    let video = LatestSlot::new();
+    (
+        ModelLink {
+            input: in_tx,
+            video: video.clone(),
+            events: ev_rx,
+        },
+        BackendEnd {
+            input: in_rx,
+            video,
+            events: ev_tx,
+        },
+    )
+}
+
+/// Which backend a gateway session should open.
+#[derive(Clone, Debug)]
+pub enum BackendConfig {
+    /// External realtime model speaking the Kotodama model protocol over WebSocket.
+    Ws { url: String },
+    /// In-process scripted model for demos and tests.
+    Mock(mock::MockConfig),
+}
+
+impl BackendConfig {
+    pub fn describe(&self) -> String {
+        match self {
+            BackendConfig::Ws { url } => format!("ws:{url}"),
+            BackendConfig::Mock(_) => "mock".into(),
+        }
+    }
+
+    /// Opens a session. `start` must be [`ModelInput::SessionStart`].
+    pub async fn open(&self, start: ModelInput) -> anyhow::Result<ModelLink> {
+        let (link, end) = link_pair(1024);
+        match self {
+            BackendConfig::Ws { url } => ws::spawn(url, start, end).await?,
+            BackendConfig::Mock(cfg) => mock::spawn(cfg.clone(), start, end),
+        }
+        Ok(link)
+    }
+}

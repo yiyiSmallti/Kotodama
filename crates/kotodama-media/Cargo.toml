@@ -1,0 +1,15 @@
+[package]
+name = "kotodama-media"
+description = "Frame encoding, change detection, pacing and voice activity detection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kotodama-proto.workspace = true
+image.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

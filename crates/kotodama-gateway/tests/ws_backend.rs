@@ -1,0 +1,518 @@
+//! Gateway <-> external model over the WebSocket model protocol, with a raw
+//! protocol-level client (no kotodama-client), to pin the wire behaviour.
+
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use kotodama_gateway::{serve, BackendConfig, SessionConfig};
+use kotodama_proto::*;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+
+/// What the fake model saw.
+#[derive(Debug)]
+enum Seen {
+    Start(StreamConfig),
+    Frame(u32),
+    Dropped(u32),
+    Audio(usize),
+    Result(ActionResult),
+    Text(String),
+    Crop(CropInfo),
+    CropImage(u32, usize),
+}
+
+/// Fake model: reports inputs on `seen`, sends whatever arrives on `say`.
+/// Reads video slowly to force the gateway's latest-only dropping.
+async fn fake_model() -> (
+    String,
+    mpsc::UnboundedReceiver<Seen>,
+    mpsc::UnboundedSender<Message>,
+) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", l.local_addr().unwrap());
+    let (seen_tx, seen) = mpsc::unbounded_channel();
+    let (say, mut say_rx) = mpsc::unbounded_channel::<Message>();
+    tokio::spawn(async move {
+        let (tcp, _) = l.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        tokio::spawn(async move {
+            while let Some(m) = say_rx.recv().await {
+                if tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(Ok(m)) = rx.next().await {
+            let s = match m {
+                Message::Text(t) => match serde_json::from_str::<ModelInput>(&t).unwrap() {
+                    ModelInput::SessionStart { stream, .. } => Seen::Start(stream),
+                    ModelInput::FramesDropped { count } => Seen::Dropped(count),
+                    ModelInput::ActionResult(r) => Seen::Result(r),
+                    ModelInput::UserText { text, .. } => Seen::Text(text),
+                    ModelInput::Crop(info) => Seen::Crop(info),
+                    _ => continue,
+                },
+                Message::Binary(b) => match MediaPacket::decode(&b).unwrap() {
+                    MediaPacket::Video(f) => {
+                        tokio::time::sleep(Duration::from_millis(40)).await; // slow consumer
+                        Seen::Frame(f.seq)
+                    }
+                    MediaPacket::AudioIn(a) => Seen::Audio(a.samples.len()),
+                    MediaPacket::Crop(f) => Seen::CropImage(f.seq, f.jpeg.len()),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let _ = seen_tx.send(s);
+        }
+    });
+    (url, seen, say)
+}
+
+async fn next_seen(rx: &mut mpsc::UnboundedReceiver<Seen>, f: impl Fn(&Seen) -> bool) -> Seen {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let s = rx.recv().await.expect("model closed");
+            if f(&s) {
+                return s;
+            }
+        }
+    })
+    .await
+    .expect("timed out")
+}
+
+async fn next_client<S>(crx: &mut S) -> Result<GatewayMsg, MediaPacket>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        match timeout(Duration::from_secs(5), crx.next())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap()
+        {
+            Message::Text(t) => return Ok(serde_json::from_str::<GatewayMsg>(&t).unwrap()),
+            Message::Binary(b) => return Err(MediaPacket::decode(&b).unwrap()),
+            _ => continue,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_model_roundtrip() {
+    let (model_url, mut seen, say) = fake_model().await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw = format!("ws://{}", l.local_addr().unwrap());
+    tokio::spawn(serve(
+        l,
+        SessionConfig::new(BackendConfig::Ws { url: model_url }),
+    ));
+
+    let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
+    let (mut ctx, mut crx) = ws.split();
+    let geometry = StreamGeometry::new(Size::new(1000, 1000), Size::new(500, 500));
+    let hello = ClientMsg::Hello {
+        protocol: PROTOCOL_VERSION,
+        stream: StreamConfig {
+            geometry,
+            max_fps: 30.0,
+            idle_fps: 1.0,
+            audio: Some(AudioFormat::default()),
+            platform: "test".into(),
+        },
+        instructions: None,
+    };
+    ctx.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        next_client(&mut crx).await,
+        Ok(GatewayMsg::Welcome { .. })
+    ));
+    assert!(
+        matches!(next_seen(&mut seen, |s| matches!(s, Seen::Start(_))).await, Seen::Start(s) if s.geometry == geometry)
+    );
+
+    // Burst 30 frames: the slow model must see the last one, with drops reported.
+    for seq in 0..30u32 {
+        let f = VideoFrame {
+            seq,
+            ts_us: seq as u64 * 1000,
+            width: 500,
+            height: 500,
+            jpeg: vec![0xff, 0xd8],
+        };
+        ctx.send(Message::Binary(MediaPacket::Video(f).encode().into()))
+            .await
+            .unwrap();
+    }
+    let audio = AudioChunk {
+        seq: 0,
+        ts_us: 0,
+        sample_rate: 16_000,
+        channels: 1,
+        samples: vec![0; 320],
+    };
+    ctx.send(Message::Binary(MediaPacket::AudioIn(audio).encode().into()))
+        .await
+        .unwrap();
+    // Every frame is either delivered or reported as dropped, and the newest always arrives.
+    let (mut frames, mut dropped, mut audio_samples) = (0u32, 0u32, 0usize);
+    timeout(Duration::from_secs(5), async {
+        while let Some(s) = seen.recv().await {
+            match s {
+                Seen::Frame(seq) => {
+                    frames += 1;
+                    if seq == 29 {
+                        break;
+                    }
+                }
+                Seen::Dropped(n) => dropped += n,
+                Seen::Audio(n) => audio_samples += n,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("frame 29 not delivered");
+    assert_eq!(frames + dropped, 30, "frames {frames} + dropped {dropped}");
+    assert!(frames < 30, "a slow model should not receive a backlog");
+    assert_eq!(
+        audio_samples, 320,
+        "audio is never dropped and overtakes the video backlog"
+    );
+
+    // Typed text reaches the model.
+    ctx.send(Message::Text(
+        serde_json::to_string(&ClientMsg::UserText {
+            text: "hi".into(),
+            ts_us: 0,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        matches!(next_seen(&mut seen, |s| matches!(s, Seen::Text(_))).await, Seen::Text(t) if t == "hi")
+    );
+
+    // Model acts: in-bounds goes to the client, out-of-bounds is blocked back to the model.
+    let act = |id: &str, x, y| ModelOutput::Action {
+        action_id: id.into(),
+        action: Action::MouseMove {
+            to: Point::new(x, y),
+        },
+        frame_seq: Some(29),
+        crop: None,
+    };
+    say.send(Message::Text(
+        serde_json::to_string(&act("ok", 10, 10)).unwrap().into(),
+    ))
+    .unwrap();
+    say.send(Message::Text(
+        serde_json::to_string(&act("oob", 900, 10)).unwrap().into(),
+    ))
+    .unwrap();
+    match next_client(&mut crx).await {
+        Ok(GatewayMsg::Action { action_id, .. }) => assert_eq!(action_id, "ok"),
+        other => panic!("{other:?}"),
+    }
+    match next_seen(&mut seen, |s| matches!(s, Seen::Result(_))).await {
+        Seen::Result(r) => assert_eq!(
+            (r.action_id.as_str(), r.status),
+            ("oob", ActionStatus::Blocked)
+        ),
+        _ => unreachable!(),
+    }
+
+    // Client result goes back to the model.
+    let r = ActionResult {
+        action_id: "ok".into(),
+        status: ActionStatus::Done,
+        error: None,
+        ts_us: 1,
+        after_frame_seq: Some(30),
+    };
+    ctx.send(Message::Text(
+        serde_json::to_string(&ClientMsg::ActionResult(r))
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    match next_seen(
+        &mut seen,
+        |s| matches!(s, Seen::Result(r) if r.action_id == "ok"),
+    )
+    .await
+    {
+        Seen::Result(r) => assert_eq!(
+            (r.status, r.after_frame_seq),
+            (ActionStatus::Done, Some(30))
+        ),
+        _ => unreachable!(),
+    }
+
+    // Model speech audio is passed through as binary.
+    let speech = AudioChunk {
+        seq: 0,
+        ts_us: 0,
+        sample_rate: 24_000,
+        channels: 1,
+        samples: vec![7; 480],
+    };
+    say.send(Message::Binary(
+        MediaPacket::AudioOut(speech.clone()).encode().into(),
+    ))
+    .unwrap();
+    loop {
+        if let Err(MediaPacket::AudioOut(a)) = next_client(&mut crx).await {
+            assert_eq!(a, speech);
+            break;
+        }
+    }
+
+    // Crop: model asks, client answers with metadata + binary kind 4, model gets both in order.
+    let ask = ModelOutput::RequestCrop {
+        req_id: "c1".into(),
+        rect: Rect::new(10, 10, 100, 50),
+        frame_seq: Some(29),
+    };
+    say.send(Message::Text(serde_json::to_string(&ask).unwrap().into()))
+        .unwrap();
+    loop {
+        if let Ok(GatewayMsg::RequestCrop { req_id, rect, .. }) = next_client(&mut crx).await {
+            assert_eq!((req_id.as_str(), rect), ("c1", Rect::new(10, 10, 100, 50)));
+            break;
+        }
+    }
+    let info = CropInfo {
+        req_id: "c1".into(),
+        crop_seq: 0,
+        rect: Rect::new(10, 10, 100, 50),
+        screen_rect: Rect::new(20, 20, 200, 100),
+        width: 200,
+        height: 100,
+        scale: 1.0,
+        frame_seq: Some(29),
+        changed_since_request: false,
+        ts_us: 5,
+    };
+    ctx.send(Message::Text(
+        serde_json::to_string(&ClientMsg::Crop(info.clone()))
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let img = VideoFrame {
+        seq: 0,
+        ts_us: 5,
+        width: 200,
+        height: 100,
+        jpeg: vec![0xff, 0xd8, 9, 9],
+    };
+    ctx.send(Message::Binary(MediaPacket::Crop(img).encode().into()))
+        .await
+        .unwrap();
+    match next_seen(&mut seen, |s| {
+        matches!(s, Seen::Crop(_) | Seen::CropImage(..))
+    })
+    .await
+    {
+        Seen::Crop(got) => assert_eq!(got, info),
+        other => panic!("metadata must come first, got {other:?}"),
+    }
+    assert!(matches!(
+        next_seen(&mut seen, |s| matches!(s, Seen::CropImage(..))).await,
+        Seen::CropImage(0, 4)
+    ));
+
+    // Actions in crop pixels are forwarded with the crop reference; outside the crop is blocked.
+    let in_crop = |id: &str, x, y| ModelOutput::Action {
+        action_id: id.into(),
+        action: Action::MouseMove {
+            to: Point::new(x, y),
+        },
+        frame_seq: Some(29),
+        crop: Some("c1".into()),
+    };
+    say.send(Message::Text(
+        serde_json::to_string(&in_crop("c-ok", 199, 99))
+            .unwrap()
+            .into(),
+    ))
+    .unwrap();
+    say.send(Message::Text(
+        serde_json::to_string(&in_crop("c-out", 200, 0))
+            .unwrap()
+            .into(),
+    ))
+    .unwrap();
+    loop {
+        if let Ok(GatewayMsg::Action {
+            action_id, crop, ..
+        }) = next_client(&mut crx).await
+        {
+            assert_eq!((action_id.as_str(), crop.as_deref()), ("c-ok", Some("c1")));
+            break;
+        }
+    }
+    match next_seen(
+        &mut seen,
+        |s| matches!(s, Seen::Result(r) if r.action_id == "c-out"),
+    )
+    .await
+    {
+        Seen::Result(r) => {
+            assert_eq!(r.status, ActionStatus::Blocked);
+            assert!(r.error.unwrap().contains("outside crop"));
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Collects everything the gateway sends the client during `d`.
+async fn drain_for<S>(crx: &mut S, d: Duration) -> Vec<Result<GatewayMsg, MediaPacket>>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let mut out = Vec::new();
+    let end = tokio::time::Instant::now() + d;
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(end, crx.next()).await {
+        match m {
+            Message::Text(t) => out.push(Ok(serde_json::from_str(&t).unwrap())),
+            Message::Binary(b) => out.push(Err(MediaPacket::decode(&b).unwrap())),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn echo_of_model_speech_does_not_barge_in() {
+    let (model_url, mut seen, say) = fake_model().await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw = format!("ws://{}", l.local_addr().unwrap());
+    tokio::spawn(serve(
+        l,
+        SessionConfig::new(BackendConfig::Ws { url: model_url }),
+    ));
+    let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
+    let (mut ctx, mut crx) = ws.split();
+    let hello = ClientMsg::Hello {
+        protocol: PROTOCOL_VERSION,
+        stream: StreamConfig {
+            geometry: StreamGeometry::new(Size::new(100, 100), Size::new(100, 100)),
+            max_fps: 1.0,
+            idle_fps: 1.0,
+            audio: Some(AudioFormat::default()),
+            platform: "test".into(),
+        },
+        instructions: None,
+    };
+    ctx.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+        .await
+        .unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Start(_))).await;
+
+    let mut seq = 0u32;
+    let mut mic = async |amp: i16, n: usize| {
+        for _ in 0..n {
+            let c = AudioChunk {
+                seq,
+                ts_us: 0,
+                sample_rate: 16_000,
+                channels: 1,
+                samples: (0..320)
+                    .map(|i| if (i / 8) % 2 == 0 { amp } else { -amp })
+                    .collect(),
+            };
+            seq += 1;
+            ctx.send(Message::Binary(MediaPacket::AudioIn(c).encode().into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let speaking = |msgs: &[Result<GatewayMsg, MediaPacket>]| {
+        msgs.iter()
+            .any(|m| matches!(m, Ok(GatewayMsg::Vad { speaking: true, .. })))
+    };
+
+    mic(30, 20).await; // learn the noise floor
+                       // The model talks for 600 ms; the client is (in effect) playing it.
+    let speech = AudioChunk {
+        seq: 0,
+        ts_us: 0,
+        sample_rate: 16_000,
+        channels: 1,
+        samples: vec![0; 9600],
+    };
+    say.send(Message::Binary(
+        MediaPacket::AudioOut(speech).encode().into(),
+    ))
+    .unwrap();
+    loop {
+        if let Err(MediaPacket::AudioOut(_)) = next_client(&mut crx).await {
+            break;
+        }
+    }
+    // Its echo comes back through the mic at a moderate level: no barge-in.
+    mic(400, 12).await;
+    assert!(!speaking(
+        &drain_for(&mut crx, Duration::from_millis(100)).await
+    ));
+
+    // Once playback (+ tail) is over, the same level is the user talking.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    mic(30, 5).await;
+    mic(400, 12).await;
+    assert!(speaking(
+        &drain_for(&mut crx, Duration::from_millis(200)).await
+    ));
+}
+
+#[tokio::test]
+async fn unreachable_model_is_reported_to_client() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw = format!("ws://{}", l.local_addr().unwrap());
+    tokio::spawn(serve(
+        l,
+        SessionConfig::new(BackendConfig::Ws {
+            url: "ws://127.0.0.1:1".into(),
+        }),
+    ));
+    let (mut ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
+    let hello = ClientMsg::Hello {
+        protocol: PROTOCOL_VERSION,
+        stream: StreamConfig {
+            geometry: StreamGeometry::new(Size::new(10, 10), Size::new(10, 10)),
+            max_fps: 1.0,
+            idle_fps: 1.0,
+            audio: None,
+            platform: String::new(),
+        },
+        instructions: None,
+    };
+    ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+        .await
+        .unwrap();
+    let m = timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Text(t) = m else { panic!("{m:?}") };
+    assert!(
+        matches!(serde_json::from_str::<GatewayMsg>(&t).unwrap(), GatewayMsg::Error { message } if message.contains("model backend unavailable"))
+    );
+}

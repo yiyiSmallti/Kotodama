@@ -1,0 +1,430 @@
+//! JSON control messages (WebSocket text frames).
+//!
+//! Two links use them:
+//! * client <-> gateway: [`ClientMsg`] / [`GatewayMsg`]
+//! * gateway <-> realtime model: [`ModelInput`] / [`ModelOutput`]
+//!
+//! Media (video frames, audio) never goes through these; see [`crate::media`].
+
+use serde::{Deserialize, Serialize};
+
+use crate::action::{Action, Point};
+use crate::geometry::{Rect, StreamGeometry};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl Default for AudioFormat {
+    fn default() -> Self {
+        Self {
+            sample_rate: 16_000,
+            channels: 1,
+        }
+    }
+}
+
+/// What the client streams, announced once in [`ClientMsg::Hello`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StreamConfig {
+    pub geometry: StreamGeometry,
+    /// Max frame rate while the screen changes.
+    pub max_fps: f32,
+    /// Keyframe rate while the screen is static.
+    pub idle_fps: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioFormat>,
+    /// Free-form description of the host, e.g. "macOS 15, 2 displays".
+    #[serde(default)]
+    pub platform: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStatus {
+    /// Executed on the desktop.
+    Done,
+    /// Executor failed; `error` says why.
+    Failed,
+    /// Cancelled before running (barge-in, user stop, superseded).
+    Cancelled,
+    /// Blocked by the safety policy or declined by the user.
+    Blocked,
+    /// Not run: the screen changed substantially after the frame the model
+    /// decided on (`frame_seq`), so the target may no longer be there.
+    Stale,
+}
+
+/// Outcome of one action, reported back to the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionResult {
+    pub action_id: String,
+    pub status: ActionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Client clock when the action finished (or was dropped).
+    pub ts_us: u64,
+    /// Sequence number of the first video frame captured after the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_frame_seq: Option<u32>,
+}
+
+/// A full-resolution crop of the screen, produced by the client for a
+/// `request_crop`. The JPEG follows as a binary packet of kind `crop` whose
+/// `seq` equals `crop_seq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CropInfo {
+    pub req_id: String,
+    pub crop_seq: u32,
+    /// Stream-frame rectangle the crop covers (the request, clamped to the frame).
+    pub rect: Rect,
+    /// Physical screen pixels the crop covers.
+    pub screen_rect: Rect,
+    /// Size of the crop image.
+    pub width: u32,
+    pub height: u32,
+    /// Crop pixels per physical screen pixel: 1.0 unless the region was larger
+    /// than the client's crop size limit.
+    pub scale: f64,
+    /// Stream frame that shows the same screen contents, if one was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_seq: Option<u32>,
+    /// The screen changed substantially after the frame named in the request.
+    #[serde(default)]
+    pub changed_since_request: bool,
+    /// Client clock at capture.
+    pub ts_us: u64,
+}
+
+impl CropInfo {
+    /// Crop-image pixel -> physical screen pixel (exact, no stream rounding).
+    pub fn to_screen(&self, p: Point) -> Point {
+        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        Point::new(
+            self.screen_rect.x + (p.x as f64 / s).round() as i32,
+            self.screen_rect.y + (p.y as f64 / s).round() as i32,
+        )
+    }
+
+    /// Whether a crop-image pixel lies inside the crop.
+    pub fn contains(&self, p: Point) -> bool {
+        Rect::new(0, 0, self.width, self.height).contains(p)
+    }
+}
+
+// ---------------------------------------------------------------- client link
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello {
+        protocol: u32,
+        stream: StreamConfig,
+        /// Optional standing instruction for the whole session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    /// Typed user input (for hosts without a microphone, or mixed voice/text).
+    UserText {
+        text: String,
+        ts_us: u64,
+    },
+    ActionResult(ActionResult),
+    /// Answer to [`GatewayMsg::ConfirmAction`].
+    ConfirmReply {
+        action_id: String,
+        approved: bool,
+    },
+    /// The user hit the stop key (or took over the mouse / keyboard): cancel
+    /// everything in flight. The client has already dropped its own queue.
+    Stop {
+        ts_us: u64,
+        /// Why, e.g. `"physical_takeover"`; default `"user_stop"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Answer to [`GatewayMsg::RequestCrop`]; the JPEG follows as a binary `crop` packet.
+    Crop(CropInfo),
+    CropFailed {
+        req_id: String,
+        error: String,
+    },
+    Ping {
+        ts_us: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GatewayMsg {
+    Welcome {
+        session_id: String,
+        protocol: u32,
+    },
+    /// Run this action now.
+    Action {
+        action_id: String,
+        action: Action,
+        /// Frame the model decided on; the client refuses the action as `stale`
+        /// if the screen changed substantially since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_seq: Option<u32>,
+        /// Points are in the pixels of this crop (`req_id`) instead of stream pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<String>,
+    },
+    /// Capture `rect` (stream pixels) at full resolution and send it back.
+    RequestCrop {
+        req_id: String,
+        rect: Rect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_seq: Option<u32>,
+    },
+    /// The safety policy wants a human to approve this action first.
+    ConfirmAction {
+        action_id: String,
+        action: Action,
+        reason: String,
+    },
+    /// Drop these queued actions (or all of them when `action_ids` is empty).
+    Cancel {
+        action_ids: Vec<String>,
+        reason: String,
+    },
+    /// Text from the model (transcript of its speech, or a note).
+    AssistantText {
+        text: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    /// Transcript of the user's speech, if the model produces one.
+    UserTranscript {
+        text: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    /// Voice activity seen by the gateway (drives UI and barge-in).
+    Vad {
+        speaking: bool,
+        ts_us: u64,
+    },
+    /// The model handed the situation to a slower, stronger reasoner (or a human).
+    Escalate {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<serde_json::Value>,
+    },
+    /// The model finished its turn and is idle (still watching the stream).
+    TurnDone,
+    Pong {
+        ts_us: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+// ----------------------------------------------------------------- model link
+
+/// Gateway -> realtime model. Media goes as binary packets on the same socket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelInput {
+    SessionStart {
+        session_id: String,
+        protocol: u32,
+        stream: StreamConfig,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    UserText {
+        text: String,
+        ts_us: u64,
+    },
+    /// User speech started / stopped (gateway VAD). Models with their own VAD may ignore it.
+    SpeechStart {
+        ts_us: u64,
+    },
+    SpeechEnd {
+        ts_us: u64,
+    },
+    ActionResult(ActionResult),
+    /// Stop generating and drop any planned actions (barge-in or user stop).
+    Interrupt {
+        ts_us: u64,
+        reason: String,
+    },
+    /// Frames were dropped between the last frame sent and the next one.
+    FramesDropped {
+        count: u32,
+    },
+    /// Answer to [`ModelOutput::RequestCrop`]; the JPEG follows as a binary `crop` packet.
+    Crop(CropInfo),
+    CropFailed {
+        req_id: String,
+        error: String,
+    },
+    SessionEnd,
+}
+
+/// Realtime model -> gateway.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelOutput {
+    /// A desktop action. `action_id` must be unique within the session.
+    Action {
+        action_id: String,
+        action: Action,
+        /// Video frame the model was looking at when it decided. Enables the
+        /// client's stale-frame guard; also used for latency metrics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_seq: Option<u32>,
+        /// Points are in the pixels of this crop (its `req_id`) instead of stream
+        /// pixels; the client maps them to the screen exactly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<String>,
+    },
+    /// Ask for a full-resolution (1:1) crop of `rect` (stream pixels). Answered
+    /// with a `crop` message plus a binary `crop` packet, or `crop_failed`.
+    RequestCrop {
+        req_id: String,
+        rect: Rect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_seq: Option<u32>,
+    },
+    Text {
+        text: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    UserTranscript {
+        text: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    /// Hand the situation to a slower, stronger reasoner ("slow brain") or a
+    /// human: the fast model is stuck, unsure, or the task needs planning.
+    /// The gateway records it and forwards it to the client; it does not stop
+    /// anything by itself, so the model should also stop acting if it wants to wait.
+    Escalate {
+        reason: String,
+        /// Anything the slow side needs: goal, what was tried, frame_seq, ...
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<serde_json::Value>,
+    },
+    TurnDone,
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::Point;
+    use crate::geometry::Size;
+
+    #[test]
+    fn wire_shapes() {
+        let m = GatewayMsg::Action {
+            action_id: "a1".into(),
+            action: Action::MouseMove {
+                to: Point::new(1, 2),
+            },
+            frame_seq: None,
+            crop: None,
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            s,
+            r#"{"type":"action","action_id":"a1","action":{"type":"mouse_move","to":{"x":1,"y":2}}}"#
+        );
+
+        let r = ClientMsg::ActionResult(ActionResult {
+            action_id: "a1".into(),
+            status: ActionStatus::Done,
+            error: None,
+            ts_us: 5,
+            after_frame_seq: Some(9),
+        });
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(
+            s,
+            r#"{"type":"action_result","action_id":"a1","status":"done","ts_us":5,"after_frame_seq":9}"#
+        );
+        assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), r);
+    }
+
+    #[test]
+    fn hello_roundtrip() {
+        let hello = ClientMsg::Hello {
+            protocol: PROTOCOL_VERSION,
+            stream: StreamConfig {
+                geometry: StreamGeometry::new(Size::new(2560, 1440), Size::new(1280, 720)),
+                max_fps: 10.0,
+                idle_fps: 1.0,
+                audio: Some(AudioFormat::default()),
+                platform: "linux".into(),
+            },
+            instructions: None,
+        };
+        let s = serde_json::to_string(&hello).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), hello);
+    }
+
+    #[test]
+    fn model_output_parses() {
+        let s = r#"{"type":"action","action_id":"x","action":{"type":"key","combo":"ctrl+s"}}"#;
+        let m: ModelOutput = serde_json::from_str(s).unwrap();
+        assert_eq!(
+            m,
+            ModelOutput::Action {
+                action_id: "x".into(),
+                action: Action::Key {
+                    combo: "ctrl+s".into(),
+                    repeat: 1
+                },
+                frame_seq: None,
+                crop: None,
+            }
+        );
+        let s = r#"{"type":"request_crop","req_id":"c1","rect":{"x":1,"y":2,"w":30,"h":40},"frame_seq":41}"#;
+        assert_eq!(
+            serde_json::from_str::<ModelOutput>(s).unwrap(),
+            ModelOutput::RequestCrop {
+                req_id: "c1".into(),
+                rect: Rect::new(1, 2, 30, 40),
+                frame_seq: Some(41)
+            }
+        );
+    }
+
+    #[test]
+    fn crop_maps_exactly() {
+        let c = CropInfo {
+            req_id: "c1".into(),
+            crop_seq: 0,
+            rect: Rect::new(100, 50, 320, 320),
+            screen_rect: Rect::new(300, 150, 960, 960),
+            width: 960,
+            height: 960,
+            scale: 1.0,
+            frame_seq: Some(3),
+            changed_since_request: false,
+            ts_us: 0,
+        };
+        assert_eq!(c.to_screen(Point::new(7, 11)), Point::new(307, 161));
+        let half = CropInfo {
+            scale: 0.5,
+            width: 480,
+            height: 480,
+            ..c
+        };
+        assert_eq!(half.to_screen(Point::new(7, 11)), Point::new(314, 172));
+        assert!(half.contains(Point::new(479, 0)) && !half.contains(Point::new(480, 0)));
+    }
+}

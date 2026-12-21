@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kotodama-proto",
+    "crates/kotodama-media",
+    "crates/kotodama-gateway",
+    "crates/kotodama-client",
+    "crates/kotodama-train",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.dependencies]
+kotodama-proto = { path = "crates/kotodama-proto" }
+kotodama-media = { path = "crates/kotodama-media" }
+kotodama-gateway = { path = "crates/kotodama-gateway" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "io-std", "fs", "signal"] }
+tokio-tungstenite = "0.26"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+toml = "0.8"
+
+# Image scaling/JPEG encoding is on the hot path; keep it fast in debug builds too.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.kotodama-media]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

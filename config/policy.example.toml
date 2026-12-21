@@ -1,0 +1,25 @@
+# Safety policy for kotodama-gateway (--policy config/policy.example.toml).
+# Any field left out keeps its built-in default.
+
+# Never sent to the desktop.
+blocked_keys = ["ctrl+alt+delete", "ctrl+alt+backspace"]
+
+# Need a human "y" on the client first.
+confirm_keys = ["alt+f4", "super+q", "super+l", "ctrl+q", "ctrl+w", "ctrl+shift+delete"]
+
+# Case-insensitive substrings in type_text.
+blocked_text = ["rm -rf /", ":(){ :|:& };:", "mkfs.", "format c:"]
+confirm_text = ["sudo ", "rm -rf", "curl ", "| sh", "| bash", "password", "passwd", "drop table", "git push --force"]
+
+max_text_len = 4000
+max_duration_ms = 30000
+max_actions_per_sec = 40
+reject_out_of_bounds = true
+
+# Pointer actions inside these stream-pixel rectangles need confirmation.
+# [[confirm_regions]]
+# name = "payment button"
+# x0 = 900
+# y0 = 600
+# x1 = 1100
+# y1 = 680

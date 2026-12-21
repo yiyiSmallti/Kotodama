@@ -1,0 +1,334 @@
+"""Model-side server for the Kotodama realtime protocol.
+
+The gateway (``kotodama-gateway --model ws://HOST:PORT``) opens one WebSocket
+per desktop session. Subclass :class:`Session`, override the ``on_*`` hooks
+and call the output methods (``act``, ``say``, ``request_crop``, ...)::
+
+    class MyAgent(Session):
+        async def on_text(self, text):
+            self.start_turn(self.think(text))     # slow work: run as a turn
+
+        async def think(self, text):
+            img = self.latest_frame.image()
+            x, y = my_model(img, text)
+            await self.act({"type": "click", "at": {"x": x, "y": y}})
+            await self.turn_done()
+
+    run(MyAgent, port=9000)
+
+Hooks run inline on the receive loop, so keep them short; anything slow
+(model calls) goes through :meth:`Session.start_turn`, which runs it as a task
+that an ``interrupt`` (user barge-in, stop, physical takeover) cancels at once.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any, Awaitable
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
+
+from .protocol import Audio, Frame, Kind, ProtocolError, decode, encode
+
+log = logging.getLogger("kotodama_model")
+
+PROTOCOL_VERSION = 1
+
+
+class CropError(RuntimeError):
+    pass
+
+
+@dataclass
+class Crop:
+    """A full-resolution crop: the client's metadata plus the image."""
+
+    info: dict
+    frame: Frame
+
+    @property
+    def req_id(self) -> str:
+        return self.info["req_id"]
+
+    def to_stream(self, x: float, y: float) -> tuple[int, int]:
+        """Crop pixel -> stream-frame pixel (approximate; prefer acting in crop pixels)."""
+        r, sr, s = self.info["rect"], self.info["screen_rect"], self.info["scale"] or 1.0
+        sx = r["w"] / sr["w"]
+        sy = r["h"] / sr["h"]
+        return round(r["x"] + x / s * sx), round(r["y"] + y / s * sy)
+
+
+class Session:
+    """One desktop session as seen by the model. Subclass and override hooks."""
+
+    def __init__(self, ws: ServerConnection, start: dict):
+        self.ws = ws
+        self.session_id: str = start.get("session_id", "")
+        self.stream: dict = start["stream"]
+        self.instructions: str | None = start.get("instructions")
+        geo = self.stream["geometry"]["stream"]
+        self.frame_size: tuple[int, int] = (geo["width"], geo["height"])
+        self.latest_frame: Frame | None = None
+        self.frames_dropped = 0
+        self._ids = itertools.count(1)
+        self._audio_seq = itertools.count()
+        self._turn: asyncio.Task | None = None
+        self._crop_waiters: dict[str, asyncio.Future] = {}
+        self._crop_meta: dict[int, dict] = {}
+        self._send_lock = asyncio.Lock()
+
+    # ------------------------------------------------------------ hooks
+
+    async def on_start(self) -> None:
+        """Called once after ``session_start``."""
+
+    async def on_frame(self, frame: Frame) -> None:
+        """A new stream frame (``self.latest_frame`` is already updated)."""
+
+    async def on_audio(self, audio: Audio) -> None:
+        """20 ms of microphone audio (16 kHz mono s16le by default)."""
+
+    async def on_speech_start(self, ts_us: int) -> None:
+        """Gateway VAD: the user started talking."""
+
+    async def on_speech_end(self, ts_us: int) -> None:
+        """Gateway VAD: the user stopped talking (end of turn)."""
+
+    async def on_text(self, text: str) -> None:
+        """Typed user input."""
+
+    async def on_action_result(self, result: dict) -> None:
+        """Outcome of an action: done / failed / cancelled / blocked / stale."""
+
+    async def on_interrupt(self, reason: str) -> None:
+        """The current turn was already cancelled; stop talking too."""
+
+    async def on_end(self) -> None:
+        """The session is over."""
+
+    # ------------------------------------------------------------ turns
+
+    def start_turn(self, coro: Awaitable[Any]) -> asyncio.Task:
+        """Runs ``coro`` as the current turn, cancelling the previous one."""
+        self.cancel_turn()
+        self._turn = asyncio.ensure_future(self._guard(coro))
+        return self._turn
+
+    def cancel_turn(self) -> None:
+        if self._turn and not self._turn.done():
+            self._turn.cancel()
+        self._turn = None
+
+    async def _guard(self, coro: Awaitable[Any]) -> None:
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except ConnectionClosed:
+            pass
+        except Exception as e:  # report instead of dying silently
+            log.exception("turn failed")
+            try:
+                await self.error(f"model turn failed: {e}")
+                await self.turn_done()
+            except ConnectionClosed:
+                pass
+
+    # ------------------------------------------------------------ outputs
+
+    async def send(self, msg: dict) -> None:
+        async with self._send_lock:
+            await self.ws.send(json.dumps(msg, ensure_ascii=False))
+
+    async def act(
+        self,
+        action: dict,
+        *,
+        frame_seq: int | None = None,
+        crop: Crop | str | None = None,
+        action_id: str | None = None,
+    ) -> str:
+        """Sends a desktop action; returns its id.
+
+        Coordinates are stream-frame pixels, or crop pixels when ``crop`` is
+        given. ``frame_seq`` defaults to the newest frame, which enables the
+        client's stale-frame guard: if the screen changes a lot before the
+        action runs, it comes back as ``stale`` instead of clicking blindly.
+        """
+        action_id = action_id or f"{self.session_id}-a{next(self._ids)}"
+        msg: dict = {"type": "action", "action_id": action_id, "action": action}
+        if frame_seq is None and self.latest_frame is not None:
+            frame_seq = self.latest_frame.seq
+        if frame_seq is not None:
+            msg["frame_seq"] = frame_seq
+        if crop is not None:
+            msg["crop"] = crop.req_id if isinstance(crop, Crop) else crop
+        await self.send(msg)
+        return action_id
+
+    async def request_crop(
+        self, x: int, y: int, w: int, h: int, *, timeout: float = 2.0
+    ) -> Crop:
+        """Asks the client for a 1:1 full-resolution crop of a stream-pixel rectangle."""
+        req_id = f"{self.session_id}-c{next(self._ids)}"
+        fut = asyncio.get_running_loop().create_future()
+        self._crop_waiters[req_id] = fut
+        msg = {
+            "type": "request_crop",
+            "req_id": req_id,
+            "rect": {"x": int(x), "y": int(y), "w": int(max(w, 1)), "h": int(max(h, 1))},
+        }
+        if self.latest_frame is not None:
+            msg["frame_seq"] = self.latest_frame.seq
+        try:
+            await self.send(msg)
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            raise CropError(f"crop {req_id} timed out") from None
+        finally:
+            self._crop_waiters.pop(req_id, None)
+
+    async def say(self, text: str, final: bool = True) -> None:
+        await self.send({"type": "text", "text": text, "is_final": final})
+
+    async def transcript(self, text: str, final: bool = True) -> None:
+        """What the user said (if your model does ASR)."""
+        await self.send({"type": "user_transcript", "text": text, "is_final": final})
+
+    async def speak(self, pcm: bytes, sample_rate: int = 24_000, channels: int = 1) -> None:
+        """Model speech (s16le). Send it in small chunks (~20-100 ms) as it is generated."""
+        a = Audio(next(self._audio_seq), 0, sample_rate, channels, pcm)
+        async with self._send_lock:
+            await self.ws.send(encode(Kind.AUDIO_OUT, a))
+
+    async def escalate(self, reason: str, context: Any = None) -> None:
+        """Hand the situation to a slower reasoner or a human."""
+        msg: dict = {"type": "escalate", "reason": reason}
+        if context is not None:
+            msg["context"] = context
+        await self.send(msg)
+
+    async def turn_done(self) -> None:
+        await self.send({"type": "turn_done"})
+
+    async def error(self, message: str) -> None:
+        await self.send({"type": "error", "message": message})
+
+    # ------------------------------------------------------------ helpers
+
+    def norm_to_stream(self, x: float, y: float) -> tuple[int, int]:
+        """0..1000 normalised coordinates (Qwen-VL / UI-TARS style) -> stream pixels."""
+        w, h = self.frame_size
+        return (
+            min(max(int(x * w / 1000), 0), w - 1),
+            min(max(int(y * h / 1000), 0), h - 1),
+        )
+
+    # ------------------------------------------------------------ receive loop
+
+    async def _dispatch_json(self, m: dict) -> bool:
+        t = m.get("type")
+        if t == "user_text":
+            await self.on_text(m["text"])
+        elif t == "speech_start":
+            await self.on_speech_start(m["ts_us"])
+        elif t == "speech_end":
+            await self.on_speech_end(m["ts_us"])
+        elif t == "action_result":
+            await self.on_action_result(m)
+        elif t == "interrupt":
+            self.cancel_turn()
+            await self.on_interrupt(m.get("reason", ""))
+        elif t == "frames_dropped":
+            self.frames_dropped += m["count"]
+        elif t == "crop":
+            self._crop_meta[m["crop_seq"]] = m
+        elif t == "crop_failed":
+            fut = self._crop_waiters.get(m["req_id"])
+            if fut and not fut.done():
+                fut.set_exception(CropError(m.get("error", "crop failed")))
+        elif t == "session_end":
+            return False
+        else:
+            log.debug("ignoring %s", t)
+        return True
+
+    async def _dispatch_binary(self, b: bytes) -> None:
+        try:
+            p = decode(b)
+        except ProtocolError as e:
+            log.warning("bad media packet: %s", e)
+            return
+        if p.kind == Kind.VIDEO:
+            self.latest_frame = p.body
+            await self.on_frame(p.body)
+        elif p.kind == Kind.AUDIO_IN:
+            await self.on_audio(p.body)
+        elif p.kind == Kind.CROP:
+            info = self._crop_meta.pop(p.body.seq, None)
+            if info is None:
+                log.warning("crop image %s without metadata", p.body.seq)
+                return
+            fut = self._crop_waiters.get(info["req_id"])
+            if fut and not fut.done():
+                fut.set_result(Crop(info, p.body))
+
+    async def _run(self) -> None:
+        await self.on_start()
+        try:
+            async for msg in self.ws:
+                if isinstance(msg, bytes):
+                    await self._dispatch_binary(msg)
+                elif not await self._dispatch_json(json.loads(msg)):
+                    break
+        except ConnectionClosed:
+            pass
+        finally:
+            self.cancel_turn()
+            await self.on_end()
+
+
+async def _handler(session_cls: type[Session], ws: ServerConnection) -> None:
+    first = await ws.recv()
+    start = json.loads(first) if isinstance(first, str) else {}
+    if start.get("type") != "session_start":
+        await ws.close(1002, "expected session_start")
+        return
+    if start.get("protocol") != PROTOCOL_VERSION:
+        await ws.send(json.dumps({"type": "error", "message": "unsupported protocol"}))
+        await ws.close(1002, "unsupported protocol")
+        return
+    log.info("session %s started", start.get("session_id"))
+    await session_cls(ws, start)._run()
+    log.info("session %s ended", start.get("session_id"))
+
+
+def server(session_cls: type[Session], host: str = "127.0.0.1", port: int = 9000):
+    """An async context manager serving ``session_cls`` (``async with server(...) as s``)."""
+    return serve(
+        lambda ws: _handler(session_cls, ws),
+        host,
+        port,
+        max_size=None,  # frames and crops can be large
+        compression=None,  # latency over bandwidth
+    )
+
+
+def run(session_cls: type[Session], host: str = "127.0.0.1", port: int = 9000) -> None:
+    """Serves forever."""
+
+    async def main() -> None:
+        async with server(session_cls, host, port):
+            log.info("kotodama model server on ws://%s:%s", host, port)
+            await asyncio.Future()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
