@@ -33,6 +33,7 @@
 - 以管理员身份运行的窗口，普通权限的 `kotodama` 控制不了（系统限制）。
 
 **Linux**
+- 在 Ubuntu 24.04 上构建，需要 glibc 2.39 以上（Ubuntu 24.04、Debian 13、Fedora 40 及更新的版本）。
 - 需要 X11 会话（Wayland 下截屏走 PipeWire 门户，鼠标控制和急停不可用）。
 - 运行时依赖：`libxcb1 libxcb-randr0 libx11-6 libasound2 libpipewire-0.3-0 libdbus-1-3 libgbm1 libegl1 libwayland-client0`，
   一般桌面发行版都已自带。
