@@ -116,6 +116,7 @@ sessions/<session_id>/
   meta.json          流配置、模型、时长、延迟汇总
   events.jsonl       帧、音频偏移、VAD、用户输入、模型动作、安全判定、确认、执行结果、打断 …（统一网关时间轴）
   frames/00000042.jpg
+  crops/00000003.jpg 模型要过的 1:1 高清裁剪
   audio_in.pcm       16 kHz s16le 原始麦克风音频
 ```
 
@@ -139,7 +140,11 @@ cargo run -p kotodama-train -- wav sessions/<id> --out mic.wav
 - `rejected.jsonl`：被策略拦截或被用户拒绝的动作，附带同样的上下文，可以用于安全训练或偏好训练。
 - `manifest.json`：媒体根目录、导出参数、统计数据。
 
-被打断而取消的动作，既不算正样本也不算负样本。
+被打断而取消、因过期帧被拒（`stale`）的动作，既不算正样本也不算负样本。
+
+目标动作的坐标默认是视频帧像素。加 `--normalized-coords` 会导出成 0–1000 的归一化坐标
+（Qwen-VL、UI-TARS 和 OS-Atlas 等开源数据集用的都是这个约定），这样就和分辨率无关了。
+模型用裁剪图像素给出的动作，导出时一律换算成整帧坐标。
 
 ## 开发
 

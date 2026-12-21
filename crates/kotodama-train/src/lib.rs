@@ -7,6 +7,6 @@ pub mod export;
 pub mod session;
 pub mod stats;
 
-pub use export::{export, ExportConfig, ExportStats, Sample, SampleKind};
+pub use export::{export, CoordSpace, ExportConfig, ExportStats, Sample, SampleKind};
 pub use session::{ActionOutcome, Session};
 pub use stats::{pcm_to_wav, session_stats, SessionStats};

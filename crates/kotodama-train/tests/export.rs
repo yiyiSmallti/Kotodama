@@ -5,7 +5,7 @@ use kotodama_proto::{
     Action, ActionResult, ActionStatus, AudioFormat, Point, Size, StreamConfig, StreamGeometry,
 };
 use kotodama_train::{
-    export, pcm_to_wav, session_stats, ExportConfig, Sample, SampleKind, Session,
+    export, pcm_to_wav, session_stats, CoordSpace, ExportConfig, Sample, SampleKind, Session,
 };
 
 const S: u64 = 1_000_000;
@@ -215,6 +215,62 @@ fn exports_act_idle_and_rejected() {
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0].rejection.as_deref(), Some("blocked combo"));
     assert!(out.join("manifest.json").exists());
+}
+
+#[test]
+fn normalized_coords_and_crop_actions() {
+    let root = tempfile::tempdir().unwrap();
+    write_session(root.path(), "s");
+    // Pretend a1 was given in crop pixels; its stream-pixel equivalent is what gets exported.
+    let p = root.path().join("s").join(record::EVENTS_FILE);
+    let lines: Vec<String> = std::fs::read_to_string(&p)
+        .unwrap()
+        .lines()
+        .map(|l| match serde_json::from_str::<RecordEvent>(l).unwrap() {
+            RecordEvent::ModelAction {
+                gw_us,
+                action_id,
+                frame_seq,
+                last_frame_seq,
+                ..
+            } if action_id == "a1" => serde_json::to_string(&RecordEvent::ModelAction {
+                gw_us,
+                action_id,
+                action: Action::Click {
+                    at: Some(Point::new(3, 4)), // crop pixels
+                    button: Default::default(),
+                    count: 1,
+                    modifiers: vec![],
+                },
+                frame_seq,
+                last_frame_seq,
+                crop: Some("c1".into()),
+                stream_action: Some(Action::Click {
+                    at: Some(Point::new(480, 270)),
+                    button: Default::default(),
+                    count: 1,
+                    modifiers: vec![],
+                }),
+            })
+            .unwrap(),
+            _ => l.to_string(),
+        })
+        .collect();
+    std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+
+    let out = root.path().join("out");
+    let cfg = ExportConfig {
+        coords: CoordSpace::Norm1000,
+        ..Default::default()
+    };
+    export(root.path(), &out, &cfg).unwrap();
+    let samples = read_jsonl(&out.join("dataset.jsonl"));
+    let act = samples.iter().find(|s| s.kind == SampleKind::Act).unwrap();
+    assert_eq!(act.coords, CoordSpace::Norm1000);
+    assert_eq!(act.target[0].action.points(), vec![Point::new(500, 500)]);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["config"]["coords"], "norm1000");
 }
 
 #[test]

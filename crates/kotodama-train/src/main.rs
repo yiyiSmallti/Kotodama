@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use kotodama_train::{export, pcm_to_wav, session_stats, ExportConfig, Session};
+use kotodama_train::{export, pcm_to_wav, session_stats, CoordSpace, ExportConfig, Session};
 
 /// Kotodama training pipeline: recorded sessions -> datasets.
 #[derive(Parser, Debug)]
@@ -33,6 +33,9 @@ enum Cmd {
         /// Idle samples per act sample.
         #[arg(long, default_value_t = 1.0)]
         idle_ratio: f64,
+        /// Write target coordinates as 0..1000 of the frame instead of stream pixels.
+        #[arg(long)]
+        normalized_coords: bool,
     },
     /// Convert a session's microphone recording to WAV.
     Wav {
@@ -58,8 +61,14 @@ fn main() -> anyhow::Result<()> {
             idle_margin_ms,
             idle_every_ms,
             idle_ratio,
+            normalized_coords,
         } => {
             let cfg = ExportConfig {
+                coords: if normalized_coords {
+                    CoordSpace::Norm1000
+                } else {
+                    CoordSpace::Pixels
+                },
                 context_frames,
                 context_ms,
                 group_gap_ms,

@@ -13,15 +13,48 @@
 //! Each sample references media by path relative to the sessions root (frames
 //! are not copied): the last N frames before the anchor and the microphone
 //! audio of the preceding window.
+//!
+//! Target coordinates are stream-frame pixels by default. With
+//! [`CoordSpace::Norm1000`] they are normalised to `0..1000` of the frame
+//! (the convention of Qwen-VL / UI-TARS style models and of most open GUI
+//! grounding datasets), which decouples them from resolution. Actions the
+//! model gave in crop pixels are exported in frame coordinates either way.
 
 use std::io::Write;
 use std::path::Path;
 
 use kotodama_proto::record::{self, RecordEvent};
-use kotodama_proto::{Action, StreamGeometry};
+use kotodama_proto::{Action, Point, Size, StreamGeometry};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{ActionOutcome, Session};
+
+/// Coordinate space of exported target actions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordSpace {
+    /// Stream-frame pixels, as the model saw them.
+    #[default]
+    Pixels,
+    /// `0..=999` across the frame width / height.
+    Norm1000,
+}
+
+impl CoordSpace {
+    /// Maps a stream-frame point into this space.
+    pub fn map(self, p: Point, frame: Size) -> Point {
+        match self {
+            CoordSpace::Pixels => p,
+            CoordSpace::Norm1000 => {
+                // Pixel centres, so 0..w maps into 0..1000 without hitting 1000.
+                let n = |v: i32, len: u32| {
+                    (((v as f64 + 0.5) * 1000.0 / len.max(1) as f64).floor() as i32).clamp(0, 999)
+                };
+                Point::new(n(p.x, frame.width), n(p.y, frame.height))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ExportConfig {
@@ -37,6 +70,8 @@ pub struct ExportConfig {
     pub idle_every_ms: u64,
     /// Max idle samples per act sample (keeps the classes balanced).
     pub idle_ratio: f64,
+    /// Coordinate space of target actions.
+    pub coords: CoordSpace,
 }
 
 impl Default for ExportConfig {
@@ -48,7 +83,27 @@ impl Default for ExportConfig {
             idle_margin_ms: 2000,
             idle_every_ms: 1000,
             idle_ratio: 1.0,
+            coords: CoordSpace::Pixels,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn norm1000() {
+        let f = Size::new(960, 540);
+        let n = |x, y| CoordSpace::Norm1000.map(Point::new(x, y), f);
+        assert_eq!(n(0, 0), Point::new(0, 0));
+        assert_eq!(n(959, 539), Point::new(999, 999));
+        assert_eq!(n(480, 270), Point::new(500, 500));
+        assert_eq!(n(10, 10), Point::new(10, 19));
+        assert_eq!(
+            CoordSpace::Pixels.map(Point::new(7, 8), f),
+            Point::new(7, 8)
+        );
     }
 }
 
@@ -100,6 +155,9 @@ pub struct Sample {
     pub kind: SampleKind,
     pub anchor_us: u64,
     pub geometry: StreamGeometry,
+    /// Coordinate space of `target`.
+    #[serde(default)]
+    pub coords: CoordSpace,
     pub instructions: Option<String>,
     pub frames: Vec<FrameRef>,
     pub audio: Option<AudioRef>,
@@ -246,6 +304,7 @@ impl Timeline<'_> {
             kind,
             anchor_us: t,
             geometry: self.s.meta.stream.geometry,
+            coords: cfg.coords,
             instructions: self.s.meta.instructions.clone(),
             frames,
             audio: self.audio_window(from, t),
@@ -283,6 +342,8 @@ pub fn export_session(
         s,
         rel: rel.to_string(),
     };
+    let frame = s.meta.stream.geometry.stream;
+    let target_action = |a: &Action| a.map_points(|p| cfg.coords.map(p, frame));
     let outcomes = s.outcomes();
     let good: Vec<&ActionOutcome> = outcomes.iter().filter(|o| o.is_good()).collect();
 
@@ -295,7 +356,7 @@ pub fn export_session(
         let target: Vec<TimedAction> = run
             .iter()
             .map(|o| TimedAction {
-                action: o.action.clone(),
+                action: target_action(&o.action),
                 dt_ms: (o.proposed_us - t) as f64 / 1000.0,
             })
             .collect();
@@ -350,7 +411,7 @@ pub fn export_session(
             _ => "rejected".into(),
         };
         let target = vec![TimedAction {
-            action: o.action.clone(),
+            action: target_action(&o.action),
             dt_ms: 0.0,
         }];
         if let Some(smp) = tl.sample(
@@ -402,6 +463,7 @@ pub fn export(root: &Path, out_dir: &Path, cfg: &ExportConfig) -> anyhow::Result
         "config": {
             "context_frames": cfg.context_frames, "context_ms": cfg.context_ms, "group_gap_ms": cfg.group_gap_ms,
             "idle_margin_ms": cfg.idle_margin_ms, "idle_every_ms": cfg.idle_every_ms, "idle_ratio": cfg.idle_ratio,
+            "coords": cfg.coords,
         },
         "audio_format": "raw pcm_s16le, see sample.audio.{sample_rate,channels}",
     });
