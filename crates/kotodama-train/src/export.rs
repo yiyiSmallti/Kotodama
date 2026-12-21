@@ -247,6 +247,9 @@ impl Timeline<'_> {
                     RecordEvent::Interrupt { reason, .. } => {
                         ("event", format!("interrupted: {reason}"))
                     }
+                    RecordEvent::Escalate { reason, .. } => {
+                        ("event", format!("escalated: {reason}"))
+                    }
                     RecordEvent::ActionResult { result, .. }
                         if result.status != kotodama_proto::ActionStatus::Done =>
                     {

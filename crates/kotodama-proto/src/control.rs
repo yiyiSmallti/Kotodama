@@ -208,6 +208,12 @@ pub enum GatewayMsg {
         speaking: bool,
         ts_us: u64,
     },
+    /// The model handed the situation to a slower, stronger reasoner (or a human).
+    Escalate {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<serde_json::Value>,
+    },
     /// The model finished its turn and is idle (still watching the stream).
     TurnDone,
     Pong {
@@ -295,6 +301,16 @@ pub enum ModelOutput {
         text: String,
         #[serde(default)]
         is_final: bool,
+    },
+    /// Hand the situation to a slower, stronger reasoner ("slow brain") or a
+    /// human: the fast model is stuck, unsure, or the task needs planning.
+    /// The gateway records it and forwards it to the client; it does not stop
+    /// anything by itself, so the model should also stop acting if it wants to wait.
+    Escalate {
+        reason: String,
+        /// Anything the slow side needs: goal, what was tried, frame_seq, ...
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<serde_json::Value>,
     },
     TurnDone,
     Error {

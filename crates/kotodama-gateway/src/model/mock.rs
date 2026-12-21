@@ -11,6 +11,7 @@
 //! wait MS                             say TEXT
 //! crop X Y W H      request a 1:1 crop of a stream rectangle (waits for it)
 //! cclick X Y        click at crop pixels of the last crop received
+//! escalate REASON   hand over to the slow brain / a human
 //! ```
 
 use std::collections::VecDeque;
@@ -49,6 +50,7 @@ pub enum Step {
     ActInCrop(Action),
     Say(String),
     Crop(Rect),
+    Escalate(String),
 }
 
 /// Parses a command line into plan steps.
@@ -149,6 +151,10 @@ pub fn parse_commands(line: &str) -> Result<Vec<Step>, String> {
                 out.push(Step::Say(rest.to_string()));
                 continue;
             }
+            "escalate" => {
+                out.push(Step::Escalate(rest.to_string()));
+                continue;
+            }
             other => return Err(format!("unknown command {other:?}")),
         };
         out.push(Step::Act(item?));
@@ -245,6 +251,10 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
                         Some(ModelOutput::Action { action_id: format!("{session}-m{next_id}"), action, frame_seq: last_frame, crop })
                     }
                     Some(Step::Say(text)) => Some(ModelOutput::Text { text, is_final: true }),
+                    Some(Step::Escalate(reason)) => Some(ModelOutput::Escalate {
+                        reason,
+                        context: Some(serde_json::json!({ "frame_seq": last_frame })),
+                    }),
                     Some(Step::Crop(rect)) => {
                         next_id += 1;
                         let req_id = format!("{session}-c{next_id}");

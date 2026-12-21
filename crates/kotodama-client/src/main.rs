@@ -194,6 +194,10 @@ async fn main() -> anyhow::Result<()> {
                 GatewayMsg::Vad { speaking, .. } => {
                     eprintln!("{}", if speaking { "[listening…]" } else { "[…]" })
                 }
+                GatewayMsg::Escalate { reason, context } => eprintln!(
+                    "ESCALATED: {reason}{}",
+                    context.map(|c| format!(" {c}")).unwrap_or_default()
+                ),
                 GatewayMsg::Error { message } => eprintln!("gateway error: {message}"),
                 _ => {}
             }

@@ -277,6 +277,29 @@ async fn crop_roundtrip_and_exact_click() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn escalation_reaches_the_client_and_the_recording() {
+    let mut h = Harness::start().await;
+    h.say("escalate login needs 2FA").await;
+    match h
+        .wait_for(|m| matches!(m, GatewayMsg::Escalate { .. }))
+        .await
+    {
+        GatewayMsg::Escalate { reason, context } => {
+            assert_eq!(reason, "login needs 2FA");
+            assert!(context.unwrap().get("frame_seq").is_some());
+        }
+        _ => unreachable!(),
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, root) = h.quit().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let events = read_events(&only_session_dir(root.path()));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, RecordEvent::Escalate { reason, .. } if reason == "login needs 2FA")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn risky_action_needs_confirmation() {
     let mut h = Harness::start().await;
     h.say("type sudo reboot").await;

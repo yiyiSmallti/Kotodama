@@ -787,6 +787,19 @@ async fn on_model(
                 .send(Out::Json(GatewayMsg::UserTranscript { text, is_final }))
                 .await;
         }
+        ModelOutput::Escalate { reason, context } => {
+            info!(session = %st.session_id, "model escalated: {reason}");
+            if let Some(r) = &st.rec {
+                r.event(RecordEvent::Escalate {
+                    gw_us: now,
+                    reason: reason.clone(),
+                    context: context.clone(),
+                });
+            }
+            let _ = out
+                .send(Out::Json(GatewayMsg::Escalate { reason, context }))
+                .await;
+        }
         ModelOutput::TurnDone => {
             st.model_active = false;
             if let Some(r) = &st.rec {

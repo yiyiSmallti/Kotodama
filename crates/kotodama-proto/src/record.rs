@@ -181,6 +181,12 @@ pub enum RecordEvent {
         gw_us: u64,
         text: String,
     },
+    Escalate {
+        gw_us: u64,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<serde_json::Value>,
+    },
     Interrupt {
         gw_us: u64,
         reason: String,
@@ -206,6 +212,7 @@ impl RecordEvent {
             | RecordEvent::Confirmation { gw_us, .. }
             | RecordEvent::ActionResult { gw_us, .. }
             | RecordEvent::AssistantText { gw_us, .. }
+            | RecordEvent::Escalate { gw_us, .. }
             | RecordEvent::Interrupt { gw_us, .. }
             | RecordEvent::TurnDone { gw_us } => *gw_us,
         }

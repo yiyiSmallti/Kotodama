@@ -97,6 +97,7 @@ offset size field
 {"type":"action","action_id":"a1","action":{…},"frame_seq":41}   // frame_seq 可选：做决定时看的是哪一帧
 {"type":"action","action_id":"a2","action":{…},"frame_seq":41,"crop":"c1"}   // 坐标用裁剪图 c1 的像素
 {"type":"request_crop","req_id":"c1","rect":{"x":100,"y":50,"w":320,"h":320},"frame_seq":41}
+{"type":"escalate","reason":"登录需要二次验证","context":{"goal":"…","frame_seq":41}}   // context 可选，任意 JSON
 {"type":"text","text":"好的，正在保存","is_final":true}
 {"type":"user_transcript","text":"把这个文件保存一下","is_final":true}
 {"type":"turn_done"}
@@ -104,6 +105,13 @@ offset size field
 ```
 
 `action_id` 在一个会话里必须唯一，重复的 id 会被忽略。
+
+### 升级（escalate）
+
+快执行器拿不准、卡住了，或者任务需要先做规划时，可以发 `escalate`，把局面交给更慢更强的推理端（"慢大脑"）或者人。
+网关会记录下来（录制里的 `escalate` 事件），转给客户端显示，训练导出时作为上下文事件。
+网关**不会**因此暂停或取消任何东西：要等慢大脑接手，模型自己停止输出动作、发 `turn_done` 即可。
+慢大脑怎么接入（比如由它通过 `user_text` 或单独的通道下发新指令）留给部署方决定，协议只预留这个入口。
 
 ### 高清裁剪（zoom-in crop）
 
