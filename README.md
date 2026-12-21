@@ -75,7 +75,7 @@ cargo run --release -p kotodama-client --features native,mic --bin kotodama -- -
 
 - `--live` 才会真的操作鼠标键盘；不加就只打印。
 - macOS 需要给终端开"屏幕录制"和"辅助功能"权限。
-- Linux 编译 `native` / `mic` 需要这些系统库：`libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl1-mesa-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev`。
+- Linux 编译 `native` / `mic` 需要这些系统库：`libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev`。
 - `--audio-file x.wav` 可以用一个 16-bit WAV 文件代替麦克风，方便测 VAD 和打断。
 
 ## 接入你的实时视频流模型
