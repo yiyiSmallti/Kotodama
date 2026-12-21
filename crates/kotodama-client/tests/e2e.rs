@@ -187,6 +187,22 @@ async fn actions_flow_through_and_get_recorded() {
         ]
     );
 
+    // Actions don't wait for video, so on a slow machine the session can get
+    // here before the first frame reached the gateway: wait for one.
+    let frames_dir = |root: &std::path::Path| {
+        std::fs::read_dir(root)
+            .ok()?
+            .next()?
+            .ok()
+            .map(|d| d.path().join(record::FRAMES_DIR))
+    };
+    let rec = h.record_root.path().to_path_buf();
+    wait_until(|| {
+        frames_dir(&rec)
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .is_some_and(|mut d| d.next().is_some())
+    })
+    .await;
     // Give the recorder a moment to see the action results.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (_, root) = h.quit().await;

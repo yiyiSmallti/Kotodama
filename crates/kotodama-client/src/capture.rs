@@ -61,8 +61,24 @@ mod native {
 
     /// Captures one monitor with xcap (macOS, Windows, X11/Wayland on Linux).
     pub struct NativeScreen {
-        monitor: xcap::Monitor,
+        monitor: Monitor,
         size: Size,
+    }
+
+    /// `xcap::Monitor`, movable to the capture thread on every platform.
+    struct Monitor(xcap::Monitor);
+
+    // SAFETY: on Windows the monitor holds an HMONITOR, an identifier that is not
+    // tied to the thread that obtained it (xcap creates its device contexts per
+    // capture). Elsewhere `xcap::Monitor` is already `Send`.
+    #[cfg(windows)]
+    unsafe impl Send for Monitor {}
+
+    impl std::ops::Deref for Monitor {
+        type Target = xcap::Monitor;
+        fn deref(&self) -> &xcap::Monitor {
+            &self.0
+        }
     }
 
     impl NativeScreen {
@@ -92,7 +108,10 @@ mod native {
                 .capture_image()
                 .context("capturing screen (screen-recording permission?)")?;
             let size = Size::new(probe.width(), probe.height());
-            Ok(Self { monitor, size })
+            Ok(Self {
+                monitor: Monitor(monitor),
+                size,
+            })
         }
 
         /// Logical-to-physical factor; input drivers on macOS work in logical points.

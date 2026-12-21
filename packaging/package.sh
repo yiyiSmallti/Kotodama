@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Builds release binaries and packs them with the default config.
+#
+#   packaging/package.sh NAME TARGET [TARGET2]
+#
+# Two targets (macOS) are merged into one universal binary with lipo.
+# Env: VERSION (default: dev), MACOS_SIGN_IDENTITY (Developer ID; ad-hoc signing without it).
+# Output: dist/kotodama-$VERSION-$NAME.{tar.gz,zip}
+set -euo pipefail
+
+name=$1
+shift
+targets=("$@")
+version=${VERSION:-dev}
+bins=(kotodama kotodama-gateway kotodama-train)
+exe=""
+case "${targets[0]}" in *windows*) exe=".exe" ;; esac
+
+for t in "${targets[@]}"; do
+  cargo build --release --locked --target "$t" \
+    -p kotodama-client -p kotodama-gateway -p kotodama-train \
+    --features kotodama-client/native,kotodama-client/mic,kotodama-client/kill-switch
+done
+
+pkg="kotodama-$version-$name"
+stage="dist/$pkg"
+rm -rf "$stage"
+mkdir -p "$stage"
+
+for b in "${bins[@]}"; do
+  if [ ${#targets[@]} -gt 1 ]; then
+    lipo -create -output "$stage/$b" $(for t in "${targets[@]}"; do echo "target/$t/release/$b"; done)
+  else
+    cp "target/${targets[0]}/release/$b$exe" "$stage/"
+  fi
+done
+
+if [[ "$name" == macos* ]]; then
+  for b in "${bins[@]}"; do
+    if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+      codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$stage/$b"
+    else
+      codesign --force --sign - "$stage/$b"  # ad-hoc: required to run on Apple silicon
+    fi
+    codesign --verify --verbose "$stage/$b"
+  done
+fi
+
+cp config/kotodama.example.toml "$stage/kotodama.toml"
+cp config/policy.example.toml README.md LICENSE "$stage/"
+cp packaging/INSTALL.md "$stage/"
+cp docs/realtime-model-protocol.md "$stage/"
+
+cd dist
+case "$name" in
+  windows*) 7z a -tzip "$pkg.zip" "$pkg" >/dev/null; echo "dist/$pkg.zip" ;;
+  macos*) ditto -c -k --keepParent "$pkg" "$pkg.zip"; echo "dist/$pkg.zip" ;;
+  *) tar czf "$pkg.tar.gz" "$pkg"; echo "dist/$pkg.tar.gz" ;;
+esac

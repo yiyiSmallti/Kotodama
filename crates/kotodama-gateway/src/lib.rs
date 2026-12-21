@@ -7,8 +7,10 @@ pub mod recorder;
 pub mod safety;
 pub mod server;
 pub mod session;
+pub mod settings;
 
 pub use model::{mock::MockConfig, BackendConfig};
 pub use safety::{SafetyMonitor, SafetyPolicy};
 pub use server::serve;
 pub use session::{run_session, SessionConfig};
+pub use settings::GatewaySettings;

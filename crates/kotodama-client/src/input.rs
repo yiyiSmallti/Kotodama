@@ -224,6 +224,7 @@ mod native {
                 "capslock" => Key::CapsLock,
                 #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
                 "insert" => Key::Insert,
+                #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
                 "printscreen" => Key::PrintScr,
                 "f1" => Key::F1,
                 "f2" => Key::F2,

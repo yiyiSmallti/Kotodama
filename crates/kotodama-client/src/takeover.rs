@@ -22,7 +22,8 @@ use tracing::info;
 
 use crate::executor::Executor;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TakeoverConfig {
     /// Cursor movement (px, OS units) between polls that counts as the user.
     pub move_threshold_px: i32,
