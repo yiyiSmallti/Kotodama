@@ -30,6 +30,13 @@ struct Args {
     /// Silence (ms) that ends a user turn; lower = snappier, higher = fewer cut-offs.
     #[arg(long, default_value_t = 400)]
     vad_end_ms: u32,
+    /// Extra VAD threshold (dB) while the model's speech plays, so its echo in
+    /// the mic does not interrupt it. 0 disables (e.g. with headphones or OS echo cancellation).
+    #[arg(long, default_value_t = 12.0)]
+    echo_guard_db: f32,
+    /// How long (ms) the echo guard stays on after the model's last audio.
+    #[arg(long, default_value_t = 300)]
+    echo_tail_ms: u64,
     /// Delay between outputs of the mock model.
     #[arg(long, default_value_t = 30)]
     mock_step_ms: u64,
@@ -65,6 +72,8 @@ async fn main() -> anyhow::Result<()> {
     cfg.barge_in = !args.no_barge_in;
     cfg.vad.end_ms = args.vad_end_ms;
     cfg.record_dir = args.record;
+    cfg.echo_guard_db = args.echo_guard_db;
+    cfg.echo_tail_ms = args.echo_tail_ms;
 
     let listener = TcpListener::bind(&args.listen).await?;
     tokio::select! {

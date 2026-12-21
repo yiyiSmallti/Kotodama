@@ -2,6 +2,10 @@
 //!
 //! Good enough to drive barge-in and turn boundaries at ~20 ms granularity
 //! with no model weights. A neural VAD can replace it behind the same API.
+//!
+//! While the model's own speech is playing, the microphone hears it too. Set a
+//! [`Vad::set_boost_db`] for that window so the echo is not taken for the user
+//! talking (a crude stand-in for real acoustic echo cancellation).
 
 #[derive(Clone, Debug)]
 pub struct VadConfig {
@@ -42,6 +46,7 @@ pub struct Vad {
     silent_ms: u32,
     first_voiced_ts: u64,
     last_voiced_end: u64,
+    boost_db: f32,
 }
 
 /// RMS level of i16 samples in dBFS (-100 for silence).
@@ -68,7 +73,14 @@ impl Vad {
             silent_ms: 0,
             first_voiced_ts: 0,
             last_voiced_end: 0,
+            boost_db: 0.0,
         }
+    }
+
+    /// Raises both the margin over the noise floor and the absolute minimum by
+    /// `db` (0 = normal). Used while the model's speech may leak into the mic.
+    pub fn set_boost_db(&mut self, db: f32) {
+        self.boost_db = db.max(0.0);
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -79,7 +91,8 @@ impl Vad {
     pub fn push(&mut self, ts_us: u64, duration_us: u64, samples: &[i16]) -> Option<VadEvent> {
         let level = dbfs(samples);
         let dur_ms = (duration_us / 1000) as u32;
-        let voiced = level > self.cfg.min_dbfs && level > self.noise_db + self.cfg.margin_db;
+        let voiced = level > self.cfg.min_dbfs + self.boost_db
+            && level > self.noise_db + self.cfg.margin_db + self.boost_db;
 
         if !voiced {
             // Track the floor quickly downward, slowly upward.
@@ -155,6 +168,36 @@ mod tests {
             assert!(v.push(ts, 20_000, &tone(amp, 320)).is_none());
             ts += 20_000;
         }
+    }
+
+    #[test]
+    fn boost_ignores_moderate_echo_but_not_loud_speech() {
+        let mut v = Vad::new(VadConfig::default());
+        let mut ts = 0;
+        let mut feed = |v: &mut Vad, amp, n| {
+            let mut ev = None;
+            for _ in 0..n {
+                ev = ev.or(v.push(ts, 20_000, &tone(amp, 320)));
+                ts += 20_000;
+            }
+            ev
+        };
+        assert!(feed(&mut v, 30, 20).is_none());
+        v.set_boost_db(12.0);
+        assert!(
+            feed(&mut v, 400, 10).is_none(),
+            "echo-level audio is ignored"
+        );
+        assert!(matches!(
+            feed(&mut v, 9000, 10),
+            Some(VadEvent::SpeechStart { .. })
+        ));
+        let mut v = Vad::new(VadConfig::default());
+        assert!(feed(&mut v, 30, 20).is_none());
+        assert!(
+            feed(&mut v, 400, 10).is_some(),
+            "same level counts as speech without the boost"
+        );
     }
 
     #[test]

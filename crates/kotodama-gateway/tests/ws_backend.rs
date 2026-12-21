@@ -380,6 +380,107 @@ async fn external_model_roundtrip() {
     }
 }
 
+/// Collects everything the gateway sends the client during `d`.
+async fn drain_for<S>(crx: &mut S, d: Duration) -> Vec<Result<GatewayMsg, MediaPacket>>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let mut out = Vec::new();
+    let end = tokio::time::Instant::now() + d;
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(end, crx.next()).await {
+        match m {
+            Message::Text(t) => out.push(Ok(serde_json::from_str(&t).unwrap())),
+            Message::Binary(b) => out.push(Err(MediaPacket::decode(&b).unwrap())),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn echo_of_model_speech_does_not_barge_in() {
+    let (model_url, mut seen, say) = fake_model().await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw = format!("ws://{}", l.local_addr().unwrap());
+    tokio::spawn(serve(
+        l,
+        SessionConfig::new(BackendConfig::Ws { url: model_url }),
+    ));
+    let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
+    let (mut ctx, mut crx) = ws.split();
+    let hello = ClientMsg::Hello {
+        protocol: PROTOCOL_VERSION,
+        stream: StreamConfig {
+            geometry: StreamGeometry::new(Size::new(100, 100), Size::new(100, 100)),
+            max_fps: 1.0,
+            idle_fps: 1.0,
+            audio: Some(AudioFormat::default()),
+            platform: "test".into(),
+        },
+        instructions: None,
+    };
+    ctx.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+        .await
+        .unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Start(_))).await;
+
+    let mut seq = 0u32;
+    let mut mic = async |amp: i16, n: usize| {
+        for _ in 0..n {
+            let c = AudioChunk {
+                seq,
+                ts_us: 0,
+                sample_rate: 16_000,
+                channels: 1,
+                samples: (0..320)
+                    .map(|i| if (i / 8) % 2 == 0 { amp } else { -amp })
+                    .collect(),
+            };
+            seq += 1;
+            ctx.send(Message::Binary(MediaPacket::AudioIn(c).encode().into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let speaking = |msgs: &[Result<GatewayMsg, MediaPacket>]| {
+        msgs.iter()
+            .any(|m| matches!(m, Ok(GatewayMsg::Vad { speaking: true, .. })))
+    };
+
+    mic(30, 20).await; // learn the noise floor
+                       // The model talks for 600 ms; the client is (in effect) playing it.
+    let speech = AudioChunk {
+        seq: 0,
+        ts_us: 0,
+        sample_rate: 16_000,
+        channels: 1,
+        samples: vec![0; 9600],
+    };
+    say.send(Message::Binary(
+        MediaPacket::AudioOut(speech).encode().into(),
+    ))
+    .unwrap();
+    loop {
+        if let Err(MediaPacket::AudioOut(_)) = next_client(&mut crx).await {
+            break;
+        }
+    }
+    // Its echo comes back through the mic at a moderate level: no barge-in.
+    mic(400, 12).await;
+    assert!(!speaking(
+        &drain_for(&mut crx, Duration::from_millis(100)).await
+    ));
+
+    // Once playback (+ tail) is over, the same level is the user talking.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    mic(30, 5).await;
+    mic(400, 12).await;
+    assert!(speaking(
+        &drain_for(&mut crx, Duration::from_millis(200)).await
+    ));
+}
+
 #[tokio::test]
 async fn unreachable_model_is_reported_to_client() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

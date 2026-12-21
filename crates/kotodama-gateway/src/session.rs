@@ -44,6 +44,11 @@ pub struct SessionConfig {
     pub barge_in: bool,
     /// Root directory for session recordings; `None` disables recording.
     pub record_dir: Option<PathBuf>,
+    /// Extra VAD threshold (dB) while the model's speech is (probably) playing
+    /// on the client, so its echo in the mic does not barge in. 0 disables.
+    pub echo_guard_db: f32,
+    /// How long after the model's last audio the guard stays on.
+    pub echo_tail_ms: u64,
 }
 
 impl SessionConfig {
@@ -54,6 +59,8 @@ impl SessionConfig {
             vad: VadConfig::default(),
             barge_in: true,
             record_dir: None,
+            echo_guard_db: 12.0,
+            echo_tail_ms: 300,
         }
     }
 }
@@ -91,6 +98,10 @@ struct State {
     safety: SafetyMonitor,
     vad: Vad,
     barge_in: bool,
+    echo_guard_db: f32,
+    echo_tail_us: u64,
+    /// Estimated end of playback of the model speech sent so far (gateway clock).
+    playback_until_us: u64,
     /// Actions sent to the client and not yet reported, with dispatch time.
     in_flight: HashMap<String, u64>,
     /// Actions waiting for a human yes/no, with the frame they were decided on.
@@ -241,6 +252,9 @@ where
         safety,
         vad: Vad::new(cfg.vad.clone()),
         barge_in: cfg.barge_in,
+        echo_guard_db: cfg.echo_guard_db,
+        echo_tail_us: cfg.echo_tail_ms * 1000,
+        playback_until_us: 0,
         in_flight: HashMap::new(),
         awaiting_confirm: HashMap::new(),
         closed_ids: HashSet::new(),
@@ -317,6 +331,9 @@ where
                     Some(ModelEvent::Output(o)) => on_model(st, o, model_in, out).await,
                     Some(ModelEvent::Audio(a)) => {
                         mark_first_output(st);
+                        // Speech plays in real time on the client, queued after what was sent before.
+                        let now = st.clock.now_us();
+                        st.playback_until_us = st.playback_until_us.max(now) + a.duration_us();
                         let _ = out.send(Out::Binary(MediaPacket::AudioOut(a).encode())).await;
                     }
                     Some(ModelEvent::Closed(reason)) => {
@@ -372,6 +389,9 @@ async fn on_media(
             if let Some(r) = &st.rec {
                 r.audio(now, &a);
             }
+            let echo = now < st.playback_until_us + st.echo_tail_us;
+            st.vad
+                .set_boost_db(if echo { st.echo_guard_db } else { 0.0 });
             let vad_ev = st.vad.push(now, a.duration_us(), &a.samples);
             to_model(st, model_in, ModelIn::Audio(a)).await;
             match vad_ev {
@@ -467,6 +487,8 @@ async fn interrupt(
     let now = st.clock.now_us();
     st.lat.interrupts += 1;
     st.model_active = false;
+    // The client stops playback on cancel.
+    st.playback_until_us = now;
     let mut ids: Vec<String> = st.in_flight.keys().cloned().collect();
     // Actions awaiting confirmation never reached the executor: answer them here.
     let awaiting: Vec<String> = st.awaiting_confirm.drain().map(|(id, _)| id).collect();
