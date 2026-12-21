@@ -4,6 +4,7 @@ description = "Wire protocol shared by the Kotodama client, gateway and realtime
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true

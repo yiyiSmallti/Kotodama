@@ -4,6 +4,7 @@ description = "Realtime desktop computer-use client: streams the screen and micr
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "kotodama"

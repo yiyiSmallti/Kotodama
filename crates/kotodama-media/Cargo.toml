@@ -4,6 +4,7 @@ description = "Frame encoding, change detection, pacing and voice activity detec
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 kotodama-proto.workspace = true
