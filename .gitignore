@@ -1,0 +1,22 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# Build & caches
+dist/
+build/
+target/
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+*.log
