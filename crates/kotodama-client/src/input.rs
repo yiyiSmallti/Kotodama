@@ -1,0 +1,305 @@
+//! Mouse/keyboard drivers and key-combo parsing.
+
+use kotodama_proto::{MouseButton, Point};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    Press,
+    Release,
+    Click,
+}
+
+/// Canonical key names accepted in combos. Single characters are also accepted.
+pub const NAMED_KEYS: &[&str] = &[
+    "ctrl",
+    "alt",
+    "shift",
+    "super",
+    "return",
+    "tab",
+    "space",
+    "backspace",
+    "delete",
+    "escape",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "up",
+    "down",
+    "left",
+    "right",
+    "capslock",
+    "insert",
+    "printscreen",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+];
+
+/// Parses `"ctrl+Shift+T"` into canonical names `["ctrl", "shift", "t"]`.
+pub fn parse_combo(combo: &str) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    // "ctrl++" means ctrl and plus
+    let parts: Vec<&str> = if let Some(head) = combo.strip_suffix("++") {
+        let mut v: Vec<&str> = head.split('+').collect();
+        v.push("+");
+        v
+    } else if combo == "+" {
+        vec!["+"]
+    } else {
+        combo.split('+').collect()
+    };
+    for raw in parts {
+        let p = raw.trim();
+        if p.is_empty() {
+            anyhow::bail!("empty key in combo {combo:?}");
+        }
+        let lower = p.to_ascii_lowercase();
+        let name = match lower.as_str() {
+            "control" | "ctl" | "ctrl_l" | "control_l" => "ctrl",
+            "cmd" | "command" | "meta" | "win" | "windows" | "super_l" => "super",
+            "option" | "opt" | "alt_l" => "alt",
+            "shift_l" => "shift",
+            "enter" | "kp_enter" => "return",
+            "esc" => "escape",
+            "del" => "delete",
+            "back_space" | "bksp" => "backspace",
+            "page_up" | "prior" => "pageup",
+            "page_down" | "next" => "pagedown",
+            "arrowup" => "up",
+            "arrowdown" => "down",
+            "arrowleft" => "left",
+            "arrowright" => "right",
+            "print" | "prtsc" => "printscreen",
+            "plus" => "+",
+            "minus" => "-",
+            other => other,
+        };
+        if NAMED_KEYS.contains(&name) || name.chars().count() == 1 {
+            // Single characters keep their case-insensitive form; shift is explicit.
+            out.push(name.to_string());
+        } else {
+            anyhow::bail!("unknown key {p:?} in combo {combo:?}");
+        }
+    }
+    Ok(out)
+}
+
+pub fn is_modifier(k: &str) -> bool {
+    matches!(k, "ctrl" | "alt" | "shift" | "super")
+}
+
+/// Low-level input operations, in physical screen pixels.
+pub trait InputDriver {
+    fn move_to(&mut self, p: Point) -> anyhow::Result<()>;
+    fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()>;
+    /// Positive `dy` scrolls down, positive `dx` scrolls right (wheel clicks).
+    fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()>;
+    fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()>;
+    fn text(&mut self, s: &str) -> anyhow::Result<()>;
+    fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
+        Ok(None)
+    }
+}
+
+/// Logs operations instead of performing them. Used by `--dry-run` and tests.
+#[derive(Default)]
+pub struct DryRunDriver {
+    pub log: Vec<String>,
+    pos: Option<Point>,
+    pub echo: bool,
+}
+
+impl DryRunDriver {
+    pub fn new(echo: bool) -> Self {
+        Self {
+            log: Vec::new(),
+            pos: None,
+            echo,
+        }
+    }
+
+    fn push(&mut self, s: String) {
+        if self.echo {
+            tracing::info!("[dry-run] {s}");
+        }
+        self.log.push(s);
+    }
+}
+
+impl InputDriver for DryRunDriver {
+    fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
+        self.pos = Some(p);
+        self.push(format!("move {} {}", p.x, p.y));
+        Ok(())
+    }
+    fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
+        self.push(format!("button {b:?} {dir:?}").to_lowercase());
+        Ok(())
+    }
+    fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()> {
+        self.push(format!("scroll {dx} {dy}"));
+        Ok(())
+    }
+    fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()> {
+        self.push(format!("key {key} {dir:?}").to_lowercase());
+        Ok(())
+    }
+    fn text(&mut self, s: &str) -> anyhow::Result<()> {
+        self.push(format!("text {s}"));
+        Ok(())
+    }
+    fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
+        Ok(self.pos)
+    }
+}
+
+#[cfg(feature = "native")]
+pub use native::NativeDriver;
+
+#[cfg(feature = "native")]
+mod native {
+    use super::*;
+    use anyhow::Context;
+    use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+
+    /// Real input via enigo. Maps physical capture pixels to the OS input space
+    /// (`origin` offset for multi-monitor, `/ scale` for macOS logical points).
+    pub struct NativeDriver {
+        enigo: Enigo,
+        origin: (i32, i32),
+        input_scale: f32,
+    }
+
+    impl NativeDriver {
+        /// `input_scale`: physical pixels per input unit (2.0 on a Retina Mac, 1.0 elsewhere).
+        pub fn new(origin: (i32, i32), input_scale: f32) -> anyhow::Result<Self> {
+            let enigo = Enigo::new(&Settings::default())
+                .context("initialising input (accessibility permission?)")?;
+            Ok(Self {
+                enigo,
+                origin,
+                input_scale: input_scale.max(0.1),
+            })
+        }
+
+        fn dir(d: Dir) -> Direction {
+            match d {
+                Dir::Press => Direction::Press,
+                Dir::Release => Direction::Release,
+                Dir::Click => Direction::Click,
+            }
+        }
+
+        fn map_key(k: &str) -> anyhow::Result<Key> {
+            Ok(match k {
+                "ctrl" => Key::Control,
+                "alt" => Key::Alt,
+                "shift" => Key::Shift,
+                "super" => Key::Meta,
+                "return" => Key::Return,
+                "tab" => Key::Tab,
+                "space" => Key::Space,
+                "backspace" => Key::Backspace,
+                "delete" => Key::Delete,
+                "escape" => Key::Escape,
+                "home" => Key::Home,
+                "end" => Key::End,
+                "pageup" => Key::PageUp,
+                "pagedown" => Key::PageDown,
+                "up" => Key::UpArrow,
+                "down" => Key::DownArrow,
+                "left" => Key::LeftArrow,
+                "right" => Key::RightArrow,
+                "capslock" => Key::CapsLock,
+                #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+                "insert" => Key::Insert,
+                "printscreen" => Key::PrintScr,
+                "f1" => Key::F1,
+                "f2" => Key::F2,
+                "f3" => Key::F3,
+                "f4" => Key::F4,
+                "f5" => Key::F5,
+                "f6" => Key::F6,
+                "f7" => Key::F7,
+                "f8" => Key::F8,
+                "f9" => Key::F9,
+                "f10" => Key::F10,
+                "f11" => Key::F11,
+                "f12" => Key::F12,
+                other => {
+                    let mut chars = other.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => Key::Unicode(c),
+                        _ => anyhow::bail!("key {other:?} not supported on this platform"),
+                    }
+                }
+            })
+        }
+    }
+
+    impl InputDriver for NativeDriver {
+        fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
+            let x = (p.x as f32 / self.input_scale).round() as i32 + self.origin.0;
+            let y = (p.y as f32 / self.input_scale).round() as i32 + self.origin.1;
+            Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)
+        }
+        fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
+            let b = match b {
+                MouseButton::Left => Button::Left,
+                MouseButton::Right => Button::Right,
+                MouseButton::Middle => Button::Middle,
+            };
+            Ok(self.enigo.button(b, Self::dir(dir))?)
+        }
+        fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()> {
+            if dy != 0 {
+                self.enigo.scroll(dy, Axis::Vertical)?;
+            }
+            if dx != 0 {
+                self.enigo.scroll(dx, Axis::Horizontal)?;
+            }
+            Ok(())
+        }
+        fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()> {
+            Ok(self.enigo.key(Self::map_key(key)?, Self::dir(dir))?)
+        }
+        fn text(&mut self, s: &str) -> anyhow::Result<()> {
+            Ok(self.enigo.text(s)?)
+        }
+        fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
+            let (x, y) = self.enigo.location()?;
+            let px = ((x - self.origin.0) as f32 * self.input_scale).round() as i32;
+            let py = ((y - self.origin.1) as f32 * self.input_scale).round() as i32;
+            Ok(Some(Point::new(px, py)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combos() {
+        assert_eq!(
+            parse_combo("Control+Shift+T").unwrap(),
+            vec!["ctrl", "shift", "t"]
+        );
+        assert_eq!(parse_combo("cmd+Enter").unwrap(), vec!["super", "return"]);
+        assert_eq!(parse_combo("ctrl++").unwrap(), vec!["ctrl", "+"]);
+        assert_eq!(parse_combo("F5").unwrap(), vec!["f5"]);
+        assert!(parse_combo("ctrl+bogus").is_err());
+        assert!(parse_combo("ctrl+").is_err());
+    }
+}

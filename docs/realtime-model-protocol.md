@@ -1,0 +1,133 @@
+# Kotodama 实时模型协议 (v1)
+
+网关 `kotodama-gateway --model ws://HOST:PORT` 会为**每个客户端会话**向你的模型服务发起一条 WebSocket 连接。
+这条连接上同时有两种帧：
+
+| WebSocket 帧 | 内容 | 方向 |
+|---|---|---|
+| Text | JSON 控制消息（`ModelInput` / `ModelOutput`） | 双向 |
+| Binary | 媒体包 `MediaPacket`（视频帧、麦克风音频、模型语音） | 双向 |
+
+Rust 里的类型定义在 `crates/kotodama-proto/src/{control,media,action}.rs`，以代码为准。
+最小可运行的模型端实现在 `crates/kotodama-gateway/examples/model_server_stub.rs`，可以从它改起。
+
+## 1. 时序
+
+```
+gateway                                   model
+   │── text  session_start ───────────────▶│   连接后的第一条消息
+   │── bin   video (JPEG)  ───────────────▶│   持续推送，只保证"最新"
+   │── bin   audio_in (s16le) ────────────▶│   持续推送，不丢包、按序
+   │── text  speech_start / speech_end ───▶│   网关 VAD 的结果（可忽略）
+   │── text  user_text ───────────────────▶│   用户打字输入
+   │◀─ text  action ───────────────────────│   随时发；不用等一轮结束
+   │◀─ text  text / user_transcript ───────│
+   │◀─ bin   audio_out (s16le) ────────────│   模型语音，原样转给客户端
+   │── text  action_result ───────────────▶│   每个 action 都会有且只有一个结果
+   │── text  interrupt ───────────────────▶│   用户插话 / 按了停止：立刻停下
+   │◀─ text  turn_done ────────────────────│   本轮说完、做完
+   │── text  session_end ─────────────────▶│
+```
+
+模型应当把视频和音频当成**一条连续的流**来处理，而不是"一问一答"：画面一直在进来，
+用户随时可能开口，模型可以在想清楚的那一刻就输出 action，执行效果会在后续帧里看到。
+
+## 2. 媒体包（Binary）
+
+20 字节小端头 + 负载：
+
+```
+offset size field
+0      2    magic   = "KT"
+2      1    version = 1
+3      1    kind    1 = video/jpeg   2 = audio_in   3 = audio_out
+4      4    seq     u32，每种 kind 各自递增
+8      8    ts_us   u64，发送方单调时钟（微秒，从会话开始计）
+16     2    a       video: width        audio: sample_rate / 10
+18     2    b       video: height       audio: channels
+20     ..   payload video: 完整 JPEG     audio: 交错 i16 小端
+```
+
+- **视频**：分辨率就是 `session_start.stream.geometry.stream`，默认长边不超过 1280。
+  客户端只在画面变化时按 `max_fps` 发帧，静止时按 `idle_fps` 发关键帧；动作执行完后会立刻补发一帧。
+  模型处理慢时，网关**只保留最新一帧**，中间丢掉的帧会先发一条 `{"type":"frames_dropped","count":N}` 告诉你。
+- **麦克风音频**：默认 16 kHz、单声道、每包 20 ms（320 个采样）。不会丢，和控制消息共用一个有序队列，
+  所以 `speech_end` 一定排在它结束的那段音频后面。
+- **模型语音**：`kind = 3`，采样率和声道数写在包头里，网关原样转发给客户端。
+
+## 3. 控制消息（Text, JSON）
+
+### 网关 → 模型 (`ModelInput`)
+
+```jsonc
+{"type":"session_start","session_id":"s…-1","protocol":1,
+ "stream":{"geometry":{"screen":{"width":2560,"height":1440},"stream":{"width":1280,"height":720}},
+           "max_fps":8.0,"idle_fps":1.0,"audio":{"sample_rate":16000,"channels":1},"platform":"macos"},
+ "instructions":"可选，用户给的常驻指令"}
+{"type":"user_text","text":"把这个文件保存一下","ts_us":123}
+{"type":"speech_start","ts_us":123}
+{"type":"speech_end","ts_us":456}
+{"type":"action_result","action_id":"a1","status":"done","ts_us":789,"after_frame_seq":42}
+{"type":"interrupt","ts_us":800,"reason":"barge_in"}      // 或 "user_stop" / "new_user_text"
+{"type":"frames_dropped","count":3}
+{"type":"session_end"}
+```
+
+`action_result.status` 取值：
+
+| status | 含义 |
+|---|---|
+| `done` | 已在桌面上执行。`after_frame_seq` 是执行后第一帧的序号，看到这一帧就能看到效果 |
+| `failed` | 执行器出错，`error` 里写了原因（比如未知按键） |
+| `cancelled` | 还没执行就被取消了（用户插话、按了停止） |
+| `blocked` | 被安全策略拦截，或用户在确认框里点了"否" |
+
+### 模型 → 网关 (`ModelOutput`)
+
+```jsonc
+{"type":"action","action_id":"a1","action":{…},"frame_seq":41}   // frame_seq 可选：做决定时看的是哪一帧
+{"type":"text","text":"好的，正在保存","is_final":true}
+{"type":"user_transcript","text":"把这个文件保存一下","is_final":true}
+{"type":"turn_done"}
+{"type":"error","message":"…"}
+```
+
+`action_id` 在一个会话里必须唯一，重复的 id 会被忽略。
+
+## 4. 动作 (`action`)
+
+所有坐标都是**视频帧像素坐标**（就是模型看到的那张图，左上角为原点），客户端会自己换算回物理屏幕坐标。
+
+```jsonc
+{"type":"click","at":{"x":100,"y":200},"button":"left","count":1,"modifiers":["shift"]}  // at 可省略 = 当前光标处；count 1/2/3
+{"type":"mouse_move","to":{"x":100,"y":200}}
+{"type":"mouse_down","button":"left"}
+{"type":"mouse_up","button":"left"}
+{"type":"drag","from":{"x":1,"y":2},"to":{"x":3,"y":4},"modifiers":[]}
+{"type":"scroll","at":{"x":100,"y":200},"direction":"down","amount":3}      // 滚轮格数
+{"type":"type_text","text":"hello"}
+{"type":"key","combo":"ctrl+s","repeat":1}     // 也支持 Return、cmd+shift+t、alt+Tab、F5 …
+{"type":"hold_key","combo":"shift","duration_ms":500}
+{"type":"wait","duration_ms":300}
+```
+
+动作在客户端**严格按顺序**执行。可以连发多个（不用等上一个的结果），
+但要知道：一旦发生 `interrupt`，队列里还没执行的都会变成 `cancelled`。
+
+## 5. 安全
+
+每个 action 在发到客户端之前都会过一遍网关的安全策略（`SafetyPolicy`，可以用 TOML 配置）：
+
+- **allow**：直接转发，不增加延迟；
+- **confirm**：先让用户在客户端确认，用户同意后才执行，不同意就回 `blocked`；
+- **block**：永远不执行，直接回 `blocked`，原因写在 `error` 里。
+
+默认规则会拦截 `ctrl+alt+delete` 这类组合键，以及 `rm -rf /` 这类文本；
+关闭/锁屏类快捷键、含 `sudo`、`password` 的输入需要用户确认；越出画面的坐标、超过 40 个/秒的动作会被拦截。
+模型应该把 `blocked` 当作正常反馈来处理：换一种做法，或者问用户。
+
+## 6. 延迟建议
+
+- 一 decode 出 action 就立刻发，不要攒到一轮结束。网关会统计 `speech_end → 第一个 action` 的延迟（会话结束时写进日志和录制的 `meta.json`）。
+- 帧来得比你处理得快时直接用最新帧，不要排队。
+- 收到 `interrupt` 后立刻停止生成，之后的 action 会被视为新一轮。

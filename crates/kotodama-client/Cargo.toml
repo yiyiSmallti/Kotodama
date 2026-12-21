@@ -1,0 +1,36 @@
+[package]
+name = "kotodama-client"
+description = "Realtime desktop computer-use client: streams the screen and microphone, executes model actions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kotodama"
+path = "src/main.rs"
+
+[features]
+default = []
+# Real screen capture (xcap) and mouse/keyboard control (enigo).
+native = ["dep:xcap", "dep:enigo"]
+# Microphone capture (cpal).
+mic = ["dep:cpal"]
+
+[dependencies]
+kotodama-proto.workspace = true
+kotodama-media.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+xcap = { version = "0.10", optional = true }
+enigo = { version = "0.6", optional = true }
+cpal = { version = "0.18", optional = true }
+
+[dev-dependencies]
+kotodama-gateway.workspace = true
+tempfile = "3"

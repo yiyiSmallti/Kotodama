@@ -1,0 +1,20 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: System libraries for the native client features
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl1-mesa-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p kotodama-client --features native,mic --all-targets -- -D warnings
+      - run: cargo test --workspace

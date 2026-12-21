@@ -1,0 +1,288 @@
+//! JSON control messages (WebSocket text frames).
+//!
+//! Two links use them:
+//! * client <-> gateway: [`ClientMsg`] / [`GatewayMsg`]
+//! * gateway <-> realtime model: [`ModelInput`] / [`ModelOutput`]
+//!
+//! Media (video frames, audio) never goes through these; see [`crate::media`].
+
+use serde::{Deserialize, Serialize};
+
+use crate::action::Action;
+use crate::geometry::StreamGeometry;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl Default for AudioFormat {
+    fn default() -> Self {
+        Self {
+            sample_rate: 16_000,
+            channels: 1,
+        }
+    }
+}
+
+/// What the client streams, announced once in [`ClientMsg::Hello`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StreamConfig {
+    pub geometry: StreamGeometry,
+    /// Max frame rate while the screen changes.
+    pub max_fps: f32,
+    /// Keyframe rate while the screen is static.
+    pub idle_fps: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioFormat>,
+    /// Free-form description of the host, e.g. "macOS 15, 2 displays".
+    #[serde(default)]
+    pub platform: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStatus {
+    /// Executed on the desktop.
+    Done,
+    /// Executor failed; `error` says why.
+    Failed,
+    /// Cancelled before running (barge-in, user stop, superseded).
+    Cancelled,
+    /// Blocked by the safety policy or declined by the user.
+    Blocked,
+}
+
+/// Outcome of one action, reported back to the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionResult {
+    pub action_id: String,
+    pub status: ActionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Client clock when the action finished (or was dropped).
+    pub ts_us: u64,
+    /// Sequence number of the first video frame captured after the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_frame_seq: Option<u32>,
+}
+
+// ---------------------------------------------------------------- client link
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello {
+        protocol: u32,
+        stream: StreamConfig,
+        /// Optional standing instruction for the whole session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    /// Typed user input (for hosts without a microphone, or mixed voice/text).
+    UserText {
+        text: String,
+        ts_us: u64,
+    },
+    ActionResult(ActionResult),
+    /// Answer to [`GatewayMsg::ConfirmAction`].
+    ConfirmReply {
+        action_id: String,
+        approved: bool,
+    },
+    /// The user hit the stop key: cancel everything in flight.
+    Stop {
+        ts_us: u64,
+    },
+    Ping {
+        ts_us: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GatewayMsg {
+    Welcome {
+        session_id: String,
+        protocol: u32,
+    },
+    /// Run this action now.
+    Action {
+        action_id: String,
+        action: Action,
+    },
+    /// The safety policy wants a human to approve this action first.
+    ConfirmAction {
+        action_id: String,
+        action: Action,
+        reason: String,
+    },
+    /// Drop these queued actions (or all of them when `action_ids` is empty).
+    Cancel {
+        action_ids: Vec<String>,
+        reason: String,
+    },
+    /// Text from the model (transcript of its speech, or a note).
+    AssistantText {
+        text: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    /// Transcript of the user's speech, if the model produces one.
+    UserTranscript {
+        text: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    /// Voice activity seen by the gateway (drives UI and barge-in).
+    Vad {
+        speaking: bool,
+        ts_us: u64,
+    },
+    /// The model finished its turn and is idle (still watching the stream).
+    TurnDone,
+    Pong {
+        ts_us: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+// ----------------------------------------------------------------- model link
+
+/// Gateway -> realtime model. Media goes as binary packets on the same socket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelInput {
+    SessionStart {
+        session_id: String,
+        protocol: u32,
+        stream: StreamConfig,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    UserText {
+        text: String,
+        ts_us: u64,
+    },
+    /// User speech started / stopped (gateway VAD). Models with their own VAD may ignore it.
+    SpeechStart {
+        ts_us: u64,
+    },
+    SpeechEnd {
+        ts_us: u64,
+    },
+    ActionResult(ActionResult),
+    /// Stop generating and drop any planned actions (barge-in or user stop).
+    Interrupt {
+        ts_us: u64,
+        reason: String,
+    },
+    /// Frames were dropped between the last frame sent and the next one.
+    FramesDropped {
+        count: u32,
+    },
+    SessionEnd,
+}
+
+/// Realtime model -> gateway.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelOutput {
+    /// A desktop action. `action_id` must be unique within the session.
+    Action {
+        action_id: String,
+        action: Action,
+        /// Video frame the model was looking at when it decided (for latency metrics).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_seq: Option<u32>,
+    },
+    Text {
+        text: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    UserTranscript {
+        text: String,
+        #[serde(default)]
+        is_final: bool,
+    },
+    TurnDone,
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::Point;
+    use crate::geometry::Size;
+
+    #[test]
+    fn wire_shapes() {
+        let m = GatewayMsg::Action {
+            action_id: "a1".into(),
+            action: Action::MouseMove {
+                to: Point::new(1, 2),
+            },
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            s,
+            r#"{"type":"action","action_id":"a1","action":{"type":"mouse_move","to":{"x":1,"y":2}}}"#
+        );
+
+        let r = ClientMsg::ActionResult(ActionResult {
+            action_id: "a1".into(),
+            status: ActionStatus::Done,
+            error: None,
+            ts_us: 5,
+            after_frame_seq: Some(9),
+        });
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(
+            s,
+            r#"{"type":"action_result","action_id":"a1","status":"done","ts_us":5,"after_frame_seq":9}"#
+        );
+        assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), r);
+    }
+
+    #[test]
+    fn hello_roundtrip() {
+        let hello = ClientMsg::Hello {
+            protocol: PROTOCOL_VERSION,
+            stream: StreamConfig {
+                geometry: StreamGeometry::new(Size::new(2560, 1440), Size::new(1280, 720)),
+                max_fps: 10.0,
+                idle_fps: 1.0,
+                audio: Some(AudioFormat::default()),
+                platform: "linux".into(),
+            },
+            instructions: None,
+        };
+        let s = serde_json::to_string(&hello).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), hello);
+    }
+
+    #[test]
+    fn model_output_parses() {
+        let s = r#"{"type":"action","action_id":"x","action":{"type":"key","combo":"ctrl+s"}}"#;
+        let m: ModelOutput = serde_json::from_str(s).unwrap();
+        assert_eq!(
+            m,
+            ModelOutput::Action {
+                action_id: "x".into(),
+                action: Action::Key {
+                    combo: "ctrl+s".into(),
+                    repeat: 1
+                },
+                frame_seq: None
+            }
+        );
+    }
+}

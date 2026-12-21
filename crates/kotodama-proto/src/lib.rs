@@ -1,0 +1,17 @@
+//! Kotodama wire protocol.
+//!
+//! * [`media`]   – binary video/audio packets (the hot path)
+//! * [`control`] – JSON control messages for the client and model links
+//! * [`action`]  – desktop actions a model can emit
+//! * [`geometry`] – screen <-> stream coordinate mapping
+
+pub mod action;
+pub mod control;
+pub mod geometry;
+pub mod media;
+pub mod record;
+
+pub use action::{Action, MouseButton, Point, ScrollDirection};
+pub use control::*;
+pub use geometry::{fit_stream_size, Size, StreamGeometry};
+pub use media::{AudioChunk, MediaPacket, VideoFrame};

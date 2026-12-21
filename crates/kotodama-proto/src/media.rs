@@ -1,0 +1,254 @@
+//! Binary media packets.
+//!
+//! Video and audio travel as binary WebSocket messages so that nothing is
+//! base64-encoded on the hot path. Every packet starts with a fixed 20-byte
+//! little-endian header:
+//!
+//! ```text
+//! offset size field
+//! 0      2    magic  = b"KT"
+//! 2      1    version = 1
+//! 3      1    kind   (1 = video/jpeg, 2 = audio in pcm_s16le, 3 = audio out pcm_s16le)
+//! 4      4    seq    (per-kind sequence number)
+//! 8      8    ts_us  (sender's monotonic clock, microseconds since session start)
+//! 16     2    a      (video: width,  audio: sample rate / 10)
+//! 18     2    b      (video: height, audio: channels)
+//! 20     ..   payload (JPEG bytes or interleaved i16 samples)
+//! ```
+
+use thiserror::Error;
+
+pub const MAGIC: [u8; 2] = *b"KT";
+pub const VERSION: u8 = 1;
+pub const HEADER_LEN: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MediaKind {
+    /// One JPEG-encoded screen frame.
+    Video = 1,
+    /// Microphone audio from the user.
+    AudioIn = 2,
+    /// Speech audio produced by the model.
+    AudioOut = 3,
+}
+
+impl MediaKind {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Video),
+            2 => Some(Self::AudioIn),
+            3 => Some(Self::AudioOut),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MediaError {
+    #[error("packet shorter than header ({0} bytes)")]
+    Short(usize),
+    #[error("bad magic")]
+    Magic,
+    #[error("unsupported version {0}")]
+    Version(u8),
+    #[error("unknown media kind {0}")]
+    Kind(u8),
+    #[error("audio payload has odd length {0}")]
+    OddAudio(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoFrame {
+    pub seq: u32,
+    pub ts_us: u64,
+    pub width: u16,
+    pub height: u16,
+    pub jpeg: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioChunk {
+    pub seq: u32,
+    pub ts_us: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<i16>,
+}
+
+impl AudioChunk {
+    pub fn duration_us(&self) -> u64 {
+        let frames = self.samples.len() as u64 / self.channels.max(1) as u64;
+        frames * 1_000_000 / self.sample_rate.max(1) as u64
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaPacket {
+    Video(VideoFrame),
+    AudioIn(AudioChunk),
+    AudioOut(AudioChunk),
+}
+
+impl MediaPacket {
+    pub fn ts_us(&self) -> u64 {
+        match self {
+            MediaPacket::Video(v) => v.ts_us,
+            MediaPacket::AudioIn(a) | MediaPacket::AudioOut(a) => a.ts_us,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let (kind, seq, ts, a, b, payload_len) = match self {
+            MediaPacket::Video(v) => (
+                MediaKind::Video,
+                v.seq,
+                v.ts_us,
+                v.width,
+                v.height,
+                v.jpeg.len(),
+            ),
+            MediaPacket::AudioIn(c) => (
+                MediaKind::AudioIn,
+                c.seq,
+                c.ts_us,
+                (c.sample_rate / 10) as u16,
+                c.channels,
+                c.samples.len() * 2,
+            ),
+            MediaPacket::AudioOut(c) => (
+                MediaKind::AudioOut,
+                c.seq,
+                c.ts_us,
+                (c.sample_rate / 10) as u16,
+                c.channels,
+                c.samples.len() * 2,
+            ),
+        };
+        let mut out = Vec::with_capacity(HEADER_LEN + payload_len);
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.push(kind as u8);
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&ts.to_le_bytes());
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+        match self {
+            MediaPacket::Video(v) => out.extend_from_slice(&v.jpeg),
+            MediaPacket::AudioIn(c) | MediaPacket::AudioOut(c) => {
+                for s in &c.samples {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, MediaError> {
+        if buf.len() < HEADER_LEN {
+            return Err(MediaError::Short(buf.len()));
+        }
+        if buf[0..2] != MAGIC {
+            return Err(MediaError::Magic);
+        }
+        if buf[2] != VERSION {
+            return Err(MediaError::Version(buf[2]));
+        }
+        let kind = MediaKind::from_u8(buf[3]).ok_or(MediaError::Kind(buf[3]))?;
+        let seq = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        let ts_us = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let a = u16::from_le_bytes(buf[16..18].try_into().unwrap());
+        let b = u16::from_le_bytes(buf[18..20].try_into().unwrap());
+        let payload = &buf[HEADER_LEN..];
+        Ok(match kind {
+            MediaKind::Video => MediaPacket::Video(VideoFrame {
+                seq,
+                ts_us,
+                width: a,
+                height: b,
+                jpeg: payload.to_vec(),
+            }),
+            MediaKind::AudioIn | MediaKind::AudioOut => {
+                if !payload.len().is_multiple_of(2) {
+                    return Err(MediaError::OddAudio(payload.len()));
+                }
+                let samples = payload
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let chunk = AudioChunk {
+                    seq,
+                    ts_us,
+                    sample_rate: a as u32 * 10,
+                    channels: b,
+                    samples,
+                };
+                if kind == MediaKind::AudioIn {
+                    MediaPacket::AudioIn(chunk)
+                } else {
+                    MediaPacket::AudioOut(chunk)
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_roundtrip() {
+        let p = MediaPacket::Video(VideoFrame {
+            seq: 7,
+            ts_us: 123_456_789,
+            width: 1280,
+            height: 720,
+            jpeg: vec![0xff, 0xd8, 1, 2, 3],
+        });
+        let enc = p.encode();
+        assert_eq!(enc.len(), HEADER_LEN + 5);
+        assert_eq!(MediaPacket::decode(&enc).unwrap(), p);
+    }
+
+    #[test]
+    fn audio_roundtrip() {
+        let c = AudioChunk {
+            seq: 1,
+            ts_us: 20_000,
+            sample_rate: 16_000,
+            channels: 1,
+            samples: vec![0, -1, i16::MAX, i16::MIN],
+        };
+        for p in [MediaPacket::AudioIn(c.clone()), MediaPacket::AudioOut(c)] {
+            assert_eq!(MediaPacket::decode(&p.encode()).unwrap(), p);
+        }
+    }
+
+    #[test]
+    fn duration() {
+        let c = AudioChunk {
+            seq: 0,
+            ts_us: 0,
+            sample_rate: 16_000,
+            channels: 1,
+            samples: vec![0; 320],
+        };
+        assert_eq!(c.duration_us(), 20_000);
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert_eq!(MediaPacket::decode(b"short"), Err(MediaError::Short(5)));
+        let mut bad = MediaPacket::Video(VideoFrame {
+            seq: 0,
+            ts_us: 0,
+            width: 1,
+            height: 1,
+            jpeg: vec![],
+        })
+        .encode();
+        bad[0] = b'X';
+        assert_eq!(MediaPacket::decode(&bad), Err(MediaError::Magic));
+    }
+}
