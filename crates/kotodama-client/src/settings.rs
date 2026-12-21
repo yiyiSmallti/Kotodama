@@ -1,0 +1,166 @@
+//! The `[client]` section of `kotodama.toml`.
+
+use std::path::{Path, PathBuf};
+
+use kotodama_proto::config_file;
+use serde::{Deserialize, Serialize};
+
+use crate::client::ClientConfig;
+use crate::takeover::TakeoverConfig;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(clap::ValueEnum)]
+pub enum Screen {
+    /// Moving test pattern (no display needed).
+    #[default]
+    Synthetic,
+    /// The real display (needs a build with the `native` feature).
+    Native,
+}
+
+/// Everything the `kotodama` binary can be configured with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientSettings {
+    pub gateway: String,
+    pub screen: Screen,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<usize>,
+    /// Actually move the mouse and press keys (otherwise actions are only logged).
+    pub live: bool,
+    pub mic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_file: Option<PathBuf>,
+    pub max_edge: u32,
+    pub fps: f32,
+    pub idle_fps: f32,
+    pub jpeg_quality: u8,
+    pub stale_threshold: f32,
+    pub crop_max_edge: u32,
+    pub crop_jpeg_quality: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    pub kill_switch: bool,
+    pub takeover: TakeoverConfig,
+}
+
+impl Default for ClientSettings {
+    fn default() -> Self {
+        let c = ClientConfig::default();
+        Self {
+            gateway: c.gateway_url,
+            screen: Screen::Synthetic,
+            monitor: None,
+            live: false,
+            mic: false,
+            audio_file: None,
+            max_edge: c.max_edge,
+            fps: c.max_fps,
+            idle_fps: c.idle_fps,
+            jpeg_quality: c.jpeg_quality,
+            stale_threshold: c.stale_change_fraction,
+            crop_max_edge: c.crop_max_edge,
+            crop_jpeg_quality: c.crop_jpeg_quality,
+            instructions: None,
+            kill_switch: false,
+            takeover: c.takeover,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct File {
+    #[serde(default)]
+    client: Option<ClientSettings>,
+}
+
+impl ClientSettings {
+    /// Parses the `[client]` section of a `kotodama.toml` text (other sections are ignored).
+    pub fn from_toml(text: &str) -> anyhow::Result<Self> {
+        let f: File = toml::from_str(text)?;
+        Ok(f.client.unwrap_or_default())
+    }
+
+    /// Loads the config file (see [`config_file::find`]); defaults when there is none.
+    /// Returns the file used, if any. Relative paths resolve against the file's directory.
+    pub fn load(explicit: Option<&Path>) -> anyhow::Result<(Self, Option<PathBuf>)> {
+        let Some(path) = config_file::find(explicit).map_err(anyhow::Error::msg)? else {
+            return Ok((Self::default(), None));
+        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        let mut s =
+            Self::from_toml(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        s.audio_file = s.audio_file.map(|p| config_file::resolve(Some(&path), &p));
+        Ok((s, Some(path)))
+    }
+
+    /// `[client]` as TOML, for `--print-config`.
+    pub fn to_toml(&self) -> String {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            client: &'a ClientSettings,
+        }
+        toml::to_string(&Out { client: self }).unwrap_or_default()
+    }
+
+    pub fn client_config(&self) -> ClientConfig {
+        ClientConfig {
+            gateway_url: self.gateway.clone(),
+            max_edge: self.max_edge,
+            max_pixels: (self.max_edge as u64) * (self.max_edge as u64) * 10 / 16,
+            max_fps: self.fps,
+            idle_fps: self.idle_fps,
+            jpeg_quality: self.jpeg_quality,
+            stale_change_fraction: self.stale_threshold,
+            crop_max_edge: self.crop_max_edge,
+            crop_jpeg_quality: self.crop_jpeg_quality,
+            takeover: self.takeover.clone(),
+            instructions: self.instructions.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_fields_keep_defaults_and_other_sections_are_ignored() {
+        let s = ClientSettings::from_toml(
+            "[gateway]\nlisten = \"0.0.0.0:1\"\n[client]\nscreen = \"native\"\nfps = 15\n[client.takeover]\nhold_ms = 900\n",
+        )
+        .unwrap();
+        assert_eq!(s.screen, Screen::Native);
+        assert_eq!(s.fps, 15.0);
+        assert_eq!(s.takeover.hold_ms, 900);
+        assert_eq!(s.takeover.grace_ms, TakeoverConfig::default().grace_ms);
+        assert_eq!(s.gateway, ClientSettings::default().gateway);
+        assert_eq!(
+            ClientSettings::from_toml("").unwrap(),
+            ClientSettings::default()
+        );
+    }
+
+    #[test]
+    fn typos_are_errors() {
+        assert!(ClientSettings::from_toml("[client]\nfsp = 3\n").is_err());
+    }
+
+    #[test]
+    fn printed_config_parses_back() {
+        let s = ClientSettings {
+            instructions: Some("be careful".into()),
+            ..Default::default()
+        };
+        assert_eq!(ClientSettings::from_toml(&s.to_toml()).unwrap(), s);
+    }
+
+    #[test]
+    fn shipped_example_parses() {
+        let text = include_str!("../../../config/kotodama.example.toml");
+        ClientSettings::from_toml(text).unwrap();
+    }
+}

@@ -1,63 +1,72 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use kotodama_client::audio::{read_wav, spawn_file_source};
 use kotodama_client::capture::{ScreenSource, SyntheticScreen};
 use kotodama_client::input::{DryRunDriver, InputDriver};
-use kotodama_client::{run, ClientConfig, ClientIo, DriverFactory, UserInput};
+use kotodama_client::{run, ClientIo, ClientSettings, DriverFactory, Screen, UserInput};
 use kotodama_proto::GatewayMsg;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Screen {
-    /// Moving test pattern (no display needed).
-    Synthetic,
-    /// The real display (build with `--features native`).
-    Native,
-}
-
 /// Realtime computer-use client: streams your screen and voice, runs the model's actions.
+///
+/// Settings come from the `[client]` section of `kotodama.toml` (see `--config`);
+/// flags given here override the file.
 #[derive(Parser, Debug)]
-#[command(version)]
+#[command(name = "kotodama", version)]
 struct Args {
-    #[arg(long, default_value = "ws://127.0.0.1:7878")]
-    gateway: String,
-    #[arg(long, value_enum, default_value = "synthetic")]
-    screen: Screen,
+    /// Config file [default: $KOTODAMA_CONFIG, ./kotodama.toml, next to the binary,
+    /// or the user config dir, whichever exists first].
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Print the effective `[client]` settings as TOML and exit.
+    #[arg(long)]
+    print_config: bool,
+    /// Gateway URL [default: ws://127.0.0.1:7878].
+    #[arg(long)]
+    gateway: Option<String>,
+    /// Screen source [default: synthetic].
+    #[arg(long, value_enum)]
+    screen: Option<Screen>,
     /// Monitor index for `--screen native` (default: primary).
     #[arg(long)]
     monitor: Option<usize>,
     /// Actually move the mouse and press keys. Without it, actions are only logged.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dry_run")]
     live: bool,
+    /// Only log actions, even if the config file says `live = true`.
+    #[arg(long)]
+    dry_run: bool,
     /// Capture the default microphone (build with `--features mic`).
     #[arg(long, conflicts_with = "audio_file")]
     mic: bool,
     /// Stream a 16-bit PCM WAV file as if it were the microphone.
     #[arg(long)]
     audio_file: Option<PathBuf>,
-    /// Long edge of stream frames.
-    #[arg(long, default_value_t = 1280)]
-    max_edge: u32,
-    /// Max frames per second while the screen changes.
-    #[arg(long, default_value_t = 8.0)]
-    fps: f32,
-    /// Keyframes per second while the screen is static.
-    #[arg(long, default_value_t = 1.0)]
-    idle_fps: f32,
-    #[arg(long, default_value_t = 70)]
-    jpeg_quality: u8,
+    /// Long edge of stream frames [default: 1280].
+    #[arg(long)]
+    max_edge: Option<u32>,
+    /// Max frames per second while the screen changes [default: 8].
+    #[arg(long)]
+    fps: Option<f32>,
+    /// Keyframes per second while the screen is static [default: 1].
+    #[arg(long)]
+    idle_fps: Option<f32>,
+    /// [default: 70]
+    #[arg(long)]
+    jpeg_quality: Option<u8>,
     /// Refuse queued actions as stale once this fraction of the screen changed
-    /// after the frame they were planned on (0 disables).
-    #[arg(long, default_value_t = 0.3)]
-    stale_threshold: f32,
-    /// Long-edge limit for full-resolution crops the model asks for (larger regions are downscaled).
-    #[arg(long, default_value_t = 1280)]
-    crop_max_edge: u32,
-    #[arg(long, default_value_t = 90)]
-    crop_jpeg_quality: u8,
+    /// after the frame they were planned on; 0 disables [default: 0.3].
+    #[arg(long)]
+    stale_threshold: Option<f32>,
+    /// Long-edge limit for full-resolution crops the model asks for [default: 1280].
+    #[arg(long)]
+    crop_max_edge: Option<u32>,
+    /// [default: 90]
+    #[arg(long)]
+    crop_jpeg_quality: Option<u8>,
     /// Standing instructions for the model.
     #[arg(long)]
     instructions: Option<String>,
@@ -67,10 +76,53 @@ struct Args {
     kill_switch: bool,
 }
 
+/// File settings with the flags that were given applied on top.
+fn settings(args: &Args) -> anyhow::Result<(ClientSettings, Option<PathBuf>)> {
+    let (mut s, path) = ClientSettings::load(args.config.as_deref())?;
+    macro_rules! set {
+        ($($f:ident),*) => {$( if let Some(v) = &args.$f { s.$f = v.clone(); } )*};
+    }
+    set!(
+        gateway,
+        screen,
+        max_edge,
+        fps,
+        idle_fps,
+        jpeg_quality,
+        stale_threshold,
+        crop_max_edge,
+        crop_jpeg_quality
+    );
+    if args.monitor.is_some() {
+        s.monitor = args.monitor;
+    }
+    if args.instructions.is_some() {
+        s.instructions = args.instructions.clone();
+    }
+    if args.audio_file.is_some() {
+        s.audio_file = args.audio_file.clone();
+        s.mic = false;
+    }
+    if args.mic {
+        s.mic = true;
+        s.audio_file = None;
+    }
+    if args.live {
+        s.live = true;
+    }
+    if args.dry_run {
+        s.live = false;
+    }
+    if args.kill_switch {
+        s.kill_switch = true;
+    }
+    Ok((s, path))
+}
+
 /// Screen source, its origin in the OS input space, and physical pixels per input unit.
 type OpenedScreen = (Box<dyn ScreenSource>, (i32, i32), f32);
 
-fn open_screen(args: &Args) -> anyhow::Result<OpenedScreen> {
+fn open_screen(args: &ClientSettings) -> anyhow::Result<OpenedScreen> {
     match args.screen {
         Screen::Synthetic => Ok((Box::new(SyntheticScreen::new(1920, 1080)), (0, 0), 1.0)),
         #[cfg(feature = "native")]
@@ -125,7 +177,16 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let args = Args::parse();
+    let cli = Args::parse();
+    let (args, config_path) = settings(&cli)?;
+    if cli.print_config {
+        print!("{}", args.to_toml());
+        return Ok(());
+    }
+    match &config_path {
+        Some(p) => tracing::info!("config: {}", p.display()),
+        None => tracing::debug!("no config file; using defaults and flags"),
+    }
 
     let (screen, origin, input_scale) = open_screen(&args)?;
     let make_driver = driver_factory(args.live, origin, input_scale)?;
@@ -252,19 +313,7 @@ async fn main() -> anyhow::Result<()> {
         let _ = user_tx.send(UserInput::Quit).await;
     });
 
-    let cfg = ClientConfig {
-        gateway_url: args.gateway.clone(),
-        max_edge: args.max_edge,
-        max_pixels: (args.max_edge as u64) * (args.max_edge as u64) * 10 / 16,
-        max_fps: args.fps,
-        idle_fps: args.idle_fps,
-        jpeg_quality: args.jpeg_quality,
-        stale_change_fraction: args.stale_threshold,
-        crop_max_edge: args.crop_max_edge,
-        crop_jpeg_quality: args.crop_jpeg_quality,
-        instructions: args.instructions.clone(),
-        ..Default::default()
-    };
+    let cfg = args.client_config();
     run(
         cfg,
         screen,

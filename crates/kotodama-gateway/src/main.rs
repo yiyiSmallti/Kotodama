@@ -1,20 +1,29 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use clap::Parser;
-use kotodama_gateway::{serve, BackendConfig, MockConfig, SafetyPolicy, SessionConfig};
+use kotodama_gateway::{serve, GatewaySettings};
 use tokio::net::TcpListener;
 
 /// Low-latency vision + voice gateway for realtime computer-use models.
+///
+/// Settings come from the `[gateway]` section of `kotodama.toml` (see `--config`);
+/// flags given here override the file.
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Args {
-    /// Address to accept desktop clients on.
-    #[arg(long, default_value = "127.0.0.1:7878")]
-    listen: String,
-    /// Model backend: `mock`, or the ws:// / wss:// URL of a realtime model server.
-    #[arg(long, default_value = "mock")]
-    model: String,
+    /// Config file [default: $KOTODAMA_CONFIG, ./kotodama.toml, next to the binary,
+    /// or the user config dir, whichever exists first].
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Print the effective `[gateway]` settings as TOML and exit.
+    #[arg(long)]
+    print_config: bool,
+    /// Address to accept desktop clients on [default: 127.0.0.1:7878].
+    #[arg(long)]
+    listen: Option<String>,
+    /// Model backend: `mock`, or the ws:// / wss:// URL of a realtime model server [default: mock].
+    #[arg(long)]
+    model: Option<String>,
     /// Safety policy TOML (defaults are used for missing fields).
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -27,19 +36,53 @@ struct Args {
     /// Disable barge-in (user speech interrupting the model).
     #[arg(long)]
     no_barge_in: bool,
-    /// Silence (ms) that ends a user turn; lower = snappier, higher = fewer cut-offs.
-    #[arg(long, default_value_t = 400)]
-    vad_end_ms: u32,
+    /// Silence (ms) that ends a user turn; lower = snappier, higher = fewer cut-offs [default: 400].
+    #[arg(long)]
+    vad_end_ms: Option<u32>,
     /// Extra VAD threshold (dB) while the model's speech plays, so its echo in
-    /// the mic does not interrupt it. 0 disables (e.g. with headphones or OS echo cancellation).
-    #[arg(long, default_value_t = 12.0)]
-    echo_guard_db: f32,
-    /// How long (ms) the echo guard stays on after the model's last audio.
-    #[arg(long, default_value_t = 300)]
-    echo_tail_ms: u64,
-    /// Delay between outputs of the mock model.
-    #[arg(long, default_value_t = 30)]
-    mock_step_ms: u64,
+    /// the mic does not interrupt it. 0 disables (e.g. with headphones or OS echo
+    /// cancellation) [default: 12].
+    #[arg(long)]
+    echo_guard_db: Option<f32>,
+    /// How long (ms) the echo guard stays on after the model's last audio [default: 300].
+    #[arg(long)]
+    echo_tail_ms: Option<u64>,
+    /// Delay between outputs of the mock model [default: 30].
+    #[arg(long)]
+    mock_step_ms: Option<u64>,
+}
+
+fn settings(args: &Args) -> anyhow::Result<(GatewaySettings, Option<PathBuf>)> {
+    let (mut s, path) = GatewaySettings::load(args.config.as_deref())?;
+    macro_rules! set {
+        ($($f:ident),*) => {$( if let Some(v) = &args.$f { s.$f = v.clone(); } )*};
+    }
+    set!(
+        listen,
+        model,
+        vad_end_ms,
+        echo_guard_db,
+        echo_tail_ms,
+        mock_step_ms
+    );
+    if args.record.is_some() {
+        s.record = args.record.clone();
+    }
+    if let Some(p) = &args.policy {
+        // A policy on the command line replaces whatever the file chose.
+        s.policy_file = Some(p.clone());
+        s.policy = None;
+        s.unsafe_allow_all = false;
+    }
+    if args.unsafe_allow_all {
+        s.unsafe_allow_all = true;
+        s.policy_file = None;
+        s.policy = None;
+    }
+    if args.no_barge_in {
+        s.barge_in = false;
+    }
+    Ok((s, path))
 }
 
 #[tokio::main]
@@ -50,32 +93,17 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
+    let (s, path) = settings(&args)?;
+    if args.print_config {
+        print!("{}", s.to_toml());
+        return Ok(());
+    }
+    if let Some(p) = &path {
+        tracing::info!("config: {}", p.display());
+    }
+    let cfg = s.session_config()?;
 
-    let backend = if args.model == "mock" {
-        BackendConfig::Mock(MockConfig {
-            step_delay: Duration::from_millis(args.mock_step_ms),
-        })
-    } else if args.model.starts_with("ws://") || args.model.starts_with("wss://") {
-        BackendConfig::Ws {
-            url: args.model.clone(),
-        }
-    } else {
-        anyhow::bail!("--model must be `mock` or a ws:// URL");
-    };
-
-    let mut cfg = SessionConfig::new(backend);
-    cfg.policy = match (&args.policy, args.unsafe_allow_all) {
-        (Some(p), _) => SafetyPolicy::from_toml_file(p)?,
-        (None, true) => SafetyPolicy::permissive(),
-        (None, false) => SafetyPolicy::default(),
-    };
-    cfg.barge_in = !args.no_barge_in;
-    cfg.vad.end_ms = args.vad_end_ms;
-    cfg.record_dir = args.record;
-    cfg.echo_guard_db = args.echo_guard_db;
-    cfg.echo_tail_ms = args.echo_tail_ms;
-
-    let listener = TcpListener::bind(&args.listen).await?;
+    let listener = TcpListener::bind(&s.listen).await?;
     tokio::select! {
         r = serve(listener, cfg) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),

@@ -43,6 +43,22 @@ Real-time multimodal desktop computer-use client, low-latency vision + voice gat
 - **按需高清裁剪**：平时推流缩到 1280，模型需要看清小图标时，可以要一块原图 1:1 的裁剪，并直接用裁剪图坐标下动作。
 - **全程统计延迟**：包括 `speech_end → 第一个动作`、动作往返时间、收到/丢弃的帧数，会话结束时写进日志和 `meta.json`。
 
+## 下载
+
+[Releases](https://github.com/yiyiSmallti/Kotodama/releases) 里有打包好的 Linux x86_64、macOS（通用二进制）和 Windows x86_64 版本。
+每个包里有 `kotodama`、`kotodama-gateway`、`kotodama-train`、一份默认的 `kotodama.toml`，以及各平台说明 `INSTALL.md`。
+Python 模型服务模板 `kotodama_model` 的 wheel 也放在 Release 里。
+
+## 配置文件
+
+所有程序共用一个 `kotodama.toml`，各读各的段：`[client]`、`[gateway]`（安全策略可以内联在 `[gateway.policy]`）。
+完整示例见 [`config/kotodama.example.toml`](config/kotodama.example.toml)。
+
+查找顺序：`--config` → `$KOTODAMA_CONFIG` → 当前目录的 `kotodama.toml` → 可执行文件旁边 →
+用户配置目录（Linux `~/.config/kotodama/`，macOS `~/Library/Application Support/kotodama/`，Windows `%APPDATA%\kotodama\`）。
+命令行参数优先于配置文件，配置文件优先于内置默认值；写错字段名会直接报错。
+`--print-config` 打印实际生效的配置。配置里的相对路径相对于配置文件所在目录。
+
 ## 快速开始
 
 ```bash
@@ -153,6 +169,20 @@ cargo run -p kotodama-train -- wav sessions/<id> --out mic.wav
 目标动作的坐标默认是视频帧像素。加 `--normalized-coords` 会导出成 0–1000 的归一化坐标
 （Qwen-VL、UI-TARS 和 OS-Atlas 等开源数据集用的都是这个约定），这样就和分辨率无关了。
 模型用裁剪图像素给出的动作，导出时一律换算成整帧坐标。
+
+## 发布
+
+打 `vX.Y.Z` 标签就会触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：三个平台各自编译
+（带 `native,mic,kill-switch`）、打包、冒烟测试，再连同 Python wheel 和 `SHA256SUMS` 发到 GitHub Release。
+改到打包相关文件的 PR 只构建不发布。本地打包：`packaging/package.sh linux-x86_64 x86_64-unknown-linux-gnu`。
+
+签名不是必须的，但没签名时用户第一次打开会被拦一下：
+
+| 平台 | 不签名会怎样 | 怎么签 |
+|---|---|---|
+| macOS | 构建时做 ad-hoc 签名，Apple 芯片能跑；但下载后 Gatekeeper 会拦，要 `xattr -d com.apple.quarantine` 或在设置里放行 | 在仓库 Secrets 配 `MACOS_CERTIFICATE_P12`（base64）、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_SIGN_IDENTITY`（Developer ID Application），再加 `APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD` 就会自动公证。需要 Apple 开发者账号（99 美元/年） |
+| Windows | SmartScreen 提示"未知发布者"，点"仍要运行"即可 | 需要代码签名证书（如 Azure Trusted Signing），工作流里还没接 |
+| Linux | 无影响 | 不需要；`SHA256SUMS` 用来校验下载 |
 
 ## 开发
 

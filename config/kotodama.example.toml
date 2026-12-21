@@ -1,0 +1,48 @@
+# Kotodama configuration. Copy to kotodama.toml (or point KOTODAMA_CONFIG / --config at it).
+#
+# Lookup order when --config is not given:
+#   $KOTODAMA_CONFIG, ./kotodama.toml, kotodama.toml next to the binary,
+#   then ~/.config/kotodama/ (Linux), ~/Library/Application Support/kotodama/ (macOS),
+#   %APPDATA%\kotodama\ (Windows).
+# Command-line flags override this file; anything left out keeps its default.
+# `kotodama --print-config` / `kotodama-gateway --print-config` show the effective settings.
+# Relative paths are relative to this file.
+
+[client]
+gateway = "ws://127.0.0.1:7878"
+screen = "native"          # "native" = the real display, "synthetic" = test pattern
+# monitor = 0              # default: primary
+live = false               # true = really move the mouse and type; false = only log actions
+mic = true                 # stream the default microphone
+# audio_file = "test.wav"  # or a 16-bit WAV instead of the microphone
+kill_switch = true         # moving the mouse or pressing Esc stops the model at once
+max_edge = 1280            # long edge of stream frames
+fps = 8.0                  # while the screen changes
+idle_fps = 1.0             # keyframes while it is static
+jpeg_quality = 70
+stale_threshold = 0.3      # refuse actions planned on frames older than a change this big (0 = off)
+crop_max_edge = 1280       # limit for 1:1 crops the model asks for
+crop_jpeg_quality = 90
+# instructions = "Ask before sending any email."
+
+[client.takeover]
+move_threshold_px = 4      # cursor movement per poll that counts as you
+grace_ms = 150             # ignore input this long after our own injected action
+hold_ms = 1500             # after a takeover, refuse new actions this long
+poll_ms = 5
+
+[gateway]
+listen = "127.0.0.1:7878"
+model = "mock"             # or "ws://HOST:PORT" of your realtime model server
+# record = "sessions"      # record sessions for kotodama-train
+barge_in = true            # your speech interrupts the model
+vad_end_ms = 400           # silence that ends your turn
+echo_guard_db = 12.0       # raise the VAD threshold while the model speaks (0 = off, e.g. headphones)
+echo_tail_ms = 300
+mock_step_ms = 30
+unsafe_allow_all = false   # no confirmations or blocks at all; sandboxes only
+# policy_file = "policy.toml"   # a separate safety policy, or inline below
+
+# Safety policy (see policy.example.toml for every field). Fields left out keep their defaults.
+# [gateway.policy]
+# confirm_text = ["sudo ", "rm -rf", "password"]
