@@ -69,6 +69,27 @@ impl Methods {
         }
     }
 
+    /// Whether it knows which window has the keyboard. GTK programs tell Fcitx only when a key
+    /// comes. Until then it speaks of the window that had it before.
+    pub fn sees(&mut self, server: &str) -> bool {
+        if server != FCITX || self.off.is_some() {
+            return true;
+        }
+        let r = block_on(async {
+            let bus = session(&mut self.session).await?;
+            let f = Fcitx::new();
+            if !runs(bus, &f.name).await? {
+                return Ok(false);
+            }
+            let all: String = f.call(bus, "DebugInfo").await?.body().deserialize()?;
+            Ok(all.contains("focus:1"))
+        });
+        r.unwrap_or_else(|e: anyhow::Error| {
+            tracing::debug!("which window has the keyboard: {e:#}");
+            false
+        })
+    }
+
     pub fn are_off(&self) -> bool {
         self.off.is_some()
     }

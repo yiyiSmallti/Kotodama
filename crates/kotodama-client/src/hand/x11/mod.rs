@@ -914,6 +914,14 @@ impl Seat for Desk {
             // Until then, it may take another window for the one that has the keyboard.
             self.catch_up(LEARN)?;
             sleep(ARRIVES);
+            if !self.methods.sees(&server) {
+                if let Some(code) = self.keys()?.spare.last().copied() {
+                    // It means nothing to any program.
+                    self.strike(&[(code, true), (code, false)])?;
+                    self.catch_up(LEARN)?;
+                    sleep(ARRIVES);
+                }
+            }
             let display = std::env::var("DISPLAY").unwrap_or_default();
             // The number is between the computer and the screen, as in `:0.0`.
             let number = display.rsplit(':').next().and_then(|n| n.split('.').next());
