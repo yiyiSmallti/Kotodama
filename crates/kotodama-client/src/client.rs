@@ -643,10 +643,14 @@ pub async fn run(
                 }
             }
             Some(trip) = trip_rx.recv() => {
+                if let Some(t) = &takeovers { let _ = t.send(trip); }
+                if trip == Trip::Once {
+                    watch.spared();
+                    continue;
+                }
                 warn!(?trip, "user took over: actions stopped");
                 watch.tripped();
                 voice.hush();
-                if let Some(t) = &takeovers { let _ = t.send(trip); }
                 send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some("physical_takeover".into()) }).await;
             }
             _ = ping.tick() => { send_ctl(ClientMsg::Ping { ts_us: clock.now_us() }).await; }

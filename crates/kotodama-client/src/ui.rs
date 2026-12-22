@@ -262,6 +262,10 @@ mod shown {
         fn tripped(&self) {
             self.handle.tell(Msg::Taken);
         }
+        fn spared(&self) {
+            self.handle
+                .tell(Msg::Note("再按一次 Esc，它就停手。".into()));
+        }
         fn ended(&self) {
             self.handle.tell(Msg::Quit);
         }

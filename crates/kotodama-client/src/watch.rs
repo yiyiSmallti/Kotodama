@@ -34,8 +34,11 @@ pub trait Watch: Send + Sync {
     fn sent(&self) {}
     /// answered this question,
     fn answered(&self, _action_id: &str) {}
-    /// or stopped it with the kill switch.
+    /// or stopped it with the kill switch;
     fn tripped(&self) {}
+    /// or they pressed Esc, and may have meant something else by it. It takes
+    /// a second one to stop the model.
+    fn spared(&self) {}
     /// The session is over.
     fn ended(&self) {}
 }

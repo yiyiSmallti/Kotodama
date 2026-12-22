@@ -459,6 +459,10 @@ fn main() -> anyhow::Result<()> {
     rt.spawn(async move {
         while let Some(trip) = trip_rx.recv().await {
             let what = match trip {
+                Trip::Once => {
+                    eprintln!("Esc once more stops the model");
+                    continue;
+                }
                 Trip::Escape => "you pressed Esc",
                 Trip::MouseMoved { .. } => "you took the mouse",
             };

@@ -56,11 +56,14 @@ const ECHO_US: u64 = 40_000;
 /// and somebody who types has pressed one. Only for systems that do not tell
 /// the two apart.
 const LISTEN_US: u64 = 250_000;
-/// Somebody who types may need Esc for that. Within this time after another
-/// key it does not stop the model yet,
-const WRITES_US: u64 = 2_000_000;
+/// Somebody who types may need Esc for that, and somebody who has opened a menu
+/// to close it. Within this time after a key or a click it does not stop the
+/// model yet, nor while the model waits for them to be done;
+const OWN_US: u64 = 2_000_000;
 /// but it does if they press it once more.
 const INSIST_US: u64 = 1_500_000;
+/// They are told so, but not every time: some press it all the time.
+const REMIND_US: u64 = 60_000_000;
 /// Somebody who has not touched anything for this long is not at it any more,
 const BUSY_US: u64 = 60_000_000;
 /// and does not choose any more from what a menu or an input method offers.
@@ -346,6 +349,12 @@ impl Takeover {
             .store(since_us.map_or(0, |t| t.max(1)), SeqCst);
     }
 
+    /// The user may want Esc for something of their own.
+    fn needs_escape(&self, now_us: u64) -> bool {
+        let both = [&self.typed_us, &self.clicked_us];
+        self.waiting_us.load(SeqCst) != 0 || both.iter().any(|t| lately(t, now_us, OWN_US))
+    }
+
     /// There is something that Esc can stop.
     fn engaged(&self, now_us: u64, busy: bool) -> bool {
         busy || self.turn.load(SeqCst)
@@ -373,7 +382,13 @@ impl Takeover {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trip {
     Escape,
-    MouseMoved { dx: i32, dy: i32 },
+    /// Esc as well, but it may have been for something of their own. It takes a
+    /// second one to stop the model.
+    Once,
+    MouseMoved {
+        dx: i32,
+        dy: i32,
+    },
 }
 
 /// What is down on a keyboard and a mouse.
@@ -439,15 +454,17 @@ pub struct Detector {
     pull: u32,
     /// The current Esc press has been seen to.
     esc_seen: bool,
-    /// When Esc was pressed without stopping the model.
+    /// When Esc was pressed without stopping the model, and when the user was
+    /// last told.
     spared_us: Option<u64>,
+    told_us: Option<u64>,
     /// Since when some key is down, for certain the user's or perhaps ours.
     key_since: [Option<u64>; 2],
 }
 
 impl Detector {
     /// `busy`: the executor has something to do. Returns what the user did if
-    /// it stops the model.
+    /// it stops the model, or nearly does.
     pub fn poll(
         &mut self,
         s: InputSample,
@@ -468,11 +485,17 @@ impl Detector {
             let own = model.own_escape_until_us.load(SeqCst);
             if theirs.escape || own == 0 || now_us >= own.saturating_add(grace_us) {
                 self.esc_seen = true;
-                let writes = model.apart && lately(&model.typed_us, now_us, WRITES_US);
+                let theirs = model.apart && model.needs_escape(now_us);
                 let spared = self.spared_us.replace(now_us);
-                if !writes || spared.is_some_and(|t| now_us < t + INSIST_US) {
+                if !theirs || spared.is_some_and(|t| now_us < t + INSIST_US) {
                     self.spared_us = None;
+                    // It was for the model, and is nothing of their own.
+                    model.addressed(true);
                     return Some(Trip::Escape);
+                }
+                if self.told_us.is_none_or(|t| now_us > t + REMIND_US) {
+                    self.told_us = Some(now_us);
+                    return Some(Trip::Once);
                 }
             }
         }
@@ -593,9 +616,11 @@ pub fn spawn_poller(
                     let now = clock.now_us();
                     let trip = det.poll(s, now, &state, executor.busy(), &cfg);
                     if let (Some(trip), Some(trips)) = (trip, &trips) {
-                        state.hold(now + cfg.hold_ms * 1000);
-                        executor.cancel_all();
-                        info!(?trip, "physical takeover: cancelled queued actions");
+                        if trip != Trip::Once {
+                            state.hold(now + cfg.hold_ms * 1000);
+                            executor.cancel_all();
+                            info!(?trip, "physical takeover: cancelled queued actions");
+                        }
                         if trips.send(trip).is_err() {
                             break;
                         }
@@ -750,7 +775,7 @@ mod tests {
                     theirs: Held::default(),
                 };
                 let trip = self.det.poll(s, self.now, &self.model, self.busy, &cfg);
-                if trip.is_some() {
+                if trip.is_some_and(|t| t != Trip::Once) {
                     self.model.hold(self.now + cfg.hold_ms * 1000);
                     // Like the executor, which is cancelled.
                     self.busy = false;
@@ -1108,10 +1133,30 @@ mod tests {
         assert_eq!(d.ms(80), []);
         d.letter = false;
         assert_eq!(d.ms(300), []);
-        assert_eq!(press(&mut d), []);
+        assert_eq!(press(&mut d), [Trip::Once]);
         assert_eq!(press(&mut d), [Trip::Escape]);
         // Later it is no part of that any more.
         assert_eq!(d.ms(3000), []);
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        // Those who need it all the time are not told about it each time.
+        d.letter();
+        assert_eq!(press(&mut d), []);
+        assert_eq!(d.ms(60_000), []);
+        d.letter();
+        assert_eq!(press(&mut d), [Trip::Once]);
+        assert_eq!(d.ms(3000), []);
+        // It closes the menu that they have opened,
+        d.button = true;
+        assert_eq!(d.ms(80), []);
+        d.button = false;
+        assert_eq!(d.ms(1000), []);
+        assert_eq!(press(&mut d), []);
+        assert_eq!(d.ms(3000), []);
+        // or whatever else the model waits for.
+        d.model.wait(Some(d.now));
+        assert_eq!(press(&mut d), []);
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        d.model.wait(None);
         assert_eq!(press(&mut d), [Trip::Escape]);
         // Those who share the mouse with the model do not write beside it.
         let mut d = Desk::new();
