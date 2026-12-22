@@ -78,6 +78,12 @@ pub fn press(key: &str, down: bool) {
     send(input);
 }
 
+/// The keys and buttons that are down.
+pub fn held() -> Vec<u16> {
+    let down = |k: &u16| unsafe { GetAsyncKeyState((*k).into()) } < 0;
+    (VK_LBUTTON..=VK_OEM_102).filter(down).collect()
+}
+
 /// What there is on the screen, for those who have only the log.
 pub fn inventory() {
     unsafe extern "system" fn one(w: HWND, _: LPARAM) -> windows_sys::core::BOOL {

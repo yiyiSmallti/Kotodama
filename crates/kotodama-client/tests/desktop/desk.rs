@@ -51,8 +51,6 @@ pub fn main() {
         Some("window") => return system::window(&args[1..]),
         Some("hands") => return hands(&args[1]),
         Some("pinyin") => return system::pinyin(),
-        #[cfg(target_os = "macos")]
-        Some("select") => return system::select(&args[1]),
         _ => {}
     }
     if std::env::var_os("KOTODAMA_DESKTOP").is_none() {
@@ -73,6 +71,7 @@ pub fn main() {
         hands: None,
     };
     // TEMPORARY
+    crate::lab::watch();
     if std::env::var_os("LAB").is_some() {
         crate::lab::main(&mut d);
         std::process::exit(0);
@@ -466,6 +465,18 @@ impl Desk {
         self.join();
         self.model = None;
         rest(100);
+        let held = system::held();
+        if !held.is_empty() {
+            check(false, &format!("the keys {held:x?} are still down"));
+        }
+    }
+
+    /// TEMPORARY
+    #[allow(dead_code)]
+    pub fn with_model(&mut self, f: impl FnOnce(&mut Self)) {
+        self.model = Some(Model::new(self.watch.clone(), self.glide));
+        f(self);
+        self.end();
     }
 
     fn model(&mut self) -> &mut Model {

@@ -3,13 +3,21 @@
 use crate::desk::*;
 
 pub fn main(d: &mut Desk) {
+    system::prepare();
     with_words(d, |d| {
         d.run(&[("measure", system::measure)]);
         for _ in 0..3 {
             d.run(CHINESE);
         }
     });
+    d.run(&[("afterwards", |d| {
+        d.hands("type Mine still.");
+        d.join();
+        d.note.reads("Mine still.");
+    })]);
 }
+
+pub use system::watch;
 
 #[cfg(windows)]
 mod system {
@@ -66,8 +74,9 @@ mod system {
         let w = front();
         let i = info(w);
         println!(
-            "  {what}: front {:?} {:?} {:?}, flags {:x}, focus {:?}, capture {:?}, menu {:?}, open {:x?} \
-             conversion {:x?}; by the window: open {:x?} conversion {:x?}",
+            "  {what}: front {:?} {:?} {:?}, flags {:x}, focus {:?}, capture {:?}, menu {:?}, \
+             caret {:?} {:?} at {} {} {} {}, open {:x?} conversion {:x?}; \
+             by the window: open {:x?} conversion {:x?}",
             w,
             name(w),
             title(w),
@@ -75,6 +84,12 @@ mod system {
             name(i.hwndFocus),
             name(i.hwndCapture),
             name(i.hwndMenuOwner),
+            i.hwndCaret,
+            name(i.hwndCaret),
+            i.rcCaret.left,
+            i.rcCaret.top,
+            i.rcCaret.right,
+            i.rcCaret.bottom,
             ask(i.hwndFocus, 5),
             ask(i.hwndFocus, 1),
             ask(w, 5),
@@ -186,16 +201,7 @@ mod system {
         }
         print!("{told}");
         // Whether it waits for the thread to say that it has the keyboard, and how long after that.
-        for (focus, ms) in [
-            (false, 0),
-            (true, 0),
-            (true, 5),
-            (true, 10),
-            (true, 20),
-            (true, 40),
-            (true, 80),
-            (true, 160),
-        ] {
+        for (focus, ms) in [(false, 0), (true, 0)] {
             let mut wrong = Vec::new();
             let mut took = Vec::new();
             for round in 0..8 {
@@ -244,6 +250,19 @@ mod system {
         }
     }
 
+    pub fn watch() {}
+
+    /// The window of whatever runs this lies over everything.
+    pub fn prepare() {
+        for w in all() {
+            if name(w) == "CASCADIA_HOSTING_WINDOW_CLASS" || name(w) == "ConsoleWindowClass" {
+                println!("  out of the way: {:?} {:?}", name(w), title(w));
+                unsafe { ShowWindow(w, SW_MINIMIZE) };
+            }
+        }
+        nap(700);
+    }
+
     pub fn measure(d: &mut Desk) {
         let (page, note) = (find("Page"), find("Note"));
         println!("  page {page:?} note {note:?}");
@@ -272,7 +291,7 @@ mod system {
         nap(300);
         notepad(page);
         explorer();
-        browser(page);
+        browser(d, page);
         d.begin();
     }
 
@@ -372,9 +391,24 @@ mod system {
         nap(300);
     }
 
+    /// Where nothing lies over the desktop.
+    fn bare() -> (i32, i32) {
+        for y in (60..700).step_by(40) {
+            for x in (200..1000).step_by(40) {
+                let w = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+                if ["Progman", "WorkerW"].contains(&&*name(w)) {
+                    return (x, y);
+                }
+            }
+        }
+        (500, 600)
+    }
+
     fn explorer() {
         let before = all();
-        unsafe { SetCursorPos(500, 600) };
+        let at = bare();
+        println!("  the bare desktop is at {at:?}");
+        unsafe { SetCursorPos(at.0, at.1) };
         nap(100);
         right(true);
         nap(50);
@@ -402,7 +436,7 @@ addEventListener('keydown',e=>{if(e.key=='F2'){log=[];f.value='';f.focus();say()
 say();
 </script>"##;
 
-    fn browser(page: HWND) {
+    fn browser(d: &mut Desk, page: HWND) {
         let dir = std::env::temp_dir().join("kotodama-lab");
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("keys.html");
@@ -436,7 +470,7 @@ say();
             let w = wait_for("the browser", "Chrome_WidgetWin_1", "K:");
             if !w.is_null() {
                 nap(1500);
-                look_at(w, page);
+                look_at(d, w, page);
             }
             unsafe { PostMessageW(w, WM_CLOSE, 0, 0) };
             nap(800);
@@ -444,7 +478,7 @@ say();
         }
     }
 
-    fn look_at(w: HWND, page: HWND) {
+    fn look_at(d: &mut Desk, w: HWND, page: HWND) {
         let inside = part(w, "Chrome_RenderWidgetHostHWND");
         let mut r = RECT::default();
         unsafe { GetWindowRect(if inside.is_null() { w } else { inside }, &mut r) };
@@ -513,75 +547,244 @@ say();
             }),
         };
         readiness(&mut t, page);
+        drop(t);
         let _ = null::<u8>();
+        // Whether the model waits while they are open.
+        for (what, x, y, how) in [("a menu", 200, 60, "right"), ("a list", 40, 210, "click")] {
+            for round in 0..3 {
+                unsafe { SetCursorPos(r.left + 200, r.top + 60) };
+                nap(100);
+                left(true);
+                nap(50);
+                left(false);
+                nap(200);
+                d.with_model(|d| {
+                    let (x, y) = (r.left + x, r.top + y);
+                    d.hands(&format!("move {x} {y}; {how}; wait 2500; key escape"));
+                    nap(1300);
+                    let before = Instant::now();
+                    d.click(BUTTON);
+                    println!(
+                        "  {round}: the model clicked after {:?} beside {what} that is open for 1.2 s more or so",
+                        before.elapsed()
+                    );
+                    d.join();
+                });
+            }
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod system {
-    use std::time::{Duration, Instant};
+    use std::ffi::c_void;
+    use std::ptr::{null_mut, NonNull};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use objc2_core_foundation::*;
+    use objc2_core_graphics::*;
 
     use crate::desk::*;
+    use crate::system::press;
 
-    /// What the client believes.
-    fn composes() -> bool {
-        type Source = CFDictionary<CFString, CFType>;
-        let name = CFString::from_static_str;
-        let of = name("com.apple.HIToolbox");
-        CFPreferencesAppSynchronize(&of);
-        let chosen = CFPreferencesCopyAppValue(&name("AppleSelectedInputSources"), &of);
-        let Some(all) = chosen.and_then(|v| v.downcast::<CFArray>().ok()) else {
-            return false;
-        };
-        let all: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(all) };
-        all.iter().any(|source| {
-            let Ok(source) = source.downcast::<CFDictionary>() else {
-                return false;
-            };
-            let source: CFRetained<Source> = unsafe { CFRetained::cast_unchecked(source) };
-            let kind = source.get(&name("InputSourceKind"));
-            let kind = kind.and_then(|k| k.downcast::<CFString>().ok());
-            kind.is_some_and(|k| ["Input Mode", "Keyboard Input Method"].contains(&&*k.to_string()))
-        })
+    pub fn prepare() {}
+
+    fn clock() -> String {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let s = t.as_secs();
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            s / 3600 % 24,
+            s / 60 % 60,
+            s % 60,
+            t.subsec_millis()
+        )
     }
 
+    /// Tells who presses Fn, and when it counts as held.
+    pub fn watch() {
+        for place in [
+            CGEventTapLocation::HIDEventTap,
+            CGEventTapLocation::SessionEventTap,
+        ] {
+            std::thread::spawn(move || {
+                let mask = [
+                    CGEventType::KeyDown,
+                    CGEventType::KeyUp,
+                    CGEventType::FlagsChanged,
+                ]
+                .iter()
+                .fold(0, |all, t| all | 1 << t.0);
+                let name: &'static str = match place {
+                    CGEventTapLocation::HIDEventTap => "devices",
+                    _ => "session",
+                };
+                let about = Box::leak(Box::new(name));
+                let port = unsafe {
+                    CGEvent::tap_create(
+                        place,
+                        CGEventTapPlacement::HeadInsertEventTap,
+                        CGEventTapOptions::ListenOnly,
+                        mask,
+                        Some(hear),
+                        (&raw mut *about).cast(),
+                    )
+                };
+                let Some(port) = port else {
+                    return println!("  no way to watch {name}");
+                };
+                let source = CFMachPort::new_run_loop_source(None, Some(&port), 0).unwrap();
+                let here = CFRunLoop::current().unwrap();
+                here.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+                CGEvent::tap_enable(&port, true);
+                CFRunLoop::run();
+            });
+        }
+        std::thread::spawn(|| {
+            let mut last = String::new();
+            loop {
+                let states = [
+                    CGEventSourceStateID::HIDSystemState,
+                    CGEventSourceStateID::CombinedSessionState,
+                ];
+                let now = states.map(|s| {
+                    let down = (0x36..=0x3f).filter(|k| CGEventSource::key_state(s, *k));
+                    let down: Vec<u16> = down.collect();
+                    let flags = CGEventSource::flags_state(s).0;
+                    (
+                        down.contains(&0x3f),
+                        flags & CGEventFlags::MaskSecondaryFn.0 != 0,
+                    )
+                });
+                let now = format!("{now:?}");
+                if now != last {
+                    println!(
+                        "  ## {} Fn is (down, in the flags): devices, session {now}",
+                        clock()
+                    );
+                    last = now;
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+    }
+
+    unsafe extern "C-unwind" fn hear(
+        _: CGEventTapProxy,
+        kind: CGEventType,
+        event: NonNull<CGEvent>,
+        about: *mut c_void,
+    ) -> *mut CGEvent {
+        let e = unsafe { event.as_ref() };
+        let name = unsafe { *about.cast::<&'static str>() };
+        let get = |f| CGEvent::integer_value_field(Some(e), f);
+        let code = get(CGEventField::KeyboardEventKeycode);
+        let flags = CGEvent::flags(Some(e));
+        // Arrows and the like say that by themselves.
+        let known = (0x72..=0x7e).contains(&code);
+        if code == 0x3f || flags.contains(CGEventFlags::MaskSecondaryFn) && !known {
+            println!(
+                "  ## {} {name}: kind {} key {code:x} flags {:x} from program {} state {} mark {:x}",
+                clock(),
+                kind.0,
+                flags.0,
+                get(CGEventField::EventSourceUnixProcessID),
+                get(CGEventField::EventSourceStateID),
+                get(CGEventField::EventSourceUserData)
+            );
+        }
+        let _ = null_mut::<u8>();
+        event.as_ptr()
+    }
+
+    /// The windows at the level of the Dock that have to do with input: how many, and how dense.
+    fn offers() -> Vec<(i32, i64)> {
+        let which =
+            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        let all = CGWindowListCopyWindowInfo(which, 0).unwrap();
+        let all: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
+            unsafe { CFRetained::cast_unchecked(all) };
+        let mut found = Vec::new();
+        for w in all.iter() {
+            let number = |k| w.get(k)?.downcast::<CFNumber>().ok()?.as_f64();
+            unsafe {
+                let level = number(kCGWindowLayer).unwrap_or(0.0) as i32;
+                let owner = w
+                    .get(kCGWindowOwnerName)
+                    .and_then(|n| n.downcast::<CFString>().ok());
+                let owner = owner.map_or(String::new(), |n| n.to_string());
+                if level == 20 && owner != "Dock" {
+                    let alpha = number(kCGWindowAlpha).unwrap_or(0.0);
+                    found.push((level, (alpha * 100.0) as i64));
+                }
+            }
+        }
+        found
+    }
+
+    static TOLD: Mutex<Vec<(Duration, String)>> = Mutex::new(Vec::new());
+
+    /// How long the words that are offered stay on the screen once one has been chosen.
     pub fn measure(d: &mut Desk) {
         d.end();
-        // A thread that has nothing to do with the main one, as in the client.
-        let watch = std::thread::spawn(|| {
-            let start = Instant::now();
-            let mut last = None;
-            let (mut n, mut longest) = (0, Duration::ZERO);
-            while start.elapsed() < Duration::from_secs(12) {
+        let start = Instant::now();
+        let ends = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let over = ends.clone();
+        let watcher = std::thread::spawn(move || {
+            let (mut last, mut n, mut longest) = (Vec::new(), 0, Duration::ZERO);
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
                 let begun = Instant::now();
-                let now = composes();
+                let now = offers();
                 longest = longest.max(begun.elapsed());
                 n += 1;
-                if last != Some(now) {
-                    println!("  {:?}: it composes: {now}", start.elapsed());
-                    last = Some(now);
+                if now != last {
+                    let what = format!("words are offered: {now:?}");
+                    TOLD.lock().unwrap().push((start.elapsed(), what));
+                    last = now;
                 }
-                rest(20);
+                std::thread::sleep(Duration::from_millis(1));
             }
-            println!("  asked {n} times, {longest:?} at most");
+            println!("  looked {n} times, {longest:?} at most");
         });
-        rest(1000);
-        for (what, script) in [
-            ("off", "com.apple.keylayout.US"),
-            ("on", "com.apple.inputmethod.SCIM.ITABC"),
+        let tell = |what: String| TOLD.lock().unwrap().push((start.elapsed(), what));
+        let tap = |key: &str, held: u64, after: u64| {
+            tell(format!("{key} down"));
+            press(key, true);
+            rest(held);
+            tell(format!("{key} up"));
+            press(key, false);
+            rest(after);
+        };
+        for (what, by, last) in [
+            ("space", "space", 1200),
+            ("a digit", "1", 1200),
+            ("return", "return", 1200),
+            ("space, and on after 45 ms", "space", 45),
+            ("space, and on after 100 ms", "space", 100),
+            ("space, and on after 200 ms", "space", 200),
+            ("space, and on after 400 ms", "space", 400),
         ] {
-            let begun = Instant::now();
-            let r = again(&["select", script]).output().unwrap();
-            println!(
-                "  switched {what} within {:?}: {}",
-                begun.elapsed(),
-                String::from_utf8_lossy(&r.stdout)
-            );
-            rest(3000);
+            for round in 0..2 {
+                d.note.clear();
+                tell(format!("== {what}, {round}"));
+                for _ in 0..2 {
+                    for k in ["n", "i", "h", "a", "o"] {
+                        tap(k, 45, 45);
+                    }
+                    tap(by, 45, last);
+                }
+                rest(1000);
+                tell(format!("-- wrote {:?}", d.note.text()));
+            }
         }
-        watch.join().unwrap();
+        ends.store(true, std::sync::atomic::Ordering::SeqCst);
+        watcher.join().unwrap();
+        let mut last = Duration::ZERO;
+        for (at, what) in TOLD.lock().unwrap().drain(..) {
+            println!("  {at:>12.3?} {:>10.1?} {what}", at.saturating_sub(last));
+            last = at;
+        }
         d.begin();
     }
 }

@@ -123,20 +123,6 @@ unsafe extern "C-unwind" {
     static kTISPropertyInputSourceIsEnabled: &'static CFString;
 }
 
-/// TEMPORARY
-pub fn select(name: &str) {
-    let all = unsafe { CFRetained::from_raw(TISCreateInputSourceList(None, 1).unwrap()) };
-    let all: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(all) };
-    for s in all.iter() {
-        let p = unsafe { TISGetInputSourceProperty(&s, kTISPropertyInputSourceID) };
-        let p = p.and_then(|p| unsafe { p.as_ref() }.downcast_ref::<CFString>());
-        if p.is_some_and(|p| p.to_string() == name) {
-            println!("{name}: {}", unsafe { TISSelectInputSource(&s) });
-        }
-    }
-    sleep(Duration::from_millis(300));
-}
-
 /// Turns the input method for Chinese on that macOS has, until nobody listens any more. Only the
 /// main thread can do that.
 pub fn pinyin() {
@@ -183,6 +169,18 @@ pub fn pinyin() {
     }
     sleep(Duration::from_millis(500));
     println!("now it is {:?}", id(&now()));
+}
+
+/// The keys that are down, for the devices or for the programs. Caps Lock and Fn are something
+/// else.
+pub fn held() -> Vec<u16> {
+    let states = [
+        CGEventSourceStateID::HIDSystemState,
+        CGEventSourceStateID::CombinedSessionState,
+    ];
+    let down = |k: &u16| states.iter().any(|s| CGEventSource::key_state(*s, *k));
+    let keys = (0..0x7f).filter(|k| ![0x39, 0x3f].contains(k));
+    keys.filter(down).collect()
 }
 
 /// What there is on the screen, for those who have only the log.
