@@ -110,6 +110,27 @@ fn cursor() -> Option<(i32, i32)> {
     Some((at.x.round() as i32, at.y.round() as i32))
 }
 
+/// Whether a key is down, whoever holds it. What the guard has caught is so only for the devices.
+fn is_down(key: u16) -> bool {
+    [
+        CGEventSourceStateID::HIDSystemState,
+        CGEventSourceStateID::CombinedSessionState,
+    ]
+    .into_iter()
+    .any(|s| CGEventSource::key_state(s, key))
+}
+
+/// Whether a button of the mouse is.
+fn button_down() -> bool {
+    [
+        CGMouseButton::Left,
+        CGMouseButton::Right,
+        CGMouseButton::Center,
+    ]
+    .into_iter()
+    .any(|b| CGEventSource::button_state(CGEventSourceStateID::CombinedSessionState, b))
+}
+
 type Entry = CFDictionary<CFString, CFType>;
 
 /// What can be seen, from the front to the back. Our own windows are only pictures.
@@ -327,15 +348,7 @@ impl Seat for Desk {
     }
 
     fn holding(&mut self) -> Result<bool> {
-        let state = CGEventSourceStateID::CombinedSessionState;
-        let all = [
-            CGMouseButton::Left,
-            CGMouseButton::Right,
-            CGMouseButton::Center,
-        ];
-        Ok(all
-            .into_iter()
-            .any(|b| CGEventSource::button_state(state, b)))
+        Ok(button_down())
     }
 
     fn act(&mut self, what: &[Act], with: &[Key]) -> Result<()> {
@@ -442,13 +455,7 @@ impl Seat for Desk {
     }
 
     fn pressed(&mut self) -> Result<bool> {
-        // What the guard has caught is down only for the devices.
-        let states = [
-            CGEventSourceStateID::HIDSystemState,
-            CGEventSourceStateID::CombinedSessionState,
-        ];
-        let mut all = (0..0x7f).filter(|k| *k != CAPS_LOCK);
-        Ok(all.any(|k| states.map(|s| CGEventSource::key_state(s, k)) != [false; 2]))
+        Ok((0..0x7f).any(|k| k != CAPS_LOCK && is_down(k)))
     }
 
     fn focus(&mut self) -> Result<Option<Win>> {

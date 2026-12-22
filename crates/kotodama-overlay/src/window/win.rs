@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Result};
 use tracing::debug;
 use windows_sys::w;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -41,6 +42,8 @@ pub struct Desk {
     over: bool,
     looked: Instant,
     raises: Raises,
+    /// What the model's clicks bear.
+    mark: u32,
 }
 
 /// A picture that lies where the system can take it from.
@@ -121,7 +124,7 @@ impl Drop for Desk {
 
 impl Desk {
     /// Opens the windows, still hidden. `force`: even if they are in pictures of the screen.
-    pub fn open(place: Place, force: bool) -> Result<Self> {
+    pub fn open(place: Place, force: bool, mark: u32) -> Result<Self> {
         let me = unsafe { GetModuleHandleW(null()) };
         let class = WNDCLASSW {
             lpfnWndProc: Some(DefWindowProcW),
@@ -145,6 +148,7 @@ impl Desk {
             over: false,
             looked: Instant::now(),
             raises: Raises::default(),
+            mark,
         };
         for w in &mut desk.wins {
             w.id = unsafe {
@@ -207,7 +211,11 @@ impl Desk {
         let mut m: MSG = unsafe { zeroed() };
         while unsafe { PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) } != 0 {
             if m.hwnd == isle && m.message == WM_LBUTTONDOWN {
-                out.push(Event::Click(self.logical(m.pt)));
+                if unsafe { GetMessageExtraInfo() } as u32 == self.mark {
+                    debug!("a click of the model's came to the island");
+                } else {
+                    out.push(Event::Click(self.logical(m.pt)));
+                }
             }
             unsafe { DispatchMessageW(&m) };
         }
@@ -323,6 +331,10 @@ impl Desk {
             let through = if want.is_some() { WS_EX_TRANSPARENT } else { 0 };
             let style = STYLE & !through;
             unsafe { SetWindowLongPtrW(isle.id, GWL_EXSTYLE, style as isize) };
+            if want.is_none() {
+                // Clicks go by what was on the screen last.
+                unsafe { DwmFlush() };
+            }
         }
         self.caught = want;
         Ok(want)

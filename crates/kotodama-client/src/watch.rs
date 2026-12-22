@@ -26,6 +26,8 @@ pub trait Watch: Send + Sync {
     fn make_way(&self, _at: Point) -> bool {
         true
     }
+    /// It has done so, or will not.
+    fn passed(&self) {}
     /// The gateway says this.
     fn told(&self, _m: &GatewayMsg) {}
     /// The user typed something for the model,

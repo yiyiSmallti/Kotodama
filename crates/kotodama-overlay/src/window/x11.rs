@@ -71,7 +71,7 @@ impl Drop for Desk {
 impl Desk {
     /// Opens the windows, still hidden. `force` skips the check whether this window manager gets
     /// along with the overlay.
-    pub fn open(place: Place, force: bool) -> Result<Self> {
+    pub fn open(place: Place, force: bool, _mark: u32) -> Result<Self> {
         ensure!(
             force || std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland"),
             "this is a Wayland session; the overlay needs X11"

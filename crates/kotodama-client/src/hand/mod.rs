@@ -156,11 +156,6 @@ trait Seat {
     fn repeat(&mut self) -> Result<()> {
         Ok(())
     }
-    /// Waits until a program has taken the keys that we pressed. Some systems give each to the
-    /// window that has the keyboard by then.
-    fn digest(&mut self) -> Result<()> {
-        Ok(())
-    }
     /// Whether any key is down, whoever holds it.
     fn pressed(&mut self) -> Result<bool>;
 
@@ -196,8 +191,10 @@ const AGAIN: Duration = Duration::from_millis(10);
 const MENU: Duration = Duration::from_millis(70);
 /// A press or a window that does not arrive within this time never will.
 const ARRIVE: Duration = Duration::from_millis(400);
-/// The user drags something. Then the model waits, up to a point.
+/// The user drags something. Then the model waits, up to a point,
 const DRAG: Duration = Duration::from_secs(2);
+/// and not for long if it has begun to click.
+const BRIEFLY: Duration = Duration::from_millis(300);
 /// A moment in which the user does not move the mouse is a good one to click. We look for one,
 /// but not for long.
 const STILL: Duration = Duration::from_millis(10);
@@ -254,6 +251,8 @@ struct Borrow<S: Seat> {
     /// The one that had the keyboard when we looked, then.
     seen: Option<S::Window>,
     looked: Instant,
+    /// Since when nobody has it.
+    lost: Option<Instant>,
     /// From the beginning of an action until the keyboard is back with the user. In the meantime
     /// the model's window is guarded, if possible.
     kept: bool,
@@ -272,6 +271,8 @@ struct Borrow<S: Seat> {
     clicked: Option<Instant>,
     /// When it last clicked at all.
     tapped: Option<Instant>,
+    /// Where the user kept the mouse still just before a click, and when.
+    still: Option<((i32, i32), Instant)>,
     /// When it was done.
     acted: Instant,
     /// What comes up until then is its doing.
@@ -322,6 +323,7 @@ impl<S: Seat> Borrow<S> {
             theirs: None,
             seen: None,
             looked: now,
+            lost: None,
             kept: false,
             guarded: false,
             acts: false,
@@ -331,6 +333,7 @@ impl<S: Seat> Borrow<S> {
             hit: None,
             clicked: None,
             tapped: None,
+            still: None,
             acted: now,
             aftermath: None,
             untidy: false,
@@ -347,9 +350,10 @@ impl<S: Seat> Borrow<S> {
 
     /// Waits until the user has nothing on the cursor, holds no key that would make another click
     /// of ours, and, if they do so soon, keeps it still.
-    fn free(&mut self) -> Result<()> {
+    fn wait_for_it(&mut self, patience: Duration) -> Result<()> {
         let start = Instant::now();
-        let (mut at, mut dropped) = (None, false);
+        let still = self.still.take().filter(|s| s.1.elapsed() < BRIEFLY);
+        let (mut at, mut dropped) = (still.map(|s| s.0), false);
         loop {
             if self.caught(true)? == Caught::Something {
                 // They cannot let go of a key that is held back.
@@ -359,8 +363,10 @@ impl<S: Seat> Borrow<S> {
             let drags = self.buttons == 0 && self.seat.holding()?;
             let held = drags || self.seat.bent()?;
             dropped |= drags;
-            let was = at.replace(self.seat.cursor()?);
+            let now = self.seat.cursor()?;
+            let was = at.replace(now);
             if !held && (was == at || start.elapsed() > RESTLESS) {
+                self.still = Some((now, Instant::now()));
                 if dropped {
                     // They may be in another window now.
                     self.look(User {
@@ -371,7 +377,7 @@ impl<S: Seat> Borrow<S> {
                 return Ok(());
             }
             ensure!(
-                !held || start.elapsed() < DRAG,
+                !held || start.elapsed() < patience,
                 "the user holds a mouse button or a key"
             );
             sleep(STILL);
@@ -415,7 +421,7 @@ impl<S: Seat> Borrow<S> {
     }
 
     fn down(&mut self, b: MouseButton) -> Result<()> {
-        self.free()?;
+        self.wait_for_it(BRIEFLY)?;
         self.aim()?;
         self.buttons += 1;
         self.act(&[Act::Down(b)])
@@ -499,7 +505,8 @@ impl<S: Seat> Borrow<S> {
         let mut now = self.seat.focus()?;
         // It takes the system a moment to give the keyboard to another window.
         let elsewhere = hit.is_some() && hit != self.seen;
-        while elsewhere && (now.is_none() || now == self.seen) && at.elapsed() < SETTLE {
+        let most = if elsewhere { SETTLE } else { GLANCE };
+        while (now.is_none() || elsewhere && now == self.seen) && at.elapsed() < most {
             sleep(BLINK);
             now = self.seat.focus()?;
         }
@@ -511,8 +518,8 @@ impl<S: Seat> Borrow<S> {
         } else if now.is_some() && now != self.seen {
             self.ours = now;
         }
-        // Else it was a menu or a panel. That is no window to work in.
-        self.seen = now.or(self.seen);
+        // Else it was a menu, a panel or the bare desktop. That is no window to work in.
+        self.seen = now;
         debug!(
             "the model clicked into {hit:?} and works in {:?}",
             self.ours
@@ -525,8 +532,15 @@ impl<S: Seat> Borrow<S> {
         self.settle()?;
         self.looked = Instant::now();
         let Some(now) = self.seat.focus()? else {
+            let since = *self.lost.get_or_insert(self.looked);
+            if self.kept && !self.acts && since.elapsed() >= SETTLE {
+                // The model has closed its window.
+                self.seen = None;
+                self.hand_back(false)?;
+            }
             return Ok(());
         };
+        self.lost = None;
         let new = self.seen.replace(now) != Some(now);
         if Some(now) == self.theirs {
             return Ok(());
@@ -597,7 +611,8 @@ impl<S: Seat> Borrow<S> {
         let typed = self.caught(true)? == Caught::Something;
         let back = match self.theirs {
             Some(w) if Some(w) != self.seen => {
-                !self.guarded || self.busy && self.seat.visible(w)? && !self.opens()?
+                let loose = !self.guarded || self.seen.is_none();
+                loose || self.busy && self.seat.visible(w)? && !self.opens()?
             }
             _ => true,
         };
@@ -616,7 +631,6 @@ impl<S: Seat> Borrow<S> {
     fn back_to_theirs(&mut self, typed: bool) -> Result<()> {
         if let Some(theirs) = self.theirs.filter(|w| Some(*w) != self.seen) {
             sleep(DIGEST.saturating_sub(self.acted.elapsed()));
-            self.seat.digest()?;
             let visible = self.seat.visible(theirs)?;
             // Somebody who types on wants the window back that the model's has covered. Otherwise
             // they can only mean the one that they see.
@@ -796,8 +810,12 @@ impl<S: Seat> InputDriver for Borrow<S> {
         }
     }
 
+    fn free(&mut self) -> Result<()> {
+        self.wait_for_it(DRAG)
+    }
+
     fn click(&mut self, b: MouseButton, count: u32) -> Result<()> {
-        self.free()?;
+        self.wait_for_it(BRIEFLY)?;
         self.aim()?;
         let r = self.strike(b, count);
         // Whatever happened, the user gets the cursor back.
@@ -812,7 +830,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
 
     fn hover(&mut self) -> Result<()> {
         if self.buttons == 0 {
-            self.free()?;
+            self.wait_for_it(DRAG)?;
             self.act(&[])?;
             if let Some(loan) = &mut self.loan {
                 loan.until = Some(Instant::now() + HOVER);
@@ -822,7 +840,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
     }
 
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
-        self.free()?;
+        self.wait_for_it(BRIEFLY)?;
         let r = self.dart(&[Act::Wheel(dx, dy)]);
         self.done(MouseButton::Left).and(r)
     }
@@ -887,6 +905,10 @@ impl<S: Seat> InputDriver for Borrow<S> {
             );
             // The user looks at the window they mean, as they would with somebody at the keys.
             self.ours = self.seen;
+            ensure!(
+                self.ours.is_some(),
+                "no window has the keyboard; click into one first"
+            );
             return Ok(());
         };
         if Some(ours) != self.seen {
@@ -1291,6 +1313,24 @@ mod tests {
     }
 
     #[test]
+    fn a_click_that_has_been_waited_for_does_not_wait_again() {
+        let (mut d, seat) = driver();
+        InputDriver::free(&mut d).unwrap();
+        // It is known that the mouse rests.
+        let looks = Rc::new(std::cell::Cell::new(0));
+        let n = looks.clone();
+        *seat.1.borrow_mut() = Some(Box::new(move || n.set(n.get() + 1)));
+        d.wait_for_it(BRIEFLY).unwrap();
+        assert_eq!(looks.get(), 1);
+        // Somebody who begins to drag only now is not waited for long: other things are ready.
+        seat.0.borrow_mut().down = true;
+        let begun = Instant::now();
+        assert!(click(&mut d).is_err());
+        assert!(begun.elapsed() < DRAG / 2);
+        assert_eq!(seat.log(), [""; 0]);
+    }
+
+    #[test]
     fn the_first_key_of_somebody_who_watched_is_theirs() {
         let (mut d, seat) = driver();
         act(&mut d, WATCHES, click);
@@ -1465,6 +1505,26 @@ mod tests {
         seat.log();
         act(&mut d, BUSY, write);
         assert_eq!(seat.log(), ["x in 2"]);
+    }
+
+    #[test]
+    fn nobody_types_into_nothing() {
+        for user in [WATCHES, BUSY] {
+            let (mut d, seat) = driver();
+            // The bare desktop.
+            seat.put(0, Some(0));
+            act(&mut d, user, click);
+            assert_eq!(seat.state(), (1, vec![]));
+            // The model works in a window, and that closes.
+            seat.put(2, Some(2));
+            act(&mut d, user, click);
+            seat.0.borrow_mut().focus = 0;
+            rest(&mut d, user);
+            d.lost = d.lost.map(|t| t - SETTLE);
+            rest(&mut d, user);
+            // Somebody who was busy had the keyboard long before that.
+            assert_eq!(seat.state(), (if user.busy { 0 } else { 1 }, vec![]));
+        }
     }
 
     #[test]

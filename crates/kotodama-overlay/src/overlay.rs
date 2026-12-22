@@ -18,6 +18,13 @@ use crate::window::{Desk, Event, Place, Sheet, SIDES};
 const FRAME: f64 = 1.0 / 60.0;
 const SLOW: f64 = 1.0 / 30.0;
 
+/// The island steps aside for the model within this time, if at all.
+const ASIDE: Duration = Duration::from_millis(250);
+/// It stays away until the model has clicked, but not for longer than this,
+const AWAY: Duration = Duration::from_secs(3);
+/// and a moment after that, for a system that is slow.
+const AFTER: Duration = Duration::from_millis(150);
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// The monitor the model sees.
@@ -25,6 +32,9 @@ pub struct Options {
     pub look: Look,
     /// Open even where the model may end up seeing the overlay.
     pub force: bool,
+    /// What the model's own clicks bear, where a system has room for a mark. The island does not
+    /// take them for the person's.
+    pub mark: u32,
 }
 
 #[derive(Default)]
@@ -100,10 +110,11 @@ impl Handle {
 
     /// The model is about to press a mouse button at `at` (device pixels of the monitor): lets it
     /// through to what is under the island. Returns false if the island would not step aside.
+    /// After the click, [`Handle::passed`] has to be called.
     pub fn make_way(&self, at: [i32; 2]) -> bool {
-        let end = Instant::now() + Duration::from_millis(250);
+        let end = Instant::now() + ASIDE;
         let mut way = lock(&self.shared.way);
-        way.until = Some(Instant::now() + Duration::from_millis(600));
+        way.until = Some(Instant::now() + AWAY);
         loop {
             let hit = way.caught.is_some_and(|[x, y, w, h]| {
                 (x - 2..x + w + 2).contains(&at[0]) && (y - 2..y + h + 2).contains(&at[1])
@@ -122,6 +133,12 @@ impl Handle {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+
+    /// The model has clicked, or will not.
+    pub fn passed(&self) {
+        let mut way = lock(&self.shared.way);
+        way.until = way.until.map(|t| t.min(Instant::now() + AFTER));
     }
 }
 
@@ -156,7 +173,7 @@ impl Overlay {
     /// Opens the windows. Has to be called, and [`Overlay::run`] too, on the main thread: macOS
     /// allows windows nowhere else.
     pub fn open(o: Options) -> Result<(Self, Handle)> {
-        let desk = Desk::open(o.place, o.force)?;
+        let desk = Desk::open(o.place, o.force, o.mark)?;
         let density = desk.density();
         let letters = Letters::new(density);
         debug!(density, font = letters.family(), "overlay ready");

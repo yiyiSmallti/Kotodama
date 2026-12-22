@@ -51,6 +51,8 @@ pub struct Desk {
     /// Where on the monitor the island takes clicks.
     caught: Option<[i32; 4]>,
     over: bool,
+    /// What the model's clicks bear.
+    mark: u32,
     /// Programs without a window of the usual kind would be put to sleep now and then.
     _awake: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
@@ -101,7 +103,7 @@ fn at_once(f: impl FnOnce()) {
 impl Desk {
     /// Opens the windows, still hidden. Nobody has to `force` anything here: [`Eye`] sees what is
     /// below them.
-    pub fn open(place: Place, _force: bool) -> Result<Self> {
+    pub fn open(place: Place, _force: bool, mark: u32) -> Result<Self> {
         let main = MainThreadMarker::new().context("only the main thread may open windows")?;
         let app = NSApplication::sharedApplication(main);
         // No icon in the Dock and no menu bar.
@@ -129,8 +131,6 @@ impl Desk {
         for i in 0..SHEETS {
             let panel = panel(main, LEVEL + 1 + i as isize);
             let (ground, picture) = (CALayer::layer(), CALayer::layer());
-            // From the top, like everything else here.
-            ground.setGeometryFlipped(true);
             ground.addSublayer(&picture);
             picture.setContentsScale(density);
             let view = panel.contentView().context("a window without a view")?;
@@ -160,6 +160,7 @@ impl Desk {
             top: if notch > 0.0 { notch + 6.0 } else { 5.0 },
             caught: None,
             over: false,
+            mark,
             _awake: NSProcessInfo::processInfo().beginActivityWithOptions_reason(
                 NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
                     | NSActivityOptions::LatencyCritical,
@@ -203,6 +204,13 @@ impl Desk {
                 if e.windowNumber() != self.pad.windowNumber() {
                     self.app.sendEvent(&e);
                 } else if e.r#type() == NSEventType::LeftMouseDown {
+                    let sent = e.CGEvent();
+                    let field = CGEventField::EventSourceUserData;
+                    if CGEvent::integer_value_field(sent.as_deref(), field) == i64::from(self.mark)
+                    {
+                        debug!("a click of the model's came to the island");
+                        continue;
+                    }
                     let (corner, at) = (self.pad.frame().origin, e.locationInWindow());
                     out.push(Event::Click(self.logical(corner.x + at.x, corner.y + at.y)));
                 }
@@ -300,7 +308,8 @@ impl Desk {
                 if win.frame != frame {
                     self.lay(&win.panel, frame);
                 }
-                let corner = CGPoint::new(x - frame[0], y - frame[1]);
+                // In a window the system counts from the bottom, too.
+                let corner = CGPoint::new(x - frame[0], frame[3] - y - h);
                 win.picture.setFrame(CGRect::new(corner, CGSize::new(w, h)));
                 unsafe { win.picture.setContents(Some(image.as_ref())) };
             });

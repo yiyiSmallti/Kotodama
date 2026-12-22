@@ -72,6 +72,11 @@ pub fn main(mut desk: Desk) -> Desk {
             ("what it costs", what_it_costs),
         ]);
         desk.run(TESTS);
+        // Some of it goes wrong only now and then.
+        let rounds = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok());
+        for _ in 0..rounds.unwrap_or(0) {
+            desk.run(&TESTS[TESTS.len() - 2..]);
+        }
         desk
     });
     stage.run(|r| drop(to.send(r))).unwrap();
@@ -258,7 +263,7 @@ fn under_the_island(d: &mut Desk) {
     let isle = with(|s| s.isle());
     check(covers(isle), "it is back");
     // Now it is the user who clicks there. The page must not hear of that.
-    d.hands(&format!("move {} {}; click", at.0, at.1));
+    d.hands(&format!("move {} {}; click; wait 200", at.0, at.1));
     d.join();
     check(
         d.page.count("pressed") == 1,
@@ -274,7 +279,7 @@ fn under_the_pointer(d: &mut Desk) {
     d.click(BUTTON);
     d.page.expect("pressed");
     let at = d.page.on(BUTTON);
-    d.hands(&format!("move {} {}; click", at.0, at.1));
+    d.hands(&format!("move {} {}; click; wait 200", at.0, at.1));
     d.join();
     check(
         d.page.count("pressed") == 2,

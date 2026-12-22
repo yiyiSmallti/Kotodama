@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 use objc2_core_foundation::{CFRetained, CFRunLoopMode, CFString};
@@ -12,7 +13,7 @@ use objc2_core_graphics::*;
 
 use super::keys::{is_chord, is_letter, CAPS_LOCK, ESCAPE};
 use super::tap::{mark, stroke, Tap, KEYS};
-use super::{cursor, sys, OURS, THEIRS};
+use super::{button_down, cursor, is_down, sys, OURS, THEIRS};
 use crate::hand::set::Set;
 use crate::takeover::{Held, InputProbe, InputSample};
 
@@ -57,7 +58,12 @@ pub struct Probe {
     tap: Tap,
     heard: Box<Heard>,
     down: Down,
+    checked: Instant,
 }
+
+/// How often it looks whether what is down still is. If the computer is busy, the system may tell
+/// a tap nothing for a while.
+const CHECK: Duration = Duration::from_millis(250);
 
 const BUTTONS: [(CGEventType, bool); 6] = [
     (CGEventType::LeftMouseDown, true),
@@ -89,6 +95,7 @@ impl Probe {
             tap,
             heard,
             down: Down::default(),
+            checked: Instant::now(),
         })
     }
 }
@@ -140,6 +147,14 @@ impl InputProbe for Probe {
             now.put(n, s.down);
             if s.down {
                 once.put(n, true);
+            }
+        }
+        if self.checked.elapsed() >= CHECK {
+            self.checked = Instant::now();
+            let gone: Vec<u16> = self.down.keys.iter().filter(|k| !is_down(*k)).collect();
+            gone.into_iter().for_each(|k| self.down.keys.put(k, false));
+            if !button_down() {
+                self.down.buttons = Set::default();
             }
         }
         let keys = self.down.keys.or(tapped.keys);

@@ -152,7 +152,12 @@ mod shown {
                 line: look.border.clamp(0.0, 3.0),
                 calm: look.reduce_motion,
             };
-            let (overlay, handle) = Overlay::open(Options { place, look, force })?;
+            let (overlay, handle) = Overlay::open(Options {
+                place,
+                look,
+                force,
+                mark: crate::hand::OURS,
+            })?;
             #[cfg(not(windows))]
             let eye = Some(Box::new(eye::Screen::open(place, &handle)?) as Box<dyn ScreenSource>);
             #[cfg(windows)]
@@ -282,6 +287,9 @@ mod shown {
         }
         fn make_way(&self, at: Point) -> bool {
             self.handle.make_way([at.x, at.y])
+        }
+        fn passed(&self) {
+            self.handle.passed();
         }
     }
 

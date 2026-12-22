@@ -97,6 +97,15 @@ pub fn press(key: &str, down: bool) {
 
 /// What there is on the screen, for those who have only the log.
 pub fn inventory() {
+    for state in [
+        CGEventSourceStateID::HIDSystemState,
+        CGEventSourceStateID::CombinedSessionState,
+    ] {
+        let keys = (0..0x80).filter(|k| CGEventSource::key_state(state, *k));
+        let buttons = (0..3).filter(|b| CGEventSource::button_state(state, CGMouseButton(*b)));
+        let (keys, buttons): (Vec<_>, Vec<_>) = (keys.collect(), buttons.collect());
+        println!("{state:?}: keys {keys:x?}, buttons {buttons:?} are down");
+    }
     let which = CGWindowListOption::OptionOnScreenOnly;
     let start = Instant::now();
     let all = CGWindowListCopyWindowInfo(which, 0).unwrap();

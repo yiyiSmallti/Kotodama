@@ -262,6 +262,8 @@ impl Ctx<'_> {
                 }
             }
             if start.elapsed() > PATIENCE {
+                let (occupied, user) = (self.rig.occupied(), self.user());
+                debug!(occupied, ?user, "the user does not pause");
                 break Err(anyhow::anyhow!("the user is busy at the desktop"));
             }
             self.rig.takeover.wait(Some(since));
@@ -325,16 +327,21 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Where the next click lands, once nothing of ours is in its way.
-    fn clear(&mut self) -> anyhow::Result<Option<Point>> {
+    /// Does something with the mouse, once nothing of ours is in its way. `f` hears where that is.
+    fn clear<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self, Option<Point>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let at = match self.at {
             Some(p) => Some(p),
             None => self.driver.cursor()?,
         };
-        if at.is_some_and(|p| !self.rig.watch.make_way(p)) {
-            anyhow::bail!("the client's own window is in the way");
-        }
-        Ok(at)
+        let r = match at.is_none_or(|p| self.rig.watch.make_way(p)) {
+            true => f(self, at),
+            false => Err(anyhow::anyhow!("the client's own window is in the way")),
+        };
+        self.rig.watch.passed();
+        r
     }
 
     /// The user may write on, if they want to, before we do.
@@ -349,31 +356,35 @@ impl Ctx<'_> {
     }
 
     fn click(&mut self, b: MouseButton, count: u32) -> anyhow::Result<()> {
-        let at = self.clear()?;
-        if let Some(p) = at {
-            self.rig.watch.pressed(p);
-        }
-        self.driver.click(b, count)
+        self.driver.free()?;
+        self.clear(|c, at| {
+            if let Some(p) = at {
+                c.rig.watch.pressed(p);
+            }
+            c.driver.click(b, count)
+        })
     }
 
     fn press(&mut self, b: MouseButton) -> anyhow::Result<()> {
-        let at = self.clear()?;
-        *self.down = Some(b);
-        self.driver.button(b, Dir::Press)?;
-        if let Some(p) = at {
-            self.rig.watch.pressed(p);
-        }
-        Ok(())
+        self.driver.free()?;
+        self.clear(|c, at| {
+            *c.down = Some(b);
+            c.driver.button(b, Dir::Press)?;
+            if let Some(p) = at {
+                c.rig.watch.pressed(p);
+            }
+            Ok(())
+        })
     }
 
     fn release(&mut self, b: MouseButton) -> anyhow::Result<()> {
-        // Whatever happens, the button must not stay down.
-        let way = self.clear();
+        // Whatever happens, the button must not stay down. The way is clear for long enough.
+        let way = self.clear(|_, _| Ok(()));
         if *self.down == Some(b) {
             *self.down = None;
         }
         self.driver.button(b, Dir::Release)?;
-        way.map(|_| ())
+        way
     }
 
     fn with_keys<T>(
@@ -508,8 +519,8 @@ impl Ctx<'_> {
                     ScrollDirection::Right => (n, 0),
                 };
                 self.my_turn()?;
-                self.clear()?;
-                self.driver.scroll(dx, dy)
+                self.driver.free()?;
+                self.clear(|c, _| c.driver.scroll(dx, dy))
             }
             Action::TypeText { text } => {
                 self.keyboard()?;
@@ -658,6 +669,9 @@ impl InputDriver for Marked {
     // None of these presses anything.
     fn with(&mut self, mods: &[String]) -> anyhow::Result<bool> {
         self.inner.with(mods)
+    }
+    fn free(&mut self) -> anyhow::Result<()> {
+        self.inner.free()
     }
     fn hover(&mut self) -> anyhow::Result<()> {
         self.inner.hover()

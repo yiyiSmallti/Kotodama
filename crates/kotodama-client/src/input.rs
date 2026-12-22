@@ -121,6 +121,10 @@ pub trait InputDriver {
     fn with(&mut self, _mods: &[String]) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Waits until the user has let go of the mouse. The model clicks next.
+    fn free(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// What lies under the pointer should notice it for a while.
     fn hover(&mut self) -> anyhow::Result<()> {
         Ok(())
