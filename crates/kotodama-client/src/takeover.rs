@@ -149,7 +149,8 @@ pub struct Takeover {
 
 fn lately(at: &AtomicU64, now_us: u64, within_us: u64) -> bool {
     match at.load(SeqCst) {
-        0 => false,
+        // Never, or it is not over yet.
+        0 | u64::MAX => false,
         at => now_us < at + within_us,
     }
 }
@@ -807,6 +808,23 @@ mod tests {
         assert_eq!(d.ms(9_000), []);
         assert!(d.model.occupied(d.now));
         assert_eq!(d.ms(2_000), []);
+        assert!(!d.model.occupied(d.now));
+    }
+
+    #[test]
+    fn listens_after_its_own_keys_and_not_while_it_holds_one() {
+        let mut d = Desk::new();
+        d.model = Takeover::new(true);
+        d.button = true;
+        assert_eq!(d.ms(80), []);
+        d.button = false;
+        assert_eq!(d.ms(2_000), []);
+        assert!(d.model.user(d.now).busy && !d.model.occupied(d.now));
+        d.model.own_keys(None);
+        assert!(!d.model.occupied(d.now));
+        d.model.own_keys(Some(d.now));
+        assert!(d.model.occupied(d.now));
+        assert_eq!(d.ms(300), []);
         assert!(!d.model.occupied(d.now));
     }
 

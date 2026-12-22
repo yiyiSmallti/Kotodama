@@ -24,7 +24,6 @@ struct Stroke {
     time: u32,
     vk: VIRTUAL_KEY,
     down: bool,
-    ours: bool,
 }
 
 /// What the guard has caught. The system may not tell anybody of that.
@@ -36,13 +35,7 @@ pub fn heard(time: u32, vk: VIRTUAL_KEY, down: bool) {
     let mut all = CAUGHT.lock().unwrap_or_else(|e| e.into_inner());
     // There may be nobody who asks for them.
     if all.len() < 1000 {
-        let ours = false;
-        all.push(Stroke {
-            time,
-            vk,
-            down,
-            ours,
-        });
+        all.push(Stroke { time, vk, down });
     }
 }
 
@@ -54,8 +47,7 @@ struct Down {
 
 pub struct Probe {
     window: HWND,
-    theirs: Down,
-    ours: Down,
+    down: Down,
 }
 
 const KEYBOARDS: u16 = 6;
@@ -92,8 +84,7 @@ impl Probe {
         ensure!(!window.is_null(), "no window to listen with: {}", error());
         let probe = Self {
             window,
-            theirs: Down::default(),
-            ours: Down::default(),
+            down: Down::default(),
         };
         ensure!(
             register(RIDEV_INPUTSINK, window),
@@ -141,34 +132,29 @@ impl InputProbe for Probe {
             match input.flatten() {
                 Some(r) if r.header.dwType == RIM_TYPEKEYBOARD => {
                     let k = unsafe { r.data.keyboard };
-                    if k.VKey < NO_KEY {
+                    if k.VKey < NO_KEY && k.ExtraInformation as usize != OURS {
                         keys.push(Stroke {
                             time: m.time,
                             vk: k.VKey,
                             down: u32::from(k.Flags) & RI_KEY_BREAK == 0,
-                            ours: k.ExtraInformation as usize == OURS,
                         });
                     }
                 }
                 Some(r) if r.header.dwType == RIM_TYPEMOUSE => {
                     let k = unsafe { r.data.mouse };
-                    let ours = k.ulExtraInformation as usize == OURS;
-                    let who = if ours {
-                        &mut self.ours
-                    } else {
-                        &mut self.theirs
-                    };
-                    let flags = u32::from(unsafe { k.Anonymous.Anonymous.usButtonFlags });
-                    for b in BUTTONS {
-                        if flags & b != 0 {
-                            who.buttons |= b;
+                    if k.ulExtraInformation as usize != OURS {
+                        let flags = u32::from(unsafe { k.Anonymous.Anonymous.usButtonFlags });
+                        for b in BUTTONS {
+                            if flags & b != 0 {
+                                self.down.buttons |= b;
+                            }
+                            if flags & b << 1 != 0 {
+                                self.down.buttons &= !b;
+                            }
                         }
-                        if flags & b << 1 != 0 {
-                            who.buttons &= !b;
+                        if k.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
+                            PLACED.store(true, SeqCst);
                         }
-                    }
-                    if !ours && k.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
-                        PLACED.store(true, SeqCst);
                     }
                 }
                 _ => {}
@@ -176,46 +162,34 @@ impl InputProbe for Probe {
             unsafe { DispatchMessageW(&m) };
         }
         // It may be up again by now.
-        let mut tapped = [Set::default(); 2];
+        let mut tapped = Set::default();
         // The clock starts over every few weeks.
         let start = keys.first().map_or(0, |k| k.time);
         keys.sort_by_key(|k| k.time.wrapping_sub(start) as i32);
         for k in keys {
-            let who = if k.ours {
-                &mut self.ours
-            } else {
-                &mut self.theirs
-            };
-            who.keys.put(plain(k.vk), k.down);
+            self.down.keys.put(plain(k.vk), k.down);
             if k.down {
-                tapped[usize::from(k.ours)].put(plain(k.vk), true);
+                tapped.put(plain(k.vk), true);
             }
         }
         let mut at = POINT::default();
         if unsafe { GetCursorPos(&mut at) } == 0 {
             // Another desktop is there, such as the one that asks for a password.
-            (self.theirs, self.ours) = Default::default();
+            self.down = Down::default();
             return None;
         }
-        let held = |d: Down, tapped: Set| {
-            let keys = d.keys.or(tapped);
-            Held {
-                escape: keys.iter().any(|k| k == VK_ESCAPE),
-                key: !keys.is_empty(),
-                letter: keys.iter().any(is_letter),
-                chord: keys.iter().any(is_chord),
-                button: d.buttons != 0,
-            }
-        };
-        let theirs = held(self.theirs, tapped[0]);
-        let all = Down {
-            keys: self.theirs.keys.or(self.ours.keys),
-            buttons: self.theirs.buttons | self.ours.buttons,
+        let keys = self.down.keys.or(tapped);
+        let held = Held {
+            escape: keys.iter().any(|k| k == VK_ESCAPE),
+            key: !keys.is_empty(),
+            letter: keys.iter().any(is_letter),
+            chord: keys.iter().any(is_chord),
+            button: self.down.buttons != 0,
         };
         Some(InputSample {
             cursor: (at.x, at.y),
-            theirs,
-            any: held(all, tapped[0].or(tapped[1])),
+            theirs: held,
+            any: held,
         })
     }
 }

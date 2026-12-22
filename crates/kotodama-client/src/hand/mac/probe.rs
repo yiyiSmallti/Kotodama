@@ -22,7 +22,6 @@ struct Stroke {
     time: u64,
     what: What,
     down: bool,
-    ours: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -42,7 +41,6 @@ pub fn heard(time: u64, code: u16, down: bool) {
             time,
             what: What::Key(code),
             down,
-            ours: false,
         });
     }
 }
@@ -58,8 +56,7 @@ type Heard = RefCell<Vec<Stroke>>;
 pub struct Probe {
     tap: Tap,
     heard: Box<Heard>,
-    theirs: Down,
-    ours: Down,
+    down: Down,
 }
 
 const BUTTONS: [(CGEventType, bool); 6] = [
@@ -91,8 +88,7 @@ impl Probe {
         Ok(Self {
             tap,
             heard,
-            theirs: Down::default(),
-            ours: Down::default(),
+            down: Down::default(),
         })
     }
 }
@@ -116,13 +112,12 @@ unsafe extern "C-unwind" fn hear(
             (What::Button(n as u16), down)
         })
     };
-    // Those that we pass on have been heard already.
-    if let (Some((what, down)), false) = (stroke, mark(e) == THEIRS) {
+    // Not what we do, and what we only pass on has been heard already.
+    if let (Some((what, down)), false) = (stroke, [OURS, THEIRS].contains(&mark(e))) {
         all.borrow_mut().push(Stroke {
             time: CGEvent::timestamp(Some(e)),
             what,
             down,
-            ours: mark(e) == OURS,
         });
     }
     event.as_ptr()
@@ -135,41 +130,30 @@ impl InputProbe for Probe {
         all.append(&mut self.heard.borrow_mut());
         all.sort_by_key(|s| s.time);
         // It may be up again by now.
-        let mut tapped = [Down::default(); 2];
+        let mut tapped = Down::default();
         for s in all {
-            let who = if s.ours {
-                &mut self.ours
-            } else {
-                &mut self.theirs
-            };
-            let tapped = &mut tapped[usize::from(s.ours)];
             let (now, once, n) = match s.what {
                 What::Key(CAPS_LOCK) => continue,
-                What::Key(n) => (&mut who.keys, &mut tapped.keys, n),
-                What::Button(n) => (&mut who.buttons, &mut tapped.buttons, n),
+                What::Key(n) => (&mut self.down.keys, &mut tapped.keys, n),
+                What::Button(n) => (&mut self.down.buttons, &mut tapped.buttons, n),
             };
             now.put(n, s.down);
             if s.down {
                 once.put(n, true);
             }
         }
-        let held = |d: Down| Held {
-            escape: d.keys.iter().any(|k| k == ESCAPE),
-            key: !d.keys.is_empty(),
-            letter: d.keys.iter().any(is_letter),
-            chord: d.keys.iter().any(is_chord),
-            button: !d.buttons.is_empty(),
+        let keys = self.down.keys.or(tapped.keys);
+        let held = Held {
+            escape: keys.iter().any(|k| k == ESCAPE),
+            key: !keys.is_empty(),
+            letter: keys.iter().any(is_letter),
+            chord: keys.iter().any(is_chord),
+            button: !self.down.buttons.or(tapped.buttons).is_empty(),
         };
-        let or = |a: Down, b: Down| Down {
-            keys: a.keys.or(b.keys),
-            buttons: a.buttons.or(b.buttons),
-        };
-        let theirs = or(self.theirs, tapped[0]);
-        let ours = or(self.ours, tapped[1]);
         Some(InputSample {
             cursor: cursor()?,
-            theirs: held(theirs),
-            any: held(or(theirs, ours)),
+            theirs: held,
+            any: held,
         })
     }
 }
