@@ -13,8 +13,12 @@ impl Set {
         }
     }
 
+    pub fn has(&self, key: u16) -> bool {
+        self.0[usize::from(key) / 64 % 4] >> (key % 64) & 1 != 0
+    }
+
     pub fn iter(self) -> impl Iterator<Item = u16> {
-        (0..256).filter(move |key| self.0[usize::from(*key) / 64] >> (key % 64) & 1 != 0)
+        (0..256).filter(move |key| self.has(*key))
     }
 
     pub fn is_empty(&self) -> bool {

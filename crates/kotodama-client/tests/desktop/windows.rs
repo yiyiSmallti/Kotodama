@@ -68,6 +68,8 @@ pub fn press(key: &str, down: bool) {
     send(input);
 }
 
+pub fn inventory() {}
+
 static FIELD: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 static TEXT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 /// All of the text is selected.
@@ -217,7 +219,7 @@ unsafe extern "system" fn all(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
 pub fn window(args: &[String]) {
     let n: Vec<i32> = args[1..].iter().map(|a| a.parse().unwrap()).collect();
     SLOW.store(n[2] as u64, SeqCst);
-    kotodama_client::hand::see_every_pixel();
+    kotodama_client::hand::prepare();
     let title: Vec<u16> = args[0].encode_utf16().chain([0]).collect();
     unsafe {
         let me = GetModuleHandleW(null());

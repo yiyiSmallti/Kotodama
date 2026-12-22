@@ -44,6 +44,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p kotodama-client --features native --lib
       - run: cargo test -p kotodama-client --features native --test desktop
+        if: ${{ !cancelled() }}
         env:
           KOTODAMA_DESKTOP: 1
           RUST_LOG: warn,kotodama_client::hand=debug

@@ -9,7 +9,9 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{
+    CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
+};
 use objc2_core_graphics::*;
 use objc2_foundation::{
     ns_string, NSDate, NSDefaultRunLoopMode, NSObject, NSPoint, NSRect, NSSize, NSString,
@@ -67,21 +69,15 @@ pub fn button(down: bool) {
     mouse(what, cursor());
 }
 
-/// What a key writes.
-fn writes(code: u16) -> String {
-    let e = CGEvent::new_keyboard_event(None, code, true).unwrap();
-    CGEvent::set_flags(Some(&e), CGEventFlags::empty());
-    let (mut n, mut to) = (0, [0u16; 4]);
-    unsafe { CGEvent::keyboard_get_unicode_string(Some(&e), 4, &mut n, to.as_mut_ptr()) };
-    String::from_utf16_lossy(&to[..n as usize])
-}
+/// What the keys write, by their number.
+const KEYS: &str = "asdfhgzxcv\u{a7}bqweryt123465=97-80]ou[ip\nlj'k;\\,/nm.\t ";
 
 pub fn press(key: &str, down: bool) {
     let code = match key {
         "shift" => 0x38,
         "ctrl" => 0x3b,
         "escape" => 0x35,
-        c => (0..0x33).find(|code| writes(*code) == c).unwrap(),
+        c => KEYS.chars().position(|k| c == k.to_string()).unwrap() as u16,
     };
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
     let e = CGEvent::new_keyboard_event(source.as_deref(), code, down).unwrap();
@@ -97,6 +93,38 @@ pub fn press(key: &str, down: bool) {
     }
     CGEvent::set_flags(Some(&e), flags);
     send(&e);
+}
+
+/// What there is on the screen, for those who have only the log.
+pub fn inventory() {
+    let which = CGWindowListOption::OptionOnScreenOnly;
+    let start = Instant::now();
+    let all = CGWindowListCopyWindowInfo(which, 0).unwrap();
+    println!("windows, after {:?}:", start.elapsed());
+    let all: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
+        unsafe { CFRetained::cast_unchecked(all) };
+    for w in all.iter() {
+        let number = |k| w.get(k)?.downcast::<CFNumber>().ok()?.as_f64();
+        let name = |k| Some(w.get(k)?.downcast::<CFString>().ok()?.to_string());
+        let mut r = CGRect::default();
+        unsafe {
+            let bounds = w.get(kCGWindowBounds).unwrap();
+            let bounds = bounds.downcast::<CFDictionary>().unwrap();
+            CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut r);
+            println!(
+                "  {:?} {:?} {:?} level {:?} alpha {:?} at {} {} size {} {}",
+                name(kCGWindowOwnerName).unwrap_or_default(),
+                name(kCGWindowName).unwrap_or_default(),
+                number(kCGWindowNumber),
+                number(kCGWindowLayer),
+                number(kCGWindowAlpha),
+                r.origin.x,
+                r.origin.y,
+                r.size.width,
+                r.size.height
+            );
+        }
+    }
 }
 
 static CHANGED: AtomicBool = AtomicBool::new(false);

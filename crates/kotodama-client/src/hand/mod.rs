@@ -43,9 +43,11 @@ pub const OURS: u32 = 0x6b74_6f31;
 #[cfg(not(target_os = "linux"))]
 const THEIRS: u32 = 0x6b74_6f32;
 
-/// To be called before anything else: some systems tell programs that know nothing of dense
-/// displays sizes that are not true.
-pub fn see_every_pixel() {
+/// To be called on the main thread before anything else. Some systems tell programs that know
+/// nothing of dense displays sizes that are not true; some tell nobody else about the keyboard.
+pub fn prepare() {
+    #[cfg(target_os = "macos")]
+    mac::learn();
     #[cfg(windows)]
     win::see_every_pixel();
 }

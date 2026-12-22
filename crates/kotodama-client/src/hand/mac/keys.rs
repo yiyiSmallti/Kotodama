@@ -1,8 +1,13 @@
 //! Which key of the keyboard is which.
 
 use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::sync::OnceLock;
 
-use objc2_core_graphics::{CGEvent, CGEventFlags as Flags};
+use objc2_core_foundation::{CFData, CFRetained, CFString, CFType, Type};
+use objc2_core_graphics::CGEventFlags as Flags;
+
+use crate::hand::set::Set;
 
 pub const ESCAPE: u16 = 0x35;
 pub const RETURN: u16 = 0x24;
@@ -67,38 +72,128 @@ pub fn is_chord(code: u16) -> bool {
     matches!(code, 0x36 | 0x37 | 0x3a | 0x3b | 0x3d | 0x3e)
 }
 
-/// What a key writes.
-pub fn writes(code: u16, with: Flags) -> Option<char> {
-    let e = CGEvent::new_keyboard_event(None, code, true)?;
-    CGEvent::set_flags(Some(&e), with);
-    let (mut n, mut to) = (0, [0u16; 4]);
-    unsafe { CGEvent::keyboard_get_unicode_string(Some(&e), 4, &mut n, to.as_mut_ptr()) };
-    let mut all = char::decode_utf16(to[..(n as usize).min(4)].iter().copied());
-    match (all.next(), all.next()) {
-        (Some(Ok(c)), None) => Some(c),
-        _ => None,
-    }
-}
-
-pub fn is_letter(code: u16) -> bool {
-    writes(code, Flags::empty()).is_some_and(char::is_alphabetic)
-}
-
 /// Which key writes what, and with which others.
 pub type Layout = HashMap<char, (u16, Flags)>;
 
-pub fn layout() -> Layout {
+static LAYOUT: OnceLock<Layout> = OnceLock::new();
+
+/// The keyboard as it was when the program started.
+pub fn layout() -> &'static Layout {
+    LAYOUT.get_or_init(|| read(american))
+}
+
+/// Finds out what the keys of this keyboard write. Only the main thread may ask.
+pub fn learn() {
+    if unsafe { libc::pthread_main_np() } == 0 {
+        return;
+    }
+    if let Some(keyboard) = Keyboard::current() {
+        let _ = LAYOUT.set(read(|code, shift| keyboard.writes(code, shift)));
+    }
+}
+
+fn read(writes: impl Fn(u16, bool) -> Option<char>) -> Layout {
     let mut all = Layout::new();
     // Japanese keyboards have some of their own.
-    let keys = (0..RETURN).chain(RETURN + 1..TAB).chain([0x32, 0x5d, 0x5e]);
-    for code in keys {
-        for with in [Flags::empty(), Flags::MaskShift] {
-            if let Some(c) = writes(code, with).filter(|c| !c.is_control()) {
+    let keys = (0..RETURN).chain(RETURN + 1..TAB).chain(TAB + 1..0x33);
+    for code in keys.chain([0x5d, 0x5e]) {
+        for shift in [false, true] {
+            if let Some(c) = writes(code, shift).filter(|c| !c.is_control()) {
+                let with = if shift { SHIFTED } else { Flags::empty() };
                 all.entry(c).or_insert((code, with));
             }
         }
     }
     all
+}
+
+/// What most keyboards write, more or less.
+fn american(code: u16, shift: bool) -> Option<char> {
+    const PLAIN: &str = "asdfhgzxcv\u{a7}bqweryt123465=97-80]ou[ip\nlj'k;\\,/nm.\t `";
+    const SHIFT: &str = "ASDFHGZXCV\u{b1}BQWERYT!@#$^%+(&_*)}OU{IP\nLJ\"K:|<?NM>\t ~";
+    let all = if shift { SHIFT } else { PLAIN };
+    all.chars().nth(code.into())
+}
+
+pub fn is_letter(code: u16) -> bool {
+    static LETTERS: OnceLock<Set> = OnceLock::new();
+    let find = || {
+        let mut all = Set::default();
+        for (c, (code, _)) in layout() {
+            if c.is_alphabetic() {
+                all.put(*code, true);
+            }
+        }
+        all
+    };
+    LETTERS.get_or_init(find).has(code)
+}
+
+/// The left Shift key.
+const SHIFTED: Flags = Flags(Flags::MaskShift.0 | 0x02);
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C-unwind" {
+    static kTISPropertyUnicodeKeyLayoutData: &'static CFString;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> Option<NonNull<CFType>>;
+    fn TISGetInputSourceProperty(of: &CFType, name: &CFString) -> *const CFData;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const u8,
+        code: u16,
+        action: u16,
+        modifiers: u32,
+        kind: u32,
+        options: u32,
+        dead: *mut u32,
+        most: usize,
+        n: *mut usize,
+        to: *mut u16,
+    ) -> i32;
+}
+
+/// The keyboard that the user has chosen.
+struct Keyboard {
+    layout: CFRetained<CFData>,
+    kind: u32,
+}
+
+impl Keyboard {
+    fn current() -> Option<Self> {
+        unsafe {
+            let source = CFRetained::from_raw(TISCopyCurrentKeyboardLayoutInputSource()?);
+            let layout = TISGetInputSourceProperty(&source, kTISPropertyUnicodeKeyLayoutData);
+            Some(Self {
+                layout: layout.as_ref()?.retain(),
+                kind: LMGetKbdType().into(),
+            })
+        }
+    }
+
+    /// Nothing for keys that only put an accent on the next letter.
+    fn writes(&self, code: u16, shift: bool) -> Option<char> {
+        const DOWN: u16 = 0;
+        let (mut dead, mut n, mut to) = (0, 0, [0u16; 4]);
+        let r = unsafe {
+            UCKeyTranslate(
+                self.layout.byte_ptr(),
+                code,
+                DOWN,
+                if shift { 2 } else { 0 },
+                self.kind,
+                0,
+                &mut dead,
+                to.len(),
+                &mut n,
+                to.as_mut_ptr(),
+            )
+        };
+        let mut all = char::decode_utf16(to[..n.min(4)].iter().copied());
+        match (r, all.next(), all.next()) {
+            (0, Some(Ok(c)), None) => Some(c),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -118,10 +213,11 @@ mod tests {
 
     #[test]
     fn letters() {
-        let all = layout();
-        assert!(all.len() > 80, "{all:?}");
-        for (c, (code, with)) in all {
-            assert_eq!(writes(code, with), Some(c));
-        }
+        let all = read(american);
+        assert_eq!(all[&'a'], (0, Flags::empty()));
+        assert_eq!(all[&'.'], (0x2f, Flags::empty()));
+        assert_eq!(all[&'~'], (0x32, SHIFTED));
+        assert_eq!(all.len(), 2 * 48 + 1);
+        assert!(is_letter(0) && !is_letter(0x2f));
     }
 }

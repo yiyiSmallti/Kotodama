@@ -22,7 +22,7 @@ use tracing::debug;
 
 use super::{off, shows, Act, Caught, Rect, Seat, Strokes, SETTLE};
 use guard::Guard;
-use keys::{modifier, named, Layout, CAPS_LOCK, RETURN, TAB};
+use keys::{layout, modifier, named, CAPS_LOCK, RETURN, TAB};
 
 mod guard;
 mod keys;
@@ -30,6 +30,7 @@ mod probe;
 mod sys;
 mod tap;
 
+pub use keys::learn;
 pub use probe::Probe;
 
 const OURS: i64 = super::OURS as i64;
@@ -88,7 +89,6 @@ unsafe impl Send for Source {}
 pub struct Desk {
     source: Source,
     guard: Guard,
-    layout: Option<Layout>,
     /// The window that had the keyboard when we last looked, and when that was.
     front: Option<Win>,
     looked: Instant,
@@ -175,8 +175,11 @@ impl Desk {
     pub fn open() -> Result<Self> {
         ensure!(sys::trusted(), FORBIDDEN);
         sys::be_impatient();
-        let discreet = sys::discreet();
-        debug!("windows can have the keyboard without coming to the front: {discreet}");
+        debug!(
+            letters = layout().len(),
+            discreet = sys::discreet(),
+            "the keyboard is known"
+        );
         // What the user holds does not count for what we press,
         let source = CGEventSource::new(CGEventSourceStateID::Private);
         let source = source.context("macOS does not make events for us")?;
@@ -194,7 +197,6 @@ impl Desk {
         Ok(Self {
             source: Source(source),
             guard: Guard::new(),
-            layout: None,
             front: None,
             looked: Instant::now(),
             before: Vec::new(),
@@ -381,11 +383,7 @@ impl Seat for Desk {
         let mut found = named(key).map(|code| (code, Flags::empty()));
         let mut all = key.chars();
         if let (None, Some(c), None) = (found, all.next(), all.next()) {
-            found = self
-                .layout
-                .get_or_insert_with(keys::layout)
-                .get(&c)
-                .copied();
+            found = layout().get(&c).copied();
         }
         let (code, with) = found.with_context(|| format!("no key for {key:?}"))?;
         Ok(Key {
@@ -396,13 +394,12 @@ impl Seat for Desk {
     }
 
     fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<Key>>> {
-        let layout = self.layout.get_or_insert_with(keys::layout);
         let one = |c: char| {
             let (key, text) = match c {
                 '\n' => (Some(&(RETURN, Flags::empty())), None),
                 '\t' => (Some(&(TAB, Flags::empty())), None),
                 c if c.is_control() => return Vec::new(),
-                c => (layout.get(&c), Some(c)),
+                c => (layout().get(&c), Some(c)),
             };
             let (code, with) = key.copied().unwrap_or((0, Flags::empty()));
             let key = Key { code, with, text };
@@ -522,8 +519,6 @@ impl Seat for Desk {
 
     fn tidy(&mut self) -> Result<()> {
         self.guard.rest();
-        // The user may choose another one in the meantime.
-        self.layout = None;
         Ok(())
     }
 }

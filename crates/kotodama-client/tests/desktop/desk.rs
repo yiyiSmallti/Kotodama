@@ -58,7 +58,7 @@ pub fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or("warn".into()))
         .init();
-    hand::see_every_pixel();
+    hand::prepare();
     let mut d = Desk {
         page: Window::open("Page", (20, 30), 0),
         note: Window::open("Note", (520, 60), 0),
@@ -75,6 +75,7 @@ pub fn main() {
     let n = WRONG.load(SeqCst);
     println!("{n} things went wrong");
     if n > 0 {
+        system::inventory();
         picture();
     }
     drop(d);
@@ -532,15 +533,13 @@ impl Model {
             glide: false,
         };
         let (tx, done) = unbounded_channel();
-        let open = || {
-            let d = hand::open(Realm {
-                origin: (0, 0),
-                scale: 1.0,
-                start: Point::new(640, 40),
-            })?;
-            Ok(d as Box<dyn InputDriver>)
-        };
-        let executor = Executor::spawn(open, rig, tx).unwrap();
+        let hand = hand::open(Realm {
+            origin: (0, 0),
+            scale: 1.0,
+            start: Point::new(640, 40),
+        });
+        let hand: Box<dyn InputDriver + Send> = hand.unwrap();
+        let executor = Executor::spawn(move || Ok(hand as _), rig, tx).unwrap();
         let (trip, trips) = unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         spawn_poller(

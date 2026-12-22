@@ -387,7 +387,7 @@ fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, quit: bool) {
 
 fn main() -> anyhow::Result<()> {
     #[cfg(feature = "native")]
-    kotodama_client::hand::see_every_pixel();
+    kotodama_client::hand::prepare();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

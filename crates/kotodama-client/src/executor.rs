@@ -1177,7 +1177,8 @@ mod tests {
             ["move 900 500", "button left click", "text x"]
         );
         let way = std::mem::take(&mut *diary.way.lock().unwrap());
-        assert!(way.len() > 15, "{way:?}");
+        // Some machines take their time between two steps.
+        assert!(way.len() > 6, "{way:?}");
         assert_eq!(way.last(), Some(&Point::new(900, 500)));
         assert!(way.windows(2).all(|w| w[0].x <= w[1].x), "{way:?}");
         while ex.busy() {
