@@ -102,6 +102,16 @@ pub fn is_modifier(k: &str) -> bool {
 /// Low-level input operations, in physical screen pixels.
 pub trait InputDriver {
     fn move_to(&mut self, p: Point) -> anyhow::Result<()>;
+    /// One position on the way of a gliding pointer.
+    fn pass(&mut self, p: Point) -> anyhow::Result<()> {
+        self.move_to(p)
+    }
+    /// The units in which the OS tells where the cursor is.
+    fn to_os(&self, p: Point) -> (i32, i32) {
+        (p.x, p.y)
+    }
+    /// There is nothing to do for the moment.
+    fn rest(&mut self) {}
     fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()>;
     /// Positive `dy` scrolls down, positive `dx` scrolls right (wheel clicks).
     fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()>;
@@ -141,6 +151,10 @@ impl InputDriver for DryRunDriver {
     fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
         self.pos = Some(p);
         self.push(format!("move {} {}", p.x, p.y));
+        Ok(())
+    }
+    fn pass(&mut self, p: Point) -> anyhow::Result<()> {
+        self.pos = Some(p);
         Ok(())
     }
     fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
@@ -251,9 +265,14 @@ mod native {
 
     impl InputDriver for NativeDriver {
         fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
-            let x = (p.x as f32 / self.input_scale).round() as i32 + self.origin.0;
-            let y = (p.y as f32 / self.input_scale).round() as i32 + self.origin.1;
+            let (x, y) = self.to_os(p);
             Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)
+        }
+        fn to_os(&self, p: Point) -> (i32, i32) {
+            (
+                (p.x as f32 / self.input_scale).round() as i32 + self.origin.0,
+                (p.y as f32 / self.input_scale).round() as i32 + self.origin.1,
+            )
         }
         fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
             let b = match b {

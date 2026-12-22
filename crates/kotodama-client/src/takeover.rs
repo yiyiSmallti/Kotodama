@@ -1,19 +1,31 @@
-//! Local kill switch: the user grabbing the mouse or pressing Esc stops the
-//! model at once, without a network round trip.
+//! Local kill switch: Esc stops the model at once, without a network round
+//! trip. So does grabbing the mouse, if the model uses the same one.
 //!
-//! A poller samples the physical cursor and the Esc key every few
-//! milliseconds. Anything that happens while the executor is *not* injecting
-//! input (plus a short grace period for injected events to settle) is the
-//! user: the executor's queue is cancelled locally on the spot, new actions
-//! are refused for a hold period, and the gateway is told afterwards
-//! (`stop` with reason `physical_takeover`) so it can interrupt the model.
+//! A poller samples the physical cursor and the keyboard every few
+//! milliseconds. On a trip the executor's queue is cancelled locally on the
+//! spot, new actions are refused for a hold period, and the gateway is told
+//! afterwards (`stop` with reason `physical_takeover`) so it can interrupt the
+//! model. Esc trips only if there is something to stop; else it is just a key.
+//!
+//! If the model has a pointer of its own (see [`Takeover::new`]), the user may
+//! do with the mouse whatever they like. If the two share one, the poller tells
+//! the user's hand from the model's: while the executor injects input (plus a
+//! short grace period for the events to settle) the cursor belongs where it was
+//! put, and if it leaves that path again and again, the user is pulling. At any
+//! other time all movement is the user's. It counts only while the model uses
+//! the desktop. If it does nothing at the moment, its next action merely waits
+//! until the hand rests, and while the user is asked something they may need
+//! the mouse to answer.
+//!
+//! Either way an action waits for a pause while the user types.
 //!
 //! Polling instead of OS hooks keeps this portable (X11, macOS, Windows via
 //! `device_query`), at the cost of up to one poll interval of latency. It can
 //! not see input on Wayland.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kotodama_media::SessionClock;
@@ -22,12 +34,32 @@ use tracing::info;
 
 use crate::executor::Executor;
 
+/// A hand that has not moved for this long rests.
+const REST_US: u64 = 250_000;
+/// Somebody who has not touched a key for this long pauses.
+const PAUSE_US: u64 = 350_000;
+/// An action waits this long for the hand to rest. Then the user has the mouse.
+const PATIENCE_US: u64 = 2_000_000;
+/// Between two actions the model still has the mouse, up to this pause.
+const BETWEEN_US: u64 = 2_500_000;
+/// Just after an answer the hand is still on the mouse, and means nothing by it.
+const LENIENT_US: u64 = 700_000;
+/// Movement counts from where the cursor last stood still for this long.
+const STILL_US: u64 = 500_000;
+/// How many of the model's last cursor positions are remembered, and how far
+/// from one of them (px) the cursor may be found.
+const TRAIL: usize = 24;
+const TOLERANCE: i32 = 3;
+/// A position off the trail counts 2, one on it takes 1 back; the user is
+/// pulling at this sum. A single jump is some program moving the cursor.
+const PULL: u32 = 6;
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TakeoverConfig {
-    /// Cursor movement (px, OS units) between polls that counts as the user.
+    /// Cursor movement (px, OS units) that counts as the user.
     pub move_threshold_px: i32,
-    /// After an injected action ends, ignore input this long (event latency).
+    /// After an injected action ends, the cursor may still follow it this long (event latency).
     pub grace_ms: u64,
     /// After a takeover, refuse new actions this long (renewed while the user keeps going).
     pub hold_ms: u64,
@@ -37,7 +69,7 @@ pub struct TakeoverConfig {
 impl Default for TakeoverConfig {
     fn default() -> Self {
         Self {
-            move_threshold_px: 4,
+            move_threshold_px: 8,
             grace_ms: 150,
             hold_ms: 1500,
             poll_ms: 5,
@@ -45,40 +77,147 @@ impl Default for TakeoverConfig {
     }
 }
 
-/// Shared between the executor (which marks when it injects input) and the
-/// poller (which marks takeovers).
+/// Who has the mouse: shared between the executor (which tells what it
+/// injects), the poller (which tells what the user does) and the session loop
+/// (which knows what the model is up to). All times are on the session clock.
 #[derive(Default)]
 pub struct Takeover {
+    /// The model has a pointer of its own.
+    apart: bool,
     injecting: AtomicBool,
-    /// Session clock when the last injected action ended.
+    /// When the last injected input ended.
     last_inject_end_us: AtomicU64,
+    /// An Esc seen before this may be ours.
+    own_escape_until_us: AtomicU64,
+    /// Where the model put the cursor lately, in the units of [`InputSample`].
+    trail: Mutex<VecDeque<(i32, i32)>>,
     /// No actions run before this time.
     hold_until_us: AtomicU64,
+    /// When the user last moved the mouse, or held a key; 0 = never.
+    moved_us: AtomicU64,
+    typed_us: AtomicU64,
+    /// Since when an action waits for the user's hand to rest; 0 = none does.
+    waiting_us: AtomicU64,
+    lenient_until_us: AtomicU64,
+    /// A question waits for the user.
+    asking: AtomicBool,
+    /// The model was told something, or began on its own, and is not done.
+    turn: AtomicBool,
+    /// The model's voice can be heard until then.
+    talks_until_us: AtomicU64,
 }
 
 impl Takeover {
+    /// `apart`: the model does not move the user's cursor, so that the user
+    /// moving it means nothing.
+    pub fn new(apart: bool) -> Self {
+        Self {
+            apart,
+            ..Self::default()
+        }
+    }
+
     pub fn begin_inject(&self) {
-        self.injecting.store(true, Ordering::SeqCst);
+        self.injecting.store(true, SeqCst);
     }
 
     pub fn end_inject(&self, now_us: u64) {
-        self.last_inject_end_us.store(now_us, Ordering::SeqCst);
-        self.injecting.store(false, Ordering::SeqCst);
+        self.last_inject_end_us.store(now_us, SeqCst);
+        self.injecting.store(false, SeqCst);
     }
 
-    /// Whether input seen now may come from our own injection.
+    /// The model is about to put the cursor there.
+    pub fn expect(&self, at: (i32, i32)) {
+        let mut t = self.trail.lock().unwrap_or_else(|e| e.into_inner());
+        if t.len() == TRAIL {
+            t.pop_front();
+        }
+        t.push_back(at);
+    }
+
+    fn expected(&self, (x, y): (i32, i32)) -> bool {
+        let t = self.trail.lock().unwrap_or_else(|e| e.into_inner());
+        t.iter()
+            .any(|(a, b)| (a - x).abs().max((b - y).abs()) <= TOLERANCE)
+    }
+
+    /// The model presses Esc itself (`None`), or let go of it at that time.
+    pub fn own_escape(&self, ended_us: Option<u64>) {
+        self.own_escape_until_us
+            .store(ended_us.unwrap_or(u64::MAX), SeqCst);
+    }
+
+    /// Whether the cursor may be moving because of us.
     pub fn maybe_ours(&self, now_us: u64, grace_us: u64) -> bool {
-        self.injecting.load(Ordering::SeqCst)
-            || now_us < self.last_inject_end_us.load(Ordering::SeqCst) + grace_us
+        self.injecting.load(SeqCst) || now_us < self.last_inject_end_us.load(SeqCst) + grace_us
     }
 
     pub fn hold(&self, until_us: u64) {
-        self.hold_until_us.fetch_max(until_us, Ordering::SeqCst);
+        self.hold_until_us.fetch_max(until_us, SeqCst);
     }
 
     /// The user has (recently) taken over: actions must not run.
     pub fn held(&self, now_us: u64) -> bool {
-        now_us < self.hold_until_us.load(Ordering::SeqCst)
+        now_us < self.hold_until_us.load(SeqCst)
+    }
+
+    /// The user is asked something, or no longer.
+    pub fn ask(&self, on: bool) {
+        self.asking.store(on, SeqCst);
+    }
+
+    /// The user answered, most likely with the mouse.
+    pub fn answered(&self, now_us: u64) {
+        self.lenient_until_us.store(now_us + LENIENT_US, SeqCst);
+        self.moved_us.store(now_us, SeqCst);
+        self.hold_until_us.store(0, SeqCst);
+        self.ask(false);
+    }
+
+    /// The model has something to answer or to do, or is done with it.
+    pub fn turn(&self, open: bool) {
+        self.turn.store(open, SeqCst);
+    }
+
+    pub fn talks_until(&self, us: u64) {
+        self.talks_until_us.store(us, SeqCst);
+    }
+
+    /// The user is in the middle of something that an action would disturb.
+    pub fn occupied(&self, now_us: u64) -> bool {
+        let lately = |at: &AtomicU64, us: u64| match at.load(SeqCst) {
+            0 => false,
+            at => now_us < at + us,
+        };
+        lately(&self.typed_us, PAUSE_US) || !self.apart && lately(&self.moved_us, REST_US)
+    }
+
+    /// An action waits since then for the user to pause; `None`: no longer.
+    pub fn wait(&self, since_us: Option<u64>) {
+        self.waiting_us
+            .store(since_us.map_or(0, |t| t.max(1)), SeqCst);
+    }
+
+    /// There is something that Esc can stop.
+    fn engaged(&self, now_us: u64, busy: bool) -> bool {
+        busy || self.turn.load(SeqCst)
+            || self.asking.load(SeqCst)
+            || now_us < self.talks_until_us.load(SeqCst)
+    }
+
+    /// Moving the mouse now takes it away from the model.
+    fn has_mouse(&self, now_us: u64, busy: bool) -> bool {
+        let answers = self.asking.load(SeqCst) || now_us < self.lenient_until_us.load(SeqCst);
+        if self.apart || answers {
+            return false;
+        }
+        match self.waiting_us.load(SeqCst) {
+            0 => {
+                let last = self.last_inject_end_us.load(SeqCst);
+                busy || self.turn.load(SeqCst) && now_us < last + BETWEEN_US
+            }
+            since => now_us > since + PATIENCE_US,
+        }
     }
 }
 
@@ -94,6 +233,8 @@ pub enum Trip {
 pub struct InputSample {
     pub cursor: (i32, i32),
     pub escape_down: bool,
+    /// Any key is down.
+    pub key_down: bool,
 }
 
 /// Source of [`InputSample`]s: the OS in production, a fake in tests.
@@ -104,43 +245,94 @@ pub trait InputProbe {
 /// Builds the probe on the poller thread (OS handles need not be `Send`).
 pub type ProbeFactory = Box<dyn FnOnce() -> anyhow::Result<Box<dyn InputProbe>> + Send>;
 
-/// Pure decision logic, fed one sample per poll.
+/// Tells what the user does from one sample per poll.
 #[derive(Default)]
 pub struct Detector {
     last: Option<InputSample>,
+    /// Where the cursor rested. Movement counts from there, so that a slow
+    /// hand is noticed as well.
+    rest: (i32, i32),
+    /// When it last changed its place.
+    changed_us: u64,
+    /// How much speaks for the user pulling against the model.
+    pull: u32,
     /// The current Esc press already tripped.
     esc_tripped: bool,
 }
 
 impl Detector {
-    pub fn observe(
+    /// `busy`: the executor has something to do. Returns what the user did if
+    /// it stops the model.
+    pub fn poll(
         &mut self,
         s: InputSample,
-        maybe_ours: bool,
+        now_us: u64,
+        model: &Takeover,
+        busy: bool,
         cfg: &TakeoverConfig,
     ) -> Option<Trip> {
+        let grace_us = cfg.grace_ms * 1000;
         let prev = self.last.replace(s);
+
         if !s.escape_down {
             self.esc_tripped = false;
+        } else if !self.esc_tripped && model.engaged(now_us, busy) {
+            // Once per press. An Esc we injected is released before the grace
+            // period ends; one still held after it is the user's.
+            let own = model.own_escape_until_us.load(SeqCst);
+            if own == 0 || now_us >= own.saturating_add(grace_us) {
+                self.esc_tripped = true;
+                return Some(Trip::Escape);
+            }
         }
-        if maybe_ours {
-            // Our own moves and key presses: just follow along.
+
+        if s.key_down && !model.maybe_ours(now_us, grace_us) {
+            model.typed_us.store(now_us.max(1), SeqCst);
+        }
+
+        let Some(prev) = prev else {
+            self.rest = s.cursor;
+            return None;
+        };
+        let changed = s.cursor != prev.cursor;
+        if changed {
+            self.changed_us = now_us;
+        }
+        let (dx, dy) = (s.cursor.0 - self.rest.0, s.cursor.1 - self.rest.1);
+        let theirs = if model.maybe_ours(now_us, grace_us) {
+            self.rest = s.cursor;
+            if changed && model.expected(s.cursor) {
+                self.pull = self.pull.saturating_sub(1);
+            } else if changed {
+                self.pull += 2;
+            }
+            self.pull >= PULL
+        } else {
+            self.pull = 0;
+            let far = dx.abs().max(dy.abs()) >= cfg.move_threshold_px;
+            if far || now_us > self.changed_us + STILL_US {
+                self.rest = s.cursor;
+            }
+            far
+        };
+        if !theirs {
             return None;
         }
-        // Once per press. An Esc we injected is released before the grace
-        // period ends; one still held after it is the user's.
-        if s.escape_down && !self.esc_tripped {
-            self.esc_tripped = true;
-            return Some(Trip::Escape);
+        self.pull = 0;
+        model.moved_us.store(now_us.max(1), SeqCst);
+        if model.held(now_us) {
+            // Still at it.
+            model.hold(now_us + cfg.hold_ms * 1000);
+            return None;
         }
-        let prev = prev?;
-        let (dx, dy) = (s.cursor.0 - prev.cursor.0, s.cursor.1 - prev.cursor.1);
-        (dx.abs().max(dy.abs()) >= cfg.move_threshold_px).then_some(Trip::MouseMoved { dx, dy })
+        model
+            .has_mouse(now_us, busy)
+            .then_some(Trip::MouseMoved { dx, dy })
     }
 }
 
 /// Starts the poller thread. On a takeover it cancels `executor` immediately,
-/// holds new actions, and reports the first trip of each episode on `trips`.
+/// holds new actions, and reports the trip on `trips`.
 /// Returns once the probe is open (or failed to open).
 pub fn spawn_poller(
     make_probe: ProbeFactory,
@@ -166,19 +358,15 @@ pub fn spawn_poller(
                 }
             };
             let mut det = Detector::default();
-            let grace_us = cfg.grace_ms * 1000;
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(SeqCst) {
                 if let Some(s) = probe.sample() {
                     let now = clock.now_us();
-                    if let Some(trip) = det.observe(s, state.maybe_ours(now, grace_us), &cfg) {
-                        let new_episode = !state.held(now);
+                    if let Some(trip) = det.poll(s, now, &state, executor.busy(), &cfg) {
                         state.hold(now + cfg.hold_ms * 1000);
                         executor.cancel_all();
-                        if new_episode {
-                            info!(?trip, "physical takeover: cancelled queued actions");
-                            if trips.send(trip).is_err() {
-                                break;
-                            }
+                        info!(?trip, "physical takeover: cancelled queued actions");
+                        if trips.send(trip).is_err() {
+                            break;
                         }
                     }
                 }
@@ -222,6 +410,7 @@ mod native {
             Some(InputSample {
                 cursor: m.coords,
                 escape_down: keys.contains(&Keycode::Escape),
+                key_down: !keys.is_empty(),
             })
         }
     }
@@ -231,41 +420,231 @@ mod native {
 mod tests {
     use super::*;
 
-    fn s(x: i32, y: i32, esc: bool) -> InputSample {
-        InputSample {
-            cursor: (x, y),
-            escape_down: esc,
+    /// A poller with a clock of its own.
+    struct Desk {
+        now: u64,
+        at: (i32, i32),
+        esc: bool,
+        key: bool,
+        busy: bool,
+        model: Takeover,
+        det: Detector,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let mut d = Self {
+                now: 10_000_000,
+                at: (100, 100),
+                esc: false,
+                key: false,
+                busy: false,
+                model: Takeover::default(),
+                det: Detector::default(),
+            };
+            assert_eq!(d.ms(50), []);
+            d
+        }
+
+        /// Lets this many milliseconds pass, one poll every five.
+        fn ms(&mut self, ms: u64) -> Vec<Trip> {
+            self.hand(ms, (0, 0))
+        }
+
+        /// The same, while the user moves the mouse by `by` pixels per poll.
+        fn hand(&mut self, ms: u64, by: (i32, i32)) -> Vec<Trip> {
+            let cfg = TakeoverConfig::default();
+            let mut trips = vec![];
+            for _ in 0..ms / 5 {
+                self.now += 5_000;
+                self.at = (self.at.0 + by.0, self.at.1 + by.1);
+                let s = InputSample {
+                    cursor: self.at,
+                    escape_down: self.esc,
+                    key_down: self.esc || self.key,
+                };
+                let trip = self.det.poll(s, self.now, &self.model, self.busy, &cfg);
+                if trip.is_some() {
+                    self.model.hold(self.now + cfg.hold_ms * 1000);
+                    // Like the executor, which is cancelled.
+                    self.busy = false;
+                }
+                trips.extend(trip);
+            }
+            trips
+        }
+
+        /// The model moves the cursor along x, one step per poll, while the
+        /// user pulls by `pull` in between.
+        fn glide(&mut self, steps: i32, pull: (i32, i32)) -> Vec<Trip> {
+            let mut trips = vec![];
+            let from = self.at;
+            for i in 1..=steps {
+                let to = (from.0 + 20 * i, from.1);
+                self.model.begin_inject();
+                self.model.expect(to);
+                self.at = to;
+                self.model.end_inject(self.now);
+                trips.extend(self.hand(5, pull));
+            }
+            trips
         }
     }
 
     #[test]
-    fn detects_user_input_but_not_ours() {
-        let cfg = TakeoverConfig::default();
-        let mut d = Detector::default();
-        assert_eq!(d.observe(s(0, 0, false), false, &cfg), None); // first sample
-        assert_eq!(d.observe(s(2, 1, false), false, &cfg), None); // jitter
-        assert_eq!(
-            d.observe(s(30, 1, false), false, &cfg),
-            Some(Trip::MouseMoved { dx: 28, dy: 0 })
-        );
-        // The executor moved the cursor: not a takeover, and the new position is the baseline.
-        assert_eq!(d.observe(s(500, 400, false), true, &cfg), None);
-        assert_eq!(d.observe(s(500, 400, false), false, &cfg), None);
-        // Esc once per press; our own (short) Esc presses are ignored.
-        assert_eq!(d.observe(s(500, 400, true), true, &cfg), None);
-        assert_eq!(d.observe(s(500, 400, false), false, &cfg), None);
-        assert_eq!(
-            d.observe(s(500, 400, true), false, &cfg),
-            Some(Trip::Escape)
-        );
-        assert_eq!(d.observe(s(500, 400, true), false, &cfg), None);
-        // Pressed during our injection window and still held after it: the user's.
-        assert_eq!(d.observe(s(500, 400, false), false, &cfg), None);
-        assert_eq!(d.observe(s(500, 400, true), true, &cfg), None);
-        assert_eq!(
-            d.observe(s(500, 400, true), false, &cfg),
-            Some(Trip::Escape)
-        );
+    fn a_grab_stops_a_model_at_work_once() {
+        let mut d = Desk::new();
+        d.busy = true;
+        // A bump against the table does not count.
+        assert_eq!(d.hand(5, (3, 2)), []);
+        assert_eq!(d.ms(1000), []);
+        assert_eq!(d.hand(5, (4, 0)), []);
+        // A slow hand does, though it never makes a leap.
+        let trips = d.hand(100, (1, 0));
+        assert!(matches!(trips[..], [Trip::MouseMoved { .. }]), "{trips:?}");
+        // The rest of the movement belongs to the same grab, and prolongs the hold.
+        d.busy = true;
+        assert_eq!(d.hand(3000, (3, 1)), []);
+        assert!(d.model.held(d.now + 1_400_000));
+        assert_eq!(d.ms(1600), []);
+        assert!(!d.model.held(d.now));
+    }
+
+    #[test]
+    fn an_idle_model_leaves_the_mouse_to_the_user() {
+        let mut d = Desk::new();
+        assert_eq!(d.hand(2000, (5, 3)), []);
+        // It does not start to act while the hand moves.
+        assert!(d.model.occupied(d.now));
+        d.model.wait(Some(d.now));
+        d.busy = true;
+        assert_eq!(d.hand(1900, (5, 3)), []);
+        assert_eq!(d.ms(200), []);
+        assert!(d.model.occupied(d.now));
+        assert_eq!(d.ms(100), []);
+        assert!(!d.model.occupied(d.now));
+        // But it does not wait for ever.
+        d.model.wait(Some(d.now));
+        let trips = d.hand(2100, (5, 3));
+        assert_eq!(trips.len(), 1);
+        assert!(d.model.held(d.now));
+    }
+
+    #[test]
+    fn between_two_actions_the_model_still_has_the_mouse() {
+        let mut d = Desk::new();
+        d.model.turn(true);
+        d.model.end_inject(d.now);
+        assert_eq!(d.ms(1000), []);
+        assert_eq!(d.hand(50, (10, 0)).len(), 1);
+
+        // Later it has let go, even if it is still thinking or talking.
+        let mut d = Desk::new();
+        d.model.turn(true);
+        d.model.end_inject(d.now);
+        assert_eq!(d.ms(2600), []);
+        assert_eq!(d.hand(500, (10, 0)), []);
+    }
+
+    #[test]
+    fn follows_the_models_own_moves_and_notices_a_pull_against_them() {
+        let mut d = Desk::new();
+        d.busy = true;
+        assert_eq!(d.glide(40, (0, 0)), []);
+        assert_eq!(d.ms(400), []);
+        // Some program moves the cursor once: to a dialog's default button.
+        assert_eq!(d.glide(5, (0, 0)), []);
+        d.at = (700, 700);
+        assert_eq!(d.ms(400), []);
+        // The user holds against it.
+        let trips = d.glide(10, (-6, 5));
+        assert_eq!(trips.len(), 1, "{trips:?}");
+        // The same just after an action, in the grace period.
+        let mut d = Desk::new();
+        d.busy = true;
+        assert_eq!(d.glide(3, (0, 0)), []);
+        assert_eq!(d.hand(25, (0, 7)).len(), 1);
+    }
+
+    #[test]
+    fn a_question_is_answered_with_the_mouse() {
+        let mut d = Desk::new();
+        d.busy = true;
+        d.model.turn(true);
+        d.model.ask(true);
+        assert_eq!(d.hand(3000, (4, 4)), []);
+        // They click yes and move on. The model waits for the hand to rest.
+        d.model.answered(d.now);
+        assert!(d.model.occupied(d.now));
+        assert_eq!(d.hand(600, (4, 4)), []);
+        assert_eq!(d.ms(300), []);
+        assert!(!d.model.occupied(d.now));
+        // From then on it is a grab again.
+        assert_eq!(d.hand(100, (4, 4)).len(), 1);
+    }
+
+    #[test]
+    fn two_pointers_do_not_get_in_each_others_way() {
+        let mut d = Desk::new();
+        d.model = Takeover::new(true);
+        d.busy = true;
+        d.model.turn(true);
+        assert_eq!(d.hand(3000, (7, 3)), []);
+        assert!(!d.model.occupied(d.now));
+        // An action would still come between the letters of a word.
+        d.key = true;
+        assert_eq!(d.ms(80), []);
+        d.key = false;
+        assert_eq!(d.ms(300), []);
+        assert!(d.model.occupied(d.now));
+        assert_eq!(d.ms(100), []);
+        assert!(!d.model.occupied(d.now));
+        // Esc is what stops it.
+        d.esc = true;
+        assert_eq!(d.ms(20), [Trip::Escape]);
+    }
+
+    #[test]
+    fn esc_stops_whatever_there_is_to_stop() {
+        let press = |d: &mut Desk| {
+            d.esc = true;
+            let trips = d.ms(300);
+            d.esc = false;
+            assert_eq!(d.ms(50), []);
+            trips
+        };
+        // Nothing: Esc is just a key.
+        assert_eq!(press(&mut Desk::new()), []);
+        // One press, one trip, however long it is held.
+        let mut d = Desk::new();
+        d.busy = true;
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        // A question, a thinking model, a voice.
+        let mut d = Desk::new();
+        d.model.ask(true);
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        d.model.ask(false);
+        d.model.turn(true);
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        d.model.turn(false);
+        assert_eq!(press(&mut d), []);
+        d.model.talks_until(d.now + 1_000_000);
+        assert_eq!(press(&mut d), [Trip::Escape]);
+
+        // In the middle of the model's own input, too...
+        let mut d = Desk::new();
+        d.busy = true;
+        d.model.begin_inject();
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        // ...but not if it is the model that presses it,
+        d.busy = true;
+        d.model.own_escape(None);
+        assert_eq!(press(&mut d), []);
+        d.model.own_escape(Some(d.now));
+        d.esc = true;
+        assert_eq!(d.ms(140), []);
+        // unless it stays down longer than the model held it.
+        assert_eq!(d.ms(50), [Trip::Escape]);
     }
 
     #[test]
@@ -279,5 +658,7 @@ mod tests {
         assert!(!t.maybe_ours(1_200_000, 150_000));
         t.hold(2_000_000);
         assert!(t.held(1_999_999) && !t.held(2_000_000));
+        t.answered(1_500_000);
+        assert!(!t.held(1_500_000));
     }
 }

@@ -16,6 +16,8 @@ default = []
 native = ["dep:xcap", "dep:enigo"]
 # Microphone capture (cpal).
 mic = ["dep:cpal"]
+# Plays the model's voice (cpal).
+speaker = ["dep:cpal"]
 # Local kill switch: physical mouse movement or Esc stops the model (device_query).
 kill-switch = ["dep:device_query"]
 

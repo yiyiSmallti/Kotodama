@@ -23,7 +23,7 @@ use kotodama_media::{SessionClock, Vad, VadConfig, VadEvent};
 use kotodama_proto::record::{LatencySummary, Percentiles, RecordEvent, SessionMeta, Verdict};
 use kotodama_proto::{
     Action, ActionResult, ActionStatus, ClientMsg, CropInfo, GatewayMsg, MediaPacket, ModelInput,
-    ModelOutput, StreamGeometry, PROTOCOL_VERSION,
+    ModelOutput, StreamGeometry, PROTOCOL_VERSION, STOP_MUTED,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -92,6 +92,18 @@ impl Latency {
     }
 }
 
+/// An action that waits for the human: it needs a yes itself, or it was
+/// planned to run after one that does.
+struct Held {
+    action_id: String,
+    action: Action,
+    frame_seq: Option<u32>,
+    crop: Option<String>,
+    /// What the human is asked (the action in stream pixels, and why).
+    /// `None`: it only waits for its turn.
+    ask: Option<(Action, String)>,
+}
+
 struct State {
     session_id: String,
     clock: SessionClock,
@@ -104,8 +116,9 @@ struct State {
     playback_until_us: u64,
     /// Actions sent to the client and not yet reported, with dispatch time.
     in_flight: HashMap<String, u64>,
-    /// Actions waiting for a human yes/no, with the frame they were decided on.
-    awaiting_confirm: HashMap<String, (Action, Option<u32>, Option<String>)>,
+    /// The first one waits for a yes or no, the others for the first one. Empty
+    /// if the human has nothing to decide.
+    held: VecDeque<Held>,
     /// Ids already answered or cancelled, to ignore late duplicates.
     closed_ids: HashSet<String>,
     /// The model has produced output since the user last finished speaking.
@@ -123,6 +136,17 @@ struct State {
     crops: VecDeque<CropInfo>,
     lat: Latency,
     rec: Option<Recorder>,
+}
+
+impl State {
+    /// Something is going on that a new turn of the user cuts short. Speech
+    /// that is still being played counts, even if the model is done with it.
+    fn busy(&self, now: u64) -> bool {
+        self.model_active
+            || !self.in_flight.is_empty()
+            || !self.held.is_empty()
+            || now < self.playback_until_us
+    }
 }
 
 /// Outbound messages to the client go through a writer task so that a slow
@@ -256,7 +280,7 @@ where
         echo_tail_us: cfg.echo_tail_ms * 1000,
         playback_until_us: 0,
         in_flight: HashMap::new(),
-        awaiting_confirm: HashMap::new(),
+        held: VecDeque::new(),
         closed_ids: HashSet::new(),
         model_active: false,
         pending_speech_end: None,
@@ -405,11 +429,7 @@ async fn on_media(
                     if let Some(r) = &st.rec {
                         r.event(RecordEvent::SpeechStart { gw_us: now });
                     }
-                    if st.barge_in
-                        && (st.model_active
-                            || !st.in_flight.is_empty()
-                            || !st.awaiting_confirm.is_empty())
-                    {
+                    if st.barge_in && st.busy(now) {
                         interrupt(st, "barge_in", model_in, out).await;
                     }
                     to_model(
@@ -419,26 +439,7 @@ async fn on_media(
                     )
                     .await;
                 }
-                Some(VadEvent::SpeechEnd { .. }) => {
-                    let _ = out
-                        .send(Out::Json(GatewayMsg::Vad {
-                            speaking: false,
-                            ts_us: now,
-                        }))
-                        .await;
-                    if let Some(r) = &st.rec {
-                        r.event(RecordEvent::SpeechEnd { gw_us: now });
-                    }
-                    st.pending_speech_end = Some(now);
-                    st.pending_speech_end_action = Some(now);
-                    st.model_active = false;
-                    to_model(
-                        st,
-                        model_in,
-                        ModelIn::Control(ModelInput::SpeechEnd { ts_us: now }),
-                    )
-                    .await;
-                }
+                Some(VadEvent::SpeechEnd { .. }) => speech_ended(st, model_in, out).await,
                 None => {}
             }
         }
@@ -454,6 +455,28 @@ async fn on_media(
         }
         MediaPacket::AudioOut(_) => debug!("client sent audio_out; ignored"),
     }
+}
+
+async fn speech_ended(st: &mut State, model_in: &mpsc::Sender<ModelIn>, out: &mpsc::Sender<Out>) {
+    let now = st.clock.now_us();
+    let _ = out
+        .send(Out::Json(GatewayMsg::Vad {
+            speaking: false,
+            ts_us: now,
+        }))
+        .await;
+    if let Some(r) = &st.rec {
+        r.event(RecordEvent::SpeechEnd { gw_us: now });
+    }
+    st.pending_speech_end = Some(now);
+    st.pending_speech_end_action = Some(now);
+    st.model_active = false;
+    to_model(
+        st,
+        model_in,
+        ModelIn::Control(ModelInput::SpeechEnd { ts_us: now }),
+    )
+    .await;
 }
 
 /// Number of recent crops an action may refer to.
@@ -477,6 +500,60 @@ fn crop_to_stream(st: &State, crop_id: &str, action: &Action) -> Result<Action, 
     Ok(action.map_points(|p| st.geometry.to_stream(info.to_screen(p))))
 }
 
+/// Tells the model that an action never ran.
+async fn refuse(
+    st: &mut State,
+    action_id: String,
+    status: ActionStatus,
+    why: &str,
+    model_in: &mpsc::Sender<ModelIn>,
+) {
+    let now = st.clock.now_us();
+    st.closed_ids.insert(action_id.clone());
+    let r = ActionResult {
+        action_id,
+        status,
+        error: Some(why.into()),
+        ts_us: now,
+        after_frame_seq: st.last_frame_seq,
+    };
+    if let Some(rec) = &st.rec {
+        rec.event(RecordEvent::ActionResult {
+            gw_us: now,
+            result: r.clone(),
+        });
+    }
+    to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
+}
+
+/// Asks the human about the first held action, if there is one.
+async fn ask(st: &State, out: &mpsc::Sender<Out>) {
+    let Some(h) = st.held.front() else { return };
+    if let Some((action, reason)) = h.ask.clone() {
+        let action_id = h.action_id.clone();
+        let _ = out
+            .send(Out::Json(GatewayMsg::ConfirmAction {
+                action_id,
+                action,
+                reason,
+            }))
+            .await;
+    }
+}
+
+/// The human said yes to the first held action: runs it and those that only
+/// waited for it, then asks about the next one.
+async fn release(st: &mut State, out: &mpsc::Sender<Out>) {
+    if let Some(first) = st.held.front_mut() {
+        first.ask = None;
+    }
+    while st.held.front().is_some_and(|h| h.ask.is_none()) {
+        let Some(h) = st.held.pop_front() else { break };
+        dispatch(st, h.action_id, h.action, h.frame_seq, h.crop, out).await;
+    }
+    ask(st, out).await;
+}
+
 /// Stops the model and drops everything queued on the client.
 async fn interrupt(
     st: &mut State,
@@ -489,20 +566,10 @@ async fn interrupt(
     st.model_active = false;
     // The client stops playback on cancel.
     st.playback_until_us = now;
-    let mut ids: Vec<String> = st.in_flight.keys().cloned().collect();
-    // Actions awaiting confirmation never reached the executor: answer them here.
-    let awaiting: Vec<String> = st.awaiting_confirm.drain().map(|(id, _)| id).collect();
-    for id in awaiting {
-        st.closed_ids.insert(id.clone());
-        let r = ActionResult {
-            action_id: id.clone(),
-            status: ActionStatus::Cancelled,
-            error: Some(reason.into()),
-            ts_us: now,
-            after_frame_seq: st.last_frame_seq,
-        };
-        to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
-        ids.push(id);
+    let cancelled = st.in_flight.len() + st.held.len();
+    // Actions held back never reached the client: answer them here.
+    for h in std::mem::take(&mut st.held) {
+        refuse(st, h.action_id, ActionStatus::Cancelled, reason, model_in).await;
     }
     if let Some(r) = &st.rec {
         r.event(RecordEvent::Interrupt {
@@ -526,7 +593,7 @@ async fn interrupt(
             reason: reason.into(),
         }))
         .await;
-    debug!(session = %st.session_id, cancelled = ids.len(), "interrupt: {reason}");
+    debug!(session = %st.session_id, cancelled, "interrupt: {reason}");
 }
 
 async fn on_client(
@@ -546,7 +613,7 @@ async fn on_client(
                 });
             }
             // Typed input is a complete turn: treat it like the end of speech for latency.
-            if st.barge_in && (st.model_active || !st.in_flight.is_empty()) {
+            if st.barge_in && st.busy(now) {
                 interrupt(st, "new_user_text", model_in, out).await;
             }
             st.pending_speech_end = Some(now);
@@ -579,9 +646,10 @@ async fn on_client(
             action_id,
             approved,
         } => {
-            let Some((action, frame_seq, crop)) = st.awaiting_confirm.remove(&action_id) else {
+            // Only the first one has been asked about. An answer to anything else is late.
+            if st.held.front().is_none_or(|h| h.action_id != action_id) {
                 return;
-            };
+            }
             if let Some(rec) = &st.rec {
                 rec.event(RecordEvent::Confirmation {
                     gw_us: now,
@@ -590,22 +658,42 @@ async fn on_client(
                 });
             }
             if approved {
-                dispatch(st, action_id, action, frame_seq, crop, out).await;
-            } else {
-                st.closed_ids.insert(action_id.clone());
-                let r = ActionResult {
-                    action_id,
-                    status: ActionStatus::Blocked,
-                    error: Some("declined by the user".into()),
-                    ts_us: now,
-                    after_frame_seq: st.last_frame_seq,
-                };
-                to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
+                release(st, out).await;
+                return;
+            }
+            st.held.pop_front();
+            refuse(
+                st,
+                action_id,
+                ActionStatus::Blocked,
+                "declined by the user",
+                model_in,
+            )
+            .await;
+            // What was to follow was planned on top of it.
+            for h in std::mem::take(&mut st.held) {
+                refuse(
+                    st,
+                    h.action_id,
+                    ActionStatus::Cancelled,
+                    "an earlier action was declined",
+                    model_in,
+                )
+                .await;
             }
         }
         ClientMsg::Stop { reason, .. } => {
             let reason = reason.unwrap_or_else(|| "user_stop".into());
-            interrupt(st, &reason, model_in, out).await
+            // What was heard of the sentence is over, but nobody waits for an answer.
+            let cut_off = reason == STOP_MUTED && st.vad.close();
+            if cut_off {
+                speech_ended(st, model_in, out).await;
+            }
+            interrupt(st, &reason, model_in, out).await;
+            if cut_off {
+                st.pending_speech_end = None;
+                st.pending_speech_end_action = None;
+            }
         }
         ClientMsg::Crop(info) => {
             let Some(asked) = st.crop_requests.remove(&info.req_id) else {
@@ -688,7 +776,7 @@ async fn on_model(
                 });
             }
             if st.in_flight.contains_key(&action_id)
-                || st.awaiting_confirm.contains_key(&action_id)
+                || st.held.iter().any(|h| h.action_id == action_id)
                 || st.closed_ids.contains(&action_id)
             {
                 warn!(session = %st.session_id, "model reused action id {action_id}; ignored");
@@ -706,15 +794,7 @@ async fn on_model(
                             reason: Some(why.clone()),
                         });
                     }
-                    st.closed_ids.insert(action_id.clone());
-                    let r = ActionResult {
-                        action_id,
-                        status: ActionStatus::Blocked,
-                        error: Some(why),
-                        ts_us: now,
-                        after_frame_seq: st.last_frame_seq,
-                    };
-                    to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
+                    refuse(st, action_id, ActionStatus::Blocked, &why, model_in).await;
                     return;
                 }
             };
@@ -727,32 +807,31 @@ async fn on_model(
                     reason: d.reason.clone(),
                 });
             }
-            match d.verdict {
-                Verdict::Allow => dispatch(st, action_id, action, frame_seq, crop, out).await,
-                Verdict::Confirm => {
-                    let reason = d.reason.unwrap_or_default();
-                    st.awaiting_confirm
-                        .insert(action_id.clone(), (action, frame_seq, crop));
-                    // The human sees the action in stream pixels, like every other one.
-                    let _ = out
-                        .send(Out::Json(GatewayMsg::ConfirmAction {
-                            action_id,
-                            action: checked,
-                            reason,
-                        }))
-                        .await;
-                }
+            let ask_for = match d.verdict {
                 Verdict::Block => {
-                    st.closed_ids.insert(action_id.clone());
-                    let r = ActionResult {
-                        action_id,
-                        status: ActionStatus::Blocked,
-                        error: d.reason,
-                        ts_us: now,
-                        after_frame_seq: st.last_frame_seq,
-                    };
-                    to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
+                    let why = d.reason.unwrap_or_else(|| "blocked".into());
+                    refuse(st, action_id, ActionStatus::Blocked, &why, model_in).await;
+                    return;
                 }
+                // Actions run in the order the model planned them, so while one
+                // waits for the human, those after it wait as well.
+                Verdict::Allow if st.held.is_empty() => {
+                    dispatch(st, action_id, action, frame_seq, crop, out).await;
+                    return;
+                }
+                Verdict::Allow => None,
+                // The human sees the action in stream pixels, like every other one.
+                Verdict::Confirm => Some((checked, d.reason.unwrap_or_default())),
+            };
+            st.held.push_back(Held {
+                action_id,
+                action,
+                frame_seq,
+                crop,
+                ask: ask_for,
+            });
+            if st.held.len() == 1 {
+                ask(st, out).await;
             }
         }
         ModelOutput::RequestCrop {

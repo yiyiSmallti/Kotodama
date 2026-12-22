@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -170,6 +169,15 @@ fn driver_factory(
     }
 }
 
+/// What a line typed at a question means, if it is an answer. Empty is a no.
+fn answer(line: &str) -> Option<bool> {
+    match line.to_lowercase().as_str() {
+        "y" | "yes" | "是" | "好" => Some(true),
+        "" | "n" | "no" | "否" | "不" => Some(false),
+        _ => None,
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -238,7 +246,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (user_tx, user_rx) = mpsc::channel(64);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<GatewayMsg>();
-    let pending = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::<String>::new()));
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
 
     // Gateway events -> terminal.
     let p2 = pending.clone();
@@ -271,9 +279,10 @@ async fn main() -> anyhow::Result<()> {
                         "CONFIRM {action_id}: {} ({reason}) — approve? [y/N]",
                         serde_json::to_string(&action).unwrap_or_default()
                     );
-                    p2.lock().unwrap().push_back(action_id);
+                    *p2.lock().unwrap() = Some(action_id);
                 }
                 GatewayMsg::Cancel { reason, .. } => {
+                    *p2.lock().unwrap() = None;
                     eprintln!("cancelled queued actions ({reason})")
                 }
                 GatewayMsg::Vad { speaking, .. } => {
@@ -294,16 +303,23 @@ async fn main() -> anyhow::Result<()> {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let line = line.trim().to_string();
-            let confirm = pending.lock().unwrap().pop_front();
-            let input = match (confirm, line.as_str()) {
-                (Some(id), l) => UserInput::Confirm {
-                    action_id: id,
-                    approved: matches!(l, "y" | "Y" | "yes"),
+            let input = match line.as_str() {
+                "/stop" => UserInput::Stop,
+                "/quit" => UserInput::Quit,
+                l => match (answer(l), pending.lock().unwrap().take()) {
+                    (Some(approved), Some(action_id)) => UserInput::Confirm {
+                        action_id,
+                        approved,
+                    },
+                    // Anything else is said to the model, which settles the question, too.
+                    (_, asked) => {
+                        *pending.lock().unwrap() = asked;
+                        if l.is_empty() {
+                            continue;
+                        }
+                        UserInput::Text(line)
+                    }
                 },
-                (None, "") => continue,
-                (None, "/stop") => UserInput::Stop,
-                (None, "/quit") => UserInput::Quit,
-                (None, _) => UserInput::Text(line),
             };
             let quit = input == UserInput::Quit;
             if user_tx.send(input).await.is_err() || quit {
@@ -320,10 +336,9 @@ async fn main() -> anyhow::Result<()> {
         make_driver,
         ClientIo {
             audio,
-            user: user_rx,
-            events: ev_tx,
             takeover_probe,
             takeovers: Some(trip_tx),
+            ..ClientIo::new(user_rx, ev_tx)
         },
     )
     .await

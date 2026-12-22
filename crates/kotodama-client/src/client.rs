@@ -5,7 +5,8 @@
 //!  mic / file audio ─────────────┼─▶ writer ─▶ gateway
 //!  control (results, text, …) ───┘
 //!  gateway ─▶ reader ─┬ action  ─▶ executor thread ─▶ result ─▶ control
-//!                     ├ cancel  ─▶ executor.cancel_all()
+//!                     ├ cancel  ─▶ executor.cancel_all(), silence
+//!                     ├ audio_out ─▶ loudspeaker
 //!                     ├ request_crop ─▶ 1:1 crop of the newest raw frame ─▶ control
 //!                     └ confirm/text/vad ─▶ UI events
 //! ```
@@ -22,17 +23,19 @@ use kotodama_media::{
 use kotodama_proto::{
     fit_stream_size, ActionResult, ActionStatus, AudioChunk, AudioFormat, ClientMsg, CropInfo,
     GatewayMsg, MediaPacket, Rect, Size, StreamConfig, StreamGeometry, VideoFrame,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, STOP_MUTED,
 };
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-use crate::audio::{CHUNK_MS, SAMPLE_RATE};
+use crate::audio::{Meter, CHUNK_MS, SAMPLE_RATE};
 use crate::capture::ScreenSource;
-use crate::executor::{Executor, FrameHint};
+use crate::executor::{Executor, FrameHint, Rig};
 use crate::input::InputDriver;
+use crate::playback::Player;
 use crate::takeover::{spawn_poller, ProbeFactory, Takeover, TakeoverConfig, Trip};
+use crate::watch::{Unwatched, Watch};
 
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -50,6 +53,12 @@ pub struct ClientConfig {
     /// Crops larger than this (long edge, physical pixels) are downscaled to fit.
     pub crop_max_edge: u32,
     pub crop_jpeg_quality: u8,
+    /// The driver has a pointer of its own and leaves the user's alone, so
+    /// moving the mouse does not stop the model.
+    pub own_pointer: bool,
+    /// Let the pointer glide to its target, so that the user can follow it.
+    /// Costs a few tenths of a second per move.
+    pub glide: bool,
     /// Kill-switch tuning (used when [`ClientIo::takeover_probe`] is set).
     pub takeover: TakeoverConfig,
     pub instructions: Option<String>,
@@ -68,6 +77,8 @@ impl Default for ClientConfig {
             stale_change_fraction: 0.3,
             crop_max_edge: 1280,
             crop_jpeg_quality: 90,
+            own_pointer: false,
+            glide: false,
             takeover: TakeoverConfig::default(),
             instructions: None,
             platform: std::env::consts::OS.into(),
@@ -79,7 +90,12 @@ impl Default for ClientConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub enum UserInput {
     Text(String),
-    Confirm { action_id: String, approved: bool },
+    Confirm {
+        action_id: String,
+        approved: bool,
+    },
+    /// Whether to listen to the microphone. Muting also silences the model.
+    Listen(bool),
     Stop,
     Quit,
 }
@@ -88,6 +104,8 @@ pub type DriverFactory = Box<dyn FnOnce() -> anyhow::Result<Box<dyn InputDriver>
 
 pub struct ClientIo {
     pub audio: Option<mpsc::Receiver<Vec<i16>>>,
+    /// Plays the model's voice; `None`: nobody hears it.
+    pub player: Option<Player>,
     pub user: mpsc::Receiver<UserInput>,
     /// Everything the gateway says, for the UI.
     pub events: mpsc::UnboundedSender<GatewayMsg>,
@@ -95,6 +113,23 @@ pub struct ClientIo {
     pub takeover_probe: Option<ProbeFactory>,
     /// Kill-switch trips (the user grabbed the mouse / pressed Esc), for the UI.
     pub takeovers: Option<mpsc::UnboundedSender<Trip>>,
+    /// Sees what the model does, as it does it.
+    pub watch: Arc<dyn Watch>,
+}
+
+impl ClientIo {
+    /// Only the gateway and the user, without sound or a kill switch.
+    pub fn new(user: mpsc::Receiver<UserInput>, events: mpsc::UnboundedSender<GatewayMsg>) -> Self {
+        Self {
+            audio: None,
+            player: None,
+            user,
+            events,
+            takeover_probe: None,
+            takeovers: None,
+            watch: Arc::new(Unwatched),
+        }
+    }
 }
 
 /// The newest full-resolution capture, kept for crops.
@@ -231,6 +266,76 @@ fn make_crop(
     Ok((info, jpeg))
 }
 
+/// The model's voice, and until when it can be heard.
+struct Voice {
+    player: Option<Player>,
+    takeover: Arc<Takeover>,
+    until_us: u64,
+    warned: bool,
+}
+
+impl Voice {
+    fn say(&mut self, a: &AudioChunk, now_us: u64) {
+        if self.player.as_mut().is_some_and(|p| p.push(a)) {
+            self.until_us = self.until_us.max(now_us) + a.duration_us();
+            self.takeover.talks_until(self.until_us);
+        } else if !std::mem::replace(&mut self.warned, true) {
+            warn!("the model is talking, but there is no loudspeaker to play it on");
+        }
+    }
+
+    fn hush(&mut self) {
+        if let Some(p) = &mut self.player {
+            p.flush();
+        }
+        self.until_us = 0;
+        self.takeover.talks_until(0);
+    }
+}
+
+/// Sends the microphone to the gateway, or silence while the user does not want
+/// to be heard. The timeline goes on either way.
+async fn pump_audio(
+    mut audio: mpsc::Receiver<Vec<i16>>,
+    ctl: mpsc::Sender<Message>,
+    clock: SessionClock,
+    muted: Arc<AtomicBool>,
+    watch: Arc<dyn Watch>,
+) {
+    let mut seq = 0u32;
+    let mut ts = None::<u64>;
+    let mut meter = Meter::mic();
+    let mut floats = Vec::new();
+    while let Some(mut samples) = audio.recv().await {
+        if muted.load(Ordering::Relaxed) {
+            samples.fill(0);
+        }
+        floats.clear();
+        floats.extend(samples.iter().map(|s| *s as f32 / i16::MAX as f32));
+        // Timestamps advance by sample count, anchored to the clock at the first chunk,
+        // so jitter in delivery does not distort the audio timeline.
+        let t = *ts.get_or_insert_with(|| clock.now_us());
+        let chunk = AudioChunk {
+            seq,
+            ts_us: t,
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            samples,
+        };
+        watch.mic(meter.hear(&floats, chunk.duration_us() as f32 / 1e6));
+        ts = Some(t + chunk.duration_us().max(CHUNK_MS as u64 * 1000));
+        seq += 1;
+        if ctl
+            .send(Message::Binary(MediaPacket::AudioIn(chunk).encode().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    watch.mic(0.0);
+}
+
 /// Crops the client produced, newest last; actions may refer to them.
 const KEEP_CROPS: usize = 32;
 
@@ -243,10 +348,12 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let ClientIo {
         audio,
+        player,
         mut user,
         events,
         takeover_probe,
         takeovers,
+        watch,
     } = io;
     let screen_size = screen.size();
     let stream_size = fit_stream_size(screen_size, cfg.max_edge, cfg.max_pixels);
@@ -285,15 +392,22 @@ pub async fn run(
 
     // Executor.
     let (res_tx, mut res_rx) = mpsc::unbounded_channel();
-    let takeover = Arc::new(Takeover::default());
-    let executor = Executor::spawn(
-        make_driver,
+    let takeover = Arc::new(Takeover::new(cfg.own_pointer));
+    let rig = Rig {
         geometry,
         clock,
-        hint.clone(),
-        takeover.clone(),
-        res_tx,
-    )?;
+        hint: hint.clone(),
+        takeover: takeover.clone(),
+        watch: watch.clone(),
+        glide: cfg.glide,
+    };
+    let executor = Executor::spawn(make_driver, rig, res_tx)?;
+    let mut voice = Voice {
+        player,
+        takeover: takeover.clone(),
+        until_us: 0,
+        warned: false,
+    };
 
     // Kill switch: cancels locally first, tells the gateway afterwards.
     let (trip_tx, mut trip_rx) = mpsc::unbounded_channel::<Trip>();
@@ -301,7 +415,7 @@ pub async fn run(
         spawn_poller(
             make_probe,
             cfg.takeover.clone(),
-            takeover,
+            takeover.clone(),
             executor.clone(),
             clock,
             trip_tx,
@@ -349,34 +463,15 @@ pub async fn run(
         }
     });
 
-    // Audio pump.
-    if let Some(mut audio) = audio {
-        let ctl = ctl_tx.clone();
-        tokio::spawn(async move {
-            let mut seq = 0u32;
-            let mut ts = None::<u64>;
-            while let Some(samples) = audio.recv().await {
-                // Timestamps advance by sample count, anchored to the clock at the first chunk,
-                // so jitter in delivery does not distort the audio timeline.
-                let t = *ts.get_or_insert_with(|| clock.now_us());
-                let chunk = AudioChunk {
-                    seq,
-                    ts_us: t,
-                    sample_rate: SAMPLE_RATE,
-                    channels: 1,
-                    samples,
-                };
-                ts = Some(t + chunk.duration_us().max(CHUNK_MS as u64 * 1000));
-                seq += 1;
-                if ctl
-                    .send(Message::Binary(MediaPacket::AudioIn(chunk).encode().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+    let muted = Arc::new(AtomicBool::new(false));
+    if let Some(audio) = audio {
+        tokio::spawn(pump_audio(
+            audio,
+            ctl_tx.clone(),
+            clock,
+            muted.clone(),
+            watch,
+        ));
     }
 
     let send_ctl = |m: ClientMsg| {
@@ -402,6 +497,20 @@ pub async fn run(
                             Ok(m) => m,
                             Err(e) => { warn!("bad gateway message: {e}: {t}"); continue; }
                         };
+                        match &m {
+                            GatewayMsg::Cancel { .. } | GatewayMsg::TurnDone => {
+                                takeover.turn(false);
+                                takeover.ask(false);
+                            }
+                            GatewayMsg::ConfirmAction { .. } => {
+                                takeover.turn(true);
+                                takeover.ask(true);
+                            }
+                            GatewayMsg::Action { .. }
+                            | GatewayMsg::AssistantText { .. }
+                            | GatewayMsg::Vad { speaking: false, .. } => takeover.turn(true),
+                            _ => {}
+                        }
                         match &m {
                             GatewayMsg::Action { action_id, action, frame_seq, crop: None } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
                             GatewayMsg::Action { action_id, action, frame_seq, crop: Some(crop_id) } => {
@@ -471,6 +580,7 @@ pub async fn run(
                                 // since later actions were planned on top of the cancelled ones.
                                 debug!(n = action_ids.len(), "cancel: {reason}");
                                 executor.cancel_all();
+                                voice.hush();
                             }
                             GatewayMsg::Pong { ts_us } => debug!(rtt_ms = (clock.now_us().saturating_sub(*ts_us)) as f64 / 1000.0, "pong"),
                             _ => {}
@@ -478,7 +588,7 @@ pub async fn run(
                         let _ = events.send(m);
                     }
                     Message::Binary(b) => match MediaPacket::decode(&b) {
-                        Ok(MediaPacket::AudioOut(_a)) => { /* playback is a UI concern; see README */ }
+                        Ok(MediaPacket::AudioOut(a)) => voice.say(&a, clock.now_us()),
                         Ok(_) => {}
                         Err(e) => warn!("bad media from gateway: {e}"),
                     },
@@ -493,10 +603,25 @@ pub async fn run(
             }
             u = user.recv() => {
                 match u {
-                    Some(UserInput::Text(text)) => { send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await; }
-                    Some(UserInput::Confirm { action_id, approved }) => { send_ctl(ClientMsg::ConfirmReply { action_id, approved }).await; }
+                    Some(UserInput::Text(text)) => {
+                        takeover.turn(true);
+                        send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await;
+                    }
+                    Some(UserInput::Confirm { action_id, approved }) => {
+                        takeover.answered(clock.now_us());
+                        send_ctl(ClientMsg::ConfirmReply { action_id, approved }).await;
+                    }
+                    Some(UserInput::Listen(on)) => {
+                        muted.store(!on, Ordering::Relaxed);
+                        if !on {
+                            executor.cancel_all();
+                            voice.hush();
+                            send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some(STOP_MUTED.into()) }).await;
+                        }
+                    }
                     Some(UserInput::Stop) => {
                         executor.cancel_all();
+                        voice.hush();
                         send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: None }).await;
                     }
                     Some(UserInput::Quit) | None => break Ok(()),
@@ -504,6 +629,7 @@ pub async fn run(
             }
             Some(trip) = trip_rx.recv() => {
                 warn!(?trip, "user took over: actions stopped");
+                voice.hush();
                 if let Some(t) = &takeovers { let _ = t.send(trip); }
                 send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some("physical_takeover".into()) }).await;
             }
@@ -513,9 +639,17 @@ pub async fn run(
 
     stop.store(true, Ordering::Relaxed);
     executor.cancel_all();
+    voice.hush();
     video.close();
     let _ = ctl_tx.send(Message::Close(None)).await;
     drop(ctl_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    // The process may end now; no key or button may stay down.
+    for _ in 0..100 {
+        if !executor.busy() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     result
 }

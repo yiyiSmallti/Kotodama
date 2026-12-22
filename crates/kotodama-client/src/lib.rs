@@ -6,8 +6,10 @@ pub mod capture;
 pub mod client;
 pub mod executor;
 pub mod input;
+pub mod playback;
 pub mod settings;
 pub mod takeover;
+pub mod watch;
 
 pub use client::{run, ClientConfig, ClientIo, DriverFactory, UserInput};
 pub use settings::{ClientSettings, Screen};
