@@ -139,6 +139,8 @@ trait Seat {
     type Key: Copy;
     /// So long it takes until one that has just got it hears every key.
     const DEAF: Duration = Duration::from_millis(20);
+    /// So long a click may take after [`Seat::act`], until the system is through with it.
+    const ON_ITS_WAY: Duration = Duration::from_millis(100);
 
     fn cursor(&mut self) -> Result<Way>;
     /// Whether a button of the mouse is down, whoever holds it.
@@ -220,6 +222,8 @@ trait Seat {
     }
 }
 
+/// Why nothing can be clicked right now.
+const BUSY: &str = "the user holds a mouse button or a key";
 /// How long the second click of a double click takes to follow.
 const AGAIN: Duration = Duration::from_millis(10);
 /// So long it may take until a menu is there. Some programs ask only then where the cursor is.
@@ -227,7 +231,7 @@ const MENU: Duration = Duration::from_millis(70);
 /// After a right click there is most likely one to come, and it closes at once if its window has
 /// lost the keyboard. That can wait for the slow ones, as long as the user does not type.
 const SLOW_MENU: Duration = Duration::from_millis(600);
-/// A press or a window that does not arrive within this time never will.
+/// A window that does not come to the front within this time never will.
 const ARRIVE: Duration = Duration::from_millis(400);
 /// The user drags something. Then the model waits, up to a point,
 const DRAG: Duration = Duration::from_secs(2);
@@ -438,11 +442,19 @@ impl<S: Seat> Borrow<S> {
                 }
                 return Ok(());
             }
-            ensure!(
-                !held || start.elapsed() < patience,
-                "the user holds a mouse button or a key"
-            );
+            ensure!(!held || start.elapsed() < patience, BUSY);
             sleep(STILL);
+        }
+    }
+
+    /// Finds a good moment to press a button. The user may do that while we aim.
+    fn ready(&mut self) -> Result<()> {
+        loop {
+            self.wait_for_it(BRIEFLY)?;
+            self.aim()?;
+            if self.buttons > 0 || !self.seat.holding()? {
+                return Ok(());
+            }
         }
     }
 
@@ -481,8 +493,7 @@ impl<S: Seat> Borrow<S> {
     }
 
     fn down(&mut self, b: MouseButton) -> Result<()> {
-        self.wait_for_it(BRIEFLY)?;
-        self.aim()?;
+        self.ready()?;
         self.buttons += 1;
         self.act(&[Act::Down(b)])
     }
@@ -509,10 +520,10 @@ impl<S: Seat> Borrow<S> {
         Ok(())
     }
 
-    /// The window manager may look at a click before the program does.
+    /// Waits for a click of ours to get there.
     fn arrive(&mut self, b: MouseButton) -> Result<()> {
         let start = Instant::now();
-        while self.buttons == 0 && self.seat.holding()? && start.elapsed() < ARRIVE {
+        while self.buttons == 0 && start.elapsed() < S::ON_ITS_WAY && self.seat.holding()? {
             sleep(Duration::from_millis(1));
         }
         let now = Instant::now();
@@ -981,8 +992,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
     }
 
     fn click(&mut self, b: MouseButton, count: u32) -> Result<()> {
-        self.wait_for_it(BRIEFLY)?;
-        self.aim()?;
+        self.ready()?;
         let r = self.strike(b, count);
         // Whatever happened, the user gets the cursor back.
         self.done(b).and(r)

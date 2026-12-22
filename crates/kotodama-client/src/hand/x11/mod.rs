@@ -14,21 +14,23 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use kotodama_proto::MouseButton;
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection as _, SequenceNumber};
 use x11rb::cookie::{Cookie, VoidCookie};
 use x11rb::protocol::xinput::{
     ChangeReason, ConnectionExt as _, DeviceClassData, DeviceId, DeviceType,
     EventMask as DeviceEvents, EventMode, GrabMode22, GrabOwner, GrabType, KeyEventFlags,
     ModifierMask, ValuatorMode, XIDeviceInfo, XIEventMask, XIPassiveGrabDeviceReply,
+    X11_EXTENSION_NAME,
 };
 use x11rb::protocol::xkb::{ConnectionExt as _, DeviceSpec, Group};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
-    GetGeometryReply, GetWindowAttributesReply, GrabMode, GrabStatus, InputFocus, KeyButMask,
-    Keycode, Keysym, MapState, ModMask, Property, Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT,
-    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _,
+    CreateWindowAux, EventMask, GetGeometryReply, GetWindowAttributesReply, GrabMode, GrabStatus,
+    InputFocus, KeyButMask, Keycode, Keysym, MapState, ModMask, Property, Window, WindowClass,
+    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    MOTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
@@ -37,12 +39,14 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
 use super::set::Set;
-use super::{minus, plus, shows, Act, Caught, Rect, Seat, Strokes, Way};
+use super::{minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, BUSY};
 use keys::{keysym, named, Keys};
+use stray::{Away, Stray};
 
 mod ime;
 mod keys;
 mod probe;
+mod stray;
 
 pub use probe::Probe;
 
@@ -146,8 +150,22 @@ pub struct Desk {
     dropped: Option<Keycode>,
     /// See [`Seat::placed`].
     placed: bool,
-    /// A button of ours went down, and nothing has moved since.
-    pressed: bool,
+    /// Where we have put the cursor, the time for which it is with us, and what the user presses by
+    /// then. We hear of that only while we watch.
+    put: Way,
+    away: Option<Away>,
+    stray: Option<Stray>,
+    sees: bool,
+    /// Whether our button has gone up when we let go of it. None until the server has come to it.
+    up: Option<bool>,
+    /// The window that was last looked for, the one that the model clicks into, and whether it has.
+    found: Option<Place>,
+    hit: Option<Place>,
+    clicked: bool,
+    /// A window that is never on the screen.
+    unseen: Window,
+    /// The number of the first event that is about a single device.
+    xinput: u8,
     /// We want to know when a menu comes up, and these have.
     listens: bool,
     menus: Vec<Window>,
@@ -230,6 +248,12 @@ impl Desk {
             .get_property(false, root, supported, AtomEnum::ATOM, 0, 1024)?
             .reply()?;
         let managed = can.value32().is_some_and(|mut v| v.any(|a| a == active));
+        let (unseen, kind_of, aux) = (
+            conn.generate_id()?,
+            WindowClass::INPUT_ONLY,
+            CreateWindowAux::new().override_redirect(1),
+        );
+        conn.create_window(0, unseen, root, 0, 0, 1, 1, 0, kind_of, 0, &aux)?;
         let mut desk = Self {
             root,
             conn,
@@ -270,7 +294,16 @@ impl Desk {
             again: None,
             dropped: None,
             placed: false,
-            pressed: false,
+            put: (0, 0),
+            away: None,
+            stray: None,
+            sees: false,
+            up: None,
+            found: None,
+            hit: None,
+            clicked: false,
+            unseen,
+            xinput: 0,
             listens: false,
             menus: Vec::new(),
         };
@@ -301,19 +334,25 @@ impl Desk {
         if let Some(d) = all.iter().find(of) {
             self.types = d.deviceid;
         }
+        let xinput = self.conn.extension_information(X11_EXTENSION_NAME)?;
+        self.xinput = xinput.map_or(0, |x| x.first_event);
         Ok(())
     }
 
-    /// Injects something, when it is sent.
-    fn fake(&self, kind: u8, detail: u8, (x, y): Way) -> Result<()> {
-        self.conn
-            .xtest_fake_input(kind, detail, CURRENT_TIME, self.root, x as i16, y as i16, 0)?;
-        Ok(())
+    /// Injects something, when it is sent. That is the number of it.
+    fn fake(&self, kind: u8, detail: u8, (x, y): Way) -> Result<SequenceNumber> {
+        let (x, y) = (x as i16, y as i16);
+        let sent = self
+            .conn
+            .xtest_fake_input(kind, detail, CURRENT_TIME, self.root, x, y, 0)?;
+        Ok(sent.sequence_number())
     }
 
     /// Takes the cursor there from wherever it is, and tells how far that is.
     fn go(&mut self, to: Way) -> Result<Way> {
         let from = self.settled()?;
+        self.put = to;
+        self.leave()?;
         let (now, way) = self.push(from, minus(to, from))?;
         // The mouse moves on all the time. The rest goes along with what comes next.
         let rest = minus(to, now);
@@ -321,26 +360,38 @@ impl Desk {
         Ok(plus(way, rest))
     }
 
+    /// It has gone so far.
+    fn bring_back(&mut self, from: Way, way: Way) -> Result<()> {
+        let (_, went) = self.push(from, minus((0, 0), way))?;
+        let rest = minus((0, 0), plus(way, went));
+        self.fake(MOTION_NOTIFY_EVENT, RELATIVE, rest)?;
+        Ok(())
+    }
+
     /// Moves the cursor by so much. Tells where it is then, and how far we have moved it.
     ///
     /// The server does not guard our movements against those of the user's mouse. If both come at
     /// the same moment, it may forget one of them. A click would end up in the user's window then,
     /// or their cursor would stay in ours. So have a look, and try again.
-    fn push(&mut self, mut from: Way, by: Way) -> Result<(Way, Way)> {
+    fn push(&mut self, mut from: Way, mut by: Way) -> Result<(Way, Way)> {
         let far = |way: Way| way.0.abs() + way.1.abs();
         let mut way = (0, 0);
-        if by != (0, 0) && std::mem::take(&mut self.pressed) {
-            way = self.feel(from, (by.0.signum(), by.1.signum()))?;
-            from = self.settled()?;
-        }
         for n in 0..TRIES {
-            let left = minus(by, way);
+            let mut left = minus(by, way);
             match n {
                 0 | 1 => self.fake(MOTION_NOTIFY_EVENT, RELATIVE, left)?,
                 // Desktops may have barriers. This jumps over them.
                 _ => self.fake(MOTION_NOTIFY_EVENT, ABSOLUTE, plus(from, left))?,
+            };
+            let mut now = self.settled()?;
+            if now == from && left != (0, 0) {
+                // It may only have to wait. If it has not by now, it is lost.
+                if self.is_taken()?.0 {
+                    let steps = self.feel(from, (left.0.signum(), left.1.signum()))?;
+                    (by, left) = (plus(by, steps), plus(left, steps));
+                }
+                now = self.settled()?;
             }
-            let now = self.settled()?;
             let went = minus(now, from);
             // The user has moved it a little further, or back.
             if far(minus(left, went)) <= far(went) || far(left) <= HAIR {
@@ -452,7 +503,7 @@ impl Desk {
         } else {
             KEY_RELEASE_EVENT
         };
-        self.fake(kind, code, (0, 0))
+        self.fake(kind, code, (0, 0)).map(|_| ())
     }
 
     fn fake_button(&self, button: u8, down: bool) -> Result<()> {
@@ -461,7 +512,7 @@ impl Desk {
         } else {
             BUTTON_RELEASE_EVENT
         };
-        self.fake(kind, button, (0, 0))
+        self.fake(kind, button, (0, 0)).map(|_| ())
     }
 
     fn state(&self) -> Result<u16> {
@@ -591,24 +642,6 @@ impl Desk {
         Ok(if there { now } else { p.focus })
     }
 
-    /// Waits until the server is through with the clicks that it got. A window manager may stop
-    /// it at the first, to have a look. Then the others go to wherever the cursor is by the time
-    /// it goes on.
-    fn arrive(&self) -> Result<()> {
-        let start = Instant::now();
-        let Some(mouse) = self.mouse else {
-            return Ok(());
-        };
-        loop {
-            let now = self.conn.xinput_xi_query_pointer(self.root, mouse)?;
-            if now.reply()?.buttons.iter().all(|b| *b == 0) || start.elapsed() > LOOKS {
-                tracing::trace!("the click took {:?}", start.elapsed());
-                return Ok(());
-            }
-            sleep(Duration::from_micros(100));
-        }
-    }
-
     /// The keyboard goes on from where it stands still.
     fn go_on(&mut self, how: EventMode) -> Result<()> {
         if how == EventMode::REPLAY_DEVICE {
@@ -641,10 +674,18 @@ impl Desk {
     /// Takes in what the server has to say. Returns whether it was anything about keys.
     fn hear(&mut self) -> Result<bool> {
         let mut any = false;
-        while let Some(event) = self.conn.poll_for_event()? {
+        while let Some((event, number)) = self.conn.poll_for_event_with_sequence()? {
             let (e, down) = match event {
                 Event::XinputKeyPress(e) => (e, true),
                 Event::XinputKeyRelease(e) => (e, false),
+                Event::XinputRawButtonPress(e) => {
+                    self.hear_button(&e, true, number);
+                    continue;
+                }
+                Event::XinputRawButtonRelease(e) => {
+                    self.hear_button(&e, false, number);
+                    continue;
+                }
                 Event::XinputDeviceChanged(e) => {
                     if e.reason == ChangeReason::SLAVE_SWITCH {
                         self.placed = e.classes.iter().any(|c| match &c.data {
@@ -1017,18 +1058,16 @@ impl Desk {
         Ok(())
     }
 
-    /// Returns whether it has answered.
-    fn ask(&mut self, whom: Option<Place>, else_: Duration, most: Duration) -> Result<bool> {
+    /// Asks a program something that it answers when it comes to it. Not all of them know how.
+    fn question(&mut self, whom: Option<Place>) -> Result<bool> {
         let w = whom.map_or(NONE, |f| f.window);
+        // It may be gone.
+        let knows = |all: Vec<u32>| all.contains(&self.ping);
         if w == NONE
             || !self
-                .list(w, self.protocols, AtomEnum::ATOM)?
-                .contains(&self.ping)
+                .list(w, self.protocols, AtomEnum::ATOM)
+                .is_ok_and(knows)
         {
-            match self.letterbox {
-                Some(_) => self.emptied(else_, most)?,
-                None => sleep(else_),
-            }
             return Ok(false);
         }
         self.asked += 1;
@@ -1037,6 +1076,18 @@ impl Desk {
         let ask = ClientMessageEvent::new(32, w, self.protocols, ask);
         self.conn.send_event(false, w, EventMask::NO_EVENT, ask)?;
         self.conn.flush()?;
+        Ok(true)
+    }
+
+    /// Returns whether it has answered.
+    fn ask(&mut self, whom: Option<Place>, else_: Duration, most: Duration) -> Result<bool> {
+        if !self.question(whom)? {
+            match self.letterbox {
+                Some(_) => self.emptied(else_, most)?,
+                None => sleep(else_),
+            }
+            return Ok(false);
+        }
         let start = Instant::now();
         while self.answered != self.asked && start.elapsed() < most {
             sleep(Duration::from_millis(1));
@@ -1103,6 +1154,7 @@ impl Seat for Desk {
     type Key = Keycode;
     // It hears about the keyboard first.
     const DEAF: Duration = Duration::ZERO;
+    const ON_ITS_WAY: Duration = Duration::ZERO;
 
     fn cursor(&mut self) -> Result<Way> {
         self.at()
@@ -1110,7 +1162,7 @@ impl Seat for Desk {
 
     fn holding(&mut self) -> Result<bool> {
         let any = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
-        Ok(self.state()? & u16::from(any) != 0)
+        Ok(self.state()? & u16::from(any) != 0 || self.is_pressed()?.0)
     }
 
     fn bent(&mut self) -> Result<bool> {
@@ -1119,8 +1171,12 @@ impl Seat for Desk {
     }
 
     fn act(&mut self, what: &[Act], with: &[Keycode]) -> Result<Way> {
-        let (mut clicked, mut way) = (false, (0, 0));
+        let (mut way, mut back) = ((0, 0), false);
         self.hear()?;
+        let first = self.away.is_none() && matches!(what, [Act::Go(_), ..]);
+        if first {
+            self.set_out()?;
+        }
         let mods = match with {
             [] => None,
             _ => Some(self.modifiers(with)?),
@@ -1134,6 +1190,7 @@ impl Seat for Desk {
         if what.iter().any(|a| matches!(a, Act::Down(_))) {
             self.menus.clear();
             self.watch_menus(true)?;
+            self.hit = self.found;
         }
         let number = |b| match b {
             MouseButton::Left => 1,
@@ -1141,27 +1198,24 @@ impl Seat for Desk {
             MouseButton::Right => 3,
         };
         for a in what {
+            self.up = None;
             match *a {
                 Act::Go(to) => way = plus(way, self.go(to)?),
                 Act::Back(so_far) => {
-                    if clicked {
-                        self.arrive()?;
-                    }
+                    let now = self.settled()?;
                     self.hear()?;
                     // Else they have put it somewhere themselves.
-                    if !self.placed {
-                        let now = self.settled()?;
-                        self.push(now, minus((0, 0), plus(so_far, way)))?;
+                    if !self.is_placed(now) {
+                        self.turn_back()?;
+                        self.bring_back(now, plus(so_far, way))?;
                     }
-                    way = (0, 0);
+                    (way, back) = ((0, 0), true);
                 }
-                Act::Down(b) => {
-                    self.fake_button(number(b), true)?;
-                    self.pressed = true;
-                }
+                Act::Down(b) => self.fake_button(number(b), true)?,
                 Act::Up(b) => {
                     self.fake_button(number(b), false)?;
-                    self.pressed = false;
+                    self.clicked = true;
+                    way = plus(way, self.finish(number(b))?);
                 }
                 Act::Wheel(dx, dy) => {
                     for (n, back, on) in [(dy, 4, 5), (dx, 6, 7)] {
@@ -1170,27 +1224,43 @@ impl Seat for Desk {
                             self.fake_button(notch, true)?;
                             self.fake_button(notch, false)?;
                         }
+                        if n != 0 {
+                            self.finish(notch)?;
+                        }
                     }
                 }
             }
-            clicked |= matches!(a, Act::Up(_) | Act::Wheel(..));
         }
         if let Some(mods) = mods {
-            let r = if clicked { self.arrive() } else { Ok(()) };
             self.lock(mods, false)?;
             if let Some(keyboard) = self.keyboard.filter(|_| hushed) {
                 self.conn.xinput_xi_ungrab_device(CURRENT_TIME, keyboard)?;
             }
-            r?;
+        }
+        if first && self.is_beaten()? {
+            if !back {
+                for a in what {
+                    if let Act::Down(b) = a {
+                        self.fake_button(number(*b), false)?;
+                    }
+                }
+                let now = self.settled()?;
+                self.bring_back(now, way)?;
+            }
+            (self.away, self.stray, self.clicked) = (None, None, false);
+            bail!(BUSY);
+        }
+        if back {
+            self.press_again()?;
         }
         self.conn.flush()?;
         Ok(way)
     }
 
     fn placed(&mut self) -> Result<bool> {
-        self.conn.sync()?;
+        let now = self.at()?;
         self.hear()?;
-        Ok(self.placed)
+        Ok(self.is_placed(now))
     }
 
     fn menu(&mut self) -> Result<bool> {
@@ -1381,6 +1451,7 @@ impl Seat for Desk {
     }
 
     fn under(&mut self, (x, y): Way) -> Result<Option<Place>> {
+        self.found = None;
         if !self.managed {
             return Ok(None);
         }
@@ -1402,6 +1473,7 @@ impl Seat for Desk {
                 window: w,
                 focus: w,
             };
+            self.found = Some(place);
             return Ok((!furniture).then_some(place));
         }
     }
@@ -1520,6 +1592,11 @@ impl Seat for Desk {
         self.give_back_keys()?;
         // The user may choose another layout in the meantime.
         self.keys = None;
-        Ok(true)
+        // They may press something as long as the cursor is with us.
+        let back = self.away.is_none();
+        if back {
+            self.watch_buttons(false)?;
+        }
+        Ok(back)
     }
 }
