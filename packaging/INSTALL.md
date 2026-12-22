@@ -9,6 +9,7 @@
 | `kotodama-train` | 把录制的会话导出成训练数据 |
 | `kotodama.toml` | 配置文件，放在可执行文件旁边就会被读到 |
 | `policy.example.toml` | 安全策略的全部字段 |
+| `virtual-mouse.md` | 虚拟鼠标：你和模型怎么同时用一台电脑，各系统有哪些限制 |
 
 ## 运行
 
@@ -21,19 +22,26 @@
 命令行参数会覆盖配置文件，例如 `./kotodama --live`、`./kotodama-gateway --model ws://gpu:9000`。
 `--print-config` 打印实际生效的配置。
 
+模型有自己的指针，不动你的光标，你可以同时在别的窗口里干活。想让它停手，按 Esc；你自己正在打字、点鼠标时按两次。
+屏幕顶部中间的小岛显示它在听、在想还是在做，要你同意的动作在那里点；平时点一下它，可以关掉或打开麦克风。
+
 ## 各平台注意
 
 **macOS**
 - 第一次运行如果提示"无法验证开发者"（没有公证的构建会这样），执行
   `xattr -d com.apple.quarantine kotodama kotodama-gateway kotodama-train`，或在"系统设置 → 隐私与安全性"里点"仍要打开"。
 - 需要在"系统设置 → 隐私与安全性"里给**启动它的终端**（Terminal / iTerm）授予：屏幕录制、辅助功能（控制鼠标键盘、急停）、麦克风。
+  改完权限要重开终端。
 
 **Windows**
 - SmartScreen 提示"未知发布者"时点"更多信息 → 仍要运行"。
 - 以管理员身份运行的窗口，普通权限的 `kotodama` 控制不了（系统限制）。
+- 模型干活时 `kotodama` 会挂一个键盘钩子，用来分清哪个键是你按的，好让两边互不打扰。少数杀毒或反作弊软件可能因此提示。
 
 **Linux**
 - 在 Ubuntu 24.04 上构建，需要 glibc 2.39 以上（Ubuntu 24.04、Debian 13、Fedora 40 及更新的版本）。
-- 需要 X11 会话（Wayland 下截屏走 PipeWire 门户，鼠标控制和急停不可用）。
+- 需要 X11 会话（Wayland 下截屏走 PipeWire 门户，鼠标控制、急停和屏幕上的提示不可用）。
+- 屏幕上的提示需要窗口管理器开着合成（Xfce、MATE 默认开着；没有的话可以装 `picom`）和一套中文字体（例如 `fonts-noto-cjk`）。
+  GNOME、KDE、Cinnamon 自己画桌面，提示会被截进模型看到的画面，所以默认不显示；要显示就写 `overlay = "on"`。
 - 运行时依赖：`libxcb1 libxcb-randr0 libx11-6 libasound2 libpipewire-0.3-0 libdbus-1-3 libgbm1 libegl1 libwayland-client0`，
   一般桌面发行版都已自带。

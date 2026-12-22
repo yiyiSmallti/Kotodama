@@ -25,7 +25,7 @@ gateway                                   model
    │◀─ text  text / user_transcript ───────│
    │◀─ bin   audio_out (s16le) ────────────│   模型语音，原样转给客户端
    │── text  action_result ───────────────▶│   每个 action 都会有且只有一个结果
-   │── text  interrupt ───────────────────▶│   用户插话 / 按了停止：立刻停下
+   │── text  interrupt ───────────────────▶│   用户插话、按了停止或 Esc、关了麦克风：立刻停下
    │◀─ text  request_crop ─────────────────│   要一块原图 1:1 的高清裁剪
    │── text  crop + bin crop (JPEG) ──────▶│   裁剪结果：先元数据，紧跟图片
    │◀─ text  turn_done ────────────────────│   本轮说完、做完
@@ -75,7 +75,7 @@ offset size field
 {"type":"speech_start","ts_us":123}
 {"type":"speech_end","ts_us":456}
 {"type":"action_result","action_id":"a1","status":"done","ts_us":789,"after_frame_seq":42}
-{"type":"interrupt","ts_us":800,"reason":"barge_in"}      // 或 "user_stop" / "new_user_text" / "physical_takeover"
+{"type":"interrupt","ts_us":800,"reason":"barge_in"}      // 或 "user_stop" / "new_user_text" / "physical_takeover" / "muted"
 {"type":"frames_dropped","count":3}
 {"type":"crop","req_id":"c1","crop_seq":0,"rect":{"x":100,"y":50,"w":320,"h":320},
  "screen_rect":{"x":300,"y":150,"w":960,"h":960},"width":960,"height":960,"scale":1.0,
@@ -84,15 +84,34 @@ offset size field
 {"type":"session_end"}
 ```
 
+`interrupt` 的几种原因：`barge_in` 用户开口插话；`user_stop` 用户输入了 `/stop`；`new_user_text` 用户打了新的一句；
+`physical_takeover` 用户按了 Esc（或者动了和模型共用的鼠标）；`muted` 用户关了麦克风，如果当时话说到一半，
+前面会先有一条 `speech_end`，那半句话不用回答。模型发过 `turn_done` 之后也可能收到 `interrupt`：它的语音可能还在播。
+
 `action_result.status` 取值：
 
 | status | 含义 |
 |---|---|
 | `done` | 已在桌面上执行。`after_frame_seq` 是执行后第一帧的序号，看到这一帧就能看到效果 |
-| `failed` | 执行器出错，`error` 里写了原因（比如未知按键） |
-| `cancelled` | 还没执行就被取消了（用户插话、按了停止） |
+| `failed` | 没做成，`error` 里写了原因：未知按键，或者用户正占着鼠标键盘（见下） |
+| `cancelled` | 还没执行就被取消了（用户插话、按了停止，或者前面一个动作被用户拒绝了） |
 | `blocked` | 被安全策略拦截，或用户在确认框里点了"否" |
 | `stale` | 没执行：动作依据的那一帧（`frame_seq`）之后，屏幕发生了大面积突变（弹窗、页面跳转），目标可能已经不在原处。客户端会马上补发一帧，看完新画面再重新决定 |
+
+用户和模型同时用一台电脑（见[虚拟鼠标](virtual-mouse.md)），所以动作有时要等用户停下来，多半不到一秒。
+等不到就回 `failed`，`error` 是下面几种之一：
+
+| `error` | 该怎么办 |
+|---|---|
+| `the user is busy at the desktop` | 用户 12 秒里一直没停手。过一会儿再试，或者先问用户 |
+| `the user holds a mouse button or a key` | 用户正在拖东西。过一会儿再试 |
+| `the user has the keyboard; click into the window first` | 用户在忙自己的事，而你还没点过任何窗口。先点进要打字的地方 |
+| `cannot get back to the window that the model worked in; click into it first` | 你之前用的窗口关了或者藏起来了。看一眼画面，再点进去 |
+| `no window has the keyboard; click into one first` | 桌面上没有窗口能收到按键。先点进一个 |
+| `the user has the keyboard` | `hold_key` 刚要按下时用户按了键。再发一次 |
+| `the client's own window is in the way` | 目标正好在客户端自己的提示下面，而且没能让开。过一会儿再试 |
+
+所以要往一个窗口里打字，先 `click` 进去，再 `type_text`。之后不用每次都点：客户端记得你在哪个窗口里干活。
 
 ### 模型 → 网关 (`ModelOutput`)
 
@@ -108,6 +127,9 @@ offset size field
 ```
 
 `action_id` 在一个会话里必须唯一，重复的 id 会被忽略。
+
+`text` 和 `user_transcript` 可以边生成边发：没说完时 `is_final` 为 `false`，每条都带**到目前为止的全文**（不是增量），
+说完再发一条 `is_final: true` 的。没说完的只用来在屏幕上显示。
 
 ### 升级（escalate）
 
@@ -160,7 +182,8 @@ offset size field
 每个 action 在发到客户端之前都会过一遍网关的安全策略（`SafetyPolicy`，可以用 TOML 配置）：
 
 - **allow**：直接转发，不增加延迟；
-- **confirm**：先让用户在客户端确认，用户同意后才执行，不同意就回 `blocked`；
+- **confirm**：先让用户在客户端确认，用户同意后才执行，不同意就回 `blocked`。等用户决定时，后面的动作也排队等着；
+  用户不同意的话，它们一起回 `cancelled`（`an earlier action was declined`）；
 - **block**：永远不执行，直接回 `blocked`，原因写在 `error` 里。
 
 默认规则会拦截 `ctrl+alt+delete` 这类组合键，以及 `rm -rf /` 这类文本；

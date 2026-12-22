@@ -19,7 +19,7 @@ case "${targets[0]}" in *windows*) exe=".exe" ;; esac
 for t in "${targets[@]}"; do
   cargo build --release --locked --target "$t" \
     -p kotodama-client -p kotodama-gateway -p kotodama-train \
-    --features kotodama-client/native,kotodama-client/mic,kotodama-client/kill-switch
+    --features kotodama-client/native,kotodama-client/mic,kotodama-client/speaker,kotodama-client/overlay
 done
 
 pkg="kotodama-$version-$name"
@@ -47,9 +47,9 @@ if [[ "$name" == macos* ]]; then
 fi
 
 cp config/kotodama.example.toml "$stage/kotodama.toml"
-cp config/policy.example.toml README.md LICENSE "$stage/"
+cp config/policy.example.toml README.md LICENSE THIRD-PARTY.md "$stage/"
 cp packaging/INSTALL.md "$stage/"
-cp docs/realtime-model-protocol.md "$stage/"
+cp docs/realtime-model-protocol.md docs/virtual-mouse.md "$stage/"
 
 cd dist
 case "$name" in

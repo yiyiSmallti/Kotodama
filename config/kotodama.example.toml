@@ -12,10 +12,13 @@
 gateway = "ws://127.0.0.1:7878"
 screen = "native"          # "native" = the real display, "synthetic" = test pattern
 # monitor = 0              # default: primary
-live = false               # true = really move the mouse and type; false = only log actions
+live = false               # true = really click and type; false = only log actions
+mouse = "virtual"          # "virtual" = the model has a pointer of its own, "real" = it moves yours
+overlay = "auto"           # show on the screen what goes on: "auto" (if the desktop is up to it), "on", "off"
 mic = true                 # stream the default microphone
 # audio_file = "test.wav"  # or a 16-bit WAV instead of the microphone
-kill_switch = true         # moving the mouse or pressing Esc stops the model at once
+speaker = true             # play the model's voice
+kill_switch = true         # Esc stops the model at once; so does moving the mouse if it uses yours
 max_edge = 1280            # long edge of stream frames
 fps = 8.0                  # while the screen changes
 idle_fps = 1.0             # keyframes while it is static
@@ -25,10 +28,15 @@ crop_max_edge = 1280       # limit for 1:1 crops the model asks for
 crop_jpeg_quality = 90
 # instructions = "Ask before sending any email."
 
+[client.look]
+border = 1.0               # how strong the light round the screen is (0 = not at all)
+glide = true               # the model's pointer glides to its target instead of jumping there
+reduce_motion = false      # as little motion as possible; also on if the system is set that way
+
 [client.takeover]
-move_threshold_px = 4      # cursor movement per poll that counts as you
-grace_ms = 150             # ignore input this long after our own injected action
-hold_ms = 1500             # after a takeover, refuse new actions this long
+move_threshold_px = 8      # with mouse = "real": cursor movement that counts as you
+grace_ms = 150             # and how long after an action of the model it may still be its own
+hold_ms = 1500             # after you stopped the model, refuse new actions this long
 poll_ms = 5
 
 [gateway]
