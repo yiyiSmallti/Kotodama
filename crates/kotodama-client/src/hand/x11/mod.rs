@@ -9,7 +9,8 @@
 //! A window is guarded the way programs for hotkeys work. When a key goes down in it, the server
 //! stops the keyboard and tells us, and we say how to go on: with that key, for the window that
 //! has the keyboard by then, or without it. Whatever else is typed waits in the server. If we die,
-//! it goes on by itself. An open menu is out of reach: most take the keyboard for themselves.
+//! it goes on by itself. An open menu is out of reach: most take the keyboard for themselves. For
+//! those there is a [`shield`].
 
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -39,13 +40,17 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
 use super::set::Set;
-use super::{minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, BUSY};
+use super::{
+    minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, BUSY, MENU, SLOW_MENU,
+};
 use keys::{keysym, named, Keys};
+use shield::{Did, Shield};
 use stray::{Away, Stray};
 
 mod ime;
 mod keys;
 mod probe;
+mod shield;
 mod stray;
 
 pub use probe::Probe;
@@ -169,6 +174,15 @@ pub struct Desk {
     /// We want to know when a menu comes up, and these have.
     listens: bool,
     menus: Vec<Window>,
+    /// What the model last did that may open one, and when the user last pressed anything, as far
+    /// as we have heard.
+    did: Option<Did>,
+    stirs: Option<Instant>,
+    shield: Shield,
+    /// The keys that the model holds.
+    holds: Vec<Keycode>,
+    /// The user has their keyboard back.
+    loose: bool,
 }
 
 /// A window that nobody sees. An input method leaves its answers there, one for each key that goes
@@ -306,6 +320,11 @@ impl Desk {
             xinput: 0,
             listens: false,
             menus: Vec::new(),
+            did: None,
+            stirs: None,
+            shield: Shield::default(),
+            holds: Vec::new(),
+            loose: true,
         };
         let xkb = desk.conn.xkb_use_extension(1, 0)?.reply();
         ensure!(xkb.is_ok_and(|x| x.supported), "the X server is too old");
@@ -586,6 +605,43 @@ impl Desk {
         r
     }
 
+    /// We want to hear of the user's buttons and keys, or not.
+    fn listen_to_devices(&self) -> Result<()> {
+        let of = |on: bool, what: [XIEventMask; 2]| match on {
+            true => u32::from(what[0]) | u32::from(what[1]),
+            false => 0,
+        };
+        let buttons = [
+            XIEventMask::RAW_BUTTON_PRESS,
+            XIEventMask::RAW_BUTTON_RELEASE,
+        ];
+        let keys = [XIEventMask::RAW_KEY_PRESS, XIEventMask::RAW_KEY_RELEASE];
+        let what = of(self.sees, buttons) | of(self.sees || self.shield.is_up(), keys);
+        let events = DeviceEvents {
+            deviceid: ALL,
+            mask: vec![what.into()],
+        };
+        self.conn.xinput_xi_select_events(self.root, &[events])?;
+        Ok(())
+    }
+
+    /// Leaves out the menus that have gone.
+    fn count_menus(&mut self) {
+        let c = &self.conn;
+        let there = |w: &Window| {
+            let a = c.get_window_attributes(*w).ok();
+            let a = a.and_then(|a| a.reply().ok());
+            a.is_some_and(|a| a.map_state == MapState::VIEWABLE)
+        };
+        self.menus.retain(there);
+    }
+
+    /// The model does something that may open a menu within this time.
+    fn may_come(&mut self, most: Duration) {
+        let at = Instant::now();
+        self.did = Some(Did { at, most });
+    }
+
     /// Whether a window is another one or in it.
     fn inside(&self, mut w: Window, outer: Window) -> Result<bool> {
         while w > 1 && w != self.root {
@@ -684,6 +740,14 @@ impl Desk {
                 }
                 Event::XinputRawButtonRelease(e) => {
                     self.hear_button(&e, false, number);
+                    continue;
+                }
+                Event::XinputRawKeyPress(e) => {
+                    self.hear_stroke(&e, true, number);
+                    continue;
+                }
+                Event::XinputRawKeyRelease(e) => {
+                    self.hear_stroke(&e, false, number);
                     continue;
                 }
                 Event::XinputDeviceChanged(e) => {
@@ -927,6 +991,14 @@ impl Desk {
         if self.upper {
             self.upper(false)?;
         }
+        if guarded && keys.iter().any(|k| !k.1 && self.held.contains(&k.0)) {
+            // One that we have held may have repeated itself at the last moment, and stopped at
+            // the guard. It must not go on to where the keyboard goes next.
+            self.conn.sync()?;
+            while self.hear()? {
+                self.conn.sync()?;
+            }
+        }
         for &(code, down) in keys {
             self.held.retain(|k| *k != code);
             if down && !self.missed {
@@ -1155,6 +1227,8 @@ impl Seat for Desk {
     // It hears about the keyboard first.
     const DEAF: Duration = Duration::ZERO;
     const ON_ITS_WAY: Duration = Duration::ZERO;
+    // One that comes up later takes the keyboard back.
+    const OPENS: Duration = MENU;
 
     fn cursor(&mut self) -> Result<Way> {
         self.at()
@@ -1187,10 +1261,12 @@ impl Seat for Desk {
             self.lock(mods, true)?;
         }
         self.placed = false;
+        let right = what.contains(&Act::Down(MouseButton::Right));
         if what.iter().any(|a| matches!(a, Act::Down(_))) {
             self.menus.clear();
             self.watch_menus(true)?;
             self.hit = self.found;
+            self.may_come(if right { SLOW_MENU } else { MENU });
         }
         let number = |b| match b {
             MouseButton::Left => 1,
@@ -1265,16 +1341,18 @@ impl Seat for Desk {
 
     fn menu(&mut self) -> Result<bool> {
         self.hear()?;
-        let c = &self.conn;
-        let there = |w: &Window| {
-            let a = c
-                .get_window_attributes(*w)
-                .ok()
-                .and_then(|a| a.reply().ok());
-            a.is_some_and(|a| a.map_state == MapState::VIEWABLE)
-        };
-        self.menus.retain(there);
+        self.count_menus();
+        self.see_to_menus()?;
         Ok(!self.menus.is_empty())
+    }
+
+    fn brace(&mut self) -> Result<()> {
+        self.may_come(MENU);
+        self.raise()
+    }
+
+    fn dismiss(&mut self) -> Result<()> {
+        self.close_late_menus()
     }
 
     fn chooses(&mut self, _word: bool) -> Result<bool> {
@@ -1388,6 +1466,10 @@ impl Seat for Desk {
     // The keyboard stands still as soon as a key of the user's waits, so theirs always goes first.
     fn strike(&mut self, keys: &[(Keycode, bool)], _first: bool) -> Result<bool> {
         let first = keys.iter().find(|k| k.1 && k.0 != UPPER);
+        if first.is_some() {
+            self.watch_menus(true)?;
+            self.may_come(MENU);
+        }
         if let (true, Some((code, _)), Some(all)) = (self.sorts, first, &self.keys) {
             let lent = all.is_lent(*code);
             if self.letterbox.is_some() {
@@ -1398,10 +1480,15 @@ impl Seat for Desk {
                 sleep(SORT);
             }
         }
-        match self.letterbox {
-            Some(_) if self.methods.are_off() => self.post(keys, false),
-            _ => self.write(keys),
+        let done = match self.letterbox {
+            Some(_) if self.methods.are_off() => self.post(keys, false)?,
+            _ => self.write(keys)?,
+        };
+        for (code, down) in keys.iter().filter(|_| done) {
+            self.holds.retain(|k| k != code);
+            self.holds.extend(down.then_some(*code));
         }
+        Ok(done)
     }
 
     fn pressed(&mut self) -> Result<Set> {
@@ -1421,6 +1508,7 @@ impl Seat for Desk {
             sleep(Duration::from_millis(3));
             p = self.place()?;
         }
+        self.see_to_menus()?;
         // None is active on the bare desktop. A focus of 1 is whatever is under the pointer.
         let any = if self.managed { p.window } else { p.focus };
         self.front = (any > 1).then_some(p);
@@ -1541,14 +1629,16 @@ impl Seat for Desk {
             }
         }
         self.guarded.retain(|w| wanted.contains(w));
+        self.loose &= wanted.is_empty();
         self.watch(&wanted)?;
         Ok(self.guarded.len() == wanted.len())
     }
 
     fn caught(&mut self) -> Result<Caught> {
         self.hear()?;
+        self.see_to_menus()?;
         self.conn.flush()?;
-        let Some(code) = self.stop else {
+        let Some(code) = self.stop.or(self.shield.first()) else {
             return Ok(Caught::Nothing);
         };
         let is = self.keys().map(|k| k.plain(code, 0)).ok();
@@ -1559,6 +1649,11 @@ impl Seat for Desk {
     }
 
     fn forget(&mut self) -> Result<()> {
+        if self.shield.first().is_some() {
+            // It was for the menu as well.
+            self.shield.forget();
+            self.close_menus()?;
+        }
         if self.stop.is_none() {
             return Ok(());
         }
@@ -1583,11 +1678,17 @@ impl Seat for Desk {
             self.guard(&[])?;
         }
         self.late.clear();
-        self.play()
+        self.play()?;
+        self.lower()?;
+        self.loose = true;
+        Ok(())
     }
 
     fn tidy(&mut self) -> Result<bool> {
-        self.hear()?;
+        self.menu()?;
+        if self.shield.is_up() {
+            return Ok(false);
+        }
         self.watch_menus(false)?;
         self.give_back_keys()?;
         // The user may choose another layout in the meantime.

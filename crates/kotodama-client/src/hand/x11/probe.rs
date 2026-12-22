@@ -6,10 +6,10 @@
 use anyhow::{ensure, Context, Result};
 use x11rb::connection::Connection;
 use x11rb::protocol::xinput::{
-    ConnectionExt as _, DeviceType, EventMask, InputStateData, XIEventMask,
+    ConnectionExt as _, DeviceType, EventMask, InputStateData, RawKeyPressEvent, XIEventMask,
 };
 use x11rb::protocol::xkb::ConnectionExt as _;
-use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Keycode, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -22,6 +22,9 @@ pub struct Probe {
     root: Window,
     /// The user's keyboards and mice. They come and go.
     devices: Option<Vec<u8>>,
+    /// The keys that have gone down there. While they are kept from a menu of the model's, see
+    /// [`super::shield`], the server itself does not say so.
+    down: Vec<(u8, Keycode)>,
     kinds: Option<Kinds>,
     theirs: Held,
 }
@@ -76,6 +79,7 @@ impl Probe {
             conn,
             root,
             devices: None,
+            down: Vec::new(),
             kinds: None,
             theirs: Held::default(),
         })
@@ -94,8 +98,7 @@ impl Probe {
         Ok(self.kinds.as_ref().expect("just loaded"))
     }
 
-    /// What is down on the user's devices.
-    fn ask(&mut self) -> Result<Held> {
+    fn meet_devices(&mut self) -> Result<()> {
         if self.devices.is_none() {
             let all = self.conn.xinput_xi_query_device(ALL)?.reply()?.infos;
             // The shared cursor and keyboard are none of their own.
@@ -106,11 +109,20 @@ impl Probe {
             let ids = theirs.filter_map(|d| u8::try_from(d.deviceid).ok());
             self.devices = Some(ids.collect());
         }
+        Ok(())
+    }
+
+    /// What is down on the user's devices.
+    fn ask(&mut self) -> Result<Held> {
+        self.meet_devices()?;
         let mut asked = Vec::new();
         for id in self.devices.iter().flatten() {
             asked.push(self.conn.xinput_query_device_state(*id)?);
         }
         let (mut keys, mut button) = (Set::default(), false);
+        for (_, key) in &self.down {
+            keys[usize::from(key / 8)] |= 1 << (key % 8);
+        }
         for r in asked {
             // One may be gone by now.
             for class in r.reply().map(|r| r.classes).unwrap_or_default() {
@@ -126,16 +138,32 @@ impl Probe {
         Ok(self.kinds()?.held(&keys, button))
     }
 
+    /// One of the user's keys has gone down or up.
+    fn goes(&mut self, e: &RawKeyPressEvent, down: bool) {
+        let (Ok(id), Ok(key)) = (u8::try_from(e.deviceid), Keycode::try_from(e.detail)) else {
+            return;
+        };
+        self.down.retain(|k| *k != (id, key));
+        let theirs = self.devices.as_ref().is_some_and(|d| d.contains(&id));
+        if down && theirs {
+            self.down.push((id, key));
+        }
+    }
+
     fn look(&mut self) -> Result<InputSample> {
         let at = self.conn.query_pointer(self.root)?;
         let keys = self.conn.query_keymap()?;
         let (at, keys) = (at.reply()?, keys.reply()?.keys);
+        self.meet_devices()?;
         let mut stirred = self.theirs != Held::default();
         while let Some(event) = self.conn.poll_for_event()? {
+            stirred = true;
             match event {
                 Event::MappingNotify(_) => self.kinds = None,
-                Event::XinputHierarchy(_) => self.devices = None,
-                _ => stirred = true,
+                Event::XinputHierarchy(_) => (self.devices, self.down) = (None, Vec::new()),
+                Event::XinputRawKeyPress(e) => self.goes(&e, true),
+                Event::XinputRawKeyRelease(e) => self.goes(&e, false),
+                _ => {}
             }
         }
         if stirred {

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Result};
 use x11rb::connection::SequenceNumber;
 use x11rb::protocol::xinput::{
-    ConnectionExt as _, DeviceClassData, DeviceId, DeviceType, EventMask, RawButtonPressEvent,
-    XIDeviceInfo, XIEventMask, DEVICE_BUTTON_PRESS_EVENT, DEVICE_BUTTON_RELEASE_EVENT,
+    ConnectionExt as _, DeviceClassData, DeviceId, DeviceType, RawButtonPressEvent, XIDeviceInfo,
+    DEVICE_BUTTON_PRESS_EVENT, DEVICE_BUTTON_RELEASE_EVENT,
 };
 use x11rb::protocol::xproto::{
     ConnectionExt as _, EventMask as CoreEvents, GrabMode, GrabStatus, MOTION_NOTIFY_EVENT,
@@ -83,19 +83,11 @@ impl Stray {
 }
 
 impl Desk {
-    /// Whether we want to hear of the user's buttons.
+    /// Whether we want to hear of the user's buttons, and of their keys.
     pub fn watch_buttons(&mut self, on: bool) -> Result<()> {
         if self.mouse.is_some() && self.sees != on {
-            let what = match on {
-                true => XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE,
-                false => XIEventMask::from(0u32),
-            };
-            let events = EventMask {
-                deviceid: ALL,
-                mask: vec![what],
-            };
-            self.conn.xinput_xi_select_events(self.root, &[events])?;
             self.sees = on;
+            self.listen_to_devices()?;
         }
         Ok(())
     }
@@ -161,12 +153,18 @@ impl Desk {
     }
 
     pub fn hear_button(&mut self, e: &RawButtonPressEvent, down: bool, number: SequenceNumber) {
-        let (Ok(button @ 1..=3), Some(away)) = (u8::try_from(e.detail), &self.away) else {
+        let Ok(button @ 1..=3) = u8::try_from(e.detail) else {
             return;
         };
         let ours = self.injected.contains(&e.sourceid);
         // Every mouse passes it on to the shared one, which may have to wait before it comes to it.
         let shared = e.deviceid != e.sourceid;
+        if down && !ours && !shared {
+            self.stirs = Some(Instant::now());
+        }
+        let Some(away) = &self.away else {
+            return;
+        };
         if ours && shared && !down {
             // While another mouse holds a button, it does not go up.
             let holds = self.stray.as_ref().is_some_and(Stray::holds);
