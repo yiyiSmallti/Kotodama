@@ -153,9 +153,9 @@ mod shown {
                 calm: look.reduce_motion,
             };
             let (overlay, handle) = Overlay::open(Options { place, look, force })?;
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             let eye = Some(Box::new(eye::Screen::open(place, &handle)?) as Box<dyn ScreenSource>);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(windows)]
             let eye = None;
             Ok((Self { overlay, handle }, eye))
         }
@@ -175,6 +175,13 @@ mod shown {
                 geometry: g,
                 own_pointer,
             })
+        }
+
+        /// Tells, for as long as anybody asks, where the island takes clicks: x, y, width and
+        /// height in pixels.
+        pub fn isle(&self) -> impl Fn() -> Option<[i32; 4]> + Send + use<> {
+            let handle = self.handle.clone();
+            move || handle.caught()
         }
 
         /// Runs on the main thread until the session has ended.
@@ -278,7 +285,7 @@ mod shown {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     mod eye {
         use kotodama_media::RawFrame;
         use kotodama_overlay::{Eye, Handle, Place};

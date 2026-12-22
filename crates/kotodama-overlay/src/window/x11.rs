@@ -12,6 +12,7 @@ use x11rb::protocol::Event as X;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use super::raises::Raises;
 use super::{cover, Event, Place, Sheet, SHEETS};
 use crate::paint::Bitmap;
 use crate::scene::Rect;
@@ -49,8 +50,8 @@ pub struct Desk {
     caught: Option<([i32; 4], [i32; 2])>,
     /// Some other window came up; ours belong on top.
     buried: bool,
-    raised: Instant,
-    raises: f32,
+    looked: Instant,
+    raises: Raises,
     lost: bool,
 }
 
@@ -192,8 +193,8 @@ impl Desk {
             compositor,
             caught: None,
             buried: false,
-            raised: Instant::now(),
-            raises: 0.0,
+            looked: Instant::now(),
+            raises: Raises::default(),
             lost: false,
         };
         desk.conn.sync()?;
@@ -284,28 +285,22 @@ impl Desk {
         Ok(())
     }
 
-    /// Comes up above windows that were opened or raised since. Gives way for a while to one that
-    /// insists on being on top, such as a screen lock.
+    /// Comes up above windows that were opened or raised since.
     fn surface(&mut self) -> Result<()> {
-        let since = self.raised.elapsed();
-        if since < Duration::from_millis(200) {
+        if self.looked.elapsed() < Duration::from_millis(200) {
             return Ok(());
         }
-        self.raises = (self.raises - since.as_secs_f32() / 2.0).max(0.0);
-        if self.raises > 6.0 {
-            if since < Duration::from_secs(20) {
-                return Ok(());
-            }
-            self.raises = 0.0;
-        }
-        self.buried = false;
+        self.looked = Instant::now();
         let all = self.conn.query_tree(self.root)?.reply()?.children;
         let top = &all[all.len().saturating_sub(SHEETS)..];
         if self.wins.iter().all(|w| top.contains(&w.id)) {
+            self.buried = false;
             return Ok(());
         }
-        self.raises += 1.0;
-        self.raised = Instant::now();
+        if !self.raises.may() {
+            return Ok(());
+        }
+        self.buried = false;
         for w in &self.wins {
             self.conn.configure_window(
                 w.id,

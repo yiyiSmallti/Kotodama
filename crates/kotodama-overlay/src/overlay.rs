@@ -87,6 +87,12 @@ impl Handle {
         self.start
     }
 
+    /// Where the island takes clicks, if it does: x, y, width and height in device pixels of the
+    /// monitor.
+    pub fn caught(&self) -> Option<[i32; 4]> {
+        lock(&self.shared.way).caught
+    }
+
     /// Device pixels of the monitor to the overlay's own units.
     pub fn logical(&self, at: [i32; 2]) -> [f32; 2] {
         at.map(|v| v as f32 / self.density)

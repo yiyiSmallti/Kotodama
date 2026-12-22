@@ -4,13 +4,16 @@
 //! only runs if it is told to, on a computer that nobody uses:
 //!
 //! ```sh
-//! KOTODAMA_DESKTOP=1 cargo test -p kotodama-client --features native --test desktop
+//! KOTODAMA_DESKTOP=1 cargo test -p kotodama-client --features native,overlay --test desktop
 //! ```
 //!
-//! It starts itself again for each of the two programs, and for the user's hands.
+//! It starts itself again for each of the two programs, and for the user's hands. With the feature
+//! `overlay` everything is done a second time, with the overlay on the screen.
 
 #[cfg(any(target_os = "macos", windows))]
 mod desk;
+#[cfg(all(feature = "overlay", any(target_os = "macos", windows)))]
+mod shown;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg(any(target_os = "macos", windows))]

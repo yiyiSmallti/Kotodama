@@ -13,7 +13,7 @@ use windows_sys::core::w;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -69,6 +69,36 @@ pub fn press(key: &str, down: bool) {
 }
 
 pub fn inventory() {}
+
+/// Does something while pictures of the screen show it as the user sees it.
+#[cfg(feature = "overlay")]
+pub fn as_seen<T>(f: impl FnOnce() -> T) -> T {
+    let mark = |all: u32| {
+        let mut w = null_mut();
+        loop {
+            w = unsafe { FindWindowExW(null_mut(), w, w!("kotodama"), null()) };
+            if w.is_null() {
+                break;
+            }
+            unsafe { SetWindowDisplayAffinity(w, all) };
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    mark(WDA_NONE);
+    let r = f();
+    mark(WDA_EXCLUDEFROMCAPTURE);
+    r
+}
+
+/// How long this program has kept a processor busy.
+#[cfg(feature = "overlay")]
+pub fn effort() -> Duration {
+    let mut t: [FILETIME; 4] = unsafe { zeroed() };
+    let [a, b, c, d] = &mut t;
+    unsafe { GetProcessTimes(GetCurrentProcess(), a, b, c, d) };
+    let ticks = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    Duration::from_nanos(100 * (ticks(&t[2]) + ticks(&t[3])))
+}
 
 static FIELD: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 static TEXT: Mutex<Vec<u16>> = Mutex::new(Vec::new());

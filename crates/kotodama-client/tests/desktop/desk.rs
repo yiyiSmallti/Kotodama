@@ -12,8 +12,8 @@ use kotodama_client::executor::{Executor, FrameHint, Rig};
 use kotodama_client::hand::{self, Realm};
 use kotodama_client::input::InputDriver;
 use kotodama_client::takeover::{spawn_poller, Takeover, TakeoverConfig, Trip};
-use kotodama_client::watch::Unwatched;
-use kotodama_media::{encode_jpeg, SessionClock};
+use kotodama_client::watch::{Unwatched, Watch};
+use kotodama_media::{encode_jpeg, RawFrame, SessionClock};
 use kotodama_proto::{
     Action, ActionResult, ActionStatus, MouseButton, Point, ScrollDirection, Size, StreamGeometry,
 };
@@ -22,12 +22,12 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use crate::system;
 
 /// What there is in each window, and where: a button, a field to write in, and nothing.
-const BUTTON: (i32, i32) = (50, 24);
-const FIELD: (i32, i32) = (200, 100);
-const BLANK: (i32, i32) = (120, 280);
+pub const BUTTON: (i32, i32) = (50, 24);
+pub const FIELD: (i32, i32) = (200, 100);
+pub const BLANK: (i32, i32) = (120, 280);
 
-type Test = fn(&mut Desk);
-const TESTS: &[(&str, Test)] = &[
+pub type Test = fn(&mut Desk);
+pub const TESTS: &[(&str, Test)] = &[
     ("a click", a_click),
     ("a click with a key", a_click_with_a_key),
     ("a double click, a drag and the wheel", more_of_the_mouse),
@@ -62,21 +62,22 @@ pub fn main() {
     let mut d = Desk {
         page: Window::open("Page", (20, 30), 0),
         note: Window::open("Note", (520, 60), 0),
+        watch: Arc::new(Unwatched),
+        glide: false,
         model: None,
         hands: None,
     };
-    let only = std::env::var("ONLY").unwrap_or_default();
-    for (name, test) in TESTS.iter().filter(|(name, _)| name.contains(&only)) {
-        println!("{name}");
-        d.begin();
-        test(&mut d);
-        d.end();
-    }
+    d.run(TESTS);
+    #[cfg(feature = "overlay")]
+    let d = crate::shown::main(d);
     let n = WRONG.load(SeqCst);
     println!("{n} things went wrong");
     if n > 0 {
         system::inventory();
-        picture();
+        match NativeScreen::open(None).and_then(|mut s| s.capture()) {
+            Ok(f) => print("all", &f, 2),
+            Err(e) => println!("no picture: {e:#}"),
+        }
     }
     drop(d);
     std::process::exit(i32::from(n > 0));
@@ -257,19 +258,12 @@ fn a_writer_goes_on(d: &mut Desk) {
     d.note.reads("I write more");
 }
 
-/// What the screen looks like, for those who have only the log.
-fn picture() {
-    let grab = || {
-        let mut screen = NativeScreen::open(None)?;
-        let frame = screen.capture()?;
-        let s = frame.size();
-        let size = Size::new(s.width / 2, s.height / 2);
-        anyhow::Ok(encode_jpeg(&frame.to_rgb_scaled(size), 50))
-    };
-    let jpeg = match grab() {
-        Ok(j) => j,
-        Err(e) => return println!("no picture: {e:#}"),
-    };
+/// Prints a picture, for those who have only the log. `less`: how much smaller.
+pub fn print(name: &str, frame: &RawFrame, less: u32) {
+    let s = frame.size();
+    let size = Size::new(s.width / less, s.height / less);
+    let quality = if less > 1 { 50 } else { 90 };
+    let jpeg = encode_jpeg(&frame.to_rgb_scaled(size), quality);
     const ALL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let base64: String = jpeg
         .chunks(3)
@@ -280,13 +274,13 @@ fn picture() {
         })
         .collect();
     for l in base64.as_bytes().chunks(120) {
-        println!("jpeg {}", String::from_utf8_lossy(l));
+        println!("jpeg {name} {}", String::from_utf8_lossy(l));
     }
 }
 
 static WRONG: AtomicUsize = AtomicUsize::new(0);
 
-fn check(right: bool, what: &str) {
+pub fn check(right: bool, what: &str) {
     println!("  {} {what}", if right { "ok   " } else { "WRONG" });
     WRONG.fetch_add(usize::from(!right), SeqCst);
 }
@@ -298,7 +292,7 @@ fn is_at(place: (i32, i32)) {
     check(at == place, &format!("the user's cursor is at {at:?}"));
 }
 
-fn rest(ms: u64) {
+pub fn rest(ms: u64) {
     sleep(Duration::from_millis(ms));
 }
 
@@ -306,7 +300,7 @@ fn text(text: &str) -> Action {
     Action::TypeText { text: text.into() }
 }
 
-fn click(at: Point, button: MouseButton, count: u32, keys: &[&str]) -> Action {
+pub fn click(at: Point, button: MouseButton, count: u32, keys: &[&str]) -> Action {
     Action::Click {
         at: Some(at),
         button,
@@ -316,14 +310,26 @@ fn click(at: Point, button: MouseButton, count: u32, keys: &[&str]) -> Action {
 }
 
 /// Everything that is there.
-struct Desk {
-    page: Window,
-    note: Window,
+pub struct Desk {
+    pub page: Window,
+    pub note: Window,
+    pub watch: Arc<dyn Watch>,
+    pub glide: bool,
     model: Option<Model>,
     hands: Option<Child>,
 }
 
 impl Desk {
+    pub fn run(&mut self, tests: &[(&str, Test)]) {
+        let only = std::env::var("ONLY").unwrap_or_default();
+        for (name, test) in tests.iter().filter(|(name, _)| name.contains(&only)) {
+            println!("{name}");
+            self.begin();
+            test(self);
+            self.end();
+        }
+    }
+
     /// The user is at the note, and has written nothing yet.
     fn begin(&mut self) {
         let at = self.note.on(FIELD);
@@ -331,7 +337,7 @@ impl Desk {
         self.join();
         self.page.clear();
         self.note.clear();
-        self.model = Some(Model::new());
+        self.model = Some(Model::new(self.watch.clone(), self.glide));
     }
 
     fn end(&mut self) {
@@ -344,14 +350,14 @@ impl Desk {
         self.model.as_mut().unwrap()
     }
 
-    fn act(&mut self, a: Action) {
+    pub fn act(&mut self, a: Action) {
         let what = format!("{a:?}");
         if let Err(e) = self.model().act(a) {
             check(false, &format!("{what}: {e}"));
         }
     }
 
-    fn click(&mut self, at: (i32, i32)) {
+    pub fn click(&mut self, at: (i32, i32)) {
         self.act(click(self.page.at(at), MouseButton::Left, 1, &[]));
     }
 
@@ -373,12 +379,12 @@ impl Desk {
     }
 
     /// The user does this while we go on.
-    fn hands(&mut self, script: &str) {
+    pub fn hands(&mut self, script: &str) {
         self.join();
         self.hands = Some(again(&["hands", script]).spawn().unwrap());
     }
 
-    fn join(&mut self) {
+    pub fn join(&mut self) {
         if let Some(mut h) = self.hands.take() {
             assert!(h.wait().unwrap().success(), "the user has stumbled");
             rest(300);
@@ -395,7 +401,7 @@ fn again(args: &[&str]) -> Command {
 }
 
 /// A program that tells what happens to it.
-struct Window {
+pub struct Window {
     name: String,
     program: Child,
     heard: Arc<Mutex<Vec<String>>>,
@@ -405,7 +411,7 @@ struct Window {
 
 impl Window {
     /// `slow`: how many milliseconds it takes for every letter.
-    fn open(name: &str, (x, y): (i32, i32), slow: u32) -> Self {
+    pub fn open(name: &str, (x, y): (i32, i32), slow: u32) -> Self {
         let (x, y, slow) = (x.to_string(), y.to_string(), slow.to_string());
         let mut program = again(&["window", name, &x, &y, &slow]).spawn().unwrap();
         let lines = BufReader::new(program.stdout.take().unwrap()).lines();
@@ -428,11 +434,11 @@ impl Window {
         w
     }
 
-    fn on(&self, at: (i32, i32)) -> (i32, i32) {
+    pub fn on(&self, at: (i32, i32)) -> (i32, i32) {
         (self.corner.0 + at.0, self.corner.1 + at.1)
     }
 
-    fn at(&self, at: (i32, i32)) -> Point {
+    pub fn at(&self, at: (i32, i32)) -> Point {
         let (x, y) = self.on(at);
         Point::new(x, y)
     }
@@ -453,7 +459,7 @@ impl Window {
         self.heard().iter().any(|l| l.contains(what))
     }
 
-    fn count(&self, start: &str) -> usize {
+    pub fn count(&self, start: &str) -> usize {
         self.heard().iter().filter(|l| l.starts_with(start)).count()
     }
 
@@ -468,7 +474,7 @@ impl Window {
         None
     }
 
-    fn expect(&self, start: &str) {
+    pub fn expect(&self, start: &str) {
         let right = self.wait_for(start).is_some();
         check(right, &format!("{} hears of {start:?}", self.name));
         if !right {
@@ -482,9 +488,14 @@ impl Window {
         last.map_or(String::new(), |l| l[5..].replace("\\n", "\n"))
     }
 
-    fn reads(&self, text: &str) {
-        let begun = Instant::now();
-        while self.text() != text && begun.elapsed() < Duration::from_secs(3) {
+    pub fn reads(&self, text: &str) {
+        // As long as there is some news it is not done yet.
+        let (mut n, mut last) = (0, Instant::now());
+        while self.text() != text && last.elapsed() < Duration::from_secs(3) {
+            let now = self.heard().len();
+            if now != n {
+                (n, last) = (now, Instant::now());
+            }
             rest(20);
         }
         let is = self.text();
@@ -520,7 +531,7 @@ struct Model {
 }
 
 impl Model {
-    fn new() -> Self {
+    fn new(watch: Arc<dyn Watch>, glide: bool) -> Self {
         let clock = SessionClock::start();
         let takeover = Arc::new(Takeover::new(true));
         let size = Size::new(4096, 4096);
@@ -529,8 +540,8 @@ impl Model {
             clock,
             hint: Arc::new(FrameHint::default()),
             takeover: takeover.clone(),
-            watch: Arc::new(Unwatched),
-            glide: false,
+            watch,
+            glide,
         };
         let (tx, done) = unbounded_channel();
         let hand = hand::open(Realm {

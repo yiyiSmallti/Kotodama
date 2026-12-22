@@ -127,6 +127,21 @@ pub fn inventory() {
     }
 }
 
+/// Does something while pictures of the screen show it as the user sees it, which they always do.
+#[cfg(feature = "overlay")]
+pub fn as_seen<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+/// How long this program has kept a processor busy.
+#[cfg(feature = "overlay")]
+pub fn effort() -> Duration {
+    let mut r = unsafe { std::mem::zeroed::<libc::rusage>() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
+    let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+    time(r.ru_utime) + time(r.ru_stime)
+}
+
 static CHANGED: AtomicBool = AtomicBool::new(false);
 static CLEAR: AtomicBool = AtomicBool::new(false);
 static SLOW: AtomicU64 = AtomicU64::new(0);

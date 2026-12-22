@@ -8,8 +8,19 @@ use crate::scene::Rect;
 
 #[cfg(target_os = "linux")]
 mod eye;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(not(target_os = "macos"))]
+mod raises;
+#[cfg(windows)]
+mod win;
 #[cfg(target_os = "linux")]
 mod x11;
+
+#[cfg(target_os = "macos")]
+pub use mac::{Desk, Eye};
+#[cfg(windows)]
+pub use win::Desk;
 #[cfg(target_os = "linux")]
 pub use {eye::Eye, x11::Desk};
 
