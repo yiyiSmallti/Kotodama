@@ -160,7 +160,8 @@ pub struct User {
 #[derive(Default)]
 pub struct DryRunDriver {
     pub log: Vec<String>,
-    pos: Option<Point>,
+    /// Where the pointer would be.
+    pub pos: Option<Point>,
     pub echo: bool,
 }
 

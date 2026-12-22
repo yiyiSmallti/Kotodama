@@ -12,7 +12,7 @@ use x11rb::protocol::Event as X;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{cover, is_arrow, Event, Place, Pointer, Sheet, SHEETS};
+use super::{cover, Event, Place, Sheet, SHEETS};
 use crate::paint::Bitmap;
 use crate::scene::Rect;
 
@@ -45,8 +45,6 @@ pub struct Desk {
     place: Place,
     density: f32,
     compositor: Atom,
-    arrow: bool,
-    cursor_hidden: bool,
     /// Where on the monitor the island takes clicks, and where in its window that is.
     caught: Option<([i32; 4], [i32; 2])>,
     /// Some other window came up; ours belong on top.
@@ -54,6 +52,19 @@ pub struct Desk {
     raised: Instant,
     raises: f32,
     lost: bool,
+}
+
+impl Drop for Desk {
+    /// Some compositors (picom 10 for one) crash if a window goes away before they have noticed
+    /// its last change of size.
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(100));
+        for w in &self.wins {
+            let _ = self.conn.unmap_window(w.id);
+        }
+        let _ = self.conn.flush();
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
 impl Desk {
@@ -164,7 +175,6 @@ impl Desk {
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
         )?;
-        conn.xfixes_select_cursor_input(root, xfixes::CursorNotifyMask::DISPLAY_CURSOR)?;
         conn.xfixes_select_selection_input(
             root,
             compositor,
@@ -172,7 +182,7 @@ impl Desk {
                 | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
                 | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE,
         )?;
-        let mut desk = Self {
+        let desk = Self {
             conn,
             root,
             pen,
@@ -180,15 +190,12 @@ impl Desk {
             place,
             density,
             compositor,
-            arrow: true,
-            cursor_hidden: false,
             caught: None,
             buried: false,
             raised: Instant::now(),
             raises: 0.0,
             lost: false,
         };
-        desk.look_at_cursor()?;
         desk.conn.sync()?;
         debug!(%wm, density, "X11 overlay windows ready");
         Ok(desk)
@@ -228,7 +235,6 @@ impl Desk {
                     out.push(Event::Over(Some(self.logical(e.root_x, e.root_y))));
                 }
                 X::LeaveNotify(e) if e.event == isle => out.push(Event::Over(None)),
-                X::XfixesCursorNotify(_) => self.look_at_cursor()?,
                 X::XfixesSelectionNotify(e) if e.selection == self.compositor => {
                     self.compositor_changed(out)?;
                 }
@@ -266,7 +272,6 @@ impl Desk {
         }
         if lost {
             warn!("the compositor is gone; hiding the overlay until it is back");
-            self.hide_cursor(false)?;
             self.catch(None)?;
             for w in &mut self.wins {
                 self.conn.unmap_window(w.id)?;
@@ -309,35 +314,6 @@ impl Desk {
         }
         self.conn.flush()?;
         Ok(())
-    }
-
-    fn look_at_cursor(&mut self) -> Result<()> {
-        let c = self.conn.xfixes_get_cursor_image_and_name()?.reply()?;
-        // Programs hide the pointer by showing an empty one.
-        let blank = c.cursor_image.iter().all(|p| p >> 24 == 0);
-        self.arrow = !blank
-            && is_arrow(
-                &String::from_utf8_lossy(&c.name),
-                [c.xhot as u32, c.yhot as u32],
-                [c.width as u32, c.height as u32],
-            );
-        Ok(())
-    }
-
-    /// The system's pointer, if it is on this monitor.
-    pub fn pointer(&mut self) -> Result<Option<Pointer>> {
-        let p = self.conn.query_pointer(self.root)?.reply()?;
-        let (x, y) = (
-            p.root_x as i32 - self.place.x,
-            p.root_y as i32 - self.place.y,
-        );
-        let here = p.same_screen
-            && (0..self.place.w as i32).contains(&x)
-            && (0..self.place.h as i32).contains(&y);
-        Ok(here.then(|| Pointer {
-            at: self.logical(p.root_x, p.root_y),
-            arrow: self.arrow,
-        }))
     }
 
     /// Moves a window; `at` is in device pixels of the monitor.
@@ -401,20 +377,6 @@ impl Desk {
         if w.shown {
             w.shown = false;
             self.conn.unmap_window(w.id)?;
-            self.conn.flush()?;
-        }
-        Ok(())
-    }
-
-    /// Hides the system's pointer; the server shows it again by itself when this program ends.
-    pub fn hide_cursor(&mut self, on: bool) -> Result<()> {
-        if self.cursor_hidden != on && !(on && self.lost) {
-            self.cursor_hidden = on;
-            if on {
-                self.conn.xfixes_hide_cursor(self.root)?;
-            } else {
-                self.conn.xfixes_show_cursor(self.root)?;
-            }
             self.conn.flush()?;
         }
         Ok(())

@@ -1,4 +1,4 @@
-//! The overlay at work: it hears from the client, follows the pointer and keeps the windows drawn.
+//! The overlay at work: it hears from the client and keeps the windows drawn.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{self, TryRecvError};
@@ -11,8 +11,8 @@ use tracing::debug;
 use crate::border::{self, Edge};
 use crate::letters::Letters;
 use crate::paint::{self, Bitmap};
-use crate::scene::{Isle, Look, Mark, Msg, Orb, Reply, Scene, Shot, Tip, World};
-use crate::window::{Desk, Event, Place, Pointer, Sheet, SIDES};
+use crate::scene::{Isle, Look, Mark, Msg, Orb, Reply, Scene, Shot, Tip, World, BEAD};
+use crate::window::{Desk, Event, Place, Sheet, SIDES};
 
 /// Seconds between two pictures of the island while it moves, and of the lights, which are slower.
 const FRAME: f64 = 1.0 / 60.0;
@@ -57,6 +57,7 @@ pub struct Handle {
     shared: Arc<Shared>,
     windows: Vec<u32>,
     density: f32,
+    start: [i32; 2],
 }
 
 impl Handle {
@@ -78,6 +79,12 @@ impl Handle {
     /// The overlay's windows, which a picture of the desktop leaves out.
     pub fn windows(&self) -> &[u32] {
         &self.windows
+    }
+
+    /// Where the model's pointer comes from at first, just below the island: device pixels of the
+    /// monitor.
+    pub fn start(&self) -> [i32; 2] {
+        self.start
     }
 
     /// Device pixels of the monitor to the overlay's own units.
@@ -156,6 +163,10 @@ impl Overlay {
             shared: shared.clone(),
             windows: desk.windows(),
             density,
+            start: [
+                o.place.w as i32 / 2,
+                ((desk.top() + BEAD[1] + 8.0) * density).round() as i32,
+            ],
         };
         let overlay = Self {
             scene: Scene::new(look),
@@ -180,7 +191,6 @@ impl Overlay {
         self.shared.gone.store(true, Relaxed);
         lock(&self.shared.way).caught = None;
         self.shared.cleared.notify_all();
-        let _ = self.desk.hide_cursor(false);
         let _ = self.desk.catch(None);
         r
     }
@@ -188,18 +198,17 @@ impl Overlay {
     fn watch(&mut self, reply: &mut dyn FnMut(Reply)) -> Result<()> {
         let start = Instant::now();
         let mut events = Vec::new();
-        let mut pointer: Option<Pointer> = None;
         let mut over: Option<[f32; 2]> = None;
         let mut world = World {
             size: [self.place.w, self.place.h].map(|v| v as f32 / self.density),
             top: self.desk.top(),
-            pointer: None,
-            arrow: true,
             mic: 0.0,
             voice: 0.0,
             sounding: false,
         };
-        let (mut moved, mut shone) = (0.0, f64::MIN);
+        // When the pointer moved last, and when anything else changed.
+        let (mut moved, mut shone) = (f64::MIN, f64::MIN);
+        let mut tip = None;
         let mut lost = false;
         loop {
             let tick = Instant::now();
@@ -228,20 +237,15 @@ impl Overlay {
                     }
                 }
             }
-            let p = self.desk.pointer()?;
-            if p != pointer {
-                pointer = p;
-                moved = now;
-            }
-
-            world.pointer = pointer.map(|p| p.at);
-            world.arrow = pointer.is_none_or(|p| p.arrow);
             world.mic = f32::from_bits(self.shared.mic.load(Relaxed));
             world.voice = f32::from_bits(self.shared.voice.load(Relaxed));
             world.sounding = self.shared.sounding.load(Relaxed);
             self.scene.hover(over.is_some());
             let letters = &mut self.letters;
             let shot = self.scene.step(now, &world, &mut |b, w| letters.lay(b, w));
+            if shot.picture.tip != tip {
+                (tip, moved) = (shot.picture.tip, now);
+            }
             self.catch(&shot, &world)?;
             if !lost {
                 self.point(&shot)?;
@@ -253,11 +257,7 @@ impl Overlay {
                 }
             }
 
-            let nap = if now - moved < 3.0 || now - shone < 0.5 {
-                8
-            } else {
-                16
-            };
+            let nap = if now - moved.max(shone) < 0.5 { 8 } else { 16 };
             self.desk
                 .wait(Duration::from_millis(nap).saturating_sub(tick.elapsed()));
         }
@@ -303,9 +303,7 @@ impl Overlay {
                 self.desk.hide(Sheet::Tip)?;
             }
         }
-        // The system's pointer goes only once there is another in its place.
-        self.desk
-            .hide_cursor(s.stands_in && self.drawn.tip.is_some())
+        Ok(())
     }
 
     /// Draws whatever else changed. Returns whether anything did.

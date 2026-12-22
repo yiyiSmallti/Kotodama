@@ -1,8 +1,8 @@
-//! Lets a user interface see what happens on this machine while it happens.
+//! Lets a user interface see what happens while it happens.
 
-use kotodama_proto::Point;
+use kotodama_proto::{GatewayMsg, Point};
 
-/// Hears about sound and input at the moment they occur, for whoever shows them.
+/// Hears about everything at the moment it occurs, for whoever shows it.
 ///
 /// The calls come from the audio callback, the executor and the network loop, so
 /// they must return at once; only [`Watch::make_way`] may take a moment. Points
@@ -26,6 +26,16 @@ pub trait Watch: Send + Sync {
     fn make_way(&self, _at: Point) -> bool {
         true
     }
+    /// The gateway says this.
+    fn told(&self, _m: &GatewayMsg) {}
+    /// The user typed something for the model,
+    fn sent(&self) {}
+    /// answered this question,
+    fn answered(&self, _action_id: &str) {}
+    /// or stopped it with the kill switch.
+    fn tripped(&self) {}
+    /// The session is over.
+    fn ended(&self) {}
 }
 
 /// Nobody watches.

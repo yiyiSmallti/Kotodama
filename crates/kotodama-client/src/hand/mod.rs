@@ -36,7 +36,7 @@ pub struct Realm {
 }
 
 /// Opens the driver for this system.
-pub fn open(realm: Realm) -> Result<Box<dyn InputDriver>> {
+pub fn open(realm: Realm) -> Result<Box<dyn InputDriver + Send>> {
     #[cfg(target_os = "linux")]
     return Ok(Box::new(Borrow::new(x11::Desk::open()?, realm)));
     #[cfg(not(target_os = "linux"))]

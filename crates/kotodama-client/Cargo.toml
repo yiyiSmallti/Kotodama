@@ -13,12 +13,15 @@ path = "src/main.rs"
 [features]
 default = []
 # Real screen capture (xcap) and mouse/keyboard control (enigo).
-native = ["dep:xcap", "dep:enigo", "dep:x11rb"]
+native = ["dep:xcap", "dep:enigo", "dep:x11rb", "kill-switch"]
 # Microphone capture (cpal).
 mic = ["dep:cpal"]
 # Plays the model's voice (cpal).
 speaker = ["dep:cpal"]
-# Local kill switch: physical mouse movement or Esc stops the model (device_query).
+# Shows on the screen what goes on: the model's pointer, who talks, words, questions.
+overlay = ["native", "dep:kotodama-overlay"]
+# Sees what the user does with mouse and keyboard (device_query): the model waits while they type,
+# and Esc stops it.
 kill-switch = ["dep:device_query"]
 
 [dependencies]
@@ -37,6 +40,7 @@ clap.workspace = true
 xcap = { version = "0.10", optional = true }
 enigo = { version = "0.6", optional = true }
 cpal = { version = "0.18", optional = true }
+kotodama-overlay = { workspace = true, optional = true }
 device_query = { version = "4", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

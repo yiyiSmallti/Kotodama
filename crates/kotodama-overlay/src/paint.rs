@@ -4,7 +4,7 @@
 
 use crate::glow::{Column, Light};
 use crate::orb;
-use crate::scene::{Isle, Mark, Tip};
+use crate::scene::{Isle, Mark, Tip, IT};
 
 /// What lies under the words in the island, and the thin line round it.
 const INK: [u8; 3] = [0x0b, 0x0c, 0x0f];
@@ -157,7 +157,7 @@ pub fn tip(out: &mut Bitmap, density: f32, t: &Tip) -> [i32; 2] {
             let under = shade((outside(&arrow, at(1.0)) - RIM) / 1.5);
             out.lay(x, y, [0, 6, 16], 0.3 * under * t.shown);
             let d = outside(&arrow, at(0.0));
-            out.lay(x, y, t.color, cover(d * k) * t.shown);
+            out.lay(x, y, IT, cover(d * k) * t.shown);
             out.lay(x, y, WHITE, cover((d.abs() - RIM) * k) * t.shown);
         }
     }
@@ -298,15 +298,14 @@ mod tests {
             let mut b = Bitmap::default();
             let t = Tip {
                 at: [0.0; 2],
-                color: [156, 203, 255],
                 size: 1.0,
                 shown: 1.0,
             };
             let hot = tip(&mut b, density, &t);
             let see =
                 |x: f32, y: f32| at(&b, hot[0] as f32 + x * density, hot[1] as f32 + y * density);
-            assert_eq!(see(5.0, 6.0), [255, 203, 156, 255]);
-            assert_eq!(see(5.5, 12.0), [255, 203, 156, 255]);
+            assert_eq!(see(5.0, 6.0), [153, 203, 255, 255]);
+            assert_eq!(see(5.5, 12.0), [153, 203, 255, 255]);
             assert!(see(0.5, 0.5)[3] > 200, "it begins where it points");
             assert_eq!(see(-4.0, 18.0)[3], 0);
             // It fits its sheet with everything it throws.

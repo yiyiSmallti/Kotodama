@@ -1252,6 +1252,7 @@ dependencies = [
  "futures-util",
  "kotodama-gateway",
  "kotodama-media",
+ "kotodama-overlay",
  "kotodama-proto",
  "serde",
  "serde_json",

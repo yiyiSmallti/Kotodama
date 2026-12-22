@@ -59,7 +59,9 @@ pub struct ClientConfig {
     /// Let the pointer glide to its target, so that the user can follow it.
     /// Costs a few tenths of a second per move.
     pub glide: bool,
-    /// Kill-switch tuning (used when [`ClientIo::takeover_probe`] is set).
+    /// What [`ClientIo::takeover_probe`] sees may stop the model. Otherwise
+    /// the model only waits for the user.
+    pub kill_switch: bool,
     pub takeover: TakeoverConfig,
     pub instructions: Option<String>,
     pub platform: String,
@@ -79,10 +81,19 @@ impl Default for ClientConfig {
             crop_jpeg_quality: 90,
             own_pointer: false,
             glide: false,
+            kill_switch: true,
             takeover: TakeoverConfig::default(),
             instructions: None,
             platform: std::env::consts::OS.into(),
         }
+    }
+}
+
+impl ClientConfig {
+    /// How the stream relates to a screen of this size.
+    pub fn geometry(&self, screen: Size) -> StreamGeometry {
+        let stream = fit_stream_size(screen, self.max_edge, self.max_pixels);
+        StreamGeometry::new(screen, stream)
     }
 }
 
@@ -109,7 +120,8 @@ pub struct ClientIo {
     pub user: mpsc::Receiver<UserInput>,
     /// Everything the gateway says, for the UI.
     pub events: mpsc::UnboundedSender<GatewayMsg>,
-    /// Physical input probe for the local kill switch; `None` disables it.
+    /// Sees what the user does with mouse and keyboard, for the local kill
+    /// switch and to keep out of their way; `None`: nobody looks.
     pub takeover_probe: Option<ProbeFactory>,
     /// Kill-switch trips (the user grabbed the mouse / pressed Esc), for the UI.
     pub takeovers: Option<mpsc::UnboundedSender<Trip>>,
@@ -355,12 +367,11 @@ pub async fn run(
         takeovers,
         watch,
     } = io;
-    let screen_size = screen.size();
-    let stream_size = fit_stream_size(screen_size, cfg.max_edge, cfg.max_pixels);
-    let geometry = StreamGeometry::new(screen_size, stream_size);
+    let geometry = cfg.geometry(screen.size());
+    let (from, to) = (geometry.screen, geometry.stream);
     info!(
         "screen {}x{} -> stream {}x{}",
-        screen_size.width, screen_size.height, stream_size.width, stream_size.height
+        from.width, from.height, to.width, to.height
     );
 
     let (ws, _) = tokio_tungstenite::connect_async(&cfg.gateway_url).await?;
@@ -411,6 +422,7 @@ pub async fn run(
 
     // Kill switch: cancels locally first, tells the gateway afterwards.
     let (trip_tx, mut trip_rx) = mpsc::unbounded_channel::<Trip>();
+    let trip_tx = cfg.kill_switch.then_some(trip_tx);
     if let Some(make_probe) = takeover_probe {
         spawn_poller(
             make_probe,
@@ -421,8 +433,6 @@ pub async fn run(
             trip_tx,
             stop.clone(),
         )?;
-    } else {
-        drop(trip_tx);
     }
 
     // Capture thread.
@@ -470,7 +480,7 @@ pub async fn run(
             ctl_tx.clone(),
             clock,
             muted.clone(),
-            watch,
+            watch.clone(),
         ));
     }
 
@@ -586,6 +596,7 @@ pub async fn run(
                             GatewayMsg::Pong { ts_us } => debug!(rtt_ms = (clock.now_us().saturating_sub(*ts_us)) as f64 / 1000.0, "pong"),
                             _ => {}
                         }
+                        watch.told(&m);
                         let _ = events.send(m);
                     }
                     Message::Binary(b) => match MediaPacket::decode(&b) {
@@ -605,11 +616,13 @@ pub async fn run(
             u = user.recv() => {
                 match u {
                     Some(UserInput::Text(text)) => {
+                        watch.sent();
                         takeover.addressed();
                         takeover.turn(true);
                         send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await;
                     }
                     Some(UserInput::Confirm { action_id, approved }) => {
+                        watch.answered(&action_id);
                         takeover.answered(clock.now_us());
                         send_ctl(ClientMsg::ConfirmReply { action_id, approved }).await;
                     }
@@ -631,6 +644,7 @@ pub async fn run(
             }
             Some(trip) = trip_rx.recv() => {
                 warn!(?trip, "user took over: actions stopped");
+                watch.tripped();
                 voice.hush();
                 if let Some(t) = &takeovers { let _ = t.send(trip); }
                 send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some("physical_takeover".into()) }).await;

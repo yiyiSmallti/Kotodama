@@ -1,8 +1,8 @@
 //! The windows the overlay lives in, and what it learns from the desktop.
 //!
 //! There are seven, none larger than what it shows: one along each side of the screen, the
-//! island, the ring round a target and the pointer. Clicks go through all of them, except through
-//! the island while it takes some.
+//! island, the ring round a target and the model's pointer. Clicks go through all of them, except
+//! through the island while it takes some.
 
 use crate::scene::Rect;
 
@@ -51,14 +51,6 @@ pub enum Event {
     Back,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pointer {
-    /// Logical pixels of the monitor.
-    pub at: [f32; 2],
-    /// An ordinary arrow (or hand), for which ours can stand in.
-    pub arrow: bool,
-}
-
 /// Device pixels that cover `r`.
 fn cover(r: Rect, density: f32) -> [i32; 4] {
     let (x, y) = ((r.x * density).floor(), (r.y * density).floor());
@@ -70,80 +62,9 @@ fn cover(r: Rect, density: f32) -> [i32; 4] {
     ]
 }
 
-/// Judges a pointer by its name and by where its hot spot lies in the picture.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn is_arrow(name: &str, hot: [u32; 2], size: [u32; 2]) -> bool {
-    const OTHER: &[&str] = &[
-        "text",
-        "xterm",
-        "ibeam",
-        "cross",
-        "cell",
-        "plus",
-        "pencil",
-        "resize",
-        "_side",
-        "_corner",
-        "double_arrow",
-        "grab",
-        "fleur",
-        "move",
-        "all-scroll",
-        "wait",
-        "watch",
-        "progress",
-        "none",
-        "zoom",
-        "picker",
-        "not-allowed",
-        "no-drop",
-        "forbidden",
-    ];
-    const ARROWS: &[&str] = &[
-        "default",
-        "left_ptr",
-        "arrow",
-        "top_left_arrow",
-        "pointer",
-        "hand",
-        "context-menu",
-        "help",
-    ];
-    let name = name.to_ascii_lowercase();
-    if ARROWS
-        .iter()
-        .any(|a| name == *a || name.starts_with("hand"))
-    {
-        return true;
-    }
-    if OTHER.iter().any(|o| name.contains(o)) {
-        return false;
-    }
-    // Nameless: arrows point with their top left corner, text cursors with their middle.
-    hot[0] * 3 <= size[0] && hot[1] * 3 <= size[1]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arrows() {
-        assert!(is_arrow("left_ptr", [4, 4], [24, 24]));
-        assert!(is_arrow("hand2", [12, 2], [24, 24]));
-        assert!(is_arrow("", [6, 4], [32, 32]));
-        for n in [
-            "xterm",
-            "text",
-            "ew-resize",
-            "sb_h_double_arrow",
-            "left_side",
-            "none",
-        ] {
-            assert!(!is_arrow(n, [0, 0], [24, 24]), "{n}");
-        }
-        assert!(!is_arrow("", [12, 12], [24, 24]));
-    }
 
     #[test]
     fn covers_every_touched_pixel() {

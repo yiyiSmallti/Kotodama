@@ -403,7 +403,8 @@ impl Detector {
 }
 
 /// Starts the poller thread. On a takeover it cancels `executor` immediately,
-/// holds new actions, and reports the trip on `trips`.
+/// holds new actions, and reports the trip on `trips`. Without `trips` nothing
+/// stops the model, which still waits while the user is busy.
 /// Returns once the probe is open (or failed to open).
 pub fn spawn_poller(
     make_probe: ProbeFactory,
@@ -411,7 +412,7 @@ pub fn spawn_poller(
     state: Arc<Takeover>,
     executor: Executor,
     clock: SessionClock,
-    trips: mpsc::UnboundedSender<Trip>,
+    trips: Option<mpsc::UnboundedSender<Trip>>,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -432,7 +433,8 @@ pub fn spawn_poller(
             while !stop.load(SeqCst) {
                 if let Some(s) = probe.sample() {
                     let now = clock.now_us();
-                    if let Some(trip) = det.poll(s, now, &state, executor.busy(), &cfg) {
+                    let trip = det.poll(s, now, &state, executor.busy(), &cfg);
+                    if let (Some(trip), Some(trips)) = (trip, &trips) {
                         state.hold(now + cfg.hold_ms * 1000);
                         executor.cancel_all();
                         info!(?trip, "physical takeover: cancelled queued actions");

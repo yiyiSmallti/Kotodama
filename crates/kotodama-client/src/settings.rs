@@ -19,6 +19,50 @@ pub enum Screen {
     Native,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(clap::ValueEnum)]
+pub enum Mouse {
+    /// The model has a pointer of its own, and you go on using yours.
+    #[default]
+    Virtual,
+    /// The model moves your pointer; you stop it by moving the mouse yourself.
+    Real,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(clap::ValueEnum)]
+pub enum Overlay {
+    /// On the real display, if the desktop is up to it.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// How the overlay looks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Look {
+    /// How strong the light round the screen is: 1 as designed, 0 not at all.
+    pub border: f32,
+    /// The pointer glides to its target, for you to follow, instead of jumping there.
+    pub glide: bool,
+    /// As little motion as possible. Also on if the system is set that way.
+    pub reduce_motion: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            border: 1.0,
+            glide: true,
+            reduce_motion: false,
+        }
+    }
+}
+
 /// Everything the `kotodama` binary can be configured with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -27,9 +71,13 @@ pub struct ClientSettings {
     pub screen: Screen,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor: Option<usize>,
-    /// Actually move the mouse and press keys (otherwise actions are only logged).
+    /// Actually click and press keys (otherwise actions are only logged).
     pub live: bool,
+    pub mouse: Mouse,
+    pub overlay: Overlay,
     pub mic: bool,
+    /// Play the model's voice, if this build can.
+    pub speaker: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_file: Option<PathBuf>,
     pub max_edge: u32,
@@ -41,7 +89,9 @@ pub struct ClientSettings {
     pub crop_jpeg_quality: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Esc (and grabbing the mouse, if the model uses yours) stops the model at once.
     pub kill_switch: bool,
+    pub look: Look,
     pub takeover: TakeoverConfig,
 }
 
@@ -53,7 +103,10 @@ impl Default for ClientSettings {
             screen: Screen::Synthetic,
             monitor: None,
             live: false,
+            mouse: Mouse::Virtual,
+            overlay: Overlay::Auto,
             mic: false,
+            speaker: true,
             audio_file: None,
             max_edge: c.max_edge,
             fps: c.max_fps,
@@ -63,7 +116,8 @@ impl Default for ClientSettings {
             crop_max_edge: c.crop_max_edge,
             crop_jpeg_quality: c.crop_jpeg_quality,
             instructions: None,
-            kill_switch: false,
+            kill_switch: true,
+            look: Look::default(),
             takeover: c.takeover,
         }
     }
@@ -116,6 +170,7 @@ impl ClientSettings {
             stale_change_fraction: self.stale_threshold,
             crop_max_edge: self.crop_max_edge,
             crop_jpeg_quality: self.crop_jpeg_quality,
+            kill_switch: self.kill_switch,
             takeover: self.takeover.clone(),
             instructions: self.instructions.clone(),
             ..Default::default()

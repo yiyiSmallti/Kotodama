@@ -28,6 +28,8 @@ const ROUND: f32 = 6.0;
 const BETWEEN: f64 = 2.5;
 /// A question takes no answer this soon after it appeared: the click was meant for what was there.
 const SETTLE: f64 = 0.5;
+/// The model's pointer stays this long after it moved last.
+const STAYS: f64 = 4.0;
 /// Seconds the ripple of a click lasts.
 const RIPPLE: f32 = 0.45;
 /// The model answers sooner than this, or not at all.
@@ -61,16 +63,16 @@ pub enum Msg {
     Sent,
     /// The model began to use mouse and keyboard, or has nothing left to do.
     Working(bool),
-    /// The model put the pointer here,
+    /// The model's own pointer is here now, if it has one;
     At([f32; 2]),
-    /// pressed a mouse button here,
+    /// it pressed a mouse button here,
     Press([f32; 2]),
     /// or typed.
     Key,
     Ask(Question),
     /// This question needs no answer any more.
     Settled(String),
-    /// The person took mouse or keyboard.
+    /// The person stopped the model.
     Taken,
     /// The model's turn is over, or was cut short.
     Done {
@@ -132,10 +134,6 @@ pub struct World {
     pub size: [f32; 2],
     /// Where the island hangs.
     pub top: f32,
-    /// The system's pointer, if it is on this monitor.
-    pub pointer: Option<[f32; 2]>,
-    /// It is an ordinary arrow, not a text cursor or the like.
-    pub arrow: bool,
     /// How loud the person and the model are, 0 to 1.
     pub mic: f32,
     pub voice: f32,
@@ -145,23 +143,17 @@ pub struct World {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
-    /// Draw a pointer in place of the system's.
-    pub pointer: bool,
     /// How strong the line round the screen is: 1 as designed, 0 not at all.
     pub line: f32,
     /// No motion beyond what is needed.
     pub calm: bool,
-    /// The model only pretends to work: the overlay moves a pointer of its own.
-    pub rehearsal: bool,
 }
 
 impl Default for Look {
     fn default() -> Self {
         Self {
-            pointer: true,
             line: 1.0,
             calm: false,
-            rehearsal: false,
         }
     }
 }
@@ -195,12 +187,11 @@ pub struct Isle {
     pub calm: bool,
 }
 
-/// The pointer.
+/// The model's pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tip {
     /// The point it points at.
     pub at: [f32; 2],
-    pub color: [u8; 3],
     pub size: f32,
     pub shown: f32,
 }
@@ -227,22 +218,16 @@ pub struct Picture {
 
 pub struct Shot {
     pub picture: Picture,
-    /// Our pointer stands in for the system's, which has to go.
-    pub stands_in: bool,
     /// The island may take clicks: the model is not at work, or waits for an answer.
     pub clickable: bool,
 }
 
+/// The model's pointer.
+#[derive(Default)]
 struct Hand {
-    /// Where the pointer is drawn.
-    p: [f32; 2],
-    /// Left over from the last change of hands; melts away.
-    off: [f32; 2],
-    /// The person moves the pointer, not the model.
-    mine: bool,
+    /// Where it is, once it has been somewhere.
+    at: Option<[f32; 2]>,
     dip: f32,
-    /// 0 in the person's colour, 1 in the model's.
-    warm: f32,
     shown: f32,
 }
 
@@ -302,11 +287,8 @@ pub struct Scene {
     hearing: bool,
     working: bool,
     worked: f64,
-    /// Where the model's own pointer is, and when it last moved it.
-    at: [f32; 2],
+    /// When the model last moved its pointer.
     moved: f64,
-    seen: Option<[f32; 2]>,
-    drift: f32,
     questions: VecDeque<Question>,
     asked: f64,
     ring_at: Option<[f32; 2]>,
@@ -357,10 +339,7 @@ impl Scene {
             hearing: false,
             working: false,
             worked: f64::MIN,
-            at: [0.0; 2],
             moved: f64::MIN,
-            seen: None,
-            drift: 0.0,
             questions: VecDeque::new(),
             asked: 0.0,
             ring_at: None,
@@ -381,14 +360,7 @@ impl Scene {
             },
             ring: 0.0,
             tap: None,
-            hand: Hand {
-                p: [0.0; 2],
-                off: [0.0; 2],
-                mine: true,
-                dip: 0.0,
-                warm: 0.0,
-                shown: 0.0,
-            },
+            hand: Hand::default(),
             bead: Bead {
                 w: BEAD[0],
                 h: BEAD[1],
@@ -431,10 +403,8 @@ impl Scene {
                 self.worked = now;
             }
             Msg::At(p) => {
-                self.at = p;
+                self.hand.at = Some(p);
                 self.moved = now;
-                self.drift = 0.0;
-                self.pass(false);
             }
             Msg::Press(p) => {
                 self.tap = Some((p, 0.0));
@@ -453,9 +423,8 @@ impl Scene {
             Msg::Settled(id) => self.settle(&id),
             Msg::Taken => {
                 self.stop();
-                self.pass(true);
                 self.words.clear();
-                self.words.note(now, "你来，我停手了。", 2.2);
+                self.words.note(now, "停手了。", 1.6);
             }
             Msg::Done { cut } => {
                 self.words.done();
@@ -480,6 +449,7 @@ impl Scene {
         self.told = None;
         self.working = false;
         self.worked = f64::MIN;
+        self.moved = f64::MIN;
         self.questions.clear();
     }
 
@@ -488,23 +458,6 @@ impl Scene {
         self.questions.retain(|q| q.id != id);
         if first {
             self.asked = self.now;
-        }
-    }
-
-    /// The pointer changes hands. In a rehearsal each has a pointer of its own, and ours glides
-    /// from one to the other.
-    fn pass(&mut self, mine: bool) {
-        if self.hand.mine == mine {
-            return;
-        }
-        self.hand.mine = mine;
-        if self.look.rehearsal {
-            let to = if mine {
-                self.seen.unwrap_or(self.at)
-            } else {
-                self.at
-            };
-            self.hand.off = [self.hand.p[0] - to[0], self.hand.p[1] - to[1]];
         }
     }
 
@@ -603,7 +556,7 @@ impl Scene {
 
         self.track_words(now, world, lay);
         let n = self.look_round(now, world);
-        let (tip, stands_in) = self.track_pointer(dt, world, n.drives, n.asking);
+        let tip = self.track_pointer(dt, &n);
         self.track_marks(dt, n.asking);
         let (isle, room) = self.track_isle(dt, world, &n);
         Shot {
@@ -614,7 +567,6 @@ impl Scene {
                 mark: self.mark(),
                 tip,
             },
-            stands_in,
             clickable: n.asking || !n.drives,
         }
     }
@@ -741,49 +693,18 @@ impl Scene {
         }
     }
 
-    /// Moves the pointer. Also returns whether it stands in for the system's.
-    fn track_pointer(
-        &mut self,
-        dt: f32,
-        world: &World,
-        drives: bool,
-        asking: bool,
-    ) -> (Option<Tip>, bool) {
-        if let (Some(p), Some(q)) = (world.pointer, self.seen) {
-            let d = (p[0] - q[0]).hypot(p[1] - q[1]);
-            // What moves long after the model's last move is the person's doing.
-            if self.now - self.moved > 0.15 || self.look.rehearsal {
-                self.drift += d;
-            }
-            let busy = drives && !self.look.rehearsal;
-            if self.drift > 6.0 && !busy {
-                self.pass(true);
-            }
-        }
-        self.seen = world.pointer.or(self.seen);
-        let own = self.look.rehearsal && !self.hand.mine;
-        let to = if own { Some(self.at) } else { world.pointer };
-        let ours = own || (self.look.pointer && (world.arrow || !self.hand.mine));
-        let calm = self.look.calm;
+    /// The model's pointer is there while it works, and a little longer.
+    fn track_pointer(&mut self, dt: f32, n: &Now) -> Option<Tip> {
         let hand = &mut self.hand;
-        let shown = to.is_some() && ours;
-        if let Some(to) = to {
-            let k = if calm { 0.0 } else { (-dt * 13.0).exp() };
-            hand.off = hand.off.map(|o| if o.abs() < 0.4 { 0.0 } else { o * k });
-            hand.p = [to[0] + hand.off[0], to[1] + hand.off[1]];
-        }
-        let rate = if shown { 30.0 } else { 60.0 };
-        hand.shown = toward(hand.shown, shown as u8 as f32, rate, dt);
+        let at = hand.at?;
+        let on = n.drives || n.asking || self.now - self.moved < STAYS;
+        hand.shown = toward(hand.shown, on as u8 as f32, if on { 20.0 } else { 7.0 }, dt);
         hand.dip = toward(hand.dip, 0.0, 9.0, dt);
-        let warm = drives || (asking && !hand.mine);
-        hand.warm = toward(hand.warm, warm as u8 as f32, 14.0, dt);
-        let tip = (hand.shown > 0.0).then(|| Tip {
-            at: hand.p,
-            color: between(hand.warm),
+        (hand.shown > 0.0).then_some(Tip {
+            at,
             size: 1.0 - 0.14 * hand.dip,
             shown: hand.shown,
-        });
-        (tip, shown && !own)
+        })
     }
 
     /// The ripple of a click, and the ring round a target.
@@ -920,8 +841,6 @@ mod tests {
     const WORLD: World = World {
         size: [1440.0, 900.0],
         top: 5.0,
-        pointer: Some([700.0, 500.0]),
-        arrow: true,
         mic: 0.0,
         voice: 0.0,
         sounding: false,
@@ -1087,8 +1006,10 @@ mod tests {
         p.w = WORLD;
         p.s.tell(Msg::Hearing(false));
         p.s.tell(Msg::Working(true));
+        p.s.tell(Msg::At([700.0, 500.0]));
         p.run(1.0);
         p.s.tell(Msg::Done { cut: false });
+        p.run(STAYS);
         same(&mut p);
     }
 
@@ -1205,22 +1126,24 @@ mod tests {
     }
 
     #[test]
-    fn the_pointer_takes_the_colour_of_whoever_moves_it() {
+    fn the_models_pointer_comes_and_goes_with_its_work() {
         let mut p = Play::new(Look::default());
-        assert_eq!(tip(&p.run(1.0)).color, YOU);
         p.s.tell(Msg::Working(true));
-        for i in 0..30 {
-            p.w.pointer = Some([700.0 + i as f32 * 12.0, 500.0]);
-            p.s.tell(Msg::At([700.0 + i as f32 * 12.0, 500.0]));
-            p.run(0.016);
-        }
+        assert_eq!(p.run(0.5).tip, None, "it has not been anywhere yet");
+        p.s.tell(Msg::At([720.0, 40.0]));
+        p.run(0.3);
+        p.s.tell(Msg::At([1048.0, 500.0]));
         let q = p.run(0.5);
-        assert_eq!((tip(&q).color, tip(&q).at), (IT, [1048.0, 500.0]));
-        // Between two actions it stays the model's; when the turn is over it does not.
+        assert_eq!((tip(&q).at, tip(&q).shown), ([1048.0, 500.0], 1.0));
+        // Between two actions it waits, and some time after the turn it goes.
         p.s.tell(Msg::Working(false));
-        assert_eq!(tip(&p.run(1.5)).color, IT);
+        assert_eq!(tip(&p.run(1.5)).shown, 1.0);
         p.s.tell(Msg::Done { cut: false });
-        assert_eq!(tip(&p.run(1.5)).color, YOU);
+        assert_eq!(tip(&p.run(1.0)).shown, 1.0);
+        assert_eq!(p.run(2.5).tip, None);
+        // It comes back where it was.
+        p.s.tell(Msg::Working(true));
+        assert_eq!(tip(&p.run(0.1)).at, [1048.0, 500.0]);
     }
 
     #[test]
@@ -1228,6 +1151,8 @@ mod tests {
         let mut p = Play::new(Look::default());
         p.run(1.0);
         p.s.tell(Msg::Working(true));
+        p.s.tell(Msg::At([700.0, 500.0]));
+        p.run(0.5);
         p.s.tell(Msg::Press([700.0, 500.0]));
         let q = p.run(0.03);
         assert!(tip(&q).size < 0.95);
@@ -1246,48 +1171,9 @@ mod tests {
         p.run(1.0);
         p.s.tell(Msg::Taken);
         let q = p.run(1.0);
-        assert_eq!(tip(&q).color, YOU);
-        assert_eq!(*p.s.body(), caption("你来，我停手了。"));
+        assert_eq!(q.tip, None);
+        assert_eq!(*p.s.body(), caption("停手了。"));
         assert_eq!(p.run(3.0).isle.w, BEAD[0]);
-    }
-
-    #[test]
-    fn a_text_cursor_is_left_alone_unless_the_model_moves_it() {
-        let mut p = Play::new(Look::default());
-        assert!(p.shot(0.5).stands_in);
-        p.w.arrow = false;
-        let shot = p.shot(0.5);
-        assert!(!shot.stands_in && shot.picture.tip.is_none());
-        p.s.tell(Msg::At([700.0, 500.0]));
-        assert!(p.shot(0.1).stands_in);
-        p.w.pointer = None;
-        assert!(!p.shot(0.5).stands_in, "not on this monitor");
-        let mut p = Play::new(Look {
-            pointer: false,
-            ..Look::default()
-        });
-        assert!(!p.shot(0.5).stands_in, "the system's own is wanted");
-    }
-
-    #[test]
-    fn a_rehearsal_has_a_pointer_of_its_own() {
-        let mut p = Play::new(Look {
-            rehearsal: true,
-            ..Look::default()
-        });
-        p.run(0.5);
-        p.s.tell(Msg::Working(true));
-        p.s.tell(Msg::At([100.0, 100.0]));
-        assert!(
-            tip(&p.run(0.03)).at[0] > 300.0,
-            "it glides, it does not jump"
-        );
-        assert_eq!(tip(&p.run(1.0)).at, [100.0, 100.0]);
-        // The person's mouse did not move, so the model keeps the pointer; now it moves.
-        p.s.tell(Msg::Done { cut: false });
-        assert_eq!(tip(&p.run(1.0)).at, [100.0, 100.0]);
-        p.w.pointer = Some([720.0, 500.0]);
-        assert_eq!(tip(&p.run(1.0)).at, [720.0, 500.0]);
     }
 
     #[test]
