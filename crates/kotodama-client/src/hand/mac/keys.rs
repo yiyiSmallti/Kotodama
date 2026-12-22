@@ -70,6 +70,18 @@ pub fn modifier(code: u16) -> Option<(Flags, u64)> {
     })
 }
 
+/// What an event says of its key besides that: it is on the keypad, or one that small keyboards
+/// have only together with Fn. Arrows are both.
+pub fn kind(code: u16) -> Flags {
+    let (pad, far) = (Flags::MaskNumericPad, Flags::MaskSecondaryFn);
+    match code {
+        0x7b..=0x7e => pad | far,
+        0x41 | 0x43 | 0x45 | 0x47 | 0x4b | 0x4c | 0x4e | 0x51..=0x59 | 0x5b | 0x5c => pad,
+        0x60..=0x65 | 0x67 | 0x69..=0x6b | 0x6d | 0x6f | 0x71..=0x7a => far,
+        _ => Flags::empty(),
+    }
+}
+
 /// Command, Option or Control.
 pub fn is_chord(code: u16) -> bool {
     matches!(code, 0x36 | 0x37 | 0x3a | 0x3b | 0x3d | 0x3e)
@@ -226,6 +238,20 @@ mod tests {
         assert_eq!(named("f13"), None);
         assert_eq!(named("f0"), None);
         assert_eq!(named("a"), None);
+    }
+
+    #[test]
+    fn kinds() {
+        let of = |k| kind(named(k).unwrap());
+        assert_eq!(of("left"), Flags::MaskNumericPad | Flags::MaskSecondaryFn);
+        for k in [
+            "f1", "f5", "f12", "home", "end", "pageup", "pagedown", "delete",
+        ] {
+            assert_eq!(of(k), Flags::MaskSecondaryFn, "{k}");
+        }
+        for k in ["return", "backspace", "tab", "escape", "space", "shift"] {
+            assert_eq!(of(k), Flags::empty(), "{k}");
+        }
     }
 
     #[test]

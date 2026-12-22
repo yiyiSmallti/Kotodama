@@ -100,12 +100,13 @@ pub fn press(key: &str, down: bool) {
     if key == "shift" {
         SHIFT.store(down, SeqCst);
     }
-    // The system may not have noticed yet.
-    let shift = CGEventFlags(CGEventFlags::MaskShift.0 | 2);
-    let mut flags = CGEvent::flags(Some(&e));
-    flags.remove(shift);
+    // Left to itself, it would say again what the last one said: Fn for ever after an arrow.
+    let mut flags = CGEventFlags::empty();
     if SHIFT.load(SeqCst) {
-        flags |= shift;
+        flags |= CGEventFlags(CGEventFlags::MaskShift.0 | 2);
+    }
+    if key == "down" && down {
+        flags |= CGEventFlags::MaskSecondaryFn | CGEventFlags::MaskNumericPad;
     }
     CGEvent::set_flags(Some(&e), flags);
     send(&e);
@@ -171,15 +172,14 @@ pub fn pinyin() {
     println!("now it is {:?}", id(&now()));
 }
 
-/// The keys that are down, for the devices or for the programs. Caps Lock and Fn are something
-/// else.
+/// The keys that are down, for the devices or for the programs. Caps Lock says something else.
 pub fn held() -> Vec<u16> {
     let states = [
         CGEventSourceStateID::HIDSystemState,
         CGEventSourceStateID::CombinedSessionState,
     ];
     let down = |k: &u16| states.iter().any(|s| CGEventSource::key_state(*s, *k));
-    let keys = (0..0x7f).filter(|k| ![0x39, 0x3f].contains(k));
+    let keys = (0..0x7f).filter(|k| *k != 0x39);
     keys.filter(down).collect()
 }
 

@@ -23,7 +23,7 @@ use tracing::debug;
 use super::set::Set;
 use super::{minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, SETTLE};
 use guard::Guard;
-use keys::{layout, modifier, named, shifted, IDLE, RETURN, TAB};
+use keys::{kind, layout, modifier, named, shifted, IDLE, RETURN, TAB};
 
 mod guard;
 mod keys;
@@ -317,16 +317,17 @@ impl Desk {
     fn press(&mut self, k: Key, down: bool, again: bool) -> Result<()> {
         let e = CGEvent::new_keyboard_event(Some(&self.source.0), k.code, down);
         let e = e.context("no event")?;
-        let mut kind = Flags::empty();
+        // What the last event says is held, the system takes for held until the next one comes. So
+        // whatever was only for this key is over when it goes up.
+        let mut only = Flags::empty();
         if let Some((flag, side)) = modifier(k.code) {
             let side = Flags::from_bits_retain(side);
             self.flags.set(flag | side, down);
             CGEvent::set_type(Some(&e), CGEventType::FlagsChanged);
-        } else {
-            // Arrows and the like say what they are.
-            kind = CGEvent::flags(Some(&e)) & (Flags::MaskSecondaryFn | Flags::MaskNumericPad);
+        } else if down {
+            only = k.with | kind(k.code);
         }
-        CGEvent::set_flags(Some(&e), self.flags | k.with | kind);
+        CGEvent::set_flags(Some(&e), self.flags | only);
         let text = match self.flags.0 & ALL.0 {
             0 => k.text,
             only if only == Flags::MaskShift.0 => k.text.and_then(|_| shifted(k.code)),
