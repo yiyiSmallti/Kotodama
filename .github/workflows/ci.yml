@@ -31,6 +31,18 @@ jobs:
           done
       - run: cargo test --workspace
 
+  # The model and a user work at the same time, on the real thing.
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p kotodama-client --features native --lib
+      - run: cargo test -p kotodama-client --features native --test desktop
+        env:
+          KOTODAMA_DESKTOP: 1
+          RUST_LOG: warn,kotodama_client::hand=debug
+
   python:
     runs-on: ubuntu-latest
     defaults:

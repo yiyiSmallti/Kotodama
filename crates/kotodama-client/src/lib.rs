@@ -6,7 +6,7 @@ pub mod capture;
 pub mod client;
 pub mod executor;
 #[cfg(feature = "native")]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub mod hand;
 pub mod input;
 pub mod playback;

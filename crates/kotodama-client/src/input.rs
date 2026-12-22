@@ -261,8 +261,12 @@ mod native {
     impl NativeDriver {
         /// `input_scale`: physical pixels per input unit (2.0 on a Retina Mac, 1.0 elsewhere).
         pub fn new(origin: (i32, i32), input_scale: f32) -> anyhow::Result<Self> {
-            let enigo = Enigo::new(&Settings::default())
-                .context("initialising input (accessibility permission?)")?;
+            let settings = Settings {
+                windows_dw_extra_info: crate::hand::MARK,
+                ..Settings::default()
+            };
+            let enigo =
+                Enigo::new(&settings).context("initialising input (accessibility permission?)")?;
             Ok(Self {
                 enigo,
                 origin,

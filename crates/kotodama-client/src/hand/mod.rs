@@ -29,8 +29,23 @@ use tracing::{debug, warn};
 use crate::input::{Dir, InputDriver, User};
 use crate::takeover::{InputProbe, NativeProbe};
 
+#[cfg(windows)]
+mod win;
 #[cfg(target_os = "linux")]
 mod x11;
+
+/// What we press bears this mark, where a system has room for one.
+#[cfg(windows)]
+pub const MARK: Option<usize> = Some(win::OURS);
+#[cfg(not(windows))]
+pub const MARK: Option<usize> = None;
+
+/// To be called before anything else: some systems tell programs that know nothing of dense
+/// displays sizes that are not true.
+pub fn see_every_pixel() {
+    #[cfg(windows)]
+    win::see_every_pixel();
+}
 
 /// Where the model's pointer lives.
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +62,9 @@ pub struct Realm {
 pub fn open(realm: Realm) -> Result<Box<dyn InputDriver + Send>> {
     #[cfg(target_os = "linux")]
     return Ok(Box::new(Borrow::new(x11::Desk::open()?, realm)));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return Ok(Box::new(Borrow::new(win::Desk::open()?, realm)));
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = realm;
         anyhow::bail!("not written for this system yet")
@@ -58,6 +75,11 @@ pub fn open(realm: Realm) -> Result<Box<dyn InputDriver + Send>> {
 pub fn probe() -> Result<Box<dyn InputProbe>> {
     #[cfg(target_os = "linux")]
     match x11::Probe::open() {
+        Ok(p) => return Ok(Box::new(p)),
+        Err(e) => debug!("cannot tell the user's keyboard from ours: {e:#}"),
+    }
+    #[cfg(windows)]
+    match win::Probe::open() {
         Ok(p) => return Ok(Box::new(p)),
         Err(e) => debug!("cannot tell the user's keyboard from ours: {e:#}"),
     }
@@ -121,6 +143,16 @@ trait Seat {
     /// Presses and releases these in one piece. The guard lets them pass. False if a key of the
     /// user's was quicker; then nothing is written.
     fn strike(&mut self, keys: &[(Self::Key, bool)]) -> Result<bool>;
+    /// Keys that we hold repeat themselves. This is called often enough to do it for a system
+    /// that does not.
+    fn repeat(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Waits until a program has taken the keys that we pressed. Some systems give each to the
+    /// window that has the keyboard by then.
+    fn digest(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Whether any key is down, whoever holds it.
     fn pressed(&mut self) -> Result<bool>;
 
@@ -560,6 +592,7 @@ impl<S: Seat> Borrow<S> {
     fn back_to_theirs(&mut self, typed: bool) -> Result<()> {
         if let Some(theirs) = self.theirs.filter(|w| Some(*w) != self.seen) {
             sleep(DIGEST.saturating_sub(self.acted.elapsed()));
+            self.seat.digest()?;
             let visible = self.seat.visible(theirs)?;
             // Somebody who types on wants the window back that the model's has covered. Otherwise
             // they can only mean the one that they see.
@@ -574,7 +607,7 @@ impl<S: Seat> Borrow<S> {
 
     /// The keyboard is all the user's again, wherever they are.
     fn let_go(&mut self) -> Result<()> {
-        (self.kept, self.guarded) = (false, false);
+        (self.kept, self.guarded, self.untidy) = (false, false, true);
         let r = self.seat.guard(&[]);
         self.seat.pass_on().and(r).map(|_| ())
     }
@@ -681,6 +714,9 @@ impl<S: Seat> Borrow<S> {
             if typed || !self.acts && (theirs || self.acted.elapsed() >= REST) {
                 self.hand_back(typed)?;
             }
+        }
+        if self.keys > 0 {
+            self.seat.repeat()?;
         }
         if self.untidy && self.acted.elapsed() >= LINGER {
             self.seat.tidy()?;
