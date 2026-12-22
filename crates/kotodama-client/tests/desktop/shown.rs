@@ -75,7 +75,7 @@ pub fn main(mut desk: Desk) -> Desk {
         // Some of it goes wrong only now and then.
         let rounds = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok());
         for _ in 0..rounds.unwrap_or(0) {
-            desk.run(&TESTS[TESTS.len() - 2..]);
+            desk.run(TESTS);
         }
         desk
     });

@@ -224,6 +224,9 @@ trait Seat {
 const AGAIN: Duration = Duration::from_millis(10);
 /// So long it may take until a menu is there. Some programs ask only then where the cursor is.
 const MENU: Duration = Duration::from_millis(70);
+/// After a right click there is most likely one to come, and it closes at once if its window has
+/// lost the keyboard. That can wait for the slow ones, as long as the user does not type.
+const SLOW_MENU: Duration = Duration::from_millis(600);
 /// A press or a window that does not arrive within this time never will.
 const ARRIVE: Duration = Duration::from_millis(400);
 /// The user drags something. Then the model waits, up to a point,
@@ -258,6 +261,14 @@ const LINGER: Duration = Duration::from_millis(200);
 /// How often we look what the user does, and which window has the keyboard.
 const BLINK: Duration = Duration::from_millis(5);
 const GLANCE: Duration = Duration::from_millis(20);
+
+/// If they are in another window now, that is most likely because of a click.
+fn clicked() -> User {
+    User {
+        clicks: true,
+        ..User::default()
+    }
+}
 
 /// The user's cursor is with the model.
 struct Loan {
@@ -315,8 +326,8 @@ struct Borrow<S: Seat> {
     /// The window it clicked into, and when. That may be about to get the keyboard.
     hit: Option<S::Window>,
     clicked: Option<Instant>,
-    /// When it last clicked at all.
-    tapped: Option<Instant>,
+    /// When it last clicked at all, and how long that may take to open a menu.
+    tapped: Option<(Instant, Duration)>,
     /// Where the user kept the mouse still just before a click, and when.
     still: Option<(Way, Instant)>,
     /// When it was done.
@@ -324,6 +335,8 @@ struct Borrow<S: Seat> {
     /// What comes up until then is its doing.
     aftermath: Option<Instant>,
     untidy: bool,
+    /// See [`InputDriver::stopped`].
+    stopped: bool,
 }
 
 /// How far the cursor is from there. Systems round, so a hair's breadth is nothing.
@@ -388,6 +401,7 @@ impl<S: Seat> Borrow<S> {
             acted: now,
             aftermath: None,
             untidy: false,
+            stopped: false,
         }
     }
 
@@ -420,10 +434,7 @@ impl<S: Seat> Borrow<S> {
                 self.still = Some((now, Instant::now()));
                 if dropped {
                     // They may be in another window now.
-                    self.look(User {
-                        clicks: true,
-                        ..User::default()
-                    })?;
+                    self.look(clicked())?;
                 }
                 return Ok(());
             }
@@ -479,7 +490,7 @@ impl<S: Seat> Borrow<S> {
     fn up(&mut self, b: MouseButton) -> Result<()> {
         self.buttons = self.buttons.saturating_sub(1);
         self.act(&[Act::Up(b)])?;
-        self.arrive()
+        self.arrive(b)
     }
 
     fn strike(&mut self, b: MouseButton, count: u32) -> Result<()> {
@@ -493,19 +504,23 @@ impl<S: Seat> Borrow<S> {
                 true => self.act(&tap)?,
                 false => self.dart(&tap)?,
             }
-            self.arrive()?;
+            self.arrive(b)?;
         }
         Ok(())
     }
 
     /// The window manager may look at a click before the program does.
-    fn arrive(&mut self) -> Result<()> {
+    fn arrive(&mut self, b: MouseButton) -> Result<()> {
         let start = Instant::now();
         while self.buttons == 0 && self.seat.holding()? && start.elapsed() < ARRIVE {
             sleep(Duration::from_millis(1));
         }
-        self.clicked = Some(Instant::now());
-        self.tapped = self.clicked;
+        let now = Instant::now();
+        let menu = match b {
+            MouseButton::Right => SLOW_MENU,
+            _ => MENU,
+        };
+        (self.clicked, self.tapped) = (Some(now), Some((now, menu)));
         Ok(())
     }
 
@@ -655,6 +670,7 @@ impl<S: Seat> Borrow<S> {
         Ok(match self.seat.caught()? {
             Caught::Esc if stops && !self.busy => {
                 self.seat.forget()?;
+                self.stopped = true;
                 Caught::Esc
             }
             Caught::Esc => Caught::Something,
@@ -665,8 +681,13 @@ impl<S: Seat> Borrow<S> {
     /// Whether the model's last click has opened a menu.
     fn opens(&mut self) -> Result<bool> {
         while !self.seat.menu()? {
-            let soon = self.tapped.is_some_and(|t| t.elapsed() < MENU);
+            let soon = self.tapped.is_some_and(|(t, most)| t.elapsed() < most);
             if !soon || self.caught(true)? != Caught::Nothing {
+                return Ok(false);
+            }
+            if self.seat.focus()?.is_some_and(|w| Some(w) != self.seen) {
+                // The user has gone to another window.
+                self.look(clicked())?;
                 return Ok(false);
             }
             sleep(BLINK);
@@ -1059,6 +1080,10 @@ impl<S: Seat> InputDriver for Borrow<S> {
         })
     }
 
+    fn stopped(&mut self) -> bool {
+        std::mem::take(&mut self.stopped)
+    }
+
     fn leave(&mut self) {
         if self.buttons == 0 {
             if let Err(e) = self.give_back() {
@@ -1097,7 +1122,8 @@ mod tests {
         hidden: Vec<u32>,
         /// Which belong to the same program.
         akin: Vec<(u32, u32)>,
-        menu: bool,
+        /// Since when a menu has been open.
+        menu: Option<Instant>,
         guarded: Vec<u32>,
         cannot_guard: bool,
         /// What the user typed since the guard caught them.
@@ -1116,7 +1142,7 @@ mod tests {
 
     type Hook = Box<dyn Fn()>;
 
-    /// The hook runs whenever somebody looks at the mouse.
+    /// The hook runs whenever somebody looks at the mouse, or for a menu.
     #[derive(Clone, Default)]
     struct Fake(Rc<RefCell<World>>, Rc<RefCell<Option<Hook>>>);
 
@@ -1173,7 +1199,10 @@ mod tests {
             Ok(self.0.borrow().pen)
         }
         fn menu(&mut self) -> Result<bool> {
-            Ok(self.0.borrow().menu)
+            if let Some(f) = &*self.1.borrow() {
+                f();
+            }
+            Ok(self.0.borrow().menu.is_some_and(|t| t <= Instant::now()))
         }
         fn chooses(&mut self, _word: bool) -> Result<bool> {
             Ok(self.0.borrow().chooses)
@@ -1774,24 +1803,59 @@ mod tests {
     #[test]
     fn a_menu_stays_open_until_a_busy_user_types() {
         let (mut d, seat) = driver();
-        seat.0.borrow_mut().menu = true;
+        seat.0.borrow_mut().menu = Some(Instant::now());
         act(&mut d, BUSY, click);
         rest(&mut d, BUSY);
         assert_eq!(seat.state(), (2, vec![2]));
         // The model takes something from it.
         act(&mut d, BUSY, |d| {
             write(d)?;
-            seat.0.borrow_mut().menu = false;
+            seat.0.borrow_mut().menu = None;
             Ok(())
         });
         assert_eq!(seat.state(), (1, vec![]));
-        seat.0.borrow_mut().menu = true;
+        seat.0.borrow_mut().menu = Some(Instant::now());
         act(&mut d, BUSY, click);
         seat.log();
         seat.user_types("a");
         rest(&mut d, BUSY);
         assert_eq!(seat.log(), ["user's a in 1"]);
         assert_eq!(seat.state(), (1, vec![]));
+    }
+
+    #[test]
+    fn a_menu_may_take_its_time_to_open() {
+        let (mut d, seat) = driver();
+        let right = |d: &mut Borrow<Fake>| d.click(MouseButton::Right, 1);
+        let soon = || Some(Instant::now() + 2 * MENU);
+        seat.0.borrow_mut().menu = soon();
+        act(&mut d, BUSY, right);
+        assert_eq!(seat.state(), (2, vec![2]));
+        // The cursor did not wait for it, and nor does somebody who types.
+        assert_eq!(seat.0.borrow().cursor, (500, 500));
+        seat.0.borrow_mut().menu = soon();
+        let start = Instant::now();
+        act(&mut d, BUSY, |d| {
+            right(d)?;
+            seat.user_types("a");
+            Ok(())
+        });
+        assert!(start.elapsed() < 2 * MENU);
+        assert_eq!(seat.state(), (1, vec![]));
+        // Or they click into another window. Then they want to stay there.
+        seat.0.borrow_mut().menu = None;
+        let (start, w) = (Instant::now(), seat.0.clone());
+        act(&mut d, BUSY, |d| {
+            right(d)?;
+            *seat.1.borrow_mut() = Some(Box::new(move || {
+                let mut w = w.borrow_mut();
+                (w.focus, w.under) = (3, 3);
+            }));
+            Ok(())
+        });
+        assert!(start.elapsed() < SLOW_MENU);
+        assert_eq!(seat.state(), (3, vec![]));
+        assert_eq!(d.theirs, Some(3));
     }
 
     #[test]
@@ -1909,10 +1973,14 @@ mod tests {
         let (mut d, seat) = driver();
         act(&mut d, WATCHES, click);
         seat.log();
+        assert!(!d.stopped());
         seat.user_types("esc");
         assert!(!d.begin(WATCHES).unwrap());
         rest(&mut d, WATCHES);
         assert_eq!(seat.log(), [""; 0]);
+        // So it has to stop.
+        assert!(d.stopped());
+        assert!(!d.stopped());
         // There is nothing left to stop.
         seat.user_types("esc");
         let idle = User {
@@ -1927,6 +1995,7 @@ mod tests {
         seat.user_types("esc");
         d.end();
         assert_eq!(seat.log(), ["x in 2", "user's esc in 1"]);
+        assert!(!d.stopped());
     }
 
     #[test]

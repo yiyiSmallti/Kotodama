@@ -70,12 +70,6 @@ pub fn main() {
         model: None,
         hands: None,
     };
-    // TEMPORARY
-    crate::lab::watch();
-    if std::env::var_os("LAB").is_some() {
-        crate::lab::main(&mut d);
-        std::process::exit(0);
-    }
     d.run(TESTS);
     println!("--- with an input method ---");
     with_words(&mut d, |d| d.run(CHINESE));
@@ -179,15 +173,16 @@ fn a_menu(d: &mut Desk) {
 }
 
 fn a_menu_and_a_writer(d: &mut Desk) {
-    const TEXT: &str = "I write and go on writing.";
-    d.hands(&format!("type {TEXT}"));
-    rest(300);
+    d.hands("type I write");
+    d.join();
+    // It stays open while they think about how to go on.
     d.menu();
     d.key("down");
     d.key("return");
-    d.join();
     d.page.expect("chosen 1");
-    d.note.reads(TEXT);
+    d.hands("type  and go on.");
+    d.join();
+    d.note.reads("I write and go on.");
 }
 
 const MODEL: &str = "The model writes this, and it takes its time to get it done. ";
@@ -297,7 +292,10 @@ pub const CHINESE: &[(&str, Test)] = &[
 /// The one that the model works with, and the user's.
 fn windows() -> (Window, Window) {
     let page = Window::open("Page", (20, 30), 0);
-    (page, Window::open("Note", (520, 60), 0))
+    let note = Window::open("Note", (520, 60), 0);
+    // It may take a moment until they can be clicked.
+    rest(500);
+    (page, note)
 }
 
 /// Turns an input method on for as long as this takes. It takes letters from the keyboard, and
@@ -476,14 +474,6 @@ impl Desk {
         if !held.is_empty() {
             check(false, &format!("the keys {held:x?} are still down"));
         }
-    }
-
-    /// TEMPORARY
-    #[allow(dead_code)]
-    pub fn with_model(&mut self, f: impl FnOnce(&mut Self)) {
-        self.model = Some(Model::new(self.watch.clone(), self.glide));
-        f(self);
-        self.end();
     }
 
     fn model(&mut self) -> &mut Model {
@@ -772,6 +762,8 @@ fn hands(script: &str) {
             _ => panic!("what is {head:?}?"),
         }
     }
+    // Some systems forget what a program that ends has done last.
+    rest(100);
 }
 
 fn tap(key: &str) {

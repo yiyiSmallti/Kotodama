@@ -1,6 +1,7 @@
 //! Hears of what the user does before any program gets to know it.
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use objc2_core_foundation::{
@@ -30,6 +31,9 @@ pub const KEYS: [CGEventType; 3] = [
     CGEventType::KeyUp,
     CGEventType::FlagsChanged,
 ];
+
+/// What it has been shown by the time that it is turned off has come by then.
+const LEFT: Duration = Duration::from_millis(5);
 
 impl Tap {
     /// `how`: whether it can hold something back. `about` must live as long as this.
@@ -77,6 +81,11 @@ impl Tap {
 impl Drop for Tap {
     fn drop(&mut self) {
         CGEvent::tap_enable(&self.port, false);
+        // A key that nobody answers for is lost with it.
+        let start = Instant::now();
+        while start.elapsed() < LEFT {
+            CFRunLoop::run_in_mode(Some(self.mode), 0.001, true);
+        }
         if let Some(here) = CFRunLoop::current() {
             here.remove_source(Some(&self.source), Some(self.mode));
         }

@@ -171,6 +171,11 @@ pub trait InputDriver {
     }
     /// Gives back what was borrowed from the user.
     fn leave(&mut self) {}
+    /// Whether the user has pressed Esc to stop the model since this was asked last. It keeps such
+    /// a one from every program.
+    fn stopped(&mut self) -> bool {
+        false
+    }
 }
 
 /// What the user is at, as far as the kill switch can tell.

@@ -8,13 +8,11 @@
 //! ```
 //!
 //! It starts itself again for each of the two programs, and for the user's hands. With the feature
-//! `overlay` everything is done a second time, with the overlay on the screen.
+//! `overlay` everything is done a second time, with the overlay on the screen, and with `ROUNDS=3`
+//! three more times. `ONLY=menu` picks those that have this in their names.
 
 #[cfg(any(target_os = "macos", windows))]
 mod desk;
-/// TEMPORARY
-#[cfg(any(target_os = "macos", windows))]
-mod lab;
 #[cfg(all(feature = "overlay", any(target_os = "macos", windows)))]
 mod shown;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]

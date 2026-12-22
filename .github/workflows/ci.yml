@@ -51,23 +51,6 @@ jobs:
           ROUNDS: 3
           RUST_LOG: warn,kotodama_client::hand=debug,kotodama_overlay=debug
 
-  # TEMPORARY: what input methods and browsers do on the real thing.
-  lab:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p kotodama-client --features native --test desktop
-        env:
-          KOTODAMA_DESKTOP: 1
-          LAB: 1
-          RUST_LOG: warn,kotodama_client::hand=debug
-
   python:
     runs-on: ubuntu-latest
     defaults:

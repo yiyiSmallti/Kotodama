@@ -609,8 +609,17 @@ struct Marked {
 impl Marked {
     fn mark<T>(&mut self, f: impl FnOnce(&mut dyn InputDriver) -> T) -> T {
         self.takeover.begin_inject();
-        let r = f(self.inner.as_mut());
+        let r = self.heed(f);
         self.takeover.end_inject(self.clock.now_us());
+        r
+    }
+
+    /// Whatever it does, it may come across an Esc that is for the model.
+    fn heed<T>(&mut self, f: impl FnOnce(&mut dyn InputDriver) -> T) -> T {
+        let r = f(self.inner.as_mut());
+        if self.inner.stopped() {
+            self.takeover.stop();
+        }
         r
     }
 
@@ -686,22 +695,22 @@ impl InputDriver for Marked {
         self.inner.with(mods)
     }
     fn free(&mut self) -> anyhow::Result<bool> {
-        self.inner.free()
+        self.heed(|d| d.free())
     }
     fn hover(&mut self) -> anyhow::Result<()> {
-        self.inner.hover()
+        self.heed(|d| d.hover())
     }
     fn begin(&mut self, user: User) -> anyhow::Result<bool> {
-        self.inner.begin(user)
+        self.heed(|d| d.begin(user))
     }
     fn face(&mut self) -> anyhow::Result<()> {
-        self.inner.face()
+        self.heed(|d| d.face())
     }
     fn end(&mut self) {
-        self.inner.end()
+        self.heed(|d| d.end())
     }
     fn rest(&mut self, user: User) -> Option<Duration> {
-        self.inner.rest(user)
+        self.heed(|d| d.rest(user))
     }
     fn leave(&mut self) {
         self.inner.leave()
@@ -927,6 +936,7 @@ impl Executor {
 mod tests {
     use super::*;
     use crate::input::DryRunDriver;
+    use crate::takeover::{spawn_poller, InputProbe, InputSample, Trip};
     use crate::watch::Unwatched;
     use kotodama_proto::Size;
     use std::sync::Mutex;
@@ -954,6 +964,11 @@ mod tests {
         }
         fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
             self.0.lock().unwrap().cursor()
+        }
+        // As if the user pressed Esc just then.
+        fn stopped(&mut self) -> bool {
+            let log = &self.0.lock().unwrap().log;
+            log.last().is_some_and(|l| l == "text stop me")
         }
     }
 
@@ -1349,5 +1364,45 @@ mod tests {
         ex.cancel_all();
         assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Cancelled);
         assert_eq!(log.lock().unwrap().log, ["text a"]);
+    }
+
+    #[tokio::test]
+    async fn an_esc_that_only_the_driver_hears_of_stops_everything() {
+        struct Still;
+        impl InputProbe for Still {
+            fn sample(&mut self) -> Option<InputSample> {
+                Some(InputSample::default())
+            }
+        }
+        let driver = Shared(Arc::new(Mutex::new(DryRunDriver::new(false))));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rig = rig(Default::default(), Arc::new(Unwatched), false);
+        let (clock, takeover) = (rig.clock, rig.takeover.clone());
+        let ex = Executor::spawn(
+            move || Ok(Box::new(driver) as Box<dyn InputDriver>),
+            rig,
+            tx,
+        );
+        let ex = ex.unwrap();
+        let (trips, mut tripped) = tokio::sync::mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_poller(
+            Box::new(|| Ok(Box::new(Still) as Box<dyn InputProbe>)),
+            Default::default(),
+            takeover,
+            ex.clone(),
+            clock,
+            Some(trips),
+            stop.clone(),
+        )
+        .unwrap();
+        let text = "stop me".into();
+        ex.submit("t".into(), Action::TypeText { text }, None);
+        let duration_ms = 60_000;
+        ex.submit("w".into(), Action::Wait { duration_ms }, None);
+        assert_eq!(tripped.recv().await, Some(Trip::Escape));
+        assert_eq!(rx.recv().await.unwrap().action_id, "t");
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Cancelled);
+        stop.store(true, Ordering::SeqCst);
     }
 }

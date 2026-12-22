@@ -242,9 +242,9 @@ impl Guard {
         }
     }
 
-    /// It costs every key a moment, so it does not stay for longer than it is needed. But a key
-    /// that comes just when it goes gets lost, so it waits until nobody types. Returns whether it
-    /// is gone.
+    /// It costs every key a moment, so it does not stay for longer than it is needed. But while
+    /// somebody types it does, for a key that comes just when it goes is at some risk. Returns
+    /// whether it is gone.
     pub fn rest(&mut self) -> bool {
         let idle = {
             let s = self.shared.state();

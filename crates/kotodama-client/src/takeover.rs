@@ -64,6 +64,11 @@ const OWN_US: u64 = 2_000_000;
 const INSIST_US: u64 = 1_500_000;
 /// They are told so, but not every time: some press it all the time.
 const REMIND_US: u64 = 60_000_000;
+/// Whether the model waits for them they cannot know any sooner. It may do so only for the key that
+/// they are pressing.
+const AWARE_US: u64 = 200_000;
+/// The hand and the probe may both hear of an Esc. Within this time it is the same one.
+const SAME_US: u64 = 300_000;
 /// Somebody who has not touched anything for this long is not at it any more,
 const BUSY_US: u64 = 60_000_000;
 /// and does not choose any more from what a menu or an input method offers.
@@ -160,6 +165,8 @@ pub struct Takeover {
     turn: AtomicBool,
     /// The model's voice can be heard until then.
     talks_until_us: AtomicU64,
+    /// See [`Takeover::stop`].
+    stopped: AtomicBool,
 }
 
 fn lately(at: &AtomicU64, now_us: u64, within_us: u64) -> bool {
@@ -352,7 +359,15 @@ impl Takeover {
     /// The user may want Esc for something of their own.
     fn needs_escape(&self, now_us: u64) -> bool {
         let both = [&self.typed_us, &self.clicked_us];
-        self.waiting_us.load(SeqCst) != 0 || both.iter().any(|t| lately(t, now_us, OWN_US))
+        let waits = self.waiting_us.load(SeqCst);
+        let waits = waits != 0 && now_us > waits + AWARE_US;
+        waits || both.iter().any(|t| lately(t, now_us, OWN_US))
+    }
+
+    /// The user has pressed Esc, and no program gets to know of it. So it is for the model, whatever
+    /// else speaks against that.
+    pub fn stop(&self) {
+        self.stopped.store(true, SeqCst);
     }
 
     /// There is something that Esc can stop.
@@ -458,11 +473,22 @@ pub struct Detector {
     /// last told.
     spared_us: Option<u64>,
     told_us: Option<u64>,
+    /// When Esc stopped the model, and when it was the hand that told so. The
+    /// key itself may be still to come.
+    stopped_us: Option<u64>,
+    kept_us: Option<u64>,
     /// Since when some key is down, for certain the user's or perhaps ours.
     key_since: [Option<u64>; 2],
 }
 
 impl Detector {
+    /// An Esc was for the model, and is nothing of the user's own.
+    fn stop(&mut self, now_us: u64, model: &Takeover) -> Trip {
+        (self.spared_us, self.stopped_us) = (None, Some(now_us));
+        model.addressed(true);
+        Trip::Escape
+    }
+
     /// `busy`: the executor has something to do. Returns what the user did if
     /// it stops the model, or nearly does.
     pub fn poll(
@@ -477,8 +503,16 @@ impl Detector {
         let prev = self.last.replace(s);
         let (theirs, any) = (s.theirs, s.any);
 
+        let same = |t: &u64| now_us < t + SAME_US;
+        if model.stopped.swap(false, SeqCst) && !self.stopped_us.as_ref().is_some_and(same) {
+            self.kept_us = Some(now_us);
+            return Some(self.stop(now_us, model));
+        }
         if !(theirs.escape || any.escape) {
             self.esc_seen = false;
+        } else if !self.esc_seen && self.kept_us.take().as_ref().is_some_and(same) {
+            self.esc_seen = true;
+            model.addressed(true);
         } else if !self.esc_seen && model.engaged(now_us, busy) {
             // Once per press. An Esc we injected is released before the grace
             // period ends; one still held after it is the user's.
@@ -488,10 +522,7 @@ impl Detector {
                 let theirs = model.apart && model.needs_escape(now_us);
                 let spared = self.spared_us.replace(now_us);
                 if !theirs || spared.is_some_and(|t| now_us < t + INSIST_US) {
-                    self.spared_us = None;
-                    // It was for the model, and is nothing of their own.
-                    model.addressed(true);
-                    return Some(Trip::Escape);
+                    return Some(self.stop(now_us, model));
                 }
                 if self.told_us.is_none_or(|t| now_us > t + REMIND_US) {
                     self.told_us = Some(now_us);
@@ -1154,9 +1185,14 @@ mod tests {
         assert_eq!(d.ms(3000), []);
         // or whatever else the model waits for.
         d.model.wait(Some(d.now));
+        assert_eq!(d.ms(300), []);
         assert_eq!(press(&mut d), []);
         assert_eq!(press(&mut d), [Trip::Escape]);
         d.model.wait(None);
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        // If it has only just begun to, that is because of this very key.
+        assert_eq!(d.ms(3000), []);
+        d.model.wait(Some(d.now));
         assert_eq!(press(&mut d), [Trip::Escape]);
         // Those who share the mouse with the model do not write beside it.
         let mut d = Desk::new();
@@ -1165,6 +1201,34 @@ mod tests {
         assert_eq!(d.ms(80), []);
         d.letter = false;
         assert_eq!(press(&mut d), [Trip::Escape]);
+    }
+
+    #[test]
+    fn an_esc_that_the_hand_has_kept_stops_the_model() {
+        let mut d = Desk::new();
+        d.model = Takeover::new(true);
+        d.model.turn(true, d.now);
+        // Even if everything speaks for something of the user's own.
+        d.letter();
+        d.model.wait(Some(1));
+        d.model.stop();
+        assert_eq!(d.ms(20), [Trip::Escape]);
+        // The probe hears of the same one,
+        d.esc = true;
+        assert_eq!(d.ms(500), []);
+        d.esc = false;
+        assert_eq!(d.ms(500), []);
+        // and may be the first to do so.
+        d.model.wait(None);
+        d.esc = true;
+        assert_eq!(d.ms(20), [Trip::Escape]);
+        d.model.stop();
+        assert_eq!(d.ms(500), []);
+        d.esc = false;
+        assert_eq!(d.ms(20), []);
+        // Another one counts again.
+        d.model.stop();
+        assert_eq!(d.ms(20), [Trip::Escape]);
     }
 
     #[test]
