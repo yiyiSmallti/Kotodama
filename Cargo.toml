@@ -4,6 +4,7 @@ members = [
     "crates/kotodama-proto",
     "crates/kotodama-media",
     "crates/kotodama-gateway",
+    "crates/kotodama-overlay",
     "crates/kotodama-client",
     "crates/kotodama-train",
 ]
@@ -18,6 +19,7 @@ rust-version = "1.88"
 kotodama-proto = { path = "crates/kotodama-proto" }
 kotodama-media = { path = "crates/kotodama-media" }
 kotodama-gateway = { path = "crates/kotodama-gateway" }
+kotodama-overlay = { path = "crates/kotodama-overlay" }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -36,6 +38,9 @@ toml = "0.8"
 opt-level = 3
 
 [profile.dev.package.kotodama-media]
+opt-level = 3
+
+[profile.dev.package.kotodama-overlay]
 opt-level = 3
 
 [profile.release]
