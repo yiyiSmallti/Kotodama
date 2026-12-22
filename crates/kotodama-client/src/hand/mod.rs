@@ -28,16 +28,20 @@ use tracing::{debug, warn};
 use crate::input::{Dir, InputDriver, User};
 use crate::takeover::{InputProbe, NativeProbe};
 
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(not(target_os = "linux"))]
+mod set;
 #[cfg(windows)]
 mod win;
 #[cfg(target_os = "linux")]
 mod x11;
 
-/// What we press bears this mark, where a system has room for one.
-#[cfg(windows)]
-pub const MARK: Option<usize> = Some(win::OURS);
-#[cfg(not(windows))]
-pub const MARK: Option<usize> = None;
+/// What we press bears this mark, where a system has room for one, and what we press for the user
+/// the other.
+pub const OURS: u32 = 0x6b74_6f31;
+#[cfg(not(target_os = "linux"))]
+const THEIRS: u32 = 0x6b74_6f32;
 
 /// To be called before anything else: some systems tell programs that know nothing of dense
 /// displays sizes that are not true.
@@ -61,19 +65,21 @@ pub struct Realm {
 pub fn open(realm: Realm) -> Result<Box<dyn InputDriver + Send>> {
     #[cfg(target_os = "linux")]
     return Ok(Box::new(Borrow::new(x11::Desk::open()?, realm)));
+    #[cfg(target_os = "macos")]
+    return Ok(Box::new(Borrow::new(mac::Desk::open()?, realm)));
     #[cfg(windows)]
     return Ok(Box::new(Borrow::new(win::Desk::open()?, realm)));
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = realm;
-        anyhow::bail!("not written for this system yet")
-    }
 }
 
 /// Opens the eyes for what the user does with mouse and keyboard.
 pub fn probe() -> Result<Box<dyn InputProbe>> {
     #[cfg(target_os = "linux")]
     match x11::Probe::open() {
+        Ok(p) => return Ok(Box::new(p)),
+        Err(e) => debug!("cannot tell the user's keyboard from ours: {e:#}"),
+    }
+    #[cfg(target_os = "macos")]
+    match mac::Probe::open() {
         Ok(p) => return Ok(Box::new(p)),
         Err(e) => debug!("cannot tell the user's keyboard from ours: {e:#}"),
     }

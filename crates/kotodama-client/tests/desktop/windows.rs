@@ -17,7 +17,10 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub fn hide(c: &mut Command) {
+/// The key for shortcuts.
+pub const MAIN: &str = "ctrl";
+
+pub fn prepare(c: &mut Command) {
     c.creation_flags(CREATE_NO_WINDOW);
 }
 

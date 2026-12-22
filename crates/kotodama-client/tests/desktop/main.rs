@@ -9,14 +9,15 @@
 //!
 //! It starts itself again for each of the two programs, and for the user's hands.
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 mod desk;
-#[cfg(windows)]
-#[path = "windows.rs"]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg(any(target_os = "macos", windows))]
 mod system;
 
 fn main() {
     // An X server knows the user by the devices, and a test has none to offer.
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     desk::main();
 }

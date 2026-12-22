@@ -13,8 +13,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE};
 use windows_sys::Win32::UI::Input::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::keys::{is_chord, is_letter, plain, Set};
+use super::keys::{is_chord, is_letter, plain};
 use super::OURS;
+use crate::hand::set::Set;
 use crate::takeover::{Held, InputProbe, InputSample};
 
 /// A key that goes down or up, and when.

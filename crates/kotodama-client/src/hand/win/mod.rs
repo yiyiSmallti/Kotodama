@@ -29,9 +29,8 @@ mod probe;
 
 pub use probe::Probe;
 
-/// Marks what we press, and what we press for the user.
-pub const OURS: usize = 0x6b74_6f31;
-const THEIRS: usize = 0x6b74_6f32;
+const OURS: usize = super::OURS as usize;
+const THEIRS: usize = super::THEIRS as usize;
 
 /// A key that is held repeats itself after a while.
 const REPEAT: Duration = Duration::from_millis(500);

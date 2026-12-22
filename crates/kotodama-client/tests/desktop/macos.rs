@@ -1,0 +1,358 @@
+//! macOS: a program with a button and a text field, and the user's hands.
+
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::*;
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::*;
+use objc2_foundation::{
+    ns_string, NSDate, NSDefaultRunLoopMode, NSObject, NSPoint, NSRect, NSSize, NSString,
+};
+
+/// The key for shortcuts. With Control, a click is a right click here.
+pub const MAIN: &str = "cmd";
+
+/// What a user can switch off, too: a key that is held shows accents instead of repeating itself.
+pub fn prepare(c: &mut Command) {
+    c.args(["-ApplePressAndHoldEnabled", "NO"]);
+}
+
+pub fn cursor() -> (i32, i32) {
+    let e = CGEvent::new(None).unwrap();
+    let at = CGEvent::location(Some(&e));
+    (at.x.round() as i32, at.y.round() as i32)
+}
+
+/// As if it came from the devices.
+fn send(e: &CGEvent) {
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(e));
+}
+
+static HOLDS: AtomicBool = AtomicBool::new(false);
+static SHIFT: AtomicBool = AtomicBool::new(false);
+
+fn mouse(what: CGEventType, at: (i32, i32)) {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+    let at = CGPoint::new(at.0.into(), at.1.into());
+    let e = CGEvent::new_mouse_event(source.as_deref(), what, at, CGMouseButton::Left).unwrap();
+    send(&e);
+}
+
+pub fn push(by: (i32, i32)) {
+    let at = cursor();
+    let to = (at.0 + by.0, at.1 + by.1);
+    let what = match HOLDS.load(SeqCst) {
+        true => CGEventType::LeftMouseDragged,
+        false => CGEventType::MouseMoved,
+    };
+    mouse(what, to);
+    let start = Instant::now();
+    while cursor() == at && start.elapsed() < Duration::from_millis(20) {
+        sleep(Duration::from_micros(200));
+    }
+}
+
+pub fn button(down: bool) {
+    HOLDS.store(down, SeqCst);
+    let what = match down {
+        true => CGEventType::LeftMouseDown,
+        false => CGEventType::LeftMouseUp,
+    };
+    mouse(what, cursor());
+}
+
+/// What a key writes.
+fn writes(code: u16) -> String {
+    let e = CGEvent::new_keyboard_event(None, code, true).unwrap();
+    CGEvent::set_flags(Some(&e), CGEventFlags::empty());
+    let (mut n, mut to) = (0, [0u16; 4]);
+    unsafe { CGEvent::keyboard_get_unicode_string(Some(&e), 4, &mut n, to.as_mut_ptr()) };
+    String::from_utf16_lossy(&to[..n as usize])
+}
+
+pub fn press(key: &str, down: bool) {
+    let code = match key {
+        "shift" => 0x38,
+        "ctrl" => 0x3b,
+        "escape" => 0x35,
+        c => (0..0x33).find(|code| writes(*code) == c).unwrap(),
+    };
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+    let e = CGEvent::new_keyboard_event(source.as_deref(), code, down).unwrap();
+    if key == "shift" {
+        SHIFT.store(down, SeqCst);
+    }
+    // The system may not have noticed yet.
+    let shift = CGEventFlags(CGEventFlags::MaskShift.0 | 2);
+    let mut flags = CGEvent::flags(Some(&e));
+    flags.remove(shift);
+    if SHIFT.load(SeqCst) {
+        flags |= shift;
+    }
+    CGEvent::set_flags(Some(&e), flags);
+    send(&e);
+}
+
+static CHANGED: AtomicBool = AtomicBool::new(false);
+static CLEAR: AtomicBool = AtomicBool::new(false);
+static SLOW: AtomicU64 = AtomicU64::new(0);
+
+/// The modifiers that are down.
+fn with(e: &NSEvent) -> String {
+    let now = e.modifierFlags();
+    let all = [
+        (NSEventModifierFlags::Control, " ctrl"),
+        (NSEventModifierFlags::Command, " cmd"),
+        (NSEventModifierFlags::Shift, " shift"),
+    ];
+    all.into_iter()
+        .filter(|m| now.contains(m.0))
+        .map(|m| m.1)
+        .collect()
+}
+
+define_class!(
+    /// All that is in the window.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct All;
+
+    impl All {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, e: &NSEvent) {
+            self.tell(if e.clickCount() == 2 { "double" } else { "down" }, e);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, e: &NSEvent) {
+            self.tell("up", e);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, e: &NSEvent) {
+            self.tell("drag", e);
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, e: &NSEvent) {
+            self.tell("right down", e);
+            unsafe { msg_send![super(self), rightMouseDown: e] }
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, e: &NSEvent) {
+            self.tell("right up", e);
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, e: &NSEvent) {
+            println!("wheel {}", (-e.deltaY() / 3.0).round());
+        }
+
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, _: &NSEvent) -> Option<Retained<NSMenu>> {
+            println!("menu");
+            let menu = NSMenu::new(self.mtm());
+            for (i, name) in ["One", "Two", "Three"].into_iter().enumerate() {
+                let item = entry(&menu, name, sel!(choose:), "");
+                item.setTag(i as isize + 1);
+                unsafe { item.setTarget(Some(self)) };
+            }
+            Some(menu)
+        }
+
+        #[unsafe(method(choose:))]
+        fn choose(&self, item: &NSMenuItem) {
+            println!("chosen {}", item.tag());
+        }
+
+        #[unsafe(method(press:))]
+        fn press(&self, _: Option<&AnyObject>) {
+            println!("pressed");
+        }
+    }
+);
+
+impl All {
+    fn tell(&self, what: &str, e: &NSEvent) {
+        let at = self.convertPoint_fromView(e.locationInWindow(), None);
+        println!("{what} {} {}{}", at.x.round(), at.y.round(), with(e));
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSTextView, NSText, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct Field;
+
+    impl Field {
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, e: &NSEvent) {
+            let again = if e.isARepeat() { " again" } else { "" };
+            let name = match e.keyCode() {
+                0x35 => "escape".into(),
+                code => format!("{code:#x}"),
+            };
+            println!("key {name}{}{again}", with(e));
+            sleep(Duration::from_millis(SLOW.load(SeqCst)));
+            // It would offer words.
+            if name != "escape" {
+                unsafe { msg_send![super(self), keyDown: e] }
+            }
+        }
+
+        #[unsafe(method(didChangeText))]
+        fn did_change_text(&self) {
+            CHANGED.store(true, SeqCst);
+            unsafe { msg_send![super(self), didChangeText] }
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct Window;
+
+    impl Window {
+        #[unsafe(method(becomeKeyWindow))]
+        fn become_key_window(&self) {
+            println!("front");
+            unsafe { msg_send![super(self), becomeKeyWindow] }
+        }
+
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key_window(&self) {
+            println!("back");
+            unsafe { msg_send![super(self), resignKeyWindow] }
+        }
+    }
+);
+
+fn entry(menu: &NSMenu, name: &str, does: objc2::runtime::Sel, key: &str) -> Retained<NSMenuItem> {
+    let (name, key) = (NSString::from_str(name), NSString::from_str(key));
+    unsafe { menu.addItemWithTitle_action_keyEquivalent(&name, Some(does), &key) }
+}
+
+/// Shortcuts belong to the menu.
+fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let all = NSMenu::new(mtm);
+    for (name, key, does) in [
+        ("Desktop", "q", sel!(terminate:)),
+        ("Edit", "a", sel!(selectAll:)),
+    ] {
+        let part = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(name));
+        entry(&part, name, does, key);
+        let item = NSMenuItem::new(mtm);
+        item.setSubmenu(Some(&part));
+        all.addItem(&item);
+    }
+    all
+}
+
+fn frame(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+}
+
+/// Opens a window, and tells what happens to it.
+pub fn window(args: &[String]) {
+    let n: Vec<i32> = args[1..4].iter().map(|a| a.parse().unwrap()).collect();
+    SLOW.store(n[2] as u64, SeqCst);
+    let mtm = MainThreadMarker::new().unwrap();
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    app.setMainMenu(Some(&main_menu(mtm)));
+
+    let screen = NSScreen::screens(mtm).firstObject().unwrap().frame().size;
+    let (w, h) = (444.0, 361.0);
+    let place = frame(
+        n[0].into(),
+        screen.height - f64::from(n[1]) - h - 28.0,
+        w,
+        h,
+    );
+    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+    let window: Retained<Window> = unsafe {
+        msg_send![
+            Window::alloc(mtm),
+            initWithContentRect: place,
+            styleMask: style,
+            backing: NSBackingStoreType::Buffered,
+            defer: false,
+        ]
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(&NSString::from_str(&args[0]));
+
+    let size = frame(0.0, 0.0, w, h);
+    let all: Retained<All> = unsafe { msg_send![All::alloc(mtm), initWithFrame: size] };
+    window.setContentView(Some(&all));
+    let press = Some(sel!(press:));
+    let button = unsafe {
+        NSButton::buttonWithTitle_target_action(ns_string!("Press"), Some(&all), press, mtm)
+    };
+    button.setFrame(frame(10.0, 10.0, 80.0, 28.0));
+    all.addSubview(&button);
+    let place = frame(10.0, 50.0, 420.0, 150.0);
+    let field: Retained<Field> = unsafe { msg_send![Field::alloc(mtm), initWithFrame: place] };
+    field.setRichText(false);
+    field.setVerticallyResizable(false);
+    field.setContinuousSpellCheckingEnabled(false);
+    field.setGrammarCheckingEnabled(false);
+    field.setAutomaticQuoteSubstitutionEnabled(false);
+    field.setAutomaticDashSubstitutionEnabled(false);
+    field.setAutomaticTextReplacementEnabled(false);
+    field.setAutomaticSpellingCorrectionEnabled(false);
+    field.setAutomaticTextCompletionEnabled(false);
+    all.addSubview(&field);
+    window.makeFirstResponder(Some(&field));
+
+    app.finishLaunching();
+    window.makeKeyAndOrderFront(None);
+    window.orderFrontRegardless();
+
+    std::thread::spawn(|| {
+        for _ in std::io::stdin().lines().map_while(Result::ok) {
+            CLEAR.store(true, SeqCst);
+        }
+    });
+    let on_screen = window.convertRectToScreen(all.convertRect_toView(size, None));
+    let top = screen.height - on_screen.origin.y - on_screen.size.height;
+    println!("at {} {}", on_screen.origin.x.round(), top.round());
+
+    let mode = unsafe { NSDefaultRunLoopMode };
+    let next = |until: Option<&NSDate>| {
+        let any = NSEventMask::Any;
+        app.nextEventMatchingMask_untilDate_inMode_dequeue(any, until, mode, true)
+    };
+    loop {
+        autoreleasepool(|_| {
+            let event = next(None).or_else(|| {
+                // All that has come is written.
+                if CHANGED.swap(false, SeqCst) {
+                    let text = field.string().to_string();
+                    println!("text {}", text.replace('\n', "\\n"));
+                }
+                if CLEAR.swap(false, SeqCst) {
+                    field.setString(ns_string!(""));
+                    println!("clear");
+                }
+                next(Some(&NSDate::dateWithTimeIntervalSinceNow(0.01)))
+            });
+            if let Some(e) = event {
+                app.sendEvent(&e);
+            }
+        });
+    }
+}

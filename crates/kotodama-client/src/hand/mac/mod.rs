@@ -1,0 +1,529 @@
+//! macOS: input through Quartz events.
+//!
+//! Every event of the mouse says where it happens, so a click of ours gets where it should,
+//! whatever the user does in between. A window that is not in use takes the first click for a wish
+//! to be used, and nothing else. So the clicked window gets the keyboard first.
+//!
+//! What we press bears a mark. So a tap can tell the user's keys from ours: the system asks it
+//! about every one before any program gets to see it (see [`guard`]). What the user types for a
+//! guarded window is taken from it there, and pressed once more when their own window has the
+//! keyboard.
+
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use anyhow::{ensure, Context, Result};
+use kotodama_proto::MouseButton;
+use objc2_core_foundation::{
+    CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
+};
+use objc2_core_graphics::{CGEventFlags as Flags, *};
+use tracing::debug;
+
+use super::{off, shows, Act, Caught, Rect, Seat, Strokes, SETTLE};
+use guard::Guard;
+use keys::{modifier, named, Layout, CAPS_LOCK, RETURN, TAB};
+
+mod guard;
+mod keys;
+mod probe;
+mod sys;
+mod tap;
+
+pub use probe::Probe;
+
+const OURS: i64 = super::OURS as i64;
+const THEIRS: i64 = super::THEIRS as i64;
+
+const FORBIDDEN: &str = "macOS does not let Kotodama use the mouse and the keyboard; allow it in \
+    System Settings > Privacy & Security > Accessibility, and start it again";
+
+/// How long the system takes at most to move the cursor.
+const MOVES: Duration = Duration::from_millis(50);
+/// Two clicks within this time at one place are a double click.
+const DOUBLE: Duration = Duration::from_millis(500);
+/// A key that is held repeats itself after a while.
+const REPEAT: Duration = Duration::from_millis(500);
+const REPEATS: Duration = Duration::from_millis(33);
+/// How long we may believe that the same window still has the keyboard.
+const SURE: Duration = Duration::from_millis(20);
+/// A notch of the wheel is worth so many lines elsewhere.
+const LINES: i32 = 3;
+
+/// The levels that windows lie at: dialogs that keep the rest of their program waiting, the first
+/// that belongs to the system, the menu bar and what is in it, open menus.
+const DIALOG: i32 = 8;
+const SYSTEM: i32 = 20;
+const MENU_BAR: [i32; 2] = [24, 25];
+const MENU: i32 = 101;
+
+/// A window that a program has opened, or a program that has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Win {
+    pid: i32,
+    id: u32,
+}
+
+/// One that can be seen.
+struct Seen {
+    win: Win,
+    level: i32,
+    rect: Rect,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Key {
+    code: u16,
+    /// What has to be held to write what it should,
+    with: Flags,
+    /// and what that is, if it is part of a text.
+    text: Option<char>,
+}
+
+struct Source(CFRetained<CGEventSource>);
+
+// SAFETY: it belongs to no thread, and only the desk has it.
+unsafe impl Send for Source {}
+
+pub struct Desk {
+    source: Source,
+    guard: Guard,
+    layout: Option<Layout>,
+    /// The window that had the keyboard when we last looked, and when that was.
+    front: Option<Win>,
+    looked: Instant,
+    /// The menus that were open before the last click.
+    before: Vec<u32>,
+    /// The last click, and how many it was in a row.
+    last: Option<(Instant, MouseButton, (i32, i32), i64)>,
+    /// What we hold: a button, modifiers, and keys, and when the last of these is due once more.
+    button: Option<MouseButton>,
+    flags: Flags,
+    held: Vec<Key>,
+    due: Option<Instant>,
+}
+
+/// Where the cursor is. It has no place while somebody else uses the computer.
+fn cursor() -> Option<(i32, i32)> {
+    let e = CGEvent::new(None)?;
+    let at = CGEvent::location(Some(&e));
+    Some((at.x.round() as i32, at.y.round() as i32))
+}
+
+type Entry = CFDictionary<CFString, CFType>;
+
+/// What can be seen, from the front to the back. Our own windows are only pictures.
+fn shown() -> Vec<Seen> {
+    let which = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(all) = CGWindowListCopyWindowInfo(which, kCGNullWindowID) else {
+        return Vec::new();
+    };
+    let all: CFRetained<CFArray<Entry>> = unsafe { CFRetained::cast_unchecked(all) };
+    let me = std::process::id() as i32;
+    let one = |w: CFRetained<Entry>| {
+        let number = |name: &CFString| w.get(name)?.downcast::<CFNumber>().ok()?.as_f64();
+        let (pid, id, level, alpha, bounds) = unsafe {
+            (
+                number(kCGWindowOwnerPID)? as i32,
+                number(kCGWindowNumber)? as u32,
+                number(kCGWindowLayer)? as i32,
+                number(kCGWindowAlpha)?,
+                w.get(kCGWindowBounds)?.downcast::<CFDictionary>().ok()?,
+            )
+        };
+        let mut r = CGRect::default();
+        let known = unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut r) };
+        (known && alpha > 0.0 && pid != me).then_some(Seen {
+            win: Win { pid, id },
+            level,
+            rect: Rect {
+                x: r.origin.x as i32,
+                y: r.origin.y as i32,
+                w: r.size.width as i32,
+                h: r.size.height as i32,
+            },
+        })
+    };
+    all.iter().filter_map(one).collect()
+}
+
+/// The window that has the keyboard.
+fn front() -> Option<Win> {
+    let pid = sys::front()?;
+    let mut own = shown();
+    own.retain(|w| w.win.pid == pid && (0..=DIALOG).contains(&w.level));
+    let dialog = own.iter().find(|w| w.level == DIALOG);
+    let mut plain = own.iter().filter(|w| w.level == 0);
+    let id = match (dialog, plain.next(), plain.next()) {
+        (Some(w), ..) | (None, Some(w), None) => w.win.id,
+        // Only the program knows.
+        (None, Some(first), Some(_)) => {
+            let told = sys::focused(pid).filter(|id| own.iter().any(|w| w.win.id == *id));
+            told.unwrap_or(first.win.id)
+        }
+        (None, None, _) => own.first().map_or(0, |w| w.win.id),
+    };
+    Some(Win { pid, id })
+}
+
+fn menus() -> Vec<u32> {
+    let open = shown().into_iter().filter(|w| w.level == MENU);
+    open.map(|w| w.win.id).collect()
+}
+
+impl Desk {
+    pub fn open() -> Result<Self> {
+        ensure!(sys::trusted(), FORBIDDEN);
+        sys::be_impatient();
+        let discreet = sys::discreet();
+        debug!("windows can have the keyboard without coming to the front: {discreet}");
+        // What the user holds does not count for what we press,
+        let source = CGEventSource::new(CGEventSourceStateID::Private);
+        let source = source.context("macOS does not make events for us")?;
+        CGEventSource::set_user_data(Some(&source), OURS);
+        // and does not have to wait for it either.
+        CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
+        for state in [0, 1].map(CGEventSuppressionState) {
+            let all = CGEventFilterMask::all();
+            CGEventSource::set_local_events_filter_during_suppression_state(
+                Some(&source),
+                all,
+                state,
+            );
+        }
+        Ok(Self {
+            source: Source(source),
+            guard: Guard::new(),
+            layout: None,
+            front: None,
+            looked: Instant::now(),
+            before: Vec::new(),
+            last: None,
+            button: None,
+            flags: Flags::empty(),
+            held: Vec::new(),
+            due: None,
+        })
+    }
+
+    fn mouse(&self, what: CGEventType, b: MouseButton, at: (i32, i32), with: Flags) -> Result<()> {
+        let b = match b {
+            MouseButton::Left => CGMouseButton::Left,
+            MouseButton::Right => CGMouseButton::Right,
+            MouseButton::Middle => CGMouseButton::Center,
+        };
+        let e = CGEvent::new_mouse_event(Some(&self.source.0), what, place(at), b);
+        let e = e.context("no event")?;
+        CGEvent::set_flags(Some(&e), with);
+        let presses = !matches!(what, CGEventType::MouseMoved);
+        if let Some((.., n)) = self.last.filter(|_| presses) {
+            // Programs count clicks by what the event says.
+            let field = CGEventField::MouseEventClickState;
+            CGEvent::set_integer_value_field(Some(&e), field, n);
+        }
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
+        Ok(())
+    }
+
+    fn go(&self, at: (i32, i32), with: Flags) -> Result<()> {
+        let what = match self.button {
+            None => CGEventType::MouseMoved,
+            Some(MouseButton::Left) => CGEventType::LeftMouseDragged,
+            Some(MouseButton::Right) => CGEventType::RightMouseDragged,
+            Some(MouseButton::Middle) => CGEventType::OtherMouseDragged,
+        };
+        self.mouse(what, self.button.unwrap_or(MouseButton::Left), at, with)
+    }
+
+    fn click(&mut self, b: MouseButton, down: bool, at: (i32, i32), with: Flags) -> Result<()> {
+        let what = match (b, down) {
+            (MouseButton::Left, true) => CGEventType::LeftMouseDown,
+            (MouseButton::Left, false) => CGEventType::LeftMouseUp,
+            (MouseButton::Right, true) => CGEventType::RightMouseDown,
+            (MouseButton::Right, false) => CGEventType::RightMouseUp,
+            (MouseButton::Middle, true) => CGEventType::OtherMouseDown,
+            (MouseButton::Middle, false) => CGEventType::OtherMouseUp,
+        };
+        if down {
+            let again = self.last.filter(|(t, button, place, _)| {
+                t.elapsed() < DOUBLE && *button == b && !off(*place, at)
+            });
+            self.last = Some((Instant::now(), b, at, again.map_or(1, |l| l.3 + 1)));
+        }
+        self.button = down.then_some(b);
+        self.mouse(what, b, at, with)
+    }
+
+    fn wheel(&self, dx: i32, dy: i32, at: (i32, i32), with: Flags) -> Result<()> {
+        for i in 0..dx.unsigned_abs().max(dy.unsigned_abs()) as i32 {
+            let step = |n: i32| if i < n.abs() { n.signum() * LINES } else { 0 };
+            // Up is where the finger goes, not the page, and left as well.
+            let (y, x) = (-step(dy), -step(dx));
+            let unit = CGScrollEventUnit::Line;
+            let e = CGEvent::new_scroll_wheel_event2(Some(&self.source.0), unit, 2, y, x, 0);
+            let e = e.context("no event")?;
+            CGEvent::set_location(Some(&e), place(at));
+            CGEvent::set_flags(Some(&e), with);
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
+        }
+        Ok(())
+    }
+
+    /// The window that is about to be clicked gets the keyboard.
+    fn go_ahead(&mut self, to: (i32, i32)) -> Result<()> {
+        let Some(w) = self.under(to)? else {
+            return Ok(());
+        };
+        if self.focus()? != Some(w) {
+            self.activate(w, false)?;
+            let start = Instant::now();
+            while self.focus()? != Some(w) && start.elapsed() < SETTLE {
+                sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(())
+    }
+
+    fn press(&mut self, k: Key, down: bool, again: bool) -> Result<()> {
+        let e = CGEvent::new_keyboard_event(Some(&self.source.0), k.code, down);
+        let e = e.context("no event")?;
+        let mut kind = Flags::empty();
+        if let Some((flag, side)) = modifier(k.code) {
+            let side = Flags::from_bits_retain(side);
+            self.flags.set(flag | side, down);
+            CGEvent::set_type(Some(&e), CGEventType::FlagsChanged);
+        } else {
+            // Arrows and the like say what they are.
+            kind = CGEvent::flags(Some(&e)) & (Flags::MaskSecondaryFn | Flags::MaskNumericPad);
+        }
+        CGEvent::set_flags(Some(&e), self.flags | k.with | kind);
+        if let Some(c) = k.text {
+            let mut units = [0; 2];
+            let units = c.encode_utf16(&mut units);
+            let n = units.len() as _;
+            unsafe { CGEvent::keyboard_set_unicode_string(Some(&e), n, units.as_ptr()) };
+        }
+        if again {
+            let field = CGEventField::KeyboardEventAutorepeat;
+            CGEvent::set_integer_value_field(Some(&e), field, 1);
+        }
+        self.guard.post(&e);
+        Ok(())
+    }
+}
+
+fn place((x, y): (i32, i32)) -> CGPoint {
+    CGPoint::new(x.into(), y.into())
+}
+
+impl Seat for Desk {
+    type Window = Win;
+    type Key = Key;
+
+    fn cursor(&mut self) -> Result<(i32, i32)> {
+        cursor().context("there is no cursor; is the screen locked?")
+    }
+
+    fn holding(&mut self) -> Result<bool> {
+        let state = CGEventSourceStateID::CombinedSessionState;
+        let all = [
+            CGMouseButton::Left,
+            CGMouseButton::Right,
+            CGMouseButton::Center,
+        ];
+        Ok(all
+            .into_iter()
+            .any(|b| CGEventSource::button_state(state, b)))
+    }
+
+    fn act(&mut self, what: &[Act], with: &[Key]) -> Result<()> {
+        let flags = with.iter().filter_map(|k| modifier(k.code));
+        let flags = flags.fold(self.flags, |all, (f, side)| {
+            all | f | Flags::from_bits_retain(side)
+        });
+        let mut at = self.cursor()?;
+        if what.iter().any(|a| matches!(a, Act::Down(_))) {
+            let to = what.iter().find_map(|a| match a {
+                Act::Go(to) => Some(*to),
+                _ => None,
+            });
+            self.before = menus();
+            self.go_ahead(to.unwrap_or(at))?;
+        }
+        for a in what {
+            match *a {
+                Act::Go(to) => {
+                    at = to;
+                    self.go(at, flags)?;
+                }
+                Act::Shift(by) => {
+                    at = (at.0 + by.0, at.1 + by.1);
+                    self.go(at, Flags::empty())?;
+                }
+                Act::Down(b) => self.click(b, true, at, flags)?,
+                Act::Up(b) => self.click(b, false, at, flags)?,
+                Act::Wheel(dx, dy) => self.wheel(dx, dy, at, flags)?,
+            }
+        }
+        // All that is on its way there.
+        let start = Instant::now();
+        while start.elapsed() < MOVES && off(at, self.cursor()?) {
+            sleep(Duration::from_micros(500));
+        }
+        Ok(())
+    }
+
+    fn menu(&mut self) -> Result<bool> {
+        Ok(menus().iter().any(|w| !self.before.contains(w)))
+    }
+
+    fn find(&mut self, key: &str) -> Result<Key> {
+        let mut found = named(key).map(|code| (code, Flags::empty()));
+        let mut all = key.chars();
+        if let (None, Some(c), None) = (found, all.next(), all.next()) {
+            found = self
+                .layout
+                .get_or_insert_with(keys::layout)
+                .get(&c)
+                .copied();
+        }
+        let (code, with) = found.with_context(|| format!("no key for {key:?}"))?;
+        Ok(Key {
+            code,
+            with,
+            text: None,
+        })
+    }
+
+    fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<Key>>> {
+        let layout = self.layout.get_or_insert_with(keys::layout);
+        let one = |c: char| {
+            let (key, text) = match c {
+                '\n' => (Some(&(RETURN, Flags::empty())), None),
+                '\t' => (Some(&(TAB, Flags::empty())), None),
+                c if c.is_control() => return Vec::new(),
+                c => (layout.get(&c), Some(c)),
+            };
+            let (code, with) = key.copied().unwrap_or((0, Flags::empty()));
+            let key = Key { code, with, text };
+            vec![(key, true), (key, false)]
+        };
+        Ok(text.chars().take(most).map(one).collect())
+    }
+
+    fn strike(&mut self, keys: &[(Key, bool)]) -> Result<bool> {
+        if keys.iter().any(|k| k.1) {
+            let was = self.front;
+            let moved = match self.looked.elapsed() < SURE {
+                true => sys::front() != was.map(|w| w.pid),
+                false => self.focus()? != was,
+            };
+            if moved || self.guard.holds() {
+                return Ok(false);
+            }
+        }
+        for &(key, down) in keys {
+            self.press(key, down, false)?;
+            self.held.retain(|k| *k != key);
+            if down {
+                self.held.push(key);
+            }
+        }
+        let last = self.held.last().filter(|k| modifier(k.code).is_none());
+        self.due = last.map(|_| Instant::now() + REPEAT);
+        self.guard.pass();
+        Ok(true)
+    }
+
+    fn repeat(&mut self) -> Result<()> {
+        let due = self.due.is_some_and(|t| t <= Instant::now());
+        if let (true, Some(key)) = (due, self.held.last().copied()) {
+            self.press(key, true, true)?;
+            self.due = Some(Instant::now() + REPEATS);
+        }
+        Ok(())
+    }
+
+    fn pressed(&mut self) -> Result<bool> {
+        // What the guard has caught is down only for the devices.
+        let states = [
+            CGEventSourceStateID::HIDSystemState,
+            CGEventSourceStateID::CombinedSessionState,
+        ];
+        let mut all = (0..0x7f).filter(|k| *k != CAPS_LOCK);
+        Ok(all.any(|k| states.map(|s| CGEventSource::key_state(s, k)) != [false; 2]))
+    }
+
+    fn focus(&mut self) -> Result<Option<Win>> {
+        (self.front, self.looked) = (front(), Instant::now());
+        self.guard.front(self.front);
+        Ok(self.front)
+    }
+
+    fn activate(&mut self, w: Win, raise: bool) -> Result<()> {
+        let was = front();
+        // From now on what the user types may get there.
+        self.guard.about_to(w);
+        sys::activate(w.pid, w.id, was.map(|w| (w.pid, w.id)), raise);
+        Ok(())
+    }
+
+    fn under(&mut self, (x, y): (i32, i32)) -> Result<Option<Win>> {
+        for w in shown() {
+            let r = w.rect;
+            let there = (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y);
+            match w.level {
+                _ if !there => {}
+                l if (0..SYSTEM).contains(&l) => return Ok(Some(w.win)),
+                l if l == MENU || MENU_BAR.contains(&l) => return Ok(None),
+                // Clicks go through most of what the system has all over the screen.
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn visible(&mut self, w: Win) -> Result<bool> {
+        let mut all = shown();
+        all.retain(|w| w.level < SYSTEM);
+        let Some(i) = all.iter().position(|x| x.win == w) else {
+            // A program without windows is not covered by any.
+            return Ok(w.id == 0);
+        };
+        let above: Vec<Rect> = all[..i].iter().map(|x| x.rect).collect();
+        Ok(shows(all[i].rect, &above))
+    }
+
+    fn akin(&mut self, a: Win, b: Win) -> Result<bool> {
+        Ok(a.pid == b.pid)
+    }
+
+    fn guard(&mut self, windows: &[Win]) -> Result<bool> {
+        if !windows.is_empty() && sys::secret() {
+            self.guard.watch(&[])?;
+            return Ok(false);
+        }
+        self.guard.watch(windows).map(|()| true)
+    }
+
+    fn caught(&mut self) -> Result<Caught> {
+        Ok(self.guard.caught())
+    }
+
+    fn forget(&mut self) -> Result<()> {
+        self.guard.forget();
+        Ok(())
+    }
+
+    fn pass_on(&mut self) -> Result<()> {
+        self.guard.pass_on();
+        Ok(())
+    }
+
+    fn tidy(&mut self) -> Result<()> {
+        self.guard.rest();
+        // The user may choose another one in the meantime.
+        self.layout = None;
+        Ok(())
+    }
+}

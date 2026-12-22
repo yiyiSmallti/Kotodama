@@ -13,7 +13,16 @@ path = "src/main.rs"
 [features]
 default = []
 # Real screen capture (xcap) and mouse/keyboard control (enigo).
-native = ["dep:xcap", "dep:enigo", "dep:x11rb", "dep:windows-sys", "kill-switch"]
+native = [
+    "dep:xcap",
+    "dep:enigo",
+    "dep:libc",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:windows-sys",
+    "dep:x11rb",
+    "kill-switch",
+]
 # Microphone capture (cpal).
 mic = ["dep:cpal"]
 # Plays the model's voice (cpal).
@@ -46,6 +55,28 @@ device_query = { version = "4", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["xinput", "xkb", "xtest"], optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { version = "0.2", optional = true }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFMachPort",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+], optional = true }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGRemoteOperation",
+    "CGWindow",
+], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -60,6 +91,37 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 kotodama-gateway.workspace = true
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSEvent",
+    "NSGraphics",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSText",
+    "NSTextView",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDate",
+    "NSGeometry",
+    "NSObjCRuntime",
+    "NSRunLoop",
+    "NSString",
+    "objc2-core-foundation",
+] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }

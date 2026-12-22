@@ -94,8 +94,10 @@ fn a_click(d: &mut Desk) {
 }
 
 fn a_click_with_a_key(d: &mut Desk) {
-    d.act(click(d.page.at(BLANK), MouseButton::Left, 1, &["ctrl"]));
-    d.page.expect(&format!("down {} {} ctrl", BLANK.0, BLANK.1));
+    const MAIN: &str = system::MAIN;
+    d.act(click(d.page.at(BLANK), MouseButton::Left, 1, &[MAIN]));
+    d.page
+        .expect(&format!("down {} {} {MAIN}", BLANK.0, BLANK.1));
     check(!d.note.has("key"), "the user's window hears of no key");
 }
 
@@ -138,7 +140,7 @@ fn letters(d: &mut Desk) {
 fn keys(d: &mut Desk) {
     d.click(FIELD);
     d.write("This goes.");
-    d.key("ctrl+a");
+    d.key(&format!("{}+a", system::MAIN));
     d.write("abc");
     d.key("backspace");
     d.key("shift+d");
@@ -387,7 +389,7 @@ impl Desk {
 fn again(args: &[&str]) -> Command {
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
-    system::hide(&mut c);
+    system::prepare(&mut c);
     c
 }
 

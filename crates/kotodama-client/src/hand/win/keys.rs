@@ -108,32 +108,6 @@ pub fn is_letter(vk: VIRTUAL_KEY) -> bool {
     }
 }
 
-/// Keys, one bit for each.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Set([u64; 4]);
-
-impl Set {
-    pub fn put(&mut self, vk: VIRTUAL_KEY, on: bool) {
-        let (i, bit) = (usize::from(vk) / 64 % 4, 1 << (vk % 64));
-        match on {
-            true => self.0[i] |= bit,
-            false => self.0[i] &= !bit,
-        }
-    }
-
-    pub fn iter(self) -> impl Iterator<Item = VIRTUAL_KEY> {
-        (0..256).filter(move |vk| self.0[usize::from(*vk) / 64] >> (vk % 64) & 1 != 0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0 == [0; 4]
-    }
-
-    pub fn or(self, o: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i] | o.0[i]))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,16 +120,5 @@ mod tests {
         assert_eq!(named("f12"), Some(VK_F12));
         assert_eq!(named("f13"), None);
         assert_eq!(named("a"), None);
-    }
-
-    #[test]
-    fn sets() {
-        let mut s = Set::default();
-        for vk in [0, 63, 64, 255] {
-            s.put(vk, true);
-        }
-        s.put(63, false);
-        assert_eq!(s.iter().collect::<Vec<_>>(), [0, 64, 255]);
-        assert!(!s.is_empty() && Set::default().is_empty());
     }
 }
