@@ -385,6 +385,40 @@ fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, quit: bool) {
     }
 }
 
+/// Ends the session in order when somebody presses Ctrl+C, closes the terminal or logs out: the
+/// model may have borrowed something of the user's just then. Whoever insists need not wait.
+fn quit_when_told(user: &mpsc::Sender<UserInput>) {
+    macro_rules! on {
+        ($signal:expr) => {
+            if let Ok(mut signal) = $signal {
+                let user = user.clone();
+                tokio::spawn(async move {
+                    signal.recv().await;
+                    let _ = user.send(UserInput::Quit).await;
+                    signal.recv().await;
+                    std::process::exit(130);
+                });
+            }
+        };
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        on!(signal(SignalKind::interrupt()));
+        on!(signal(SignalKind::terminate()));
+        on!(signal(SignalKind::hangup()));
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows as signal;
+        on!(signal::ctrl_c());
+        on!(signal::ctrl_break());
+        on!(signal::ctrl_close());
+        on!(signal::ctrl_logoff());
+        on!(signal::ctrl_shutdown());
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     #[cfg(feature = "native")]
     kotodama_client::hand::prepare();
@@ -479,15 +513,7 @@ fn main() -> anyhow::Result<()> {
         let (user, pending, quit) = (user.clone(), pending.clone(), stage.is_none());
         std::thread::spawn(move || listen(user, pending, quit));
     }
-    {
-        let user = user.clone();
-        rt.spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = user.send(UserInput::Quit).await;
-            let _ = tokio::signal::ctrl_c().await;
-            std::process::exit(130);
-        });
-    }
+    quit_when_told(&user);
 
     let io = ClientIo {
         audio,
