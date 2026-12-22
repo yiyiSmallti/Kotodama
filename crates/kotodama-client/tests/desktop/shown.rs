@@ -250,7 +250,9 @@ fn a_question(d: &mut Desk) {
 /// The model clicks something that the island covers: it steps aside.
 fn under_the_island(d: &mut Desk) {
     let middle = with(|s| s.size.width) as i32 / 2;
-    let below = Window::open("Below", (middle - BUTTON.0, 30), 0);
+    // A new window may open behind the user's. On a small screen, there is a gap to see it in.
+    let x = if middle < 1000 { 500 } else { middle };
+    let below = Window::open("Below", (x - BUTTON.0 - 8, 30), 0);
     let page = std::mem::replace(&mut d.page, below);
     let at = d.page.on(BUTTON);
     d.watch

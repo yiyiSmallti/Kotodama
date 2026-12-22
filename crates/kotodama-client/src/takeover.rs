@@ -54,8 +54,10 @@ const LISTEN_US: u64 = 250_000;
 const WRITES_US: u64 = 2_000_000;
 /// but it does if they press it once more.
 const INSIST_US: u64 = 1_500_000;
-/// Somebody who has not touched anything for this long is not at it any more.
+/// Somebody who has not touched anything for this long is not at it any more,
 const BUSY_US: u64 = 60_000_000;
+/// and does not choose any more from what a menu or an input method offers.
+const CHOOSE_US: u64 = 6_000_000;
 /// Nobody holds a key for so long. It is stuck.
 const STUCK_US: u64 = 10_000_000;
 /// A window that comes to the front so soon after a click is what was clicked.
@@ -275,9 +277,13 @@ impl Takeover {
     }
 
     pub fn user(&self, now_us: u64) -> User {
+        let within = |us| {
+            let both = [&self.typed_us, &self.clicked_us];
+            both.into_iter().any(|t| lately(t, now_us, us))
+        };
         User {
-            busy: lately(&self.typed_us, now_us, BUSY_US)
-                || lately(&self.clicked_us, now_us, BUSY_US),
+            busy: within(BUSY_US),
+            lately: within(CHOOSE_US),
             clicks: lately(&self.clicked_us, now_us, SWITCH_US),
             switches: lately(&self.switched_us, now_us, SWITCH_US),
             bout: self.bout.load(SeqCst),

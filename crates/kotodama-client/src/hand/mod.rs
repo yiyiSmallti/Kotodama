@@ -144,6 +144,17 @@ trait Seat {
         Ok(false)
     }
 
+    /// Whether the user has something open that closes if the keyboard goes elsewhere: a menu, or
+    /// the words that an input method offers them.
+    fn chooses(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// From now on, or no longer, what we type is to stay what it is. Input methods would make
+    /// words of another language of it.
+    fn plain(&mut self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// The key of that name, ready to be pressed.
     fn find(&mut self, key: &str) -> Result<Self::Key>;
     /// What writes the first characters of a text, one by one.
@@ -669,9 +680,40 @@ impl<S: Seat> Borrow<S> {
         }
     }
 
+    /// The model's window gets the keyboard.
+    fn enter(&mut self) -> Result<()> {
+        self.settle()?;
+        let Some(ours) = self.ours else {
+            ensure!(
+                !self.busy,
+                "the user has the keyboard; click into the window first"
+            );
+            // The user looks at the window they mean, as they would with somebody at the keys.
+            self.ours = self.seen;
+            ensure!(
+                self.ours.is_some(),
+                "no window has the keyboard; click into one first"
+            );
+            return Ok(());
+        };
+        if Some(ours) != self.seen {
+            debug!("back to {ours:?} from {:?}", self.seen);
+            let raise = !self.seat.visible(ours)?;
+            ensure!(
+                self.give(ours, raise)?,
+                "cannot get back to the window that the model worked in; click into it first"
+            );
+            self.guard()?;
+            sleep(DIGEST);
+        }
+        Ok(())
+    }
+
     /// The user types, or may want to.
     fn wanted(&mut self) -> Result<bool> {
-        if self.caught(true)? != Caught::Nothing {
+        // A click may take the keyboard to another window, and what we type after it.
+        let clicks = self.buttons == 0 && self.seat.holding()?;
+        if clicks || self.caught(true)? != Caught::Nothing {
             return Ok(true);
         }
         // Keys that are not caught would mix with ours.
@@ -705,7 +747,7 @@ impl<S: Seat> Borrow<S> {
                 return Ok(false);
             }
         }
-        if self.seat.pressed()? {
+        if self.seat.pressed()? || user.lately && self.seat.chooses()? {
             return Ok(false);
         }
         if !self.kept {
@@ -725,6 +767,8 @@ impl<S: Seat> Borrow<S> {
         }
         if std::mem::take(&mut self.acts) {
             self.acted = Instant::now();
+            // The window that it was turned off for still has the keyboard.
+            self.seat.plain(false)?;
             self.settle()?;
             self.pause()?;
         }
@@ -745,8 +789,10 @@ impl<S: Seat> Borrow<S> {
         }
         self.aftermath = self.aftermath.filter(|t| now < *t);
         if self.kept {
-            // Keys that cannot be caught make them busy, too.
-            let typed = self.caught(user.stops)? == Caught::Something || user.busy && !self.busy;
+            // Keys that cannot be caught make them busy, too. Where a click leads is not for us to
+            // say: into the model's window, or into one that is about to get the keyboard.
+            let began = user.busy && !self.busy && !user.clicks;
+            let typed = self.caught(user.stops)? == Caught::Something || !self.guarded && began;
             let theirs = self.theirs.is_none_or(|w| Some(w) == self.seen);
             // While the model is about to click, the keyboard is still where it was.
             if typed || !self.acts && (theirs || self.acted.elapsed() >= REST) {
@@ -774,7 +820,7 @@ impl<S: Seat> Borrow<S> {
     /// Something went wrong. Whatever it was, the user's keyboard must work.
     fn failed(&mut self, what: &str, e: &anyhow::Error) {
         warn!("{what}: {e:#}");
-        if let Err(e) = self.let_go() {
+        if let Err(e) = self.seat.plain(false).and(self.let_go()) {
             warn!("letting go of the keyboard: {e:#}");
         }
     }
@@ -897,31 +943,8 @@ impl<S: Seat> InputDriver for Borrow<S> {
     }
 
     fn face(&mut self) -> Result<()> {
-        self.settle()?;
-        let Some(ours) = self.ours else {
-            ensure!(
-                !self.busy,
-                "the user has the keyboard; click into the window first"
-            );
-            // The user looks at the window they mean, as they would with somebody at the keys.
-            self.ours = self.seen;
-            ensure!(
-                self.ours.is_some(),
-                "no window has the keyboard; click into one first"
-            );
-            return Ok(());
-        };
-        if Some(ours) != self.seen {
-            debug!("back to {ours:?} from {:?}", self.seen);
-            let raise = !self.seat.visible(ours)?;
-            ensure!(
-                self.give(ours, raise)?,
-                "cannot get back to the window that the model worked in; click into it first"
-            );
-            self.guard()?;
-            sleep(DIGEST);
-        }
-        Ok(())
+        self.enter()?;
+        self.seat.plain(true)
     }
 
     fn end(&mut self) {
@@ -950,6 +973,7 @@ impl<S: Seat> Drop for Borrow<S> {
     fn drop(&mut self) {
         self.buttons = 0;
         self.leave();
+        let _ = self.seat.plain(false);
         let _ = self.hand_back(false);
         let _ = self.seat.tidy();
     }
@@ -983,6 +1007,10 @@ mod tests {
         holds: bool,
         bent: usize,
         pen: bool,
+        /// They have a menu open; and an input method is on, in these windows.
+        chooses: bool,
+        method: Vec<u32>,
+        off: Option<u32>,
     }
 
     type Hook = Box<dyn Fn()>;
@@ -1043,6 +1071,20 @@ mod tests {
         fn menu(&mut self) -> Result<bool> {
             Ok(self.0.borrow().menu)
         }
+        fn chooses(&mut self) -> Result<bool> {
+            Ok(self.0.borrow().chooses)
+        }
+        fn plain(&mut self, on: bool) -> Result<()> {
+            let mut w = self.0.borrow_mut();
+            let focus = w.focus;
+            if on && w.method.contains(&focus) {
+                w.method.retain(|x| *x != focus);
+                w.off = Some(focus);
+            } else if !on && w.off.take().is_some() {
+                w.method.push(focus);
+            }
+            Ok(())
+        }
         fn find(&mut self, key: &str) -> Result<char> {
             Ok(key.chars().next().unwrap())
         }
@@ -1056,7 +1098,8 @@ mod tests {
             if !w.caught.is_empty() && !down.is_empty() {
                 return Ok(false);
             }
-            let line = format!("{down} in {}", w.focus);
+            let method = if w.method.contains(&w.focus) { "?" } else { "" };
+            let line = format!("{down}{method} in {}", w.focus);
             w.log.push(line);
             Ok(true)
         }
@@ -1105,7 +1148,8 @@ mod tests {
         fn pass_on(&mut self) -> Result<()> {
             let mut w = self.0.borrow_mut();
             for k in std::mem::take(&mut w.caught) {
-                let line = format!("user's {k} in {}", w.focus);
+                let method = if w.method.contains(&w.focus) { "?" } else { "" };
+                let line = format!("user's {k}{method} in {}", w.focus);
                 w.log.push(line);
             }
             Ok(())
@@ -1114,6 +1158,7 @@ mod tests {
 
     const WATCHES: User = User {
         busy: false,
+        lately: false,
         clicks: false,
         switches: false,
         bout: 0,
@@ -1381,6 +1426,46 @@ mod tests {
     }
 
     #[test]
+    fn an_input_method_is_for_the_user_alone() {
+        let (mut d, seat) = driver();
+        seat.0.borrow_mut().method = vec![1, 2];
+        act(&mut d, WATCHES, click);
+        seat.log();
+        act(&mut d, WATCHES, |d| {
+            write(d)?;
+            seat.user_types("a");
+            assert_eq!(d.text("y")?, 0);
+            Ok(())
+        });
+        assert_eq!(seat.log(), ["x in 2", "user's a? in 1"]);
+        act(&mut d, BUSY, write);
+        assert_eq!(seat.log(), ["x in 2"]);
+        assert_eq!(seat.0.borrow().method, [1, 2]);
+        // Even if something goes wrong.
+        assert!(d.begin(WATCHES).unwrap());
+        d.face().unwrap();
+        assert_eq!(seat.0.borrow().method, [1]);
+        drop(d);
+        assert_eq!(seat.0.borrow().method, [1, 2]);
+    }
+
+    #[test]
+    fn waits_while_the_user_chooses_from_a_menu() {
+        let (mut d, seat) = driver();
+        seat.0.borrow_mut().chooses = true;
+        let lately = User {
+            lately: true,
+            ..BUSY
+        };
+        assert!(!d.begin(lately).unwrap());
+        // Something that has been open for so long is nothing that they look at.
+        assert!(d.begin(BUSY).unwrap());
+        d.end();
+        seat.0.borrow_mut().chooses = false;
+        assert!(d.begin(lately).unwrap());
+    }
+
+    #[test]
     fn letters_go_one_by_one_and_chords_in_one_piece() {
         let (mut d, seat) = driver();
         act(&mut d, WATCHES, |d| {
@@ -1573,11 +1658,41 @@ mod tests {
         let (mut d, seat) = driver();
         act(&mut d, WATCHES, click);
         assert_eq!(seat.state(), (2, vec![2]));
-        // They click into it.
+        // They click into it. Until we have looked whose it is now, it keeps the keyboard.
+        d.looked = Instant::now();
+        d.rest(CLICKS);
+        assert_eq!(seat.state(), (2, vec![2]));
         rest(&mut d, CLICKS);
         assert_eq!(seat.state(), (2, vec![]));
         act(&mut d, WATCHES, write);
         assert_eq!(seat.state(), (2, vec![]));
+    }
+
+    #[test]
+    fn a_click_somewhere_else_takes_the_keyboard_there() {
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        // The system has not got round to it,
+        seat.put(3, None);
+        rest(&mut d, CLICKS);
+        assert_eq!(seat.state(), (2, vec![2]));
+        // and now it has.
+        seat.0.borrow_mut().focus = 3;
+        rest(&mut d, CLICKS);
+        assert_eq!(seat.state(), (3, vec![]));
+        act(&mut d, BUSY, write);
+        assert_eq!(seat.log().last().unwrap(), "x in 2");
+        assert_eq!(seat.state(), (3, vec![]));
+        // What takes no keyboard changes nothing: their next key goes where they were.
+        act(&mut d, WATCHES, write);
+        seat.put(0, None);
+        rest(&mut d, CLICKS);
+        rest(&mut d, BUSY);
+        assert_eq!(seat.state(), (2, vec![2]));
+        seat.log();
+        seat.user_types("a");
+        rest(&mut d, BUSY);
+        assert_eq!(seat.log(), ["user's a in 3"]);
     }
 
     #[test]

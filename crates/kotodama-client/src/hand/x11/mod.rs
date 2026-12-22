@@ -26,9 +26,9 @@ use x11rb::protocol::xinput::{
 use x11rb::protocol::xkb::{ConnectionExt as _, Group};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
-    GrabMode, GrabStatus, InputFocus, KeyButMask, Keycode, Keysym, MapState, ModMask, Window,
-    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    MOTION_NOTIFY_EVENT,
+    GetWindowAttributesReply, GrabMode, GrabStatus, InputFocus, KeyButMask, Keycode, Keysym,
+    MapState, ModMask, Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT,
+    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
@@ -39,6 +39,7 @@ use x11rb::{CURRENT_TIME, NONE};
 use super::{shows, Act, Caught, Rect, Seat, Strokes, ARRIVE};
 use keys::{keysym, named, Keys};
 
+mod ime;
 mod keys;
 mod probe;
 
@@ -47,8 +48,17 @@ pub use probe::Probe;
 const AGREE: Duration = Duration::from_millis(30);
 /// Programs need this long to see that a key means something new.
 const LEARN: Duration = Duration::from_millis(30);
-/// Before a key changes its meaning, even slow programs should have looked up the old one.
+/// Within this time, and some for each key, a program that cannot tell us should have gone
+/// through what we typed.
 const FORGET: Duration = Duration::from_millis(150);
+const EACH: Duration = Duration::from_millis(8);
+/// One that can may take this long, or it hangs.
+const HANGS: Duration = Duration::from_secs(1);
+/// What it has told an input method is there then.
+const ARRIVES: Duration = Duration::from_millis(10);
+/// IBus writes some characters itself and hands the keys of others back to the program, which
+/// takes longer. In between, those of one kind could overtake the others.
+const SORT: Duration = Duration::from_millis(20);
 
 pub struct Desk {
     conn: RustConnection,
@@ -63,7 +73,24 @@ pub struct Desk {
     kind: Atom,
     /// Panels and the like.
     furniture: [Atom; 2],
+    /// Menus and lists to choose from.
+    offers: [Atom; 4],
+    /// What a program answers to, and the question whether it is still there.
+    protocols: Atom,
+    ping: Atom,
+    asked: u32,
+    answered: u32,
+    /// The keys that we sent since it was asked last.
+    typed: u32,
+    /// The one that names the input method that runs.
+    servers: Atom,
+    methods: ime::Methods,
+    /// See [`SORT`]: whether that is the one, and whether the last key was a lent one.
+    sorts: bool,
+    lent: bool,
     keys: Option<Keys>,
+    /// The window that had the keyboard when we last looked.
+    front: Option<Place>,
     /// The shared cursor and keyboard, and what programs inject into them. None if the server
     /// does not tell devices apart.
     mouse: Option<DeviceId>,
@@ -132,6 +159,14 @@ impl Desk {
             atom(b"_NET_WM_WINDOW_TYPE_DOCK")?,
             atom(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
         ];
+        let offers = [
+            atom(b"_NET_WM_WINDOW_TYPE_MENU")?,
+            atom(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
+            atom(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
+            atom(b"_NET_WM_WINDOW_TYPE_COMBO")?,
+        ];
+        let servers = atom(b"XIM_SERVERS")?;
+        let (protocols, ping) = (atom(b"WM_PROTOCOLS")?, atom(b"_NET_WM_PING")?);
         let can = conn
             .get_property(false, root, supported, AtomEnum::ATOM, 0, 1024)?
             .reply()?;
@@ -145,7 +180,19 @@ impl Desk {
             state,
             kind,
             furniture,
+            offers,
+            protocols,
+            ping,
+            // Window managers ask as well, with the time.
+            asked: 0x6b74_0000,
+            answered: 0,
+            typed: 0,
+            servers,
+            methods: ime::Methods::default(),
+            sorts: false,
+            lent: false,
             keys: None,
+            front: None,
             mouse: None,
             keyboard: None,
             injected: Vec::new(),
@@ -326,6 +373,10 @@ impl Desk {
     }
 
     fn give_back_keys(&mut self) -> Result<()> {
+        if self.keys.as_ref().is_some_and(|k| !k.borrowed.is_empty()) {
+            // Before a key changes its meaning, the program should have looked up the old one.
+            self.catch_up(FORGET)?;
+        }
         if let Some(keys) = &mut self.keys {
             for (_, code) in keys.borrowed.drain(..) {
                 self.conn.change_keyboard_mapping(1, code, 1, &[0])?;
@@ -456,8 +507,17 @@ impl Desk {
                     continue;
                 }
                 Event::MapNotify(e) => {
-                    if e.override_redirect {
+                    if e.override_redirect && self.listens {
                         self.menus.push(e.window);
+                    }
+                    continue;
+                }
+                Event::ClientMessage(e) => {
+                    if e.type_ == self.protocols && e.format == 32 {
+                        let [what, which, ..] = e.data.as_data32();
+                        if what == self.ping {
+                            self.answered = which;
+                        }
                     }
                     continue;
                 }
@@ -518,6 +578,68 @@ impl Desk {
         Ok(any)
     }
 
+    /// Whether the window that we write into still has the keyboard.
+    fn stays(&self) -> Result<bool> {
+        let Some(front) = self.front else {
+            return Ok(false);
+        };
+        let now = self.conn.get_input_focus()?.reply()?.focus;
+        Ok(now == front.focus || front.window != NONE && self.inside(now, front.window)?)
+    }
+
+    fn write(&mut self, keys: &[(Keycode, bool)]) -> Result<bool> {
+        self.hear()?;
+        let taps = keys.iter().any(|k| k.1);
+        if taps && (self.stop.is_some() || !self.stays()?) {
+            return Ok(false);
+        }
+        self.missed = false;
+        let guarded = !self.guarded.is_empty();
+        let mark = self.mark.filter(|_| guarded);
+        for &(code, down) in keys {
+            match (code, down) {
+                (UPPER, true) => self.upper(true)?,
+                (UPPER, false) => {
+                    if let Some(mark) = mark {
+                        self.send((mark, true))?;
+                        self.send((mark, false))?;
+                    }
+                }
+                // None of ours is down that did not get through.
+                (_, false) if !taps && !self.held.contains(&code) => {}
+                key => self.send(key)?,
+            }
+        }
+        // The guard stops at ours as well, and lets each of them pass. What the user types in
+        // the meantime waits behind them all.
+        let comes = |k: &(Keycode, bool)| k.1 || Some(k.0) == mark;
+        while guarded && (self.sent.iter().any(comes) || self.again.is_some()) {
+            self.conn.sync()?;
+            // Nothing is heard of them if a menu has the keyboard.
+            if !self.hear()? {
+                break;
+            }
+        }
+        self.again = None;
+        if self.upper {
+            self.upper(false)?;
+        }
+        for &(code, down) in keys {
+            self.held.retain(|k| *k != code);
+            if down && !self.missed {
+                self.held.push(code);
+                self.typed += 1;
+            } else if down && !keys.contains(&(code, false)) {
+                self.fake_key((code, false))?;
+                self.late.push((code, false));
+            }
+        }
+        // Nothing is heard of keys that go up again.
+        self.sent.clear();
+        self.conn.flush()?;
+        Ok(!self.missed)
+    }
+
     /// Lets the server go through everything that waits. What the user typed is for the window
     /// that has the keyboard, ours is for none.
     fn play(&mut self) -> Result<()> {
@@ -532,19 +654,94 @@ impl Desk {
         }
     }
 
+    /// The input method that runs, by the name that it has here.
+    fn method(&self) -> Result<Option<String>> {
+        for name in self.list(self.root, self.servers, AtomEnum::ATOM)? {
+            let name = self.conn.get_atom_name(name)?.reply()?.name;
+            let name = String::from_utf8_lossy(&name).into_owned();
+            if [ime::FCITX, ime::IBUS].contains(&&*name) {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a window belongs to an input method.
+    fn is_method(&self, w: Window) -> Result<bool> {
+        let (name, kind) = (AtomEnum::WM_CLASS, AtomEnum::STRING);
+        let p = self.conn.get_property(false, w, name, kind, 0, 64)?;
+        let p = p.reply()?.value;
+        let mut both = p.split(|c| *c == 0);
+        Ok(both.any(|c| ime::CLASSES.iter().any(|m| m.as_bytes() == c)))
+    }
+
+    /// The windows on the screen that no window manager has a say in.
+    fn loose(&self) -> Result<Vec<Window>> {
+        let all = self.conn.query_tree(self.root)?.reply()?.children;
+        let asked: Result<Vec<_>, _> = all
+            .iter()
+            .map(|w| self.conn.get_window_attributes(*w))
+            .collect();
+        let shown = |c: Cookie<_, GetWindowAttributesReply>| {
+            let a = c.reply().ok();
+            a.is_some_and(|a| a.override_redirect && a.map_state == MapState::VIEWABLE)
+        };
+        let all = all.into_iter().zip(asked?);
+        Ok(all.filter_map(|(w, c)| shown(c).then_some(w)).collect())
+    }
+
     fn watch_menus(&mut self, on: bool) -> Result<()> {
         if self.listens != on {
-            let what = if on {
-                EventMask::SUBSTRUCTURE_NOTIFY
-            } else {
-                EventMask::NO_EVENT
-            };
-            let aux = ChangeWindowAttributesAux::new().event_mask(what);
-            self.conn.change_window_attributes(self.root, &aux)?;
-            self.conn.flush()?;
+            self.listen(on)?;
             self.listens = on;
         }
         Ok(())
+    }
+
+    /// What happens to windows is of interest.
+    fn listen(&self, on: bool) -> Result<()> {
+        let what = if on {
+            // Answers to pings are for the window manager. Qt sends them to those who want to
+            // know of the root window itself.
+            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY
+        } else {
+            EventMask::NO_EVENT
+        };
+        let aux = ChangeWindowAttributesAux::new().event_mask(what);
+        self.conn.change_window_attributes(self.root, &aux)?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// Waits until the program that has the keyboard has gone through all that came until now:
+    /// it answers our question when it comes to it. One that knows no answers gets `else_` to do
+    /// so.
+    fn catch_up(&mut self, else_: Duration) -> Result<()> {
+        let w = self.front.map_or(NONE, |f| f.window);
+        let typed = std::mem::take(&mut self.typed);
+        if w == NONE
+            || !self
+                .list(w, self.protocols, AtomEnum::ATOM)?
+                .contains(&self.ping)
+        {
+            sleep(else_ + EACH * typed.min(100));
+            return Ok(());
+        }
+        self.asked += 1;
+        self.listen(true)?;
+        let ask = [self.ping, self.asked, w, 0, 0];
+        let ask = ClientMessageEvent::new(32, w, self.protocols, ask);
+        self.conn.send_event(false, w, EventMask::NO_EVENT, ask)?;
+        self.conn.flush()?;
+        let start = Instant::now();
+        while self.answered != self.asked && start.elapsed() < HANGS {
+            sleep(Duration::from_millis(1));
+            self.hear()?;
+        }
+        if self.answered != self.asked {
+            tracing::debug!("the program does not answer");
+        }
+        self.listen(self.listens)
     }
 }
 
@@ -688,6 +885,43 @@ impl Seat for Desk {
         Ok(!self.menus.is_empty())
     }
 
+    fn chooses(&mut self) -> Result<bool> {
+        let ours = self.menu()?;
+        for w in self.loose()? {
+            let kind = self.list(w, self.kind, AtomEnum::ATOM)?;
+            let menu = !ours && kind.iter().any(|k| self.offers.contains(k));
+            // Those of an input method are never ours.
+            if menu && !self.menus.contains(&w) || self.is_method(w)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn plain(&mut self, on: bool) -> Result<()> {
+        if !on {
+            if self.methods.are_off() {
+                // Otherwise it would get the last keys.
+                self.catch_up(FORGET)?;
+                sleep(ARRIVES);
+                self.methods.turn_on();
+            }
+            return Ok(());
+        }
+        let server = self.method()?;
+        self.sorts = server.as_deref() == Some(ime::IBUS);
+        if let Some(server) = server {
+            // Until then, it may take another window for the one that has the keyboard.
+            self.catch_up(LEARN)?;
+            sleep(ARRIVES);
+            let display = std::env::var("DISPLAY").unwrap_or_default();
+            // The number is between the computer and the screen, as in `:0.0`.
+            let number = display.rsplit(':').next().and_then(|n| n.split('.').next());
+            self.methods.turn_off(&server, number.unwrap_or("0"));
+        }
+        Ok(())
+    }
+
     fn find(&mut self, key: &str) -> Result<Keycode> {
         let sym = named(key).with_context(|| format!("no key for {key:?}"))?;
         let (layout, _) = self.layout()?;
@@ -722,7 +956,6 @@ impl Seat for Desk {
                 if !out.is_empty() {
                     break;
                 }
-                sleep(FORGET);
                 self.give_back_keys()?;
                 self.lend(&wanted, there)?;
                 key = find(self.keys()?);
@@ -740,55 +973,21 @@ impl Seat for Desk {
     }
 
     fn strike(&mut self, keys: &[(Keycode, bool)]) -> Result<bool> {
-        self.hear()?;
-        let taps = keys.iter().any(|k| k.1);
-        if self.stop.is_some() && taps {
-            return Ok(false);
-        }
-        self.missed = false;
-        let guarded = !self.guarded.is_empty();
-        let mark = self.mark.filter(|_| guarded);
-        for &(code, down) in keys {
-            match (code, down) {
-                (UPPER, true) => self.upper(true)?,
-                (UPPER, false) => {
-                    if let Some(mark) = mark {
-                        self.send((mark, true))?;
-                        self.send((mark, false))?;
-                    }
-                }
-                // None of ours is down that did not get through.
-                (_, false) if !taps && !self.held.contains(&code) => {}
-                key => self.send(key)?,
+        let first = keys.iter().find(|k| k.1 && k.0 != UPPER);
+        if let (true, Some((code, _)), Some(all)) = (self.sorts, first, &self.keys) {
+            let lent = all.borrowed.iter().any(|(_, c)| c == code);
+            if std::mem::replace(&mut self.lent, lent) != lent {
+                self.catch_up(Duration::ZERO)?;
+                sleep(SORT);
             }
         }
-        // The guard stops at ours as well, and lets each of them pass. What the user types in
-        // the meantime waits behind them all.
-        let comes = |k: &(Keycode, bool)| k.1 || Some(k.0) == mark;
-        while guarded && (self.sent.iter().any(comes) || self.again.is_some()) {
-            self.conn.sync()?;
-            // Nothing is heard of them if a menu has the keyboard.
-            if !self.hear()? {
-                break;
-            }
-        }
-        self.again = None;
-        if self.upper {
-            self.upper(false)?;
-        }
-        for &(code, down) in keys {
-            self.held.retain(|k| *k != code);
-            if down && !self.missed {
-                self.held.push(code);
-            } else if down && !keys.contains(&(code, false)) {
-                self.fake_key((code, false))?;
-                self.late.push((code, false));
-            }
-        }
-        // Nothing is heard of keys that go up again.
-        self.sent.clear();
+        // For so long the server listens to nobody else. A click of the user's may be about to
+        // take the keyboard to another window, and ours would go there as well.
+        self.conn.grab_server()?;
+        let r = self.write(keys);
+        self.conn.ungrab_server()?;
         self.conn.flush()?;
-        Ok(!self.missed)
+        r
     }
 
     fn pressed(&mut self) -> Result<bool> {
@@ -808,7 +1007,8 @@ impl Seat for Desk {
         }
         // None is active on the bare desktop. A focus of 1 is whatever is under the pointer.
         let any = if self.managed { p.window } else { p.focus };
-        Ok((any > 1).then_some(p))
+        self.front = (any > 1).then_some(p);
+        Ok(self.front)
     }
 
     fn activate(&mut self, w: Place, raise: bool) -> Result<()> {

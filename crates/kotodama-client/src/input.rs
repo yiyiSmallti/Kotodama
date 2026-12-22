@@ -177,7 +177,9 @@ pub trait InputDriver {
 pub struct User {
     /// Since they last spoke to the model they went on with something of their own.
     pub busy: bool,
-    /// Just now they clicked something,
+    /// They did something a few seconds ago,
+    pub lately: bool,
+    /// and just now they clicked something,
     pub clicks: bool,
     /// or pressed a key together with Ctrl, Alt or the like. That may lead to another window, too.
     pub switches: bool,

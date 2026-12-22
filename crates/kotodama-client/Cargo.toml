@@ -21,6 +21,7 @@ native = [
     "dep:objc2-core-graphics",
     "dep:windows-sys",
     "dep:x11rb",
+    "dep:zbus",
     "kill-switch",
 ]
 # Microphone capture (cpal).
@@ -54,6 +55,8 @@ device_query = { version = "4", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["xinput", "xkb", "xtest"], optional = true }
+# Speaks to input methods. The screen capture needs it for the portals of Wayland anyway.
+zbus = { version = "6", default-features = false, features = ["default-rt", "ibus"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2", optional = true }

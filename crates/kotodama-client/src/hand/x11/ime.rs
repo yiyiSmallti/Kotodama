@@ -1,0 +1,254 @@
+//! Input methods, as somebody needs them to write Chinese: they make words of the letters that
+//! come from the keyboard. Ours come from there, too, and are to stay what they are.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use zbus::connection::Builder;
+use zbus::{block_on, Connection, OwnedVariant, Variant};
+
+/// The windows in which they show what there is to choose from.
+pub const CLASSES: [&str; 2] = ["fcitx", "ibus-ui-gtk3"];
+
+/// How the one that runs calls itself on the X server. Several versions share a name.
+pub const FCITX: &str = "@server=fcitx";
+pub const IBUS: &str = "@server=ibus";
+
+/// The engine of IBus that leaves everything as it is. The others of this kind do so, too.
+const PLAIN: &str = "xkb:us::eng";
+const KEYBOARD: &str = "xkb:";
+
+/// Nobody wants to wait for one that hangs.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// An Fcitx, and how it wants to be spoken to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fcitx {
+    name: String,
+    path: &'static str,
+    interface: &'static str,
+    state: &'static str,
+    /// Turns the input method of the window that has the keyboard off, and on.
+    turn: [&'static str; 2],
+}
+
+/// What [`Fcitx::state`] says of one that is on.
+const ON: i32 = 2;
+
+/// What is off for now.
+#[derive(Debug, PartialEq, Eq)]
+enum Off {
+    Fcitx(Fcitx),
+    /// IBus always has an engine. This one was it.
+    Ibus(String),
+}
+
+/// The line to the one that runs.
+#[derive(Default)]
+pub struct Methods {
+    session: Option<Connection>,
+    ibus: Option<Connection>,
+    off: Option<Off>,
+}
+
+impl Methods {
+    /// Turns off what is on in the window that has the keyboard. `server`: the name of what runs
+    /// on the X server, `display`: the number of that.
+    pub fn turn_off(&mut self, server: &str, display: &str) {
+        if self.off.is_some() {
+            return;
+        }
+        let r = match server {
+            FCITX => block_on(self.turn_off_fcitx(display)),
+            IBUS => block_on(self.turn_off_ibus()),
+            _ => return,
+        };
+        match r {
+            Ok(off) => self.off = off,
+            Err(e) => self.lost("turning the input method off", &e),
+        }
+    }
+
+    pub fn are_off(&self) -> bool {
+        self.off.is_some()
+    }
+
+    pub fn turn_on(&mut self) {
+        let r = match self.off.take() {
+            None => return,
+            Some(Off::Fcitx(f)) => block_on(async {
+                let bus = session(&mut self.session).await?;
+                f.turn(bus, true).await
+            }),
+            Some(Off::Ibus(engine)) => block_on(async {
+                let bus = ibus(&mut self.ibus).await?;
+                set_engine(bus, &engine).await
+            }),
+        };
+        if let Err(e) = r {
+            self.lost("turning the input method on again", &e);
+        }
+    }
+
+    /// It may have been started anew. Next time we look for it again.
+    fn lost(&mut self, what: &str, e: &anyhow::Error) {
+        tracing::warn!("{what}: {e:#}");
+        (self.session, self.ibus) = (None, None);
+    }
+
+    async fn turn_off_fcitx(&mut self, display: &str) -> Result<Option<Off>> {
+        let bus = session(&mut self.session).await?;
+        for f in [Fcitx::new(), Fcitx::old(display)] {
+            // To ask a program that does not run would start it.
+            if !runs(bus, &f.name).await? {
+                continue;
+            }
+            let mut was_on = false;
+            // The window may have told it only now that it has the keyboard. Where each has a
+            // state of its own, that brings another one.
+            for _ in 0..3 {
+                if f.state(bus).await? != ON {
+                    break;
+                }
+                was_on = true;
+                f.turn(bus, false).await?;
+            }
+            return Ok(was_on.then_some(Off::Fcitx(f)));
+        }
+        Ok(None)
+    }
+
+    async fn turn_off_ibus(&mut self) -> Result<Option<Off>> {
+        let bus = ibus(&mut self.ibus).await?;
+        let now = engine(bus).await?;
+        if now.starts_with(KEYBOARD) {
+            return Ok(None);
+        }
+        set_engine(bus, PLAIN).await?;
+        Ok(Some(Off::Ibus(now)))
+    }
+}
+
+async fn session(bus: &mut Option<Connection>) -> Result<&Connection> {
+    connect(bus, Builder::session()).await
+}
+
+async fn ibus(bus: &mut Option<Connection>) -> Result<&Connection> {
+    connect(bus, Builder::ibus()).await
+}
+
+async fn connect<'a>(bus: &'a mut Option<Connection>, how: Builder<'_>) -> Result<&'a Connection> {
+    if bus.as_ref().is_none_or(|b| b.is_closed()) {
+        let new = how.method_timeout(PATIENCE).build().await;
+        *bus = Some(new.context("connecting to it")?);
+    }
+    bus.as_ref().context("no connection")
+}
+
+async fn runs(bus: &Connection, name: &str) -> Result<bool> {
+    const BUS: &str = "org.freedesktop.DBus";
+    let path = "/org/freedesktop/DBus";
+    let r = bus.call_method(Some(BUS), path, Some(BUS), "NameHasOwner", &name);
+    Ok(r.await?.body().deserialize()?)
+}
+
+impl Fcitx {
+    fn new() -> Self {
+        Self {
+            name: "org.fcitx.Fcitx5".into(),
+            path: "/controller",
+            interface: "org.fcitx.Fcitx.Controller1",
+            state: "State",
+            turn: ["Deactivate", "Activate"],
+        }
+    }
+
+    /// Version 4 is still around, as some input methods were never made for another.
+    fn old(display: &str) -> Self {
+        Self {
+            name: format!("org.fcitx.Fcitx-{display}"),
+            path: "/inputmethod",
+            interface: "org.fcitx.Fcitx.InputMethod",
+            state: "GetCurrentState",
+            turn: ["InactivateIM", "ActivateIM"],
+        }
+    }
+
+    async fn call(&self, bus: &Connection, what: &str) -> Result<zbus::Message> {
+        let (name, path) = (Some(self.name.as_str()), self.path);
+        let r = bus.call_method(name, path, Some(self.interface), what, &());
+        r.await.with_context(|| format!("{what} of {}", self.name))
+    }
+
+    async fn state(&self, bus: &Connection) -> Result<i32> {
+        Ok(self.call(bus, self.state).await?.body().deserialize()?)
+    }
+
+    async fn turn(&self, bus: &Connection, on: bool) -> Result<()> {
+        self.call(bus, self.turn[usize::from(on)]).await.map(|_| ())
+    }
+}
+
+const NAME: &str = "org.freedesktop.IBus";
+const PATH: &str = "/org/freedesktop/IBus";
+
+async fn engine(bus: &Connection) -> Result<String> {
+    let get = Some("org.freedesktop.DBus.Properties");
+    let which = (NAME, "GlobalEngine");
+    let r = bus.call_method(Some(NAME), PATH, get, "Get", &which);
+    let body = r.await?.body();
+    let all: OwnedVariant = body.deserialize()?;
+    name_of(&all).context("IBus does not say which engine it has")
+}
+
+async fn set_engine(bus: &Connection, name: &str) -> Result<()> {
+    let r = bus.call_method(Some(NAME), PATH, Some(NAME), "SetGlobalEngine", &name);
+    r.await
+        .map(|_| ())
+        .with_context(|| format!("engine {name}"))
+}
+
+/// Everything about an engine is in one structure. First comes what it is, then something that is
+/// always empty, then its name.
+fn name_of(mut all: &Variant<'_>) -> Option<String> {
+    while let Variant::Variant(inner) = all {
+        all = inner;
+    }
+    let Variant::Structure(all) = all else {
+        return None;
+    };
+    match all.fields().get(2)? {
+        Variant::Str(name) => Some(name.to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engines_have_names() {
+        let none: std::collections::HashMap<&str, Variant<'_>> = Default::default();
+        let one = (
+            "IBusEngineDesc",
+            none,
+            "libpinyin",
+            "Intelligent Pinyin",
+            99u32,
+        );
+        let one = Variant::from(zbus::Structure::from(one));
+        assert_eq!(name_of(&one).as_deref(), Some("libpinyin"));
+        let wrapped = Variant::Variant(Box::new(one));
+        assert_eq!(name_of(&wrapped).as_deref(), Some("libpinyin"));
+        assert_eq!(name_of(&Variant::from("libpinyin")), None);
+    }
+
+    #[test]
+    fn others_are_left_alone() {
+        let mut m = Methods::default();
+        m.turn_off("@server=xim", "0");
+        assert_eq!(m.off, None);
+        m.turn_on();
+    }
+}
