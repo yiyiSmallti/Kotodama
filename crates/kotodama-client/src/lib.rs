@@ -5,6 +5,8 @@ pub mod audio;
 pub mod capture;
 pub mod client;
 pub mod executor;
+#[cfg(feature = "native")]
+pub mod hand;
 pub mod input;
 pub mod playback;
 pub mod settings;

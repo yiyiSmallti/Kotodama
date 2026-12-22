@@ -509,6 +509,7 @@ pub async fn run(
                             GatewayMsg::Action { .. }
                             | GatewayMsg::AssistantText { .. }
                             | GatewayMsg::Vad { speaking: false, .. } => takeover.turn(true),
+                            GatewayMsg::Vad { speaking: true, .. } => takeover.addressed(),
                             _ => {}
                         }
                         match &m {
@@ -604,6 +605,7 @@ pub async fn run(
             u = user.recv() => {
                 match u {
                     Some(UserInput::Text(text)) => {
+                        takeover.addressed();
                         takeover.turn(true);
                         send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await;
                     }

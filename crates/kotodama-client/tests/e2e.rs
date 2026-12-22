@@ -1,17 +1,19 @@
 //! End-to-end: real gateway (mock model, recording on) + real client
 //! (synthetic screen, dry-run input) over localhost WebSockets.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kotodama_client::capture::SyntheticScreen;
+use kotodama_client::capture::{ScreenSource, SyntheticScreen};
 use kotodama_client::input::{Dir, DryRunDriver, InputDriver};
 use kotodama_client::playback::{self, Outlet};
 use kotodama_client::takeover::{InputProbe, InputSample, TakeoverConfig};
 use kotodama_client::{run, ClientConfig, ClientIo, UserInput};
 use kotodama_gateway::{serve, BackendConfig, MockConfig, SessionConfig};
+use kotodama_media::RawFrame;
 use kotodama_proto::record::{self, RecordEvent, SessionMeta};
-use kotodama_proto::{GatewayMsg, MouseButton, Point};
+use kotodama_proto::{GatewayMsg, MouseButton, Point, Size};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -58,6 +60,18 @@ impl InputDriver for Apart {
     }
 }
 
+/// Counts the pictures that the client takes.
+struct Counted(SyntheticScreen, Arc<AtomicU32>);
+impl ScreenSource for Counted {
+    fn size(&self) -> Size {
+        self.0.size()
+    }
+    fn capture(&mut self) -> anyhow::Result<RawFrame> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.capture()
+    }
+}
+
 struct Probe(Devices);
 impl InputProbe for Probe {
     fn sample(&mut self) -> Option<InputSample> {
@@ -71,6 +85,7 @@ struct Harness {
     audio: mpsc::Sender<Vec<i16>>,
     events: mpsc::UnboundedReceiver<GatewayMsg>,
     log: Arc<Mutex<DryRunDriver>>,
+    pictures: Arc<AtomicU32>,
     /// Where the model's voice comes out.
     outlet: Option<Outlet>,
     client: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -99,6 +114,8 @@ impl Harness {
             cursor: (0, 0),
             escape_down: false,
             key_down: false,
+            button_down: false,
+            chord_down: false,
         }));
         let (d2, d3) = (devices.clone(), devices.clone());
         let (user, user_rx) = mpsc::channel(16);
@@ -118,9 +135,11 @@ impl Harness {
             ..Default::default()
         };
         let (player, outlet) = playback::pair();
+        let pictures = Arc::new(AtomicU32::new(0));
+        let screen = Counted(SyntheticScreen::new(1920, 1080), pictures.clone());
         let client = tokio::spawn(run(
             cfg,
-            Box::new(SyntheticScreen::new(1920, 1080)),
+            Box::new(screen),
             Box::new(move || {
                 Ok(if own_pointer {
                     Box::new(Apart(l2)) as Box<dyn InputDriver>
@@ -143,6 +162,7 @@ impl Harness {
             audio,
             events,
             log,
+            pictures,
             outlet: Some(outlet),
             client,
             record_root,
@@ -341,8 +361,9 @@ fn read_events(dir: &std::path::Path) -> Vec<RecordEvent> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crop_roundtrip_and_exact_click() {
     let mut h = Harness::start().await;
-    // Let a frame through so the client has something to crop.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The client keeps a picture to crop before it takes the next one.
+    let pictures = h.pictures.clone();
+    wait_until(|| pictures.load(Ordering::SeqCst) > 1).await;
     // Stream (100,50)+(200x100) is screen (200,100)+(400x200): a 400x200 crop at 1:1.
     // (11,21) in the crop is screen (211,121) — unreachable on the 2x stream grid.
     h.say("crop 100 50 200 100; cclick 11 21; cclick 500 5; type after")

@@ -17,7 +17,9 @@
 //! until the hand rests, and while the user is asked something they may need
 //! the mouse to answer.
 //!
-//! Either way an action waits for a pause while the user types.
+//! Either way an action waits for a pause while the user types, and whoever
+//! drives the mouse is told whether the user goes on with something of their
+//! own ([`User`]).
 //!
 //! Polling instead of OS hooks keeps this portable (X11, macOS, Windows via
 //! `device_query`), at the cost of up to one poll interval of latency. It can
@@ -33,11 +35,22 @@ use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::executor::Executor;
+use crate::input::User;
 
 /// A hand that has not moved for this long rests.
 const REST_US: u64 = 250_000;
 /// Somebody who has not touched a key for this long pauses.
-const PAUSE_US: u64 = 350_000;
+const PAUSE_US: u64 = 500_000;
+/// So long after a key of ours another one is not ours any more,
+const ECHO_US: u64 = 40_000;
+/// and somebody who types has pressed one.
+const LISTEN_US: u64 = 250_000;
+/// Somebody who has not touched anything for this long is not at it any more.
+const BUSY_US: u64 = 60_000_000;
+/// Nobody holds a key for so long. It is stuck.
+const STUCK_US: u64 = 10_000_000;
+/// A window that comes to the front so soon after a click is what was clicked.
+const SWITCH_US: u64 = 600_000;
 /// An action waits this long for the hand to rest. Then the user has the mouse.
 const PATIENCE_US: u64 = 2_000_000;
 /// Between two actions the model still has the mouse, up to this pause.
@@ -87,15 +100,22 @@ pub struct Takeover {
     injecting: AtomicBool,
     /// When the last injected input ended.
     last_inject_end_us: AtomicU64,
-    /// An Esc seen before this may be ours.
+    /// An Esc seen before this may be ours, and so may any key.
     own_escape_until_us: AtomicU64,
+    own_keys_until_us: AtomicU64,
     /// Where the model put the cursor lately, in the units of [`InputSample`].
     trail: Mutex<VecDeque<(i32, i32)>>,
     /// No actions run before this time.
     hold_until_us: AtomicU64,
-    /// When the user last moved the mouse, or held a key; 0 = never.
+    /// When the user last moved the mouse, held a key, or pressed what may
+    /// lead to another window; 0 = never.
     moved_us: AtomicU64,
     typed_us: AtomicU64,
+    switched_us: AtomicU64,
+    /// The user holds a button of the mouse.
+    pressing: AtomicBool,
+    /// What the user still holds belongs to what they said to the model.
+    addressed: AtomicBool,
     /// Since when an action waits for the user's hand to rest; 0 = none does.
     waiting_us: AtomicU64,
     lenient_until_us: AtomicU64,
@@ -105,6 +125,13 @@ pub struct Takeover {
     turn: AtomicBool,
     /// The model's voice can be heard until then.
     talks_until_us: AtomicU64,
+}
+
+fn lately(at: &AtomicU64, now_us: u64, within_us: u64) -> bool {
+    match at.load(SeqCst) {
+        0 => false,
+        at => now_us < at + within_us,
+    }
 }
 
 impl Takeover {
@@ -147,6 +174,12 @@ impl Takeover {
             .store(ended_us.unwrap_or(u64::MAX), SeqCst);
     }
 
+    /// The same for keys in general.
+    pub fn own_keys(&self, ended_us: Option<u64>) {
+        self.own_keys_until_us
+            .store(ended_us.unwrap_or(u64::MAX), SeqCst);
+    }
+
     /// Whether the cursor may be moving because of us.
     pub fn maybe_ours(&self, now_us: u64, grace_us: u64) -> bool {
         self.injecting.load(SeqCst) || now_us < self.last_inject_end_us.load(SeqCst) + grace_us
@@ -172,6 +205,7 @@ impl Takeover {
         self.moved_us.store(now_us, SeqCst);
         self.hold_until_us.store(0, SeqCst);
         self.ask(false);
+        self.addressed();
     }
 
     /// The model has something to answer or to do, or is done with it.
@@ -185,11 +219,25 @@ impl Takeover {
 
     /// The user is in the middle of something that an action would disturb.
     pub fn occupied(&self, now_us: u64) -> bool {
-        let lately = |at: &AtomicU64, us: u64| match at.load(SeqCst) {
-            0 => false,
-            at => now_us < at + us,
-        };
-        lately(&self.typed_us, PAUSE_US) || !self.apart && lately(&self.moved_us, REST_US)
+        let moves = !self.apart && lately(&self.moved_us, now_us, REST_US);
+        // Over our own keys we could not hear theirs.
+        let unheard = self.user(now_us).busy && lately(&self.own_keys_until_us, now_us, LISTEN_US);
+        moves || self.pressing.load(SeqCst) || unheard || lately(&self.typed_us, now_us, PAUSE_US)
+    }
+
+    /// The user turned to the model, and is done with what they did before.
+    pub fn addressed(&self) {
+        self.addressed.store(true, SeqCst);
+        self.typed_us.store(0, SeqCst);
+        self.switched_us.store(0, SeqCst);
+    }
+
+    pub fn user(&self, now_us: u64) -> User {
+        User {
+            busy: lately(&self.typed_us, now_us, BUSY_US)
+                || lately(&self.switched_us, now_us, BUSY_US),
+            switching: lately(&self.switched_us, now_us, SWITCH_US),
+        }
     }
 
     /// An action waits since then for the user to pause; `None`: no longer.
@@ -235,6 +283,10 @@ pub struct InputSample {
     pub escape_down: bool,
     /// Any key is down.
     pub key_down: bool,
+    /// A button of the mouse is down.
+    pub button_down: bool,
+    /// Ctrl, Alt or the like is down, as for changing windows.
+    pub chord_down: bool,
 }
 
 /// Source of [`InputSample`]s: the OS in production, a fake in tests.
@@ -258,6 +310,8 @@ pub struct Detector {
     pull: u32,
     /// The current Esc press already tripped.
     esc_tripped: bool,
+    /// Since when some key is down.
+    key_since: Option<u64>,
 }
 
 impl Detector {
@@ -286,8 +340,25 @@ impl Detector {
             }
         }
 
-        if s.key_down && !model.maybe_ours(now_us, grace_us) {
-            model.typed_us.store(now_us.max(1), SeqCst);
+        let ours = model.maybe_ours(now_us, grace_us);
+        // Our own clicks are where we put the cursor.
+        let button = s.button_down && !(ours && (!model.apart || model.expected(s.cursor)));
+        model.pressing.store(button, SeqCst);
+        let since = s.key_down.then(|| self.key_since.unwrap_or(now_us));
+        self.key_since = since;
+        let own_keys = model.own_keys_until_us.load(SeqCst);
+        let echo = own_keys != 0 && now_us < own_keys.saturating_add(ECHO_US);
+        let key = !echo && since.is_some_and(|t| now_us < t + STUCK_US);
+        if !s.key_down && !s.button_down {
+            model.addressed.store(false, SeqCst);
+        } else if !model.addressed.load(SeqCst) {
+            let now_us = now_us.max(1);
+            if key {
+                model.typed_us.store(now_us, SeqCst);
+            }
+            if button || key && s.chord_down {
+                model.switched_us.store(now_us, SeqCst);
+            }
         }
 
         let Some(prev) = prev else {
@@ -386,6 +457,19 @@ mod native {
     use super::*;
     use device_query::{DeviceQuery, DeviceState, Keycode};
 
+    const CHORD: &[Keycode] = &[
+        Keycode::LControl,
+        Keycode::RControl,
+        Keycode::LAlt,
+        Keycode::RAlt,
+        Keycode::LMeta,
+        Keycode::RMeta,
+        Keycode::Command,
+        Keycode::RCommand,
+        Keycode::LOption,
+        Keycode::ROption,
+    ];
+
     /// Reads the real cursor and keyboard (X11, macOS, Windows).
     pub struct NativeProbe {
         dev: DeviceState,
@@ -411,6 +495,8 @@ mod native {
                 cursor: m.coords,
                 escape_down: keys.contains(&Keycode::Escape),
                 key_down: !keys.is_empty(),
+                button_down: m.button_pressed.contains(&true),
+                chord_down: keys.iter().any(|k| CHORD.contains(k)),
             })
         }
     }
@@ -426,6 +512,7 @@ mod tests {
         at: (i32, i32),
         esc: bool,
         key: bool,
+        button: bool,
         busy: bool,
         model: Takeover,
         det: Detector,
@@ -438,6 +525,7 @@ mod tests {
                 at: (100, 100),
                 esc: false,
                 key: false,
+                button: false,
                 busy: false,
                 model: Takeover::default(),
                 det: Detector::default(),
@@ -462,6 +550,8 @@ mod tests {
                     cursor: self.at,
                     escape_down: self.esc,
                     key_down: self.esc || self.key,
+                    button_down: self.button,
+                    chord_down: false,
                 };
                 let trip = self.det.poll(s, self.now, &self.model, self.busy, &cfg);
                 if trip.is_some() {
@@ -584,6 +674,48 @@ mod tests {
     }
 
     #[test]
+    fn knows_whether_the_user_does_something_of_their_own() {
+        let mut d = Desk::new();
+        d.model = Takeover::new(true);
+        let idle = User::default();
+        assert_eq!(d.model.user(d.now), idle);
+        // Enter sends the text, and is let go a little later.
+        d.key = true;
+        assert_eq!(d.ms(50), []);
+        d.model.addressed();
+        assert_eq!(d.ms(80), []);
+        d.key = false;
+        assert_eq!(d.ms(50), []);
+        assert_eq!(d.model.user(d.now), idle);
+        assert!(!d.model.occupied(d.now));
+        // Our own click is where we put the cursor, theirs is not.
+        d.model.begin_inject();
+        d.model.expect(d.at);
+        d.button = true;
+        assert_eq!(d.ms(20), []);
+        assert_eq!(d.model.user(d.now), idle);
+        d.at.0 += 200;
+        assert_eq!(d.ms(20), []);
+        assert!(d.model.occupied(d.now));
+        d.button = false;
+        d.model.end_inject(d.now);
+        assert_eq!(d.ms(20), []);
+        let user = d.model.user(d.now);
+        assert!(user.busy && user.switching);
+        assert_eq!(d.ms(5_000), []);
+        let user = d.model.user(d.now);
+        assert!(user.busy && !user.switching);
+        assert_eq!(d.ms(60_000), []);
+        assert_eq!(d.model.user(d.now), idle);
+        // A stuck key does not keep the model waiting for ever.
+        d.key = true;
+        assert_eq!(d.ms(9_000), []);
+        assert!(d.model.occupied(d.now));
+        assert_eq!(d.ms(2_000), []);
+        assert!(!d.model.occupied(d.now));
+    }
+
+    #[test]
     fn two_pointers_do_not_get_in_each_others_way() {
         let mut d = Desk::new();
         d.model = Takeover::new(true);
@@ -595,9 +727,9 @@ mod tests {
         d.key = true;
         assert_eq!(d.ms(80), []);
         d.key = false;
-        assert_eq!(d.ms(300), []);
+        assert_eq!(d.ms(400), []);
         assert!(d.model.occupied(d.now));
-        assert_eq!(d.ms(100), []);
+        assert_eq!(d.ms(150), []);
         assert!(!d.model.occupied(d.now));
         // Esc is what stops it.
         d.esc = true;

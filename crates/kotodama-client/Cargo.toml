@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 default = []
 # Real screen capture (xcap) and mouse/keyboard control (enigo).
-native = ["dep:xcap", "dep:enigo"]
+native = ["dep:xcap", "dep:enigo", "dep:x11rb"]
 # Microphone capture (cpal).
 mic = ["dep:cpal"]
 # Plays the model's voice (cpal).
@@ -38,6 +38,9 @@ xcap = { version = "0.10", optional = true }
 enigo = { version = "0.6", optional = true }
 cpal = { version = "0.18", optional = true }
 device_query = { version = "4", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xtest"], optional = true }
 
 [dev-dependencies]
 kotodama-gateway.workspace = true

@@ -1,5 +1,7 @@
 //! Mouse/keyboard drivers and key-combo parsing.
 
+use std::time::Duration;
+
 use kotodama_proto::{MouseButton, Point};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,9 +112,14 @@ pub trait InputDriver {
     fn to_os(&self, p: Point) -> (i32, i32) {
         (p.x, p.y)
     }
-    /// There is nothing to do for the moment.
-    fn rest(&mut self) {}
     fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()>;
+    fn click(&mut self, b: MouseButton, count: u32) -> anyhow::Result<()> {
+        (0..count).try_for_each(|_| self.button(b, Dir::Click))
+    }
+    /// What lies under the pointer should notice it for a while.
+    fn hover(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Positive `dy` scrolls down, positive `dx` scrolls right (wheel clicks).
     fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()>;
     fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()>;
@@ -120,6 +127,33 @@ pub trait InputDriver {
     fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
         Ok(None)
     }
+
+    /// An action begins.
+    fn begin(&mut self, _user: User) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// It is about to use the keyboard.
+    fn face(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// It is over, or pauses.
+    fn end(&mut self) {}
+    /// There was nothing to do for a moment. Returns when to call again, if there is still
+    /// something to look after.
+    fn rest(&mut self, _user: User) -> Option<Duration> {
+        None
+    }
+    /// Gives back what was borrowed from the user.
+    fn leave(&mut self) {}
+}
+
+/// What the user is at, as far as the kill switch can tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct User {
+    /// Since they last spoke to the model they went on with something of their own.
+    pub busy: bool,
+    /// Just now they clicked something or changed windows.
+    pub switching: bool,
 }
 
 /// Logs operations instead of performing them. Used by `--dry-run` and tests.
