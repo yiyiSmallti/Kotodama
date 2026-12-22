@@ -82,6 +82,12 @@ pub fn layout() -> &'static Layout {
     LAYOUT.get_or_init(|| read(american))
 }
 
+/// What a key writes together with Shift.
+pub fn shifted(code: u16) -> Option<char> {
+    let mut all = layout().iter();
+    all.find_map(|(c, by)| (*by == (code, SHIFTED)).then_some(*c))
+}
+
 /// Finds out what the keys of this keyboard write. Only the main thread may ask.
 pub fn learn() {
     if unsafe { libc::pthread_main_np() } == 0 {
@@ -113,6 +119,14 @@ fn american(code: u16, shift: bool) -> Option<char> {
     const SHIFT: &str = "ASDFHGZXCV\u{b1}BQWERYT!@#$^%+(&_*)}OU{IP\nLJ\"K:|<?NM>\t ~";
     let all = if shift { SHIFT } else { PLAIN };
     all.chars().nth(code.into())
+}
+
+/// Whether it ends a word, or chooses one from what an input method offers.
+pub fn is_end(code: u16) -> bool {
+    const SPACE: u16 = 0x31;
+    const DIGITS: [u16; 10] = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d];
+    let keypad = matches!(code, 0x4c | 0x52..=0x59 | 0x5b | 0x5c);
+    keypad || DIGITS.contains(&code) || matches!(code, SPACE | RETURN | TAB | ESCAPE)
 }
 
 pub fn is_letter(code: u16) -> bool {
@@ -219,5 +233,9 @@ mod tests {
         assert_eq!(all[&'~'], (0x32, SHIFTED));
         assert_eq!(all.len(), 2 * 48 + 1);
         assert!(is_letter(0) && !is_letter(0x2f));
+        assert_eq!((shifted(0), shifted(0x2f)), (Some('A'), Some('>')));
+        let ends = |c| is_end(all[&c].0);
+        assert!("0123456789".chars().all(ends));
+        assert!(!"abcxyz-=[];',.".chars().any(ends));
     }
 }

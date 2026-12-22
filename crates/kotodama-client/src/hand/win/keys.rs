@@ -48,6 +48,18 @@ pub fn writes(c: char) -> Option<(VIRTUAL_KEY, bool)> {
     }
 }
 
+/// What a key writes together with Shift.
+pub fn shifted(vk: VIRTUAL_KEY) -> Option<u16> {
+    // An accent may wait for its letter there, and must not be forgotten.
+    const ONLY_LOOK: u32 = 4;
+    let (mut keys, mut to) = ([0; 256], [0; 4]);
+    keys[usize::from(VK_SHIFT)] = 0x80;
+    let (scan, n) = (scan(vk).0.into(), to.len() as i32);
+    let (keys, to_) = (keys.as_ptr(), to.as_mut_ptr());
+    let n = unsafe { ToUnicodeEx(vk.into(), scan, keys, to_, n, ONLY_LOOK, layout()) };
+    (n == 1 && to[0] >= 0x20).then_some(to[0])
+}
+
 /// The layout of the keyboard in the window that has it.
 fn layout() -> HKL {
     let thread = front().map_or(0, |w| w.thread().0);
@@ -88,12 +100,22 @@ pub fn plain(vk: VIRTUAL_KEY) -> VIRTUAL_KEY {
 }
 
 pub fn is_modifier(vk: VIRTUAL_KEY) -> bool {
-    is_chord(vk) || vk == VK_SHIFT
+    is_chord(vk) || is_shift(vk)
+}
+
+pub fn is_shift(vk: VIRTUAL_KEY) -> bool {
+    vk == VK_SHIFT
 }
 
 /// Ctrl, Alt or the Windows key.
 pub fn is_chord(vk: VIRTUAL_KEY) -> bool {
     matches!(vk, VK_CONTROL | VK_MENU | VK_LWIN)
+}
+
+/// Whether it ends a word, or chooses one from what an input method offers.
+pub fn is_end(vk: VIRTUAL_KEY) -> bool {
+    let digit = matches!(vk, VK_0..=VK_9 | VK_NUMPAD0..=VK_NUMPAD9);
+    digit || matches!(vk, VK_SPACE | VK_RETURN | VK_TAB | VK_ESCAPE)
 }
 
 pub fn is_letter(vk: VIRTUAL_KEY) -> bool {
@@ -120,5 +142,7 @@ mod tests {
         assert_eq!(named("f12"), Some(VK_F12));
         assert_eq!(named("f13"), None);
         assert_eq!(named("a"), None);
+        assert_eq!(shifted(VK_D), Some(b'D'.into()));
+        assert_eq!(shifted(VK_ESCAPE), None);
     }
 }

@@ -885,7 +885,7 @@ impl Seat for Desk {
         Ok(!self.menus.is_empty())
     }
 
-    fn chooses(&mut self) -> Result<bool> {
+    fn chooses(&mut self, _word: bool) -> Result<bool> {
         let ours = self.menu()?;
         for w in self.loose()? {
             let kind = self.list(w, self.kind, AtomEnum::ATOM)?;

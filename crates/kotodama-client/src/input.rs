@@ -121,9 +121,10 @@ pub trait InputDriver {
     fn with(&mut self, _mods: &[String]) -> anyhow::Result<bool> {
         Ok(false)
     }
-    /// Waits until the user has let go of the mouse. The model clicks next.
-    fn free(&mut self) -> anyhow::Result<()> {
-        Ok(())
+    /// Waits until the user has let go of the mouse. The model clicks next. `false`: the user
+    /// goes on typing.
+    fn free(&mut self) -> anyhow::Result<bool> {
+        Ok(true)
     }
     /// What lies under the pointer should notice it for a while.
     fn hover(&mut self) -> anyhow::Result<()> {
@@ -177,9 +178,11 @@ pub trait InputDriver {
 pub struct User {
     /// Since they last spoke to the model they went on with something of their own.
     pub busy: bool,
-    /// They did something a few seconds ago,
+    /// They did something a few seconds ago, and no more than that,
     pub lately: bool,
-    /// and just now they clicked something,
+    /// and may be in the middle of a word;
+    pub word: bool,
+    /// or just now they clicked something,
     pub clicks: bool,
     /// or pressed a key together with Ctrl, Alt or the like. That may lead to another window, too.
     pub switches: bool,

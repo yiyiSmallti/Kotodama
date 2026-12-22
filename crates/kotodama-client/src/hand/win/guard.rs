@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::ptr::null_mut;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::JoinHandle;
+use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -22,9 +22,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::probe::heard;
-use super::{front, send, stroke, Hwnd, OURS, THEIRS};
+use super::{front, ime, send, stroke, Hwnd, OURS, THEIRS};
 use crate::hand::Caught;
 
+/// An input method is there for a window so long after that has got the keyboard. What is typed
+/// earlier may be lost.
+const WARMS_UP: Duration = Duration::from_millis(60);
 /// If nobody asks for what was caught within this time, nobody will.
 const FORGOTTEN: Duration = Duration::from_secs(1);
 /// Has the thread give it back.
@@ -45,6 +48,9 @@ struct State {
     /// What the user has typed since the first was caught, and when that was.
     waiting: VecDeque<Key>,
     since: Option<Instant>,
+    /// When their own window was about to get the keyboard back. Until it is ready for them, keys
+    /// are caught there, too.
+    given: Option<Instant>,
     /// They may still hold one that went nowhere.
     dropped: Option<VIRTUAL_KEY>,
 }
@@ -67,7 +73,7 @@ impl Shared {
         if s.since.is_none() {
             // One that goes up was pressed before.
             let guarded = !s.windows.is_empty() && front().is_none_or(|w| s.windows.contains(&w));
-            if !key.down || !guarded {
+            if !key.down || !guarded && s.given.is_none() {
                 return false;
             }
         }
@@ -85,6 +91,7 @@ impl Shared {
         loop {
             let keys: Vec<Key> = {
                 let mut s = self.state();
+                s.given = None;
                 if s.waiting.is_empty() {
                     s.since = None;
                     return Ok(());
@@ -169,7 +176,19 @@ impl Guard {
         }
     }
 
+    /// This window gets the keyboard at any moment.
+    pub fn about_to(&self, w: Hwnd) {
+        let mut s = self.shared.state();
+        if !s.windows.is_empty() && !s.windows.contains(&w) {
+            s.given = Some(Instant::now());
+        }
+    }
+
     pub fn pass_on(&self) -> Result<()> {
+        let given = self.shared.state().given;
+        if let Some(t) = given.filter(|_| ime::is_on()) {
+            sleep(WARMS_UP.saturating_sub(t.elapsed()));
+        }
         self.shared.pass_on()
     }
 
@@ -221,6 +240,7 @@ fn listen(shared: Arc<Shared>, ready: SyncSender<Result<u32>>) {
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             if m.message == GIVE_UP {
                 shared.state().windows.clear();
+                // Nothing can be waited for here.
                 if let Err(e) = shared.pass_on() {
                     tracing::warn!("giving the user's keys back: {e:#}");
                 }

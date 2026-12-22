@@ -44,6 +44,13 @@ const PAUSE_US: u64 = 500_000;
 /// After a letter it takes longer: they may be looking for the next one, or
 /// for a character that their input method offers.
 const WORD_US: u64 = 1_200_000;
+/// Some never pause. If the model has a pointer of its own, nothing that they
+/// type gets lost. So once it has waited for the first of these times, a
+/// shorter pause will do, and after the second one it takes none.
+const YIELD_US: u64 = 1_000_000;
+const EAGER_US: u64 = 5_000_000;
+/// Then it has the next turn soon, if they still go on.
+const NEXT_US: u64 = 1_000_000;
 /// So long after a key of ours another one is not ours any more,
 const ECHO_US: u64 = 40_000;
 /// and somebody who types has pressed one. Only for systems that do not tell
@@ -124,9 +131,9 @@ pub struct Takeover {
     typed_us: AtomicU64,
     clicked_us: AtomicU64,
     switched_us: AtomicU64,
-    /// The last key writes a letter,
+    /// They have written a letter, and nothing since that ends a word,
     word: AtomicBool,
-    /// and was seen on a keyboard that only the user can press.
+    /// and the last key was on a keyboard that only the user can press.
     certain: AtomicBool,
     /// When the user last did something of their own.
     touched_us: AtomicU64,
@@ -140,6 +147,9 @@ pub struct Takeover {
     addressed: AtomicBool,
     /// Since when an action waits for the user's hand to rest; 0 = none does.
     waiting_us: AtomicU64,
+    /// Since when the model has wanted to do something, while the user types
+    /// without a pause; 0 = not at all.
+    eager_us: AtomicU64,
     lenient_until_us: AtomicU64,
     /// A question waits for the user.
     asking: AtomicBool,
@@ -246,17 +256,55 @@ impl Takeover {
     }
 
     /// The user is in the middle of something that an action would disturb.
+    /// To be asked when one wants to go ahead.
     pub fn occupied(&self, now_us: u64) -> bool {
         let moves = !self.apart && lately(&self.moved_us, now_us, REST_US);
         // Over our own keys we could not hear theirs.
         let unheard = !self.certain.load(SeqCst)
             && self.user(now_us).busy
             && lately(&self.own_keys_until_us, now_us, LISTEN_US);
-        let pause = match self.word.load(SeqCst) {
+        moves || self.pressing.load(SeqCst) || unheard || self.types(now_us)
+    }
+
+    /// Whether the user has not paused since the last key.
+    fn types_on(&self, now_us: u64) -> bool {
+        lately(&self.typed_us, now_us, self.pause_us())
+    }
+
+    fn pause_us(&self) -> u64 {
+        match self.word.load(SeqCst) {
             true => WORD_US,
             false => PAUSE_US,
-        };
-        moves || self.pressing.load(SeqCst) || unheard || lately(&self.typed_us, now_us, pause)
+        }
+    }
+
+    /// The same, but the longer the model has waited, the less counts as a pause.
+    fn types(&self, now_us: u64) -> bool {
+        if !self.types_on(now_us) {
+            self.eager_us.store(0, SeqCst);
+            return false;
+        }
+        let new = self
+            .eager_us
+            .compare_exchange(0, now_us.max(1), SeqCst, SeqCst);
+        let waited = new.map_or_else(|since| now_us.saturating_sub(since), |_| 0);
+        let (left, most) = (EAGER_US.saturating_sub(waited), EAGER_US - YIELD_US);
+        let pause = self.pause_us() * left.min(most) / most;
+        !self.apart || lately(&self.typed_us, now_us, pause)
+    }
+
+    /// The model has its turn now.
+    pub fn began(&self, now_us: u64) {
+        if self.eager_us.load(SeqCst) != 0 {
+            let since = (now_us + NEXT_US).saturating_sub(EAGER_US);
+            self.eager_us.fetch_max(since.max(1), SeqCst);
+        }
+    }
+
+    /// The user has done something since then that an action would disturb.
+    pub fn stirred(&self, since_us: u64) -> bool {
+        let moved = !self.apart && self.moved_us.load(SeqCst) > since_us;
+        moved || self.pressing.load(SeqCst) || self.typed_us.load(SeqCst) > since_us
     }
 
     /// The user turned to the model, and is done with what they did before.
@@ -284,6 +332,7 @@ impl Takeover {
         User {
             busy: within(BUSY_US),
             lately: within(CHOOSE_US),
+            word: self.word.load(SeqCst),
             clicks: lately(&self.clicked_us, now_us, SWITCH_US),
             switches: lately(&self.switched_us, now_us, SWITCH_US),
             bout: self.bout.load(SeqCst),
@@ -333,12 +382,30 @@ pub struct Held {
     pub escape: bool,
     /// Any key.
     pub key: bool,
-    /// One that writes a letter.
+    /// One that writes a letter,
     pub letter: bool,
+    /// or that ends a word, or chooses one from what an input method offers.
+    pub end: bool,
     /// Ctrl, Alt or the like, as for changing windows.
     pub chord: bool,
     /// A button of the mouse.
     pub button: bool,
+}
+
+impl Held {
+    /// Whether the user is in the middle of a word now, if this changes it. `was`: what was down
+    /// a moment ago.
+    fn word(self, was: Self) -> Option<bool> {
+        // A shortcut writes nothing.
+        let (letter, end) = (self.letter && !self.chord, self.end || self.chord);
+        match (letter, end) {
+            // Who types fast presses the next key before they let go of the last one.
+            (true, true) if was.end => (!was.letter).then_some(true),
+            (true, true) => Some(false),
+            (false, false) => None,
+            _ => Some(letter),
+        }
+    }
 }
 
 /// One sample of the input devices.
@@ -429,16 +496,20 @@ impl Detector {
             let now_us = now_us.max(1);
             let key = sure || maybe;
             if key {
-                let letter = if sure { theirs.letter } else { any.letter };
-                // Shift may be the last to be let go.
-                let still = prev.is_some_and(|p| p.theirs.key || p.any.key);
+                if !model.types_on(now_us) {
+                    model.eager_us.store(0, SeqCst);
+                }
                 model.typed_us.store(now_us, SeqCst);
-                model.word.fetch_and(still, SeqCst);
-                model.word.fetch_or(letter, SeqCst);
+                let was = prev.map(|p| if sure { p.theirs } else { p.any });
+                let now = if sure { theirs } else { any };
+                if let Some(on) = now.word(was.unwrap_or_default()) {
+                    model.word.store(on, SeqCst);
+                }
                 model.certain.store(sure, SeqCst);
             }
             if button {
                 model.clicked_us.store(now_us, SeqCst);
+                model.word.store(false, SeqCst);
             }
             if sure && theirs.chord || maybe && any.chord {
                 model.switched_us.store(now_us, SeqCst);
@@ -559,6 +630,15 @@ mod native {
         Keycode::ROption,
     ];
 
+    /// The digits do so as well.
+    const END: &[Keycode] = &[
+        Keycode::Space,
+        Keycode::Enter,
+        Keycode::NumpadEnter,
+        Keycode::Tab,
+        Keycode::Escape,
+    ];
+
     /// Reads the real cursor and keyboard (X11, macOS, Windows).
     pub struct NativeProbe {
         dev: DeviceState,
@@ -582,10 +662,16 @@ mod native {
             let keys = self.dev.get_keys();
             // Named by the letter that is on them.
             let letter = |k: &Keycode| matches!(k.to_string().as_bytes(), [b'A'..=b'Z']);
+            let end = |k: &Keycode| {
+                let name = k.to_string();
+                let digit = name.ends_with(|c: char| c.is_ascii_digit()) && !name.starts_with('F');
+                digit || END.contains(k)
+            };
             let any = Held {
                 escape: keys.contains(&Keycode::Escape),
                 key: !keys.is_empty(),
                 letter: keys.iter().any(letter),
+                end: keys.iter().any(end),
                 chord: keys.iter().any(|k| CHORD.contains(k)),
                 button: m.button_pressed.contains(&true),
             };
@@ -632,6 +718,14 @@ mod tests {
             d
         }
 
+        /// The user presses the key of a letter, and lets go of it.
+        fn letter(&mut self) {
+            self.letter = true;
+            assert_eq!(self.ms(60), []);
+            self.letter = false;
+            assert_eq!(self.ms(60), []);
+        }
+
         /// Lets this many milliseconds pass, one poll every five.
         fn ms(&mut self, ms: u64) -> Vec<Trip> {
             self.hand(ms, (0, 0))
@@ -650,8 +744,8 @@ mod tests {
                         escape: self.esc,
                         key: self.esc || self.key || self.letter,
                         letter: self.letter,
-                        chord: false,
                         button: self.button,
+                        ..Held::default()
                     },
                     theirs: Held::default(),
                 };
@@ -832,6 +926,97 @@ mod tests {
         assert!(d.model.occupied(d.now));
         assert_eq!(d.ms(300), []);
         assert!(!d.model.occupied(d.now));
+    }
+
+    #[test]
+    fn knows_who_is_in_the_middle_of_a_word() {
+        let model = Takeover::new(true);
+        let mut det = Detector::default();
+        let mut now = 1_000_000;
+        // What is down in one sample after the other, and whether it is a word after each.
+        let mut check = |all: &[(&str, bool)]| {
+            for (i, (keys, word)) in all.iter().enumerate() {
+                now += 5_000;
+                let theirs = Held {
+                    key: keys.contains(|c| c != '!'),
+                    letter: keys.contains('a'),
+                    end: keys.contains('_'),
+                    chord: keys.contains('^'),
+                    button: keys.contains('!'),
+                    ..Held::default()
+                };
+                let s = InputSample {
+                    theirs,
+                    any: theirs,
+                    ..InputSample::default()
+                };
+                det.poll(s, now, &model, false, &TakeoverConfig::default());
+                assert_eq!(model.user(now).word, *word, "{i} of {all:?}");
+            }
+        };
+        check(&[
+            ("", false),
+            ("a", true),
+            ("", true),
+            ("_", false),
+            ("", false),
+        ]);
+        // Fast fingers: a letter, Space before it is up, and the next word before Space is.
+        check(&[("a", true), ("a_", false), ("_", false), ("a_", true)]);
+        check(&[("a", true), ("a_", false), ("a", true), ("", true)]);
+        // Backspace and the arrows belong to it, and so does Shift.
+        check(&[
+            ("<", true),
+            ("", true),
+            ("s", true),
+            ("sa", true),
+            ("s", true),
+        ]);
+        // A click ends it, and shortcuts are no words.
+        check(&[
+            ("!", false),
+            ("", false),
+            ("^", false),
+            ("^a", false),
+            ("a", true),
+        ]);
+        check(&[("^a", false), ("^", false), ("", false), ("<", false)]);
+    }
+
+    #[test]
+    fn who_never_pauses_does_not_keep_the_model_waiting_for_ever() {
+        for apart in [true, false] {
+            let mut d = Desk::new();
+            d.model = Takeover::new(apart);
+            // How long it takes until the model has its turn while they type on.
+            let wait = |d: &mut Desk| {
+                let begun = d.now;
+                while d.now < begun + 20_000_000 {
+                    d.letter();
+                    if !d.model.occupied(d.now) {
+                        d.model.began(d.now);
+                        return Some((d.now - begun) / 1000);
+                    }
+                }
+                None
+            };
+            let (first, next) = (wait(&mut d), wait(&mut d));
+            if !apart {
+                // Their keys would mix with those of the model.
+                assert_eq!((first, next), (None, None));
+                continue;
+            }
+            assert!((4_000..5_200).contains(&first.unwrap()), "{first:?}");
+            assert!((500..1_200).contains(&next.unwrap()), "{next:?}");
+            // After a pause it waits as long as ever.
+            assert_eq!(d.ms(1_300), []);
+            assert!(!d.model.occupied(d.now));
+            let first = wait(&mut d);
+            assert!((4_000..5_200).contains(&first.unwrap()), "{first:?}");
+            assert_eq!(d.ms(1_300), []);
+            let first = wait(&mut d);
+            assert!((4_000..5_200).contains(&first.unwrap()), "{first:?}");
+        }
     }
 
     #[test]

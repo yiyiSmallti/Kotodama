@@ -12,7 +12,7 @@ use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
-use super::keys::{is_chord, is_letter, named, Keys, Set};
+use super::keys::{is_chord, is_end, is_letter, named, Keys, Set};
 use super::{is_xtest, ALL};
 use crate::takeover::{Held, InputProbe, InputSample};
 
@@ -29,6 +29,7 @@ pub struct Probe {
 struct Kinds {
     escape: Set,
     letters: Set,
+    ends: Set,
     chords: Set,
 }
 
@@ -39,6 +40,7 @@ impl Kinds {
             escape: any(&self.escape),
             key: any(&[0xff; 32]),
             letter: any(&self.letters),
+            end: any(&self.ends),
             chord: any(&self.chords),
             button,
         }
@@ -86,6 +88,7 @@ impl Probe {
             self.kinds = Some(Kinds {
                 escape: keys.all(|k| Some(k) == named("escape")),
                 letters: keys.all(is_letter),
+                ends: keys.all(is_end),
                 chords: keys.all(is_chord),
             });
         }

@@ -22,7 +22,7 @@ use tracing::debug;
 
 use super::{off, shows, Act, Caught, Rect, Seat, Strokes, SETTLE};
 use guard::Guard;
-use keys::{layout, modifier, named, CAPS_LOCK, RETURN, TAB};
+use keys::{layout, modifier, named, shifted, CAPS_LOCK, RETURN, TAB};
 
 mod guard;
 mod keys;
@@ -48,6 +48,10 @@ const REPEAT: Duration = Duration::from_millis(500);
 const REPEATS: Duration = Duration::from_millis(33);
 /// How long we may believe that the same window still has the keyboard.
 const SURE: Duration = Duration::from_millis(20);
+/// All that changes what a key does.
+const ALL: Flags = Flags(
+    Flags::MaskShift.0 | Flags::MaskControl.0 | Flags::MaskAlternate.0 | Flags::MaskCommand.0,
+);
 /// A notch of the wheel is worth so many lines elsewhere.
 const LINES: i32 = 3;
 
@@ -77,7 +81,7 @@ pub struct Key {
     code: u16,
     /// What has to be held to write what it should,
     with: Flags,
-    /// and what that is, if it is part of a text.
+    /// and what that is. An input method makes words of keys, but not of those that say it.
     text: Option<char>,
 }
 
@@ -92,8 +96,9 @@ pub struct Desk {
     /// The window that had the keyboard when we last looked, and when that was.
     front: Option<Win>,
     looked: Instant,
-    /// The menus that were open before the last click.
+    /// The menus that were open before the last click, and those that came up after it.
     before: Vec<u32>,
+    came: Vec<u32>,
     /// The last click, and how many it was in a row.
     last: Option<(Instant, MouseButton, (i32, i32), i64)>,
     /// What we hold: a button, modifiers, and keys, and when the last of these is due once more.
@@ -221,6 +226,7 @@ impl Desk {
             front: None,
             looked: Instant::now(),
             before: Vec::new(),
+            came: Vec::new(),
             last: None,
             button: None,
             flags: Flags::empty(),
@@ -320,7 +326,13 @@ impl Desk {
             kind = CGEvent::flags(Some(&e)) & (Flags::MaskSecondaryFn | Flags::MaskNumericPad);
         }
         CGEvent::set_flags(Some(&e), self.flags | k.with | kind);
-        if let Some(c) = k.text {
+        let text = match self.flags.0 & ALL.0 {
+            0 => k.text,
+            only if only == Flags::MaskShift.0 => k.text.and_then(|_| shifted(k.code)),
+            // Shortcuts write nothing.
+            _ => None,
+        };
+        if let Some(c) = text {
             let mut units = [0; 2];
             let units = c.encode_utf16(&mut units);
             let n = units.len() as _;
@@ -363,6 +375,7 @@ impl Seat for Desk {
                 _ => None,
             });
             self.before = menus();
+            self.came.clear();
             self.go_ahead(to.unwrap_or(at))?;
         }
         for a in what {
@@ -389,21 +402,30 @@ impl Seat for Desk {
     }
 
     fn menu(&mut self) -> Result<bool> {
-        Ok(menus().iter().any(|w| !self.before.contains(w)))
+        let mut new = menus();
+        new.retain(|w| !self.before.contains(w));
+        self.came.extend(&new);
+        Ok(!new.is_empty())
+    }
+
+    fn chooses(&mut self, word: bool) -> Result<bool> {
+        let (all, front) = (shown(), sys::front());
+        let ours = all.iter().any(|w| self.came.contains(&w.win.id));
+        // The words that an input method offers are at the level of the Dock, in a window of the
+        // program that they are for.
+        let open =
+            |w: &Seen| w.level == MENU && !ours || w.level == SYSTEM && Some(w.win.pid) == front;
+        // Not all input methods do that.
+        Ok(all.iter().any(open) || word && sys::composes())
     }
 
     fn find(&mut self, key: &str) -> Result<Key> {
-        let mut found = named(key).map(|code| (code, Flags::empty()));
         let mut all = key.chars();
-        if let (None, Some(c), None) = (found, all.next(), all.next()) {
-            found = layout().get(&c).copied();
-        }
+        let text = all.next().filter(|_| all.next().is_none());
+        let found = named(key).map(|code| (code, Flags::empty()));
+        let found = found.or_else(|| layout().get(&text?).copied());
         let (code, with) = found.with_context(|| format!("no key for {key:?}"))?;
-        Ok(Key {
-            code,
-            with,
-            text: None,
-        })
+        Ok(Key { code, with, text })
     }
 
     fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<Key>>> {

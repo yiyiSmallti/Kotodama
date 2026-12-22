@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE};
 use windows_sys::Win32::UI::Input::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::keys::{is_chord, is_letter, plain};
+use super::keys::{is_chord, is_end, is_letter, plain};
 use super::OURS;
 use crate::hand::set::Set;
 use crate::takeover::{Held, InputProbe, InputSample};
@@ -183,6 +183,7 @@ impl InputProbe for Probe {
             escape: keys.iter().any(|k| k == VK_ESCAPE),
             key: !keys.is_empty(),
             letter: keys.iter().any(is_letter),
+            end: keys.iter().any(is_end),
             chord: keys.iter().any(is_chord),
             button: self.down.buttons != 0,
         };

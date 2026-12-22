@@ -145,8 +145,8 @@ trait Seat {
     }
 
     /// Whether the user has something open that closes if the keyboard goes elsewhere: a menu, or
-    /// the words that an input method offers them.
-    fn chooses(&mut self) -> Result<bool> {
+    /// the words that an input method offers them. `word`: they may be in the middle of one.
+    fn chooses(&mut self, _word: bool) -> Result<bool> {
         Ok(false)
     }
     /// From now on, or no longer, what we type is to stay what it is. Input methods would make
@@ -275,6 +275,8 @@ struct Borrow<S: Seat> {
     struck: usize,
     /// The user was at something of their own when it began.
     busy: bool,
+    /// When they last had a menu open.
+    chose: Option<Instant>,
     /// See [`User::bout`].
     bout: u32,
     /// The window it clicked into, and when. That may be about to get the keyboard.
@@ -340,6 +342,7 @@ impl<S: Seat> Borrow<S> {
             acts: false,
             struck: 0,
             busy: false,
+            chose: None,
             bout: 0,
             hit: None,
             clicked: None,
@@ -733,6 +736,16 @@ impl<S: Seat> Borrow<S> {
         Ok(true)
     }
 
+    /// Whether the user has a menu or the like open. Finding that out may take a while, and we
+    /// ask all the time.
+    fn chooses(&mut self, word: bool) -> Result<bool> {
+        if self.chose.is_none_or(|t| t.elapsed() >= GLANCE) {
+            let now = self.seat.chooses(word)?;
+            self.chose = now.then(Instant::now);
+        }
+        Ok(self.chose.is_some())
+    }
+
     fn try_begin(&mut self, user: User) -> Result<bool> {
         if self.bout != user.bout {
             (self.bout, self.ours) = (user.bout, None);
@@ -747,7 +760,7 @@ impl<S: Seat> Borrow<S> {
                 return Ok(false);
             }
         }
-        if self.seat.pressed()? || user.lately && self.seat.chooses()? {
+        if self.seat.pressed()? || user.lately && self.chooses(user.word)? {
             return Ok(false);
         }
         if !self.kept {
@@ -856,8 +869,11 @@ impl<S: Seat> InputDriver for Borrow<S> {
         }
     }
 
-    fn free(&mut self) -> Result<()> {
-        self.wait_for_it(DRAG)
+    fn free(&mut self) -> Result<bool> {
+        self.wait_for_it(DRAG)?;
+        // The click may take the keyboard elsewhere, and an input method does not like that in the
+        // middle of a word.
+        Ok(!self.seat.pressed()?)
     }
 
     fn click(&mut self, b: MouseButton, count: u32) -> Result<()> {
@@ -1071,7 +1087,7 @@ mod tests {
         fn menu(&mut self) -> Result<bool> {
             Ok(self.0.borrow().menu)
         }
-        fn chooses(&mut self) -> Result<bool> {
+        fn chooses(&mut self, _word: bool) -> Result<bool> {
             Ok(self.0.borrow().chooses)
         }
         fn plain(&mut self, on: bool) -> Result<()> {
@@ -1159,6 +1175,7 @@ mod tests {
     const WATCHES: User = User {
         busy: false,
         lately: false,
+        word: false,
         clicks: false,
         switches: false,
         bout: 0,
@@ -1462,6 +1479,9 @@ mod tests {
         assert!(d.begin(BUSY).unwrap());
         d.end();
         seat.0.borrow_mut().chooses = false;
+        // It does not look all the time.
+        assert!(!d.begin(lately).unwrap());
+        sleep(GLANCE);
         assert!(d.begin(lately).unwrap());
     }
 

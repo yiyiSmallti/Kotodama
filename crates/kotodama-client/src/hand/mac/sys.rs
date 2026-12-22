@@ -11,7 +11,10 @@ use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::Duration;
 
-use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFPreferencesAppSynchronize, CFPreferencesCopyAppValue,
+    CFRetained, CFString, CFType,
+};
 
 /// The other number of a program.
 #[repr(C)]
@@ -74,6 +77,29 @@ pub fn be_impatient() {
 /// Somebody types a password. Then nobody else hears of it.
 pub fn secret() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+/// The user has chosen an input method, which makes words of the letters that are typed. The
+/// system tells that only on the main thread, but it writes it down.
+pub fn composes() -> bool {
+    type Source = CFDictionary<CFString, CFType>;
+    let name = CFString::from_static_str;
+    let of = name("com.apple.HIToolbox");
+    CFPreferencesAppSynchronize(&of);
+    let chosen = CFPreferencesCopyAppValue(&name("AppleSelectedInputSources"), &of);
+    let Some(all) = chosen.and_then(|v| v.downcast::<CFArray>().ok()) else {
+        return false;
+    };
+    let all: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(all) };
+    all.iter().any(|source| {
+        let Ok(source) = source.downcast::<CFDictionary>() else {
+            return false;
+        };
+        let source: CFRetained<Source> = unsafe { CFRetained::cast_unchecked(source) };
+        let kind = source.get(&name("InputSourceKind"));
+        let kind = kind.and_then(|k| k.downcast::<CFString>().ok());
+        kind.is_some_and(|k| ["Input Mode", "Keyboard Input Method"].contains(&&*k.to_string()))
+    })
 }
 
 /// The program in front.

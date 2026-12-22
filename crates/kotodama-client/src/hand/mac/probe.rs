@@ -11,7 +11,7 @@ use anyhow::{ensure, Result};
 use objc2_core_foundation::{CFRetained, CFRunLoopMode, CFString};
 use objc2_core_graphics::*;
 
-use super::keys::{is_chord, is_letter, CAPS_LOCK, ESCAPE};
+use super::keys::{is_chord, is_end, is_letter, CAPS_LOCK, ESCAPE};
 use super::tap::{mark, stroke, Tap, KEYS};
 use super::{button_down, cursor, is_down, sys, OURS, THEIRS};
 use crate::hand::set::Set;
@@ -162,6 +162,7 @@ impl InputProbe for Probe {
             escape: keys.iter().any(|k| k == ESCAPE),
             key: !keys.is_empty(),
             letter: keys.iter().any(is_letter),
+            end: keys.iter().any(is_end),
             chord: keys.iter().any(is_chord),
             button: !self.down.buttons.or(tapped.buttons).is_empty(),
         };

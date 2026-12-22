@@ -20,10 +20,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{shows, Act, Caught, Rect, Seat, Strokes, SETTLE};
 use guard::Guard;
-use keys::{is_modifier, named, scan, writes};
+use keys::{is_chord, is_modifier, is_shift, named, scan, shifted, writes};
 use probe::PLACED;
 
 mod guard;
+mod ime;
 mod keys;
 mod probe;
 
@@ -40,10 +41,11 @@ pub struct Desk {
     guard: Guard,
     /// The window that had the keyboard when we last looked.
     front: Option<Hwnd>,
-    /// What could be seen before the last click.
+    /// What could be seen before the last click, and what came up after it.
     before: Vec<Hwnd>,
-    /// Those that we hold, and when the last one is due once more.
-    held: Vec<Key>,
+    came: Vec<Hwnd>,
+    /// Those that we hold, with what was pressed for each, and when the last one is due once more.
+    held: Vec<(Key, Key)>,
     due: Option<Instant>,
 }
 
@@ -54,7 +56,11 @@ pub struct Hwnd(isize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     /// One of the keyboard. Some write what they should only together with Shift.
-    Code { vk: VIRTUAL_KEY, shift: bool },
+    Code {
+        vk: VIRTUAL_KEY,
+        shift: bool,
+        writes: Option<u16>,
+    },
     /// A character, which may be on none, or half of one.
     Char(u16),
 }
@@ -62,6 +68,23 @@ pub enum Key {
 impl Key {
     fn is(self, such: fn(VIRTUAL_KEY) -> bool) -> bool {
         matches!(self, Self::Code { vk, .. } if such(vk))
+    }
+
+    /// What it writes, if it is one of those that write something.
+    fn character(self) -> Option<u16> {
+        match self {
+            Self::Code { writes, .. } => writes,
+            Self::Char(_) => None,
+        }
+    }
+}
+
+/// One of those that have a name.
+fn code(vk: VIRTUAL_KEY) -> Key {
+    Key::Code {
+        vk,
+        shift: false,
+        writes: None,
     }
 }
 
@@ -244,6 +267,7 @@ impl Desk {
             guard: Guard::new(),
             front: None,
             before: Vec::new(),
+            came: Vec::new(),
             held: Vec::new(),
             due: None,
         })
@@ -300,6 +324,7 @@ impl Seat for Desk {
         }
         if what.iter().any(|a| matches!(a, Act::Down(_))) {
             self.before = shown();
+            self.came.clear();
         }
         let keys = |down| {
             with.iter().filter_map(move |k| match k {
@@ -343,22 +368,36 @@ impl Seat for Desk {
     fn menu(&mut self) -> Result<bool> {
         // A dialog would have the keyboard itself.
         let front = front();
-        let new = |w: &Hwnd| Some(*w) != front && !self.before.contains(w);
-        Ok(shown().iter().any(new))
+        let mut new = shown();
+        new.retain(|w| Some(*w) != front && !self.before.contains(w));
+        self.came.extend(&new);
+        Ok(!new.is_empty())
+    }
+
+    fn chooses(&mut self, word: bool) -> Result<bool> {
+        let all = shown();
+        let ours = self.came.iter().any(|w| all.contains(w));
+        let menu = !ours && ime::menu();
+        // Not all input methods show what they offer in a window that we know.
+        Ok(menu || all.into_iter().any(ime::offers) || word && ime::is_on())
     }
 
     fn find(&mut self, key: &str) -> Result<Key> {
         if let Some(vk) = named(key) {
-            return Ok(Key::Code { vk, shift: false });
+            return Ok(code(vk));
         }
         let mut all = key.chars();
         let (Some(c), None) = (all.next(), all.next()) else {
             anyhow::bail!("no key for {key:?}");
         };
+        let unit = u16::try_from(u32::from(c)).ok();
         match writes(c) {
-            Some((vk, shift)) => Ok(Key::Code { vk, shift }),
+            Some((vk, shift)) => Ok(Key::Code {
+                vk,
+                shift,
+                writes: unit,
+            }),
             None => {
-                let unit = u16::try_from(u32::from(c)).ok();
                 let unit = unit.with_context(|| format!("no key for {key:?}"))?;
                 Ok(Key::Char(unit))
             }
@@ -367,7 +406,6 @@ impl Seat for Desk {
 
     fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<Key>>> {
         let tap = |k: Key| [(k, true), (k, false)];
-        let code = |vk| Key::Code { vk, shift: false };
         let one = |c: char| match c {
             '\n' => tap(code(VK_RETURN)).to_vec(),
             '\t' => tap(code(VK_TAB)).to_vec(),
@@ -386,15 +424,35 @@ impl Seat for Desk {
         if taps && (self.guard.holds() || front() != self.front) {
             return Ok(false);
         }
-        let all = keys.iter().map(|k| k.0).chain(self.held.iter().copied());
-        let chord = all.into_iter().any(|k| k.is(is_modifier));
+        let held = self.held.iter().map(|k| k.0);
+        let all: Vec<Key> = keys.iter().map(|k| k.0).chain(held).collect();
+        let with = |such| all.iter().any(|k| k.is(such));
+        let (shift, chord) = (with(is_shift), with(is_chord));
         // Caps Lock turns letters round.
-        let caps = !chord && unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0;
+        let caps = !shift && !chord && unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0;
+        // An input method makes words of keys, but not of characters.
+        let writes = keys.iter().any(|k| k.1 && k.0.character().is_some());
+        let words = writes && !chord && ime::is_on();
         let mut out = Vec::new();
         for &(key, down) in keys {
-            match key {
+            let mut now = key;
+            let held = self.held.iter().position(|k| k.0 == key);
+            match (key, held) {
+                (_, Some(i)) if !down => now = self.held.remove(i).1,
+                (Key::Code { vk, .. }, _) if words => {
+                    let c = if shift { shifted(vk) } else { key.character() };
+                    now = c.map_or(key, Key::Char);
+                }
+                _ => {}
+            }
+            if down {
+                self.held.push((key, now));
+            }
+            match now {
                 Key::Char(unit) => out.push(stroke(0, unit, false, down, OURS)),
-                Key::Code { vk, shift } => {
+                // It is in the characters already, and alone it may mean something else.
+                _ if words && now.is(is_shift) => {}
+                Key::Code { vk, shift, .. } => {
                     let letter = (VK_A..=VK_Z).contains(&vk);
                     let mut both = vec![press(vk, down)];
                     if shift != (caps && letter) {
@@ -406,21 +464,18 @@ impl Seat for Desk {
             }
         }
         send(&out)?;
-        for &(key, down) in keys {
-            self.held.retain(|k| *k != key);
-            if down {
-                self.held.push(key);
-            }
-        }
-        let last = self.held.last().filter(|k| !k.is(is_modifier));
+        let last = self.held.last().filter(|k| !k.0.is(is_modifier));
         self.due = last.map(|_| Instant::now() + REPEAT);
         Ok(true)
     }
 
     fn repeat(&mut self) -> Result<()> {
         let due = self.due.is_some_and(|t| t <= Instant::now());
-        if let (true, Some(Key::Code { vk, .. })) = (due, self.held.last()) {
-            send(&[press(*vk, true)])?;
+        if let (true, Some((_, key))) = (due, self.held.last()) {
+            send(&[match *key {
+                Key::Char(unit) => stroke(0, unit, false, true, OURS),
+                Key::Code { vk, .. } => press(vk, true),
+            }])?;
             self.due = Some(Instant::now() + REPEATS);
         }
         Ok(())
@@ -437,6 +492,7 @@ impl Seat for Desk {
     }
 
     fn activate(&mut self, w: Hwnd, raise: bool) -> Result<()> {
+        self.guard.about_to(w);
         // Only a program that was the last to move or press anything may do this. No movement at
         // all is enough.
         send(&[mouse(0, 0, (0, 0))])?;

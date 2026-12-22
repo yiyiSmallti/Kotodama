@@ -82,6 +82,12 @@ pub fn is_letter(sym: Keysym) -> bool {
     }
 }
 
+/// Whether it ends a word, or chooses one from what an input method offers.
+pub fn is_end(sym: Keysym) -> bool {
+    // Space, digits, Tab, Return, Escape, and those of the keypad.
+    matches!(sym, 0x20 | 0x30..=0x39 | 0xff09 | 0xff0d | 0xff1b | 0xff80..=0xffbd)
+}
+
 /// Ctrl, Meta, Alt and Super, as in what changes windows.
 pub fn is_chord(sym: Keysym) -> bool {
     matches!(sym, 0xffe3 | 0xffe4 | 0xffe7..=0xffec)

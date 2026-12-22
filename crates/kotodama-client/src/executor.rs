@@ -115,7 +115,7 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// An action waits this long for the user to pause.
-const PATIENCE: Duration = Duration::from_secs(12);
+const PATIENCE_US: u64 = 12_000_000;
 /// How often we look after the user in the meantime.
 const LOOK: Duration = Duration::from_millis(5);
 
@@ -204,6 +204,8 @@ struct Ctx<'a> {
     my_epoch: u64,
     /// The frame that the action was planned on, until it has begun.
     frame_seq: Option<u32>,
+    /// Since when the user keeps it from getting on.
+    since: Option<u64>,
     /// Where this job put the pointer.
     at: Option<Point>,
     /// The mouse button that the model pressed and has not let go.
@@ -250,7 +252,7 @@ impl Ctx<'_> {
     /// Lets the user finish the word, or the way of the mouse if there is only one. Then it is
     /// the model's turn to click or to type.
     fn my_turn(&mut self) -> anyhow::Result<()> {
-        let (start, since) = (Instant::now(), self.rig.clock.now_us());
+        let since = *self.since.get_or_insert(self.rig.clock.now_us());
         let r = loop {
             if let Err(e) = self.check() {
                 break Err(e.into());
@@ -261,7 +263,7 @@ impl Ctx<'_> {
                     r => break r.map(|_| ()),
                 }
             }
-            if start.elapsed() > PATIENCE {
+            if self.rig.clock.now_us() > since + PATIENCE_US {
                 let (occupied, user) = (self.rig.occupied(), self.user());
                 debug!(occupied, ?user, "the user does not pause");
                 break Err(anyhow::anyhow!("the user is busy at the desktop"));
@@ -272,6 +274,9 @@ impl Ctx<'_> {
         };
         self.rig.takeover.wait(None);
         self.frame_seq = None;
+        if r.is_ok() {
+            self.rig.takeover.began(self.rig.clock.now_us());
+        }
         r
     }
 
@@ -355,8 +360,17 @@ impl Ctx<'_> {
         self.driver.face()
     }
 
+    /// Waits until the user does not need the mouse.
+    fn free(&mut self) -> anyhow::Result<()> {
+        while !self.driver.free()? {
+            self.driver.end();
+            self.my_turn()?;
+        }
+        Ok(())
+    }
+
     fn click(&mut self, b: MouseButton, count: u32) -> anyhow::Result<()> {
-        self.driver.free()?;
+        self.free()?;
         self.clear(|c, at| {
             if let Some(p) = at {
                 c.rig.watch.pressed(p);
@@ -366,7 +380,7 @@ impl Ctx<'_> {
     }
 
     fn press(&mut self, b: MouseButton) -> anyhow::Result<()> {
-        self.driver.free()?;
+        self.free()?;
         self.clear(|c, at| {
             *c.down = Some(b);
             c.driver.button(b, Dir::Press)?;
@@ -519,7 +533,7 @@ impl Ctx<'_> {
                     ScrollDirection::Right => (n, 0),
                 };
                 self.my_turn()?;
-                self.driver.free()?;
+                self.free()?;
                 self.clear(|c, _| c.driver.scroll(dx, dy))
             }
             Action::TypeText { text } => {
@@ -534,7 +548,7 @@ impl Ctx<'_> {
                     let next: String = chars[done..].iter().take(TEXT_CHUNK).collect();
                     match self.driver.text(&next)? {
                         0 => self.share_keyboard()?,
-                        n => done += n,
+                        n => (done, self.since) = (done + n, None),
                     }
                 }
                 Ok(())
@@ -551,7 +565,7 @@ impl Ctx<'_> {
                     }
                     self.rig.watch.typed();
                     if self.driver.chord(&mods, &rest)? {
-                        left -= 1;
+                        (left, self.since) = (left - 1, None);
                     } else {
                         self.share_keyboard()?;
                     }
@@ -564,8 +578,9 @@ impl Ctx<'_> {
                 self.keyboard()?;
                 self.rig.watch.typed();
                 self.with_keys(&keys, |c| {
-                    let start = Instant::now();
-                    while start.elapsed() < d && !c.cancelled() && !c.rig.occupied() {
+                    let (start, begun) = (Instant::now(), c.rig.clock.now_us());
+                    let on = |c: &Self| !c.cancelled() && !c.rig.takeover.stirred(begun);
+                    while start.elapsed() < d && on(c) {
                         c.driver.rest(c.user());
                         std::thread::sleep(LOOK.min(d));
                     }
@@ -670,7 +685,7 @@ impl InputDriver for Marked {
     fn with(&mut self, mods: &[String]) -> anyhow::Result<bool> {
         self.inner.with(mods)
     }
-    fn free(&mut self) -> anyhow::Result<()> {
+    fn free(&mut self) -> anyhow::Result<bool> {
         self.inner.free()
     }
     fn hover(&mut self) -> anyhow::Result<()> {
@@ -720,6 +735,7 @@ impl Hands {
             epoch: &self.epoch,
             my_epoch: job.epoch,
             frame_seq: job.frame_seq.filter(|_| !idle),
+            since: None,
             at: None,
             down: &mut self.down,
         };
