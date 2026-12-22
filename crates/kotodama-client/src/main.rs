@@ -270,17 +270,17 @@ fn speaker(watch: Arc<dyn Watch>) -> (Option<Box<dyn std::any::Any>>, Option<Pla
 /// Sees what the user does with mouse and keyboard, where that matters.
 #[cfg(feature = "native")]
 fn probe(args: &ClientSettings, own_pointer: bool) -> Option<ProbeFactory> {
-    use kotodama_client::takeover::{InputProbe, NativeProbe};
+    use kotodama_client::takeover::InputProbe;
     let live = args.live;
     if args.screen == Screen::Synthetic || !(args.kill_switch || live && own_pointer) {
         return None;
     }
-    Some(Box::new(move || match NativeProbe::open() {
+    Some(Box::new(move || match kotodama_client::hand::probe() {
         Err(e) if !live => {
             tracing::warn!("Esc will not stop the model: {e:#}");
             Ok(Box::new(Blind) as Box<dyn InputProbe>)
         }
-        p => Ok(Box::new(p?)),
+        p => p,
     }))
 }
 

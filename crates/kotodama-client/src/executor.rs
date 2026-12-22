@@ -22,6 +22,7 @@ use kotodama_proto::{
     Action, ActionResult, ActionStatus, CropInfo, MouseButton, Point, ScrollDirection,
     StreamGeometry,
 };
+use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
 use crate::input::{is_modifier, parse_combo, Dir, InputDriver, User};
@@ -72,6 +73,8 @@ enum Order {
     Run(Job),
     /// Release what the model still holds.
     LetGo,
+    /// End, and say when everything has been given back.
+    Quit(oneshot::Sender<()>),
 }
 
 /// What the executor works with, besides the driver.
@@ -94,27 +97,27 @@ impl Rig {
         self.takeover.user(self.clock.now_us())
     }
 
-    /// Lets the user finish the word, or the way of the mouse if there is only one.
-    fn wait_for_the_user(&self, refused: impl Fn() -> bool) -> anyhow::Result<()> {
-        let occupied = || self.takeover.occupied(self.clock.now_us());
-        if !occupied() {
-            return Ok(());
-        }
-        let start = Instant::now();
-        self.takeover.wait(Some(self.clock.now_us()));
-        while occupied() && !refused() && start.elapsed() < PATIENCE {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        self.takeover.wait(None);
-        anyhow::ensure!(refused() || !occupied(), "the user is busy at the desktop");
-        Ok(())
+    fn occupied(&self) -> bool {
+        self.takeover.occupied(self.clock.now_us())
     }
 }
 
+/// Why an action does not run (any more).
+#[derive(Debug)]
+struct Refused(ActionStatus, String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// An action waits this long for the user to pause.
-const PATIENCE: Duration = Duration::from_secs(8);
-/// The driver may tidy up once there was nothing to do for this long.
-const LINGER: Duration = Duration::from_millis(200);
+const PATIENCE: Duration = Duration::from_secs(12);
+/// How often we look after the user in the meantime.
+const LOOK: Duration = Duration::from_millis(5);
 
 /// How many jobs are queued or running.
 struct Load {
@@ -199,6 +202,8 @@ struct Ctx<'a> {
     crop: Option<&'a CropInfo>,
     epoch: &'a AtomicU64,
     my_epoch: u64,
+    /// The frame that the action was planned on, until it has begun.
+    frame_seq: Option<u32>,
     /// Where this job put the pointer.
     at: Option<Point>,
     /// The mouse button that the model pressed and has not let go.
@@ -210,17 +215,70 @@ impl Ctx<'_> {
         self.epoch.load(Ordering::SeqCst) != self.my_epoch
     }
 
-    fn sleep(&self, d: Duration) -> bool {
-        let mut left = d;
-        while !left.is_zero() {
-            if self.cancelled() {
-                return false;
-            }
-            let step = left.min(Duration::from_millis(10));
-            std::thread::sleep(step);
-            left -= step;
+    /// Whether the action may go ahead.
+    fn check(&self) -> Result<(), Refused> {
+        let hint = &self.rig.hint;
+        let no = |why: &str| Err(Refused(ActionStatus::Cancelled, why.into()));
+        if self.cancelled() {
+            return no("cancelled before running");
         }
-        !self.cancelled()
+        if self.rig.takeover.held(self.rig.clock.now_us()) {
+            return no("the user took over the mouse/keyboard");
+        }
+        if let Some((seen, at)) = self
+            .frame_seq
+            .and_then(|s| Some((s, hint.changed_since(s)?)))
+        {
+            // Make sure the model gets to see what changed.
+            hint.force.store(true, Ordering::SeqCst);
+            let why = format!(
+                "screen changed substantially at frame {at}, after frame {seen} the action was planned on"
+            );
+            return Err(Refused(ActionStatus::Stale, why));
+        }
+        Ok(())
+    }
+
+    /// What the user is at while the model works.
+    fn user(&self) -> User {
+        User {
+            stops: true,
+            ..self.rig.user()
+        }
+    }
+
+    /// Lets the user finish the word, or the way of the mouse if there is only one. Then it is
+    /// the model's turn to click or to type.
+    fn my_turn(&mut self) -> anyhow::Result<()> {
+        let (start, since) = (Instant::now(), self.rig.clock.now_us());
+        let r = loop {
+            if let Err(e) = self.check() {
+                break Err(e.into());
+            }
+            if !self.rig.occupied() {
+                match self.driver.begin(self.user()) {
+                    Ok(false) => {}
+                    r => break r.map(|_| ()),
+                }
+            }
+            if start.elapsed() > PATIENCE {
+                break Err(anyhow::anyhow!("the user is busy at the desktop"));
+            }
+            self.rig.takeover.wait(Some(since));
+            self.driver.rest(self.user());
+            std::thread::sleep(LOOK);
+        };
+        self.rig.takeover.wait(None);
+        self.frame_seq = None;
+        r
+    }
+
+    fn wait(&mut self, d: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < d && !self.cancelled() {
+            self.driver.rest(self.user());
+            std::thread::sleep(LOOK.min(d));
+        }
     }
 
     fn map(&self, p: Point) -> Point {
@@ -256,6 +314,7 @@ impl Ctx<'_> {
                     let p = way.at(t);
                     self.driver.pass(p)?;
                     self.rig.watch.moved(p);
+                    self.driver.rest(self.user());
                     std::thread::sleep(STEP);
                 }
             }
@@ -278,11 +337,14 @@ impl Ctx<'_> {
         Ok(at)
     }
 
-    /// Lets the user write on, if they want to, before we do.
+    /// The user may write on, if they want to, before we do.
     fn share_keyboard(&mut self) -> anyhow::Result<()> {
         self.driver.end();
-        self.rig.wait_for_the_user(|| self.cancelled())?;
-        self.driver.begin(self.rig.user())?;
+        self.keyboard()
+    }
+
+    fn keyboard(&mut self) -> anyhow::Result<()> {
+        self.my_turn()?;
         self.driver.face()
     }
 
@@ -393,13 +455,18 @@ impl Ctx<'_> {
                 }
                 let mods = Self::mods(modifiers)?;
                 let (button, count) = (*button, (*count).clamp(1, 3));
+                self.my_turn()?;
                 self.with_keys(&mods, |c| c.click(button, count))
             }
             Action::MouseMove { to } => {
                 self.go(self.map(*to))?;
+                self.my_turn()?;
                 self.driver.hover()
             }
-            Action::MouseDown { button } => self.press(*button),
+            Action::MouseDown { button } => {
+                self.my_turn()?;
+                self.press(*button)
+            }
             Action::MouseUp { button } => self.release(*button),
             Action::Drag {
                 from,
@@ -409,6 +476,7 @@ impl Ctx<'_> {
                 let (a, b) = (self.map(*from), self.map(*to));
                 let mods = Self::mods(modifiers)?;
                 self.go(a)?;
+                self.my_turn()?;
                 self.with_keys(&mods, |c| c.drag(a, b))
             }
             Action::Scroll {
@@ -426,44 +494,42 @@ impl Ctx<'_> {
                     ScrollDirection::Left => (-n, 0),
                     ScrollDirection::Right => (n, 0),
                 };
+                self.my_turn()?;
                 self.clear()?;
                 self.driver.scroll(dx, dy)
             }
             Action::TypeText { text } => {
-                self.driver.face()?;
+                self.keyboard()?;
                 let chars: Vec<char> = text.chars().collect();
-                for (i, chunk) in chars.chunks(TEXT_CHUNK).enumerate() {
-                    if i > 0 && self.rig.user().busy {
-                        self.share_keyboard()?;
-                    }
+                let mut done = 0;
+                while done < chars.len() {
                     if self.cancelled() {
                         anyhow::bail!("cancelled while typing");
                     }
                     self.rig.watch.typed();
-                    self.driver.text(&chunk.iter().collect::<String>())?;
+                    let next: String = chars[done..].iter().take(TEXT_CHUNK).collect();
+                    match self.driver.text(&next)? {
+                        0 => self.share_keyboard()?,
+                        n => done += n,
+                    }
                 }
                 Ok(())
             }
             Action::Key { combo, repeat } => {
-                let keys = parse_combo(combo)?;
-                self.driver.face()?;
-                for _ in 0..(*repeat).clamp(1, 100) {
+                let (mods, rest): (Vec<String>, Vec<String>) = parse_combo(combo)?
+                    .into_iter()
+                    .partition(|k| is_modifier(k));
+                self.keyboard()?;
+                let mut left = (*repeat).clamp(1, 100);
+                while left > 0 {
                     if self.cancelled() {
                         anyhow::bail!("cancelled");
                     }
                     self.rig.watch.typed();
-                    let (mods, rest): (Vec<String>, Vec<String>) =
-                        keys.iter().cloned().partition(|k| is_modifier(k));
-                    if rest.is_empty() {
-                        // modifier-only combo: tap them
-                        self.with_keys(&mods, |_| Ok(()))?;
+                    if self.driver.chord(&mods, &rest)? {
+                        left -= 1;
                     } else {
-                        self.with_keys(&mods, |c| {
-                            for k in &rest {
-                                c.driver.key(k, Dir::Click)?;
-                            }
-                            Ok(())
-                        })?;
+                        self.share_keyboard()?;
                     }
                 }
                 Ok(())
@@ -471,15 +537,18 @@ impl Ctx<'_> {
             Action::HoldKey { combo, duration_ms } => {
                 let keys = parse_combo(combo)?;
                 let d = Duration::from_millis(*duration_ms);
-                self.driver.face()?;
+                self.keyboard()?;
                 self.rig.watch.typed();
                 self.with_keys(&keys, |c| {
-                    c.sleep(d);
+                    let start = Instant::now();
+                    while start.elapsed() < d && !c.cancelled() && !c.rig.occupied() {
+                        std::thread::sleep(LOOK.min(d));
+                    }
                     Ok(())
                 })
             }
             Action::Wait { duration_ms } => {
-                self.sleep(Duration::from_millis(*duration_ms));
+                self.wait(Duration::from_millis(*duration_ms));
                 Ok(())
             }
         }
@@ -502,6 +571,13 @@ impl Marked {
         self.takeover.begin_inject();
         let r = f(self.inner.as_mut());
         self.takeover.end_inject(self.clock.now_us());
+        r
+    }
+
+    fn type_with<T>(&mut self, f: impl FnOnce(&mut dyn InputDriver) -> T) -> T {
+        self.takeover.own_keys(None);
+        let r = self.mark(f);
+        self.takeover.own_keys(Some(self.clock.now_us()));
         r
     }
 }
@@ -548,11 +624,19 @@ impl InputDriver for Marked {
         }
         r
     }
-    fn text(&mut self, s: &str) -> anyhow::Result<()> {
-        self.takeover.own_keys(None);
-        let r = self.mark(|d| d.text(s));
-        self.takeover.own_keys(Some(self.clock.now_us()));
+    fn chord(&mut self, mods: &[String], keys: &[String]) -> anyhow::Result<bool> {
+        let esc = keys.iter().any(|k| k == "escape");
+        if esc {
+            self.takeover.own_escape(None);
+        }
+        let r = self.type_with(|d| d.chord(mods, keys));
+        if esc {
+            self.takeover.own_escape(Some(self.clock.now_us()));
+        }
         r
+    }
+    fn text(&mut self, s: &str) -> anyhow::Result<usize> {
+        self.type_with(|d| d.text(s))
     }
     fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
         self.inner.cursor()
@@ -561,7 +645,7 @@ impl InputDriver for Marked {
     fn hover(&mut self) -> anyhow::Result<()> {
         self.inner.hover()
     }
-    fn begin(&mut self, user: User) -> anyhow::Result<()> {
+    fn begin(&mut self, user: User) -> anyhow::Result<bool> {
         self.inner.begin(user)
     }
     fn face(&mut self) -> anyhow::Result<()> {
@@ -596,68 +680,40 @@ impl Hands {
         self.driver.leave();
     }
 
-    /// Why a job must not run (any more).
-    fn refused(&self, job: &Job) -> Option<&'static str> {
-        if job.epoch != self.epoch.load(Ordering::SeqCst) {
-            Some("cancelled before running")
-        } else if self.rig.takeover.held(self.rig.clock.now_us()) {
-            Some("the user took over the mouse/keyboard")
-        } else {
-            None
-        }
-    }
-
     fn run(&mut self, job: &Job) -> (ActionStatus, Option<String>) {
         let idle = matches!(job.action, Action::Wait { .. });
-        if !idle {
-            let r = self.rig.wait_for_the_user(|| self.refused(job).is_some());
-            if let Err(e) = r {
-                return (ActionStatus::Failed, Some(e.to_string()));
-            }
-        }
-        if let Some(why) = self.refused(job) {
-            return (ActionStatus::Cancelled, Some(why.into()));
-        }
-        let hint = &self.rig.hint;
-        let stale = match (&job.action, job.frame_seq) {
-            (Action::Wait { .. }, _) | (_, None) => None,
-            (_, Some(seen)) => hint.changed_since(seen).map(|at| (seen, at)),
-        };
-        if let Some((seen, at)) = stale {
-            // Make sure the model gets to see what changed.
-            hint.force.store(true, Ordering::SeqCst);
-            let why = format!(
-                "screen changed substantially at frame {at}, after frame {seen} the action was planned on"
-            );
-            return (ActionStatus::Stale, Some(why));
-        }
-        if !idle {
-            if let Err(e) = self.driver.begin(self.rig.user()) {
-                return (ActionStatus::Failed, Some(format!("{e:#}")));
-            }
-        }
         let mut ctx = Ctx {
             driver: &mut self.driver,
             rig: &self.rig,
             crop: job.crop.as_ref(),
             epoch: &self.epoch,
             my_epoch: job.epoch,
+            frame_seq: job.frame_seq.filter(|_| !idle),
             at: None,
             down: &mut self.down,
         };
-        let res = ctx.run(&job.action);
+        // If there is only one pointer, the user has to be done with it before it moves.
+        let may = match idle || self.rig.takeover.apart() {
+            true => ctx.check().map_err(Into::into),
+            false => ctx.my_turn(),
+        };
+        let res = may.and_then(|_| ctx.run(&job.action));
         let cancelled = ctx.cancelled();
         if !idle {
             self.driver.end();
         }
-        match res {
-            Ok(()) if cancelled => (
-                ActionStatus::Cancelled,
-                Some("cancelled while running".into()),
-            ),
-            Ok(()) => (ActionStatus::Done, None),
-            Err(e) if cancelled => (ActionStatus::Cancelled, Some(e.to_string())),
-            Err(e) => (ActionStatus::Failed, Some(e.to_string())),
+        let e = match res {
+            Ok(()) if cancelled => {
+                let why = "cancelled while running".into();
+                return (ActionStatus::Cancelled, Some(why));
+            }
+            Ok(()) => return (ActionStatus::Done, None),
+            Err(e) => e,
+        };
+        match e.downcast::<Refused>() {
+            Ok(Refused(status, why)) => (status, Some(why)),
+            Err(e) if cancelled => (ActionStatus::Cancelled, Some(format!("{e:#}"))),
+            Err(e) => (ActionStatus::Failed, Some(format!("{e:#}"))),
         }
     }
 }
@@ -704,6 +760,7 @@ impl Executor {
                     }
                 };
                 let mut nap = None;
+                let mut gone = None;
                 loop {
                     let order = match nap {
                         None => rx.recv().ok(),
@@ -715,12 +772,16 @@ impl Executor {
                             order => order.ok(),
                         },
                     };
-                    nap = Some(LINGER);
+                    nap = Some(LOOK);
                     let job = match order {
                         Some(Order::Run(job)) => job,
                         Some(Order::LetGo) => {
                             hands.let_go();
                             continue;
+                        }
+                        Some(Order::Quit(tell)) => {
+                            gone = Some(tell);
+                            break;
                         }
                         None => break,
                     };
@@ -744,6 +805,10 @@ impl Executor {
                     }
                 }
                 hands.let_go();
+                drop(hands);
+                if let Some(tell) = gone {
+                    let _ = tell.send(());
+                }
             })?;
         ready_rx
             .recv()
@@ -795,6 +860,16 @@ impl Executor {
         let _ = self.tx.send(Order::LetGo);
     }
 
+    /// Ends the thread. Afterwards no key or button is down any more, and the user has their
+    /// cursor and their keyboard. The process should not end before that.
+    pub async fn quit(&self) {
+        self.cancel_all();
+        let (tell, gone) = oneshot::channel();
+        if self.tx.send(Order::Quit(tell)).is_ok() {
+            let _ = gone.await;
+        }
+    }
+
     /// Whether anything is queued or running.
     pub fn busy(&self) -> bool {
         *self.load.jobs() > 0
@@ -824,7 +899,7 @@ mod tests {
         fn key(&mut self, k: &str, d: Dir) -> anyhow::Result<()> {
             self.0.lock().unwrap().key(k, d)
         }
-        fn text(&mut self, s: &str) -> anyhow::Result<()> {
+        fn text(&mut self, s: &str) -> anyhow::Result<usize> {
             self.0.lock().unwrap().text(s)
         }
         fn pass(&mut self, p: Point) -> anyhow::Result<()> {
@@ -1107,6 +1182,55 @@ mod tests {
         ex.cancel_all();
         assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Cancelled);
         assert_eq!(log.lock().unwrap().log[3..], ["move 1000 0"]);
+    }
+
+    #[test]
+    fn quitting_waits_until_the_driver_is_gone() {
+        struct Slow(Arc<AtomicBool>);
+        impl InputDriver for Slow {
+            fn move_to(&mut self, _: Point) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn button(&mut self, _: MouseButton, _: Dir) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn scroll(&mut self, _: i32, _: i32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn key(&mut self, _: &str, _: Dir) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn text(&mut self, _: &str) -> anyhow::Result<usize> {
+                Ok(1)
+            }
+        }
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(50));
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let gone = Arc::new(AtomicBool::new(false));
+        let g = gone.clone();
+        let rig = rig(Arc::new(FrameHint::default()), Arc::new(Unwatched), false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let make = move || Ok(Box::new(Slow(g)) as Box<dyn InputDriver>);
+        let ex = Executor::spawn(make, rig, tx).unwrap();
+        // Another handle does not keep it alive, and what still runs is cancelled.
+        let other = ex.clone();
+        ex.submit(
+            "a".into(),
+            Action::Wait {
+                duration_ms: 60_000,
+            },
+            None,
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(ex.quit());
+        assert!(gone.load(Ordering::SeqCst));
+        assert_eq!(rx.try_recv().unwrap().status, ActionStatus::Cancelled);
+        // Once more does no harm.
+        rt.block_on(other.quit());
     }
 
     #[test]

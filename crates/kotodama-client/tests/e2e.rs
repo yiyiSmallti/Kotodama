@@ -35,7 +35,7 @@ impl InputDriver for Shared {
     fn key(&mut self, k: &str, d: Dir) -> anyhow::Result<()> {
         self.0.lock().unwrap().key(k, d)
     }
-    fn text(&mut self, s: &str) -> anyhow::Result<()> {
+    fn text(&mut self, s: &str) -> anyhow::Result<usize> {
         self.0.lock().unwrap().text(s)
     }
 }
@@ -55,7 +55,7 @@ impl InputDriver for Apart {
     fn key(&mut self, k: &str, d: Dir) -> anyhow::Result<()> {
         self.0.lock().unwrap().key(k, d)
     }
-    fn text(&mut self, s: &str) -> anyhow::Result<()> {
+    fn text(&mut self, s: &str) -> anyhow::Result<usize> {
         self.0.lock().unwrap().text(s)
     }
 }
@@ -110,13 +110,7 @@ impl Harness {
 
         let log = Arc::new(Mutex::new(DryRunDriver::new(false)));
         let l2 = log.clone();
-        let devices: Devices = Arc::new(Mutex::new(InputSample {
-            cursor: (0, 0),
-            escape_down: false,
-            key_down: false,
-            button_down: false,
-            chord_down: false,
-        }));
+        let devices = Devices::default();
         let (d2, d3) = (devices.clone(), devices.clone());
         let (user, user_rx) = mpsc::channel(16);
         let (audio, audio_rx) = mpsc::channel(256);
@@ -472,7 +466,7 @@ async fn physical_takeover_stops_the_model_locally() {
     h.say("wait 5000").await;
     h.wait_for(|m| matches!(m, GatewayMsg::Action { .. })).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    h.devices.lock().unwrap().escape_down = true;
+    h.devices.lock().unwrap().any.escape = true;
     h.wait_for(|m| matches!(m, GatewayMsg::Cancel { reason, .. } if reason == "physical_takeover"))
         .await;
 
@@ -685,7 +679,7 @@ async fn a_pointer_of_its_own_leaves_the_mouse_to_the_user() {
     h.say("wait 5000; type should-not-run").await;
     h.wait_for(|m| matches!(m, GatewayMsg::Action { .. })).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    h.devices.lock().unwrap().escape_down = true;
+    h.devices.lock().unwrap().any.escape = true;
     h.wait_for(is_cancel("physical_takeover")).await;
     let (log, _) = h.quit().await;
     assert_eq!(log.last().unwrap(), "text end");
@@ -710,9 +704,9 @@ async fn the_mouse_may_answer_a_question() {
 async fn an_idle_model_does_not_mind_the_user() {
     let mut h = Harness::start().await;
     h.wiggle(300).await;
-    h.devices.lock().unwrap().escape_down = true;
+    h.devices.lock().unwrap().any.escape = true;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    h.devices.lock().unwrap().escape_down = false;
+    h.devices.lock().unwrap().any.escape = false;
     // It waits for the hand to rest, and then acts.
     h.say("type hello").await;
     h.wiggle(300).await;

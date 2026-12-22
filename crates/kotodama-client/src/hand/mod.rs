@@ -1,25 +1,33 @@
 //! A pointer of the model's own, so that the user keeps theirs.
 //!
 //! The model's pointer is a drawing on the screen (see the `overlay` feature); systems have only
-//! one that clicks. So where there is no better way, the driver borrows the user's cursor for the
-//! moment of a click, a few milliseconds, and puts it back where it was, give or take what the
-//! user moved it meanwhile. Only a drag, or something that has to be hovered over, keeps it
-//! longer; hovering ends as soon as the user touches the mouse.
+//! one that clicks. So where there is no better way, the driver borrows the user's cursor for a
+//! click. It goes there, clicks and comes back in one piece, too quickly to be seen, and nothing
+//! that the user does gets in between. Only a drag, a context menu, or something that has to be
+//! hovered over keeps it longer. Then it goes back by as much as the model moved it, so that the
+//! user's own movements count; and hovering ends as soon as they touch the mouse.
 //!
-//! The keyboard is shared in the same way. While the user is busy with something of their own
-//! (see [`User`]), the window they use gets the keyboard back after every action, and the model
-//! remembers the window it works in. While they watch, the keyboard stays with the model's work,
-//! as it would after a click of their own.
+//! The keyboard is shared in the same way. What the user types is for the window they work in, as
+//! long as they can see it, wherever the model works:
+//!
+//! - Somebody who is busy with something of their own (see [`User`]) gets the keyboard back after
+//!   every action.
+//! - While somebody watches, it stays where the model works, so that lists and menus do not close.
+//!   But that window is guarded: the first key that they press brings the keyboard back to them,
+//!   and gets there itself, too.
+//!
+//! The model remembers the window it works in, and goes on there.
 
 use std::fmt::Debug;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use kotodama_proto::{MouseButton, Point};
 use tracing::{debug, warn};
 
 use crate::input::{Dir, InputDriver, User};
+use crate::takeover::{InputProbe, NativeProbe};
 
 #[cfg(target_os = "linux")]
 mod x11;
@@ -46,53 +54,137 @@ pub fn open(realm: Realm) -> Result<Box<dyn InputDriver + Send>> {
     }
 }
 
+/// Opens the eyes for what the user does with mouse and keyboard.
+pub fn probe() -> Result<Box<dyn InputProbe>> {
+    #[cfg(target_os = "linux")]
+    match x11::Probe::open() {
+        Ok(p) => return Ok(Box::new(p)),
+        Err(e) => debug!("cannot tell the user's keyboard from ours: {e:#}"),
+    }
+    Ok(Box::new(NativeProbe::open()?))
+}
+
+/// What is done with the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    Go((i32, i32)),
+    /// By so much, from wherever it is by then.
+    Shift((i32, i32)),
+    Down(MouseButton),
+    Up(MouseButton),
+    /// By so many notches to the right and down.
+    Wheel(i32, i32),
+}
+
+/// What the guard has caught.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caught {
+    Nothing,
+    /// First of all Esc.
+    Esc,
+    Something,
+}
+
+/// Keys that are pressed (true) and released.
+type Strokes<K> = Vec<(K, bool)>;
+
 /// The one cursor and the one keyboard of a system. Positions are in its own units.
 trait Seat {
     /// A window that can have the keyboard.
     type Window: Copy + PartialEq + Debug;
+    type Key: Copy;
 
     fn cursor(&mut self) -> Result<(i32, i32)>;
-    /// Moves the cursor, as the mouse does.
-    fn go(&mut self, to: (i32, i32)) -> Result<()>;
     /// Whether a button of the mouse is down, whoever holds it.
     fn holding(&mut self) -> Result<bool>;
-    fn button(&mut self, b: MouseButton, down: bool) -> Result<()>;
-    fn wheel(&mut self, dx: i32, dy: i32) -> Result<()>;
-    fn key(&mut self, key: &str, dir: Dir) -> Result<()>;
-    fn text(&mut self, s: &str) -> Result<()>;
+    /// Does all of this in one piece, as far as the system can: nothing of the user's gets in
+    /// between.
+    fn act(&mut self, what: &[Act]) -> Result<()>;
+    /// Whether the user, and not we, put the cursor where it is, with something that knows its
+    /// place on the screen, such as a pen.
+    fn placed(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Whether a menu has come up since the last act.
+    fn menu(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The key of that name, ready to be pressed.
+    fn find(&mut self, key: &str) -> Result<Self::Key>;
+    /// What writes the beginning of a text, and how many characters that is.
+    fn spell(&mut self, text: &str, most: usize) -> Result<(usize, Strokes<Self::Key>)>;
+    /// Presses and releases them in one piece. The guard lets them pass. False if a key of the
+    /// user's was quicker; then none of them is pressed.
+    fn strike(&mut self, keys: &[(Self::Key, bool)]) -> Result<bool>;
+    /// Whether any key is down, whoever holds it.
+    fn pressed(&mut self) -> Result<bool>;
+
     /// The window that has the keyboard.
     fn focus(&mut self) -> Result<Option<Self::Window>>;
     /// Gives a window the keyboard, and brings it to the front if it `raise`s.
     fn activate(&mut self, w: Self::Window, raise: bool) -> Result<()>;
+    /// The window at that place, if a click gives it the keyboard.
+    fn under(&mut self, at: (i32, i32)) -> Result<Option<Self::Window>>;
+    /// Whether enough of a window can be seen to work in it.
+    fn visible(&mut self, w: Self::Window) -> Result<bool>;
+    /// Whether they belong to the same program.
+    fn akin(&mut self, a: Self::Window, b: Self::Window) -> Result<bool>;
+
+    /// Guards these windows from now on, and no others: the first key that the user presses for
+    /// one of them is caught, and all that follow wait, until it is passed on or forgotten.
+    /// False if that does not work here.
+    fn guard(&mut self, windows: &[Self::Window]) -> Result<bool>;
+    fn caught(&mut self) -> Result<Caught>;
+    fn forget(&mut self) -> Result<()>;
+    /// What was caught goes to the window that has the keyboard now.
+    fn pass_on(&mut self) -> Result<()>;
+
     /// Nothing has been done for a while.
     fn tidy(&mut self) -> Result<()> {
         Ok(())
     }
 }
 
-/// How long the cursor is there before a button goes down, the button is down, the second click
-/// of a double click takes to follow, and the cursor stays afterwards.
-const LAND: Duration = Duration::from_millis(3);
-const HOLD: Duration = Duration::from_millis(8);
-const AGAIN: Duration = Duration::from_millis(30);
-const STAY: Duration = Duration::from_millis(4);
-/// Some programs ask where the cursor is before they open a context menu there.
+/// How long the second click of a double click takes to follow.
+const AGAIN: Duration = Duration::from_millis(10);
+/// Some programs ask where the cursor is before they open a context menu there. None takes longer.
 const MENU: Duration = Duration::from_millis(70);
 /// A press or a window that does not arrive within this time never will.
 const ARRIVE: Duration = Duration::from_millis(400);
 /// The user drags something. Then the model waits, up to a point.
 const DRAG: Duration = Duration::from_secs(2);
+/// A moment in which the user does not move the mouse is a good one to click. We look for one,
+/// but not for long.
+const STILL: Duration = Duration::from_millis(10);
+const RESTLESS: Duration = Duration::from_millis(150);
 /// How long something is hovered over, if the user lets us.
 const HOVER: Duration = Duration::from_secs(8);
 /// The clicked window has the keyboard after this time, if it wants it.
 const SETTLE: Duration = Duration::from_millis(80);
+/// So many characters go at once, and so long we wait for every key, so that programs keep up.
+const BURST: usize = 8;
+const PACE: Duration = Duration::from_millis(2);
+/// Where the user's keys cannot be caught, they have a turn after so many of ours.
+const TURN: usize = 32;
+/// After this time what was clicked or typed has been seen to.
+const DIGEST: Duration = Duration::from_millis(20);
+/// If the system is slow, the clicked window may have the keyboard only after this time.
+const LATE: Duration = Duration::from_millis(500);
 /// A window that comes up within this time is the result of the model's action.
 const AFTERMATH: Duration = Duration::from_secs(3);
+/// So long the model's window has the keyboard after an action, if the user does not want it.
+const REST: Duration = Duration::from_secs(20);
+/// Between two actions that belong together there is less than this.
+const LINGER: Duration = Duration::from_millis(200);
+/// How often we look what the user does, and which window has the keyboard.
+const BLINK: Duration = Duration::from_millis(5);
+const GLANCE: Duration = Duration::from_millis(20);
 
 /// The user's cursor is with the model.
 struct Loan {
-    /// Where it belongs.
-    home: (i32, i32),
+    /// How far the model has moved it, all in all.
+    way: (i32, i32),
     /// Where the model put it.
     put: (i32, i32),
     /// It only hovers, until then.
@@ -105,42 +197,94 @@ struct Borrow<S: Seat> {
     /// Where the model's pointer is.
     at: Point,
     loan: Option<Loan>,
-    /// How many buttons the model holds.
-    held: usize,
-    /// The window the model works in.
+    /// How many buttons and keys the model holds.
+    buttons: usize,
+    keys: usize,
+
+    /// The window the model works in; none before it has done something for the user since they
+    /// were at something else.
     ours: Option<S::Window>,
-    /// The one the user works in, while they are busy.
+    /// The one the user works in. When the model does nothing, that is the one with the keyboard.
     theirs: Option<S::Window>,
-    /// The one that had the keyboard when we looked.
+    /// The one that had the keyboard when we looked, then.
     seen: Option<S::Window>,
-    /// The model clicked then. What it clicked may be about to get the keyboard.
+    looked: Instant,
+    /// From the beginning of an action until the keyboard is back with the user. In the meantime
+    /// the model's window is guarded, if possible.
+    kept: bool,
+    guarded: bool,
+
+    /// The model is at it.
+    acts: bool,
+    /// How many keys it has pressed so far.
+    struck: usize,
+    /// The user was at something of their own when it began.
+    busy: bool,
+    /// See [`User::bout`].
+    bout: u32,
+    /// The window it clicked into, and when. That may be about to get the keyboard.
+    hit: Option<S::Window>,
     clicked: Option<Instant>,
+    /// When it was done.
+    acted: Instant,
+    /// What comes up until then is its doing.
     aftermath: Option<Instant>,
+    untidy: bool,
 }
 
-/// What the user moved the cursor. Systems round, so a hair's breadth is nothing.
-fn moved(from: (i32, i32), to: (i32, i32)) -> (i32, i32) {
-    let d = (to.0 - from.0, to.1 - from.1);
-    if d.0.abs().max(d.1.abs()) <= 2 {
-        (0, 0)
-    } else {
-        d
-    }
+/// How far the cursor is from there. Systems round, so a hair's breadth is nothing.
+fn off(from: (i32, i32), to: (i32, i32)) -> bool {
+    (to.0 - from.0).abs().max((to.1 - from.1).abs()) > 2
 }
 
+/// A window on the desktop.
+#[derive(Clone, Copy, Debug)]
+struct Rect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// Whether enough of a window shows to work in it, with others lying `above`.
+fn shows(window: Rect, above: &[Rect]) -> bool {
+    const N: i32 = 12;
+    let free = |i: i32| {
+        let x = window.x + (2 * (i % N) + 1) * window.w / (2 * N);
+        let y = window.y + (2 * (i / N) + 1) * window.h / (2 * N);
+        let over = |r: &Rect| (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y);
+        !above.iter().any(over)
+    };
+    // A quarter of it.
+    (0..N * N).filter(|i| free(*i)).count() >= (N * N / 4) as usize
+}
+
+/// The mouse.
 impl<S: Seat> Borrow<S> {
     fn new(seat: S, realm: Realm) -> Self {
+        let now = Instant::now();
         Self {
             seat,
             realm,
             at: realm.start,
             loan: None,
-            held: 0,
+            buttons: 0,
+            keys: 0,
             ours: None,
             theirs: None,
             seen: None,
+            looked: now,
+            kept: false,
+            guarded: false,
+            acts: false,
+            struck: 0,
+            busy: false,
+            bout: 0,
+            hit: None,
             clicked: None,
+            acted: now,
             aftermath: None,
+            untidy: false,
         }
     }
 
@@ -152,63 +296,77 @@ impl<S: Seat> Borrow<S> {
         )
     }
 
-    /// Has the user's cursor where the model's pointer is.
-    fn take(&mut self) -> Result<()> {
-        if self.loan.is_none() {
-            let start = Instant::now();
-            while self.seat.holding()? {
-                ensure!(start.elapsed() < DRAG, "the user holds a mouse button");
-                sleep(Duration::from_millis(5));
+    /// Waits until the user has nothing on the cursor and, if they do so soon, keeps it still.
+    fn free(&mut self) -> Result<()> {
+        let start = Instant::now();
+        let (mut at, mut dropped) = (None, false);
+        loop {
+            let held = self.buttons == 0 && self.seat.holding()?;
+            dropped |= held;
+            let was = at.replace(self.seat.cursor()?);
+            if !held && (was == at || start.elapsed() > RESTLESS) {
+                if dropped {
+                    // They may be in another window now.
+                    self.look(User {
+                        clicks: true,
+                        ..User::default()
+                    })?;
+                }
+                return Ok(());
             }
-            let home = self.seat.cursor()?;
-            self.loan = Some(Loan {
-                home,
-                put: home,
-                until: None,
-            });
+            ensure!(
+                !held || start.elapsed() < DRAG,
+                "the user holds a mouse button"
+            );
+            sleep(STILL);
         }
-        self.follow()?;
-        sleep(LAND);
-        Ok(())
     }
 
-    /// Moves the borrowed cursor after the model's pointer.
-    fn follow(&mut self) -> Result<()> {
+    /// Takes the cursor to the model's pointer, and does something there.
+    fn act(&mut self, what: &[Act]) -> Result<()> {
         let to = self.os(self.at);
         let now = self.seat.cursor()?;
-        if let Some(loan) = &mut self.loan {
-            let d = moved(loan.put, now);
-            loan.home = (loan.home.0 + d.0, loan.home.1 + d.1);
-            loan.until = None;
-            loan.put = to;
-            self.seat.go(to)?;
+        let loan = self.loan.get_or_insert(Loan {
+            way: (0, 0),
+            put: now,
+            until: None,
+        });
+        loan.way = (loan.way.0 + to.0 - now.0, loan.way.1 + to.1 - now.1);
+        (loan.put, loan.until) = (to, None);
+        self.seat.act(&[&[Act::Go(to)], what].concat())
+    }
+
+    /// The same, but the cursor is back at once, unless it was there already.
+    fn dart(&mut self, what: &[Act]) -> Result<()> {
+        if self.loan.is_some() {
+            return self.act(what);
         }
-        Ok(())
+        let to = self.os(self.at);
+        let now = self.seat.cursor()?;
+        let back = Act::Shift((now.0 - to.0, now.1 - to.1));
+        self.seat.act(&[&[Act::Go(to)], what, &[back]].concat())
     }
 
     fn give_back(&mut self) -> Result<()> {
-        if let Some(loan) = self.loan.take() {
-            let d = moved(loan.put, self.seat.cursor()?);
-            self.seat.go((loan.home.0 + d.0, loan.home.1 + d.1))?;
+        match self.loan.take() {
+            Some(loan) if !self.seat.placed()? => {
+                self.seat.act(&[Act::Shift((-loan.way.0, -loan.way.1))])
+            }
+            _ => Ok(()),
         }
-        Ok(())
-    }
-
-    fn up(&mut self, b: MouseButton) -> Result<()> {
-        self.held = self.held.saturating_sub(1);
-        self.seat.button(b, false)?;
-        // Only when it has arrived may the cursor go elsewhere.
-        let start = Instant::now();
-        while self.held == 0 && self.seat.holding()? && start.elapsed() < ARRIVE {
-            sleep(Duration::from_millis(1));
-        }
-        self.clicked = Some(Instant::now());
-        Ok(())
     }
 
     fn down(&mut self, b: MouseButton) -> Result<()> {
-        self.held += 1;
-        self.seat.button(b, true)
+        self.free()?;
+        self.aim()?;
+        self.buttons += 1;
+        self.act(&[Act::Down(b)])
+    }
+
+    fn up(&mut self, b: MouseButton) -> Result<()> {
+        self.buttons = self.buttons.saturating_sub(1);
+        self.act(&[Act::Up(b)])?;
+        self.arrive()
     }
 
     fn strike(&mut self, b: MouseButton, count: u32) -> Result<()> {
@@ -216,107 +374,330 @@ impl<S: Seat> Borrow<S> {
             if i > 0 {
                 sleep(AGAIN);
             }
-            self.down(b)?;
-            sleep(HOLD);
-            self.up(b)?;
+            let tap = [Act::Down(b), Act::Up(b)];
+            // One that moves away in between is no double click to everybody.
+            match b == MouseButton::Right || count > 1 {
+                true => self.act(&tap)?,
+                false => self.dart(&tap)?,
+            }
+            self.arrive()?;
         }
+        Ok(())
+    }
+
+    /// The window manager may look at a click before the program does.
+    fn arrive(&mut self) -> Result<()> {
+        let start = Instant::now();
+        while self.buttons == 0 && self.seat.holding()? && start.elapsed() < ARRIVE {
+            sleep(Duration::from_millis(1));
+        }
+        self.clicked = Some(Instant::now());
         Ok(())
     }
 
     /// Lets go of the cursor, unless there is something on it.
     fn done(&mut self, b: MouseButton) -> Result<()> {
-        if self.held == 0 {
-            sleep(if b == MouseButton::Right { MENU } else { STAY });
+        if self.buttons == 0 {
+            let start = Instant::now();
+            while b == MouseButton::Right && start.elapsed() < MENU && !self.seat.menu()? {
+                sleep(Duration::from_millis(2));
+            }
             self.give_back()?;
         }
+        Ok(())
+    }
+}
+
+/// The keyboard.
+impl<S: Seat> Borrow<S> {
+    /// The model clicks next. What is there may get the keyboard.
+    fn aim(&mut self) -> Result<()> {
+        if self.buttons == 0 {
+            self.hit = self.seat.under(self.os(self.at))?;
+            self.guard()?;
+        }
+        Ok(())
+    }
+
+    /// Guards the model's window, and one that is about to become it.
+    fn guard(&mut self) -> Result<()> {
+        let mut all: Vec<S::Window> = Vec::new();
+        for w in [self.ours, self.hit].into_iter().flatten() {
+            if self.kept && Some(w) != self.theirs && !all.contains(&w) {
+                all.push(w);
+            }
+        }
+        self.guarded = self.seat.guard(&all)?;
         Ok(())
     }
 
     /// Finds out which window the model's click led to.
     fn settle(&mut self) -> Result<()> {
-        if let Some(at) = self.clicked.take() {
-            let mut now = self.seat.focus()?;
-            while (now.is_none() || now == self.seen) && at.elapsed() < SETTLE {
-                sleep(Duration::from_millis(5));
-                now = self.seat.focus()?;
-            }
-            debug!("the model clicked in {now:?}, after {:?}", self.seen);
-            (self.ours, self.seen) = (now, now);
+        let Some(at) = self.clicked.take() else {
+            return Ok(());
+        };
+        let hit = self.hit.take();
+        let mut now = self.seat.focus()?;
+        // It takes the system a moment to give the keyboard to another window.
+        let elsewhere = hit.is_some() && hit != self.seen;
+        while elsewhere && (now.is_none() || now == self.seen) && at.elapsed() < SETTLE {
+            sleep(BLINK);
+            now = self.seat.focus()?;
         }
-        Ok(())
+        let back = now == self.theirs && now != hit;
+        if hit.is_some() && (back || now.is_none() || now == self.seen) {
+            // It has the keyboard already; or the keyboard follows the mouse, or the user, and
+            // went back with them.
+            self.ours = now.filter(|w| Some(*w) == hit).or(hit);
+        } else if now.is_some() && now != self.seen {
+            self.ours = now;
+        }
+        // Else it was a menu or a panel. That is no window to work in.
+        self.seen = now.or(self.seen);
+        debug!(
+            "the model clicked into {hit:?} and works in {:?}",
+            self.ours
+        );
+        self.guard()
     }
 
     /// Notices if the keyboard went to another window, and whose that is.
     fn look(&mut self, user: User) -> Result<()> {
         self.settle()?;
-        let now = self.seat.focus()?;
-        if now == self.seen || now.is_none() {
+        self.looked = Instant::now();
+        let Some(now) = self.seat.focus()? else {
+            return Ok(());
+        };
+        let new = self.seen.replace(now) != Some(now);
+        if Some(now) == self.theirs {
             return Ok(());
         }
-        self.seen = now;
-        if user.switching || self.aftermath.is_none() {
-            // The user went there.
-            if user.busy {
-                self.theirs = now;
-            } else {
-                self.ours = now;
-            }
-            return Ok(());
+        if self.went(now, new, user)? {
+            self.theirs = Some(now);
+        } else if new {
+            debug!("window {now:?} came up; the model goes on there");
+            (self.ours, self.kept) = (Some(now), true);
+            self.acted = Instant::now();
+            self.guard()?;
+            self.pause()?;
         }
-        debug!("window {now:?} came up; the model goes on there");
-        self.ours = now;
-        self.back_to_theirs()
+        Ok(())
     }
 
-    /// Somebody who is busy goes on where they were.
-    fn back_to_theirs(&mut self) -> Result<()> {
+    /// Whether the window that has the keyboard now is the user's choice.
+    fn went(&mut self, now: S::Window, new: bool, user: User) -> Result<bool> {
+        if user.clicks {
+            // Into the model's window, perhaps, to write there.
+            let at = self.seat.cursor()?;
+            if self.seat.under(at)? == Some(now) {
+                return Ok(true);
+            }
+        }
+        let known = Some(now) == self.ours;
+        if !new || known && self.acted.elapsed() < LATE {
+            return Ok(false);
+        }
+        if self.aftermath.is_none() {
+            return Ok(true);
+        }
+        // Programs open new windows for whoever uses them.
+        let mut of = |w: Option<S::Window>| w.map_or(Ok(false), |w| self.seat.akin(w, now));
+        Ok(match (of(self.theirs)?, of(self.ours)?) {
+            (true, false) => true,
+            (false, true) if !known => false,
+            _ => user.clicks || user.switches,
+        })
+    }
+
+    /// What the user typed. One Esc is for the model, and has done its work when it stops.
+    fn caught(&mut self, stops: bool) -> Result<Caught> {
+        Ok(match self.seat.caught()? {
+            Caught::Esc if stops && !self.busy => {
+                self.seat.forget()?;
+                Caught::Esc
+            }
+            Caught::Esc => Caught::Something,
+            c => c,
+        })
+    }
+
+    /// The model has the keyboard, but does not need it for now.
+    fn pause(&mut self) -> Result<()> {
+        let typed = self.caught(true)? == Caught::Something;
+        let back = match self.theirs {
+            Some(w) if Some(w) != self.seen => {
+                !self.guarded || self.busy && self.seat.visible(w)?
+            }
+            _ => true,
+        };
+        if back || typed {
+            self.hand_back(typed)?;
+        }
+        Ok(())
+    }
+
+    /// The user gets the keyboard back, and with it what they `typed`.
+    fn hand_back(&mut self, typed: bool) -> Result<()> {
+        let r = self.back_to_theirs(typed);
+        r.and(self.let_go())
+    }
+
+    fn back_to_theirs(&mut self, typed: bool) -> Result<()> {
         if let Some(theirs) = self.theirs.filter(|w| Some(*w) != self.seen) {
-            self.seat.activate(theirs, false)?;
-            self.seen = Some(theirs);
+            sleep(DIGEST.saturating_sub(self.acted.elapsed()));
+            let visible = self.seat.visible(theirs)?;
+            // Somebody who types on wants the window back that the model's has covered. Otherwise
+            // they can only mean the one that they see.
+            let back = (visible || typed && self.busy) && self.give(theirs, !visible)?;
+            debug!("the keyboard goes back to {theirs:?}: {back}");
+            if !back {
+                self.theirs = self.seen;
+            }
+        }
+        Ok(())
+    }
+
+    /// The keyboard is all the user's again, wherever they are.
+    fn let_go(&mut self) -> Result<()> {
+        (self.kept, self.guarded) = (false, false);
+        let r = self.seat.guard(&[]);
+        self.seat.pass_on().and(r).map(|_| ())
+    }
+
+    /// Gives a window the keyboard. It comes to the front only if there is no other way.
+    fn give(&mut self, w: S::Window, mut raise: bool) -> Result<bool> {
+        loop {
+            self.seat.activate(w, raise)?;
+            let start = Instant::now();
+            while start.elapsed() < if raise { ARRIVE } else { SETTLE } {
+                self.seen = self.seat.focus()?.or(self.seen);
+                if self.seen == Some(w) {
+                    return Ok(true);
+                }
+                sleep(Duration::from_millis(3));
+            }
+            if raise {
+                return Ok(false);
+            }
+            raise = true;
+        }
+    }
+
+    /// The user types, or may want to.
+    fn wanted(&mut self) -> Result<bool> {
+        if self.caught(true)? != Caught::Nothing {
+            return Ok(true);
+        }
+        // Keys that are not caught would mix with ours.
+        let mixes = !self.guarded || self.theirs == self.seen;
+        let turn = self.busy && !self.guarded && self.struck >= TURN;
+        Ok(turn || mixes && self.keys == 0 && self.seat.pressed()?)
+    }
+
+    /// Presses a few keys at once. False if the user goes first.
+    fn press(&mut self, keys: &[(S::Key, bool)]) -> Result<bool> {
+        if self.wanted()? || !self.seat.strike(keys)? {
+            return Ok(false);
+        }
+        let n = keys.iter().filter(|k| k.1).count();
+        self.struck += n;
+        sleep(PACE * n as u32);
+        Ok(true)
+    }
+
+    fn try_begin(&mut self, user: User) -> Result<bool> {
+        if self.bout != user.bout {
+            (self.bout, self.ours) = (user.bout, None);
+        }
+        self.look(user)?;
+        self.hit = None;
+        match self.caught(user.stops)? {
+            Caught::Nothing => {}
+            Caught::Esc => return Ok(false),
+            Caught::Something => {
+                self.hand_back(true)?;
+                return Ok(false);
+            }
+        }
+        if self.seat.pressed()? {
+            return Ok(false);
+        }
+        if !self.kept {
+            self.theirs = self.seen;
+        }
+        (self.kept, self.acts, self.struck) = (true, true, 0);
+        (self.busy, self.untidy) = (user.busy, true);
+        self.aftermath = Some(Instant::now() + AFTERMATH);
+        self.guard()?;
+        Ok(true)
+    }
+
+    fn try_end(&mut self) -> Result<()> {
+        if self.buttons == 0 && self.loan.as_ref().is_some_and(|l| l.until.is_none()) {
+            // The model moved its pointer, but did not come to click.
+            self.give_back()?;
+        }
+        if std::mem::take(&mut self.acts) {
+            self.acted = Instant::now();
+            self.settle()?;
+            self.pause()?;
         }
         Ok(())
     }
 
     fn try_rest(&mut self, user: User) -> Result<Option<Duration>> {
         let now = Instant::now();
-        let mut nap = None;
-        if let Some(until) = self.loan.as_ref().and_then(|l| l.until) {
-            let put = self.loan.as_ref().map_or((0, 0), |l| l.put);
-            if now >= until || user.busy || moved(put, self.seat.cursor()?) != (0, 0) {
+        let hovers = self.loan.as_ref().and_then(|l| Some((l.put, l.until?)));
+        if let Some((put, until)) = hovers {
+            if now >= until || user.busy || off(put, self.seat.cursor()?) {
                 self.give_back()?;
-            } else {
-                nap = Some(Duration::from_millis(10));
             }
         }
-        if let Some(until) = self.aftermath {
+        let alert = self.aftermath.is_some() || self.kept;
+        if alert && self.looked.elapsed() >= GLANCE {
             self.look(user)?;
-            if now >= until {
-                self.aftermath = None;
-            } else {
-                nap = nap.or(Some(Duration::from_millis(50)));
+        }
+        self.aftermath = self.aftermath.filter(|t| now < *t);
+        if self.kept {
+            // Keys that cannot be caught make them busy, too.
+            let typed = self.caught(user.stops)? == Caught::Something || user.busy && !self.busy;
+            let theirs = self.theirs.is_none_or(|w| Some(w) == self.seen);
+            // While the model is about to click, the keyboard is still where it was.
+            if typed || !self.acts && (theirs || self.acted.elapsed() >= REST) {
+                self.hand_back(typed)?;
             }
         }
-        self.seat.tidy()?;
-        Ok(nap)
+        if self.untidy && self.acted.elapsed() >= LINGER {
+            self.seat.tidy()?;
+            self.untidy = false;
+        }
+        Ok(if self.kept || self.loan.is_some() {
+            Some(BLINK)
+        } else if self.aftermath.is_some() {
+            Some(GLANCE)
+        } else if self.untidy {
+            Some(LINGER)
+        } else {
+            None
+        })
     }
 
-    fn try_end(&mut self) -> Result<()> {
-        if self.theirs.is_some() {
-            self.settle()?;
-            if self.theirs != self.seen {
-                // What was clicked or typed should have been seen to.
-                sleep(Duration::from_millis(20));
-                self.back_to_theirs()?;
-            }
+    /// Something went wrong. Whatever it was, the user's keyboard must work.
+    fn failed(&mut self, what: &str, e: &anyhow::Error) {
+        warn!("{what}: {e:#}");
+        if let Err(e) = self.let_go() {
+            warn!("letting go of the keyboard: {e:#}");
         }
-        Ok(())
     }
 }
 
 impl<S: Seat> InputDriver for Borrow<S> {
     fn move_to(&mut self, p: Point) -> Result<()> {
         self.at = p;
-        self.follow()
+        match self.loan {
+            Some(_) => self.act(&[]),
+            None => Ok(()),
+        }
     }
 
     // Nobody but the user needs to see the way there.
@@ -332,27 +713,26 @@ impl<S: Seat> InputDriver for Borrow<S> {
     fn button(&mut self, b: MouseButton, dir: Dir) -> Result<()> {
         match dir {
             Dir::Click => self.click(b, 1),
-            Dir::Press => {
-                self.take()?;
-                self.down(b)
-            }
+            Dir::Press => self.down(b),
             Dir::Release => {
-                self.up(b)?;
-                self.done(b)
+                let r = self.up(b);
+                self.done(b).and(r)
             }
         }
     }
 
     fn click(&mut self, b: MouseButton, count: u32) -> Result<()> {
-        self.take()?;
+        self.free()?;
+        self.aim()?;
         let r = self.strike(b, count);
         // Whatever happened, the user gets the cursor back.
         self.done(b).and(r)
     }
 
     fn hover(&mut self) -> Result<()> {
-        if self.held == 0 {
-            self.take()?;
+        if self.buttons == 0 {
+            self.free()?;
+            self.act(&[])?;
             if let Some(loan) = &mut self.loan {
                 loan.until = Some(Instant::now() + HOVER);
             }
@@ -361,77 +741,96 @@ impl<S: Seat> InputDriver for Borrow<S> {
     }
 
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
-        self.take()?;
-        let r = self.seat.wheel(dx, dy);
+        self.free()?;
+        let r = self.dart(&[Act::Wheel(dx, dy)]);
         self.done(MouseButton::Left).and(r)
     }
 
     fn key(&mut self, key: &str, dir: Dir) -> Result<()> {
-        self.seat.key(key, dir)
+        let key = self.seat.find(key)?;
+        if dir == Dir::Release {
+            // This one cannot wait.
+            self.keys = self.keys.saturating_sub(1);
+            return self.seat.strike(&[(key, false)]).map(|_| ());
+        }
+        let taps = [(key, true), (key, false)];
+        let n = if dir == Dir::Press { 1 } else { 2 };
+        ensure!(self.press(&taps[..n])?, "the user has the keyboard");
+        self.keys += usize::from(dir == Dir::Press);
+        Ok(())
     }
 
-    fn text(&mut self, s: &str) -> Result<()> {
-        self.seat.text(s)
+    fn chord(&mut self, mods: &[String], keys: &[String]) -> Result<bool> {
+        let mut all = Vec::new();
+        for k in mods {
+            all.push((self.seat.find(k)?, true));
+        }
+        for k in keys {
+            let k = self.seat.find(k)?;
+            all.extend([(k, true), (k, false)]);
+        }
+        for i in (0..mods.len()).rev() {
+            all.push((all[i].0, false));
+        }
+        self.press(&all)
+    }
+
+    fn text(&mut self, s: &str) -> Result<usize> {
+        let (n, keys) = self.seat.spell(s, BURST)?;
+        Ok(if self.press(&keys)? { n } else { 0 })
     }
 
     fn cursor(&mut self) -> Result<Option<Point>> {
         Ok(Some(self.at))
     }
 
-    fn begin(&mut self, user: User) -> Result<()> {
-        self.look(user)?;
-        self.theirs = match self.theirs {
-            _ if !user.busy => None,
-            None => self.seen,
-            theirs => theirs,
-        };
-        self.aftermath = Some(Instant::now() + AFTERMATH);
-        Ok(())
+    fn begin(&mut self, user: User) -> Result<bool> {
+        let r = self.try_begin(user);
+        if let Err(e) = &r {
+            self.failed("asking for the keyboard", e);
+        }
+        r
     }
 
     fn face(&mut self) -> Result<()> {
         self.settle()?;
-        if self.theirs.is_none() {
-            // The user watches. As ever, the keys go where the keyboard is.
+        let Some(ours) = self.ours else {
+            ensure!(
+                !self.busy,
+                "the user has the keyboard; click into the window first"
+            );
+            // The user looks at the window they mean, as they would with somebody at the keys.
             self.ours = self.seen;
             return Ok(());
-        }
-        let ours = self
-            .ours
-            .context("the user has the keyboard; click into the window first")?;
-        if Some(ours) == self.seen {
-            return Ok(());
-        }
-        debug!("back to {ours:?} from {:?}", self.seen);
-        self.seat.activate(ours, true)?;
-        let start = Instant::now();
-        while self.seat.focus()? != Some(ours) {
+        };
+        if Some(ours) != self.seen {
+            debug!("back to {ours:?} from {:?}", self.seen);
+            let raise = !self.seat.visible(ours)?;
             ensure!(
-                start.elapsed() < ARRIVE,
-                "cannot get back to the window that the model worked in"
+                self.give(ours, raise)?,
+                "cannot get back to the window that the model worked in; click into it first"
             );
-            sleep(Duration::from_millis(5));
+            self.guard()?;
+            sleep(DIGEST);
         }
-        self.seen = Some(ours);
-        sleep(Duration::from_millis(20));
         Ok(())
     }
 
     fn end(&mut self) {
         if let Err(e) = self.try_end() {
-            warn!("giving the keyboard back: {e:#}");
+            self.failed("giving the keyboard back", &e);
         }
     }
 
     fn rest(&mut self, user: User) -> Option<Duration> {
         self.try_rest(user).unwrap_or_else(|e| {
-            warn!("looking after the cursor and the keyboard: {e:#}");
+            self.failed("looking after the cursor and the keyboard", &e);
             None
         })
     }
 
     fn leave(&mut self) {
-        if self.held == 0 {
+        if self.buttons == 0 {
             if let Err(e) = self.give_back() {
                 warn!("giving the cursor back: {e:#}");
             }
@@ -441,8 +840,9 @@ impl<S: Seat> InputDriver for Borrow<S> {
 
 impl<S: Seat> Drop for Borrow<S> {
     fn drop(&mut self) {
-        self.held = 0;
+        self.buttons = 0;
         self.leave();
+        let _ = self.hand_back(false);
         let _ = self.seat.tidy();
     }
 }
@@ -453,80 +853,176 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    /// Windows have numbers. 0 is none.
     #[derive(Default)]
     struct World {
         log: Vec<String>,
         cursor: (i32, i32),
         down: bool,
         focus: u32,
-        /// What a click gives the keyboard to.
+        /// What is under the cursor, and what a click there gives the keyboard to.
+        under: u32,
         click: Option<u32>,
+        hidden: Vec<u32>,
+        /// Which belong to the same program.
+        akin: Vec<(u32, u32)>,
+        guarded: Vec<u32>,
+        cannot_guard: bool,
+        /// What the user typed since the guard caught them.
+        caught: Vec<&'static str>,
+        /// They hold a key.
+        holds: bool,
+        pen: bool,
     }
 
+    type Hook = Box<dyn Fn()>;
+
+    /// The hook runs whenever somebody looks at the mouse.
     #[derive(Clone, Default)]
-    struct Fake(Rc<RefCell<World>>);
+    struct Fake(Rc<RefCell<World>>, Rc<RefCell<Option<Hook>>>);
 
     impl Seat for Fake {
         type Window = u32;
+        type Key = char;
         fn cursor(&mut self) -> Result<(i32, i32)> {
             Ok(self.0.borrow().cursor)
         }
-        fn go(&mut self, to: (i32, i32)) -> Result<()> {
-            let mut w = self.0.borrow_mut();
-            w.cursor = to;
-            w.log.push(format!("go {} {}", to.0, to.1));
-            Ok(())
-        }
         fn holding(&mut self) -> Result<bool> {
+            if let Some(f) = &*self.1.borrow() {
+                f();
+            }
             Ok(self.0.borrow().down)
         }
-        fn button(&mut self, _: MouseButton, down: bool) -> Result<()> {
+        fn act(&mut self, what: &[Act]) -> Result<()> {
             let mut w = self.0.borrow_mut();
-            w.down = down;
-            w.log.push(if down { "down" } else { "up" }.into());
-            if down {
-                w.focus = w.click.unwrap_or(w.focus);
+            let mut all = Vec::new();
+            for a in what {
+                all.push(match *a {
+                    Act::Go(to) => {
+                        w.cursor = to;
+                        format!("go {} {}", to.0, to.1)
+                    }
+                    Act::Shift(by) => {
+                        w.cursor = (w.cursor.0 + by.0, w.cursor.1 + by.1);
+                        format!("back to {} {}", w.cursor.0, w.cursor.1)
+                    }
+                    Act::Down(_) => {
+                        w.down = true;
+                        w.focus = w.click.unwrap_or(w.focus);
+                        "down".into()
+                    }
+                    Act::Up(_) => {
+                        w.down = false;
+                        "up".into()
+                    }
+                    Act::Wheel(dx, dy) => format!("wheel {dx} {dy}"),
+                });
+            }
+            w.log.push(all.join(", "));
+            Ok(())
+        }
+        fn placed(&mut self) -> Result<bool> {
+            Ok(self.0.borrow().pen)
+        }
+        fn find(&mut self, key: &str) -> Result<char> {
+            Ok(key.chars().next().unwrap())
+        }
+        fn spell(&mut self, text: &str, most: usize) -> Result<(usize, Strokes<char>)> {
+            let some: Vec<char> = text.chars().take(most).collect();
+            let taps = some.iter().flat_map(|c| [(*c, true), (*c, false)]);
+            Ok((some.len(), taps.collect()))
+        }
+        fn strike(&mut self, keys: &[(char, bool)]) -> Result<bool> {
+            let mut w = self.0.borrow_mut();
+            let down: String = keys.iter().filter(|k| k.1).map(|k| k.0).collect();
+            if !w.caught.is_empty() && !down.is_empty() {
+                return Ok(false);
+            }
+            let line = format!("{down} in {}", w.focus);
+            w.log.push(line);
+            Ok(true)
+        }
+        fn pressed(&mut self) -> Result<bool> {
+            Ok(self.0.borrow().holds)
+        }
+        fn focus(&mut self) -> Result<Option<u32>> {
+            Ok(Some(self.0.borrow().focus).filter(|w| *w != 0))
+        }
+        fn activate(&mut self, window: u32, raise: bool) -> Result<()> {
+            let mut w = self.0.borrow_mut();
+            w.focus = window;
+            if raise {
+                w.hidden.retain(|x| *x != window);
+                w.log.push(format!("raise {window}"));
             }
             Ok(())
         }
-        fn wheel(&mut self, dx: i32, dy: i32) -> Result<()> {
-            self.0.borrow_mut().log.push(format!("wheel {dx} {dy}"));
-            Ok(())
+        fn under(&mut self, _: (i32, i32)) -> Result<Option<u32>> {
+            Ok(Some(self.0.borrow().under).filter(|w| *w != 0))
         }
-        fn key(&mut self, key: &str, _: Dir) -> Result<()> {
+        fn visible(&mut self, w: u32) -> Result<bool> {
+            Ok(!self.0.borrow().hidden.contains(&w))
+        }
+        fn akin(&mut self, a: u32, b: u32) -> Result<bool> {
+            Ok(a == b || self.0.borrow().akin.contains(&(a, b)))
+        }
+        fn guard(&mut self, windows: &[u32]) -> Result<bool> {
             let mut w = self.0.borrow_mut();
-            let line = format!("key {key} in {}", w.focus);
-            w.log.push(line);
+            if !w.cannot_guard {
+                w.guarded = windows.to_vec();
+            }
+            Ok(!w.cannot_guard)
+        }
+        fn caught(&mut self) -> Result<Caught> {
+            Ok(match self.0.borrow().caught.first() {
+                None => Caught::Nothing,
+                Some(&"esc") => Caught::Esc,
+                Some(_) => Caught::Something,
+            })
+        }
+        fn forget(&mut self) -> Result<()> {
+            self.0.borrow_mut().caught.clear();
             Ok(())
         }
-        fn text(&mut self, s: &str) -> Result<()> {
-            self.key(s, Dir::Click)
-        }
-        fn focus(&mut self) -> Result<Option<u32>> {
-            Ok(Some(self.0.borrow().focus))
-        }
-        fn activate(&mut self, w: u32, _: bool) -> Result<()> {
-            self.0.borrow_mut().focus = w;
+        fn pass_on(&mut self) -> Result<()> {
+            let mut w = self.0.borrow_mut();
+            for k in std::mem::take(&mut w.caught) {
+                let line = format!("user's {k} in {}", w.focus);
+                w.log.push(line);
+            }
             Ok(())
         }
     }
 
     const WATCHES: User = User {
         busy: false,
-        switching: false,
+        clicks: false,
+        switches: false,
+        bout: 0,
+        stops: true,
     };
     const BUSY: User = User {
         busy: true,
-        switching: false,
+        ..WATCHES
     };
     const CLICKS: User = User {
-        busy: true,
-        switching: true,
+        clicks: true,
+        ..BUSY
+    };
+    const SWITCHES: User = User {
+        switches: true,
+        ..BUSY
     };
 
+    /// The user works in window 1, the model is about to click into window 2.
     fn driver() -> (Borrow<Fake>, Fake) {
         let seat = Fake::default();
-        seat.0.borrow_mut().cursor = (500, 500);
+        {
+            let mut w = seat.0.borrow_mut();
+            w.cursor = (500, 500);
+            w.focus = 1;
+            (w.under, w.click) = (2, Some(2));
+        }
         let realm = Realm {
             origin: (1000, 0),
             scale: 2.0,
@@ -539,26 +1035,66 @@ mod tests {
         fn log(&self) -> Vec<String> {
             std::mem::take(&mut self.0.borrow_mut().log)
         }
+        /// The model clicks there next.
+        fn put(&self, under: u32, click: Option<u32>) {
+            let mut w = self.0.borrow_mut();
+            (w.under, w.click) = (under, click);
+        }
+        /// The window that has the keyboard, and those that are guarded.
+        fn state(&self) -> (u32, Vec<u32>) {
+            let w = self.0.borrow();
+            (w.focus, w.guarded.clone())
+        }
+        fn user_types(&self, k: &'static str) {
+            let mut w = self.0.borrow_mut();
+            if w.guarded.contains(&w.focus) || !w.caught.is_empty() {
+                w.caught.push(k);
+            } else {
+                let line = format!("user's {k} in {}", w.focus);
+                w.log.push(line);
+            }
+        }
     }
 
     fn act(d: &mut Borrow<Fake>, user: User, f: impl FnOnce(&mut Borrow<Fake>) -> Result<()>) {
-        d.begin(user).unwrap();
+        assert!(d.begin(user).unwrap());
         f(d).unwrap();
         d.end();
     }
 
+    fn click(d: &mut Borrow<Fake>) -> Result<()> {
+        d.click(MouseButton::Left, 1)
+    }
+
+    fn write(d: &mut Borrow<Fake>) -> Result<()> {
+        d.face()?;
+        assert_eq!(d.text("x")?, 1);
+        Ok(())
+    }
+
+    /// Time passes.
+    fn rest(d: &mut Borrow<Fake>, user: User) {
+        d.looked -= GLANCE;
+        d.rest(user);
+    }
+
     #[test]
-    fn a_click_borrows_the_cursor_for_a_moment() {
+    fn a_click_borrows_the_cursor_too_quickly_to_be_seen() {
         let (mut d, seat) = driver();
-        d.pass(Point::new(20, 20)).unwrap();
+        InputDriver::pass(&mut d, Point::new(20, 20)).unwrap();
         d.move_to(Point::new(40, 60)).unwrap();
         assert_eq!(seat.log(), [""; 0]);
-        d.click(MouseButton::Left, 2).unwrap();
-        let there_and_back = ["go 1020 30", "down", "up", "down", "up", "go 500 500"];
-        assert_eq!(seat.log(), there_and_back);
+        click(&mut d).unwrap();
+        assert_eq!(seat.log(), ["go 1020 30, down, up, back to 500 500"]);
         assert_eq!(d.cursor().unwrap(), Some(Point::new(40, 60)));
         d.scroll(0, 3).unwrap();
-        assert_eq!(seat.log(), ["go 1020 30", "wheel 0 3", "go 500 500"]);
+        assert_eq!(seat.log(), ["go 1020 30, wheel 0 3, back to 500 500"]);
+        // These take a little longer.
+        d.click(MouseButton::Left, 2).unwrap();
+        d.click(MouseButton::Right, 1).unwrap();
+        let tap = "go 1020 30, down, up";
+        let back = "back to 500 500";
+        assert_eq!(seat.log(), [tap, tap, back, tap, back]);
     }
 
     #[test]
@@ -566,6 +1102,7 @@ mod tests {
         let (mut d, seat) = driver();
         d.move_to(Point::new(0, 0)).unwrap();
         d.button(MouseButton::Left, Dir::Press).unwrap();
+        d.end();
         d.move_to(Point::new(20, 0)).unwrap();
         // The user pushes the mouse a little.
         seat.0.borrow_mut().cursor.1 += 30;
@@ -574,109 +1111,375 @@ mod tests {
         assert_eq!(
             seat.log(),
             [
-                "go 1000 0",
-                "down",
+                "go 1000 0, down",
                 "go 1010 0",
                 "go 1020 0",
-                "up",
-                "go 500 530"
+                "go 1020 0, up",
+                "back to 500 530"
             ]
         );
+        // A pen has told us where it is.
+        d.button(MouseButton::Left, Dir::Press).unwrap();
+        seat.0.borrow_mut().pen = true;
+        d.button(MouseButton::Left, Dir::Release).unwrap();
+        assert_eq!(seat.log(), ["go 1020 0, down", "go 1020 0, up"]);
     }
 
     #[test]
     fn hovers_until_the_user_touches_the_mouse() {
         let (mut d, seat) = driver();
-        act(&mut d, WATCHES, |d| {
-            d.move_to(Point::new(0, 0))?;
-            d.hover()
-        });
+        let hover = |y: i32| {
+            move |d: &mut Borrow<Fake>| {
+                d.move_to(Point::new(0, y))?;
+                d.hover()
+            }
+        };
+        act(&mut d, WATCHES, hover(0));
         assert_eq!(seat.log(), ["go 1000 0"]);
         assert!(d.rest(WATCHES).is_some());
         assert_eq!(seat.log(), [""; 0]);
-        // A click close by goes there directly.
-        act(&mut d, WATCHES, |d| {
-            d.move_to(Point::new(0, 20))?;
-            d.hover()
-        });
+        // Something close by is reached directly.
+        act(&mut d, WATCHES, hover(20));
         assert_eq!(seat.log(), ["go 1000 10", "go 1000 10"]);
         seat.0.borrow_mut().cursor.0 += 7;
         d.rest(WATCHES);
-        assert_eq!(seat.log(), ["go 507 500"]);
+        assert_eq!(seat.log(), ["back to 507 500"]);
+        // An action that comes to nothing gives it back, too.
+        act(&mut d, WATCHES, hover(0));
+        seat.log();
+        act(&mut d, WATCHES, |d| d.move_to(Point::new(0, 40)));
+        assert_eq!(seat.log(), ["go 1000 20", "back to 507 500"]);
     }
 
     #[test]
     fn waits_for_the_user_to_drop_what_they_drag() {
         let (mut d, seat) = driver();
         seat.0.borrow_mut().down = true;
-        assert!(d.click(MouseButton::Left, 1).is_err());
+        assert!(click(&mut d).is_err());
         assert_eq!(seat.log(), [""; 0]);
         seat.0.borrow_mut().down = false;
-        d.click(MouseButton::Left, 1).unwrap();
-        assert_eq!(seat.log().len(), 4);
+        click(&mut d).unwrap();
+        assert_eq!(seat.log().len(), 1);
     }
 
     #[test]
-    fn a_user_who_watches_leaves_the_keyboard_to_the_model() {
+    fn the_first_key_of_somebody_who_watched_is_theirs() {
         let (mut d, seat) = driver();
-        seat.0.borrow_mut().focus = 1;
-        seat.0.borrow_mut().click = Some(2);
-        act(&mut d, WATCHES, |d| d.click(MouseButton::Left, 1));
-        d.rest(WATCHES);
-        assert_eq!(seat.0.borrow().focus, 2);
-        // The user clicks a field and asks for something to be typed there.
-        d.aftermath = None;
-        seat.0.borrow_mut().focus = 3;
+        act(&mut d, WATCHES, click);
+        rest(&mut d, WATCHES);
+        // What the model opened stays open.
+        assert_eq!(seat.state(), (2, vec![2]));
         seat.log();
+        seat.user_types("a");
+        seat.user_types("b");
+        assert_eq!(seat.log(), [""; 0]);
+        rest(&mut d, WATCHES);
+        assert_eq!(seat.log(), ["user's a in 1", "user's b in 1"]);
+        assert_eq!(seat.state(), (1, vec![]));
+        // The model waits until they let go.
+        seat.0.borrow_mut().holds = true;
+        assert!(!d.begin(BUSY).unwrap());
+        seat.0.borrow_mut().holds = false;
+        // It goes on where it was.
+        act(&mut d, BUSY, write);
+        assert_eq!(seat.log(), ["x in 2"]);
+        assert_eq!(seat.state(), (1, vec![]));
+    }
+
+    #[test]
+    fn a_key_in_the_middle_of_it_is_theirs_too() {
+        let (mut d, seat) = driver();
+        // Even while the click is on its way.
+        act(&mut d, WATCHES, |d| {
+            click(d)?;
+            seat.user_types("a");
+            Ok(())
+        });
+        assert_eq!(seat.log().last().unwrap(), "user's a in 1");
+        act(&mut d, WATCHES, |d| {
+            write(d)?;
+            seat.user_types("b");
+            assert_eq!(d.text("y")?, 0);
+            assert!(!d.chord(&["ctrl".into()], &["s".into()])?);
+            Ok(())
+        });
+        assert_eq!(seat.log(), ["x in 2", "user's b in 1"]);
+        // One that comes just before makes the model wait.
+        act(&mut d, WATCHES, click);
+        seat.log();
+        seat.user_types("c");
+        assert!(!d.begin(WATCHES).unwrap());
+        assert_eq!(seat.log(), ["user's c in 1"]);
+    }
+
+    #[test]
+    fn keys_go_a_few_at_a_time_and_all_together() {
+        let (mut d, seat) = driver();
         act(&mut d, WATCHES, |d| {
             d.face()?;
-            d.text("a")
+            assert_eq!(d.text("你好abcdefgh")?, BURST);
+            assert!(d.chord(&["ctrl".into(), "alt".into()], &["s".into()])?);
+            d.key("shift", Dir::Press)?;
+            d.key("shift", Dir::Release)
         });
-        assert_eq!(seat.log(), ["key a in 3"]);
+        let all = ["你好abcdef in 1", "cas in 1", "s in 1", " in 1"];
+        assert_eq!(seat.log(), all);
+    }
+
+    #[test]
+    fn after_a_while_the_keyboard_goes_back_by_itself() {
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        d.acted -= REST;
+        rest(&mut d, WATCHES);
+        assert_eq!(seat.state(), (1, vec![]));
+        act(&mut d, WATCHES, write);
+        assert_eq!(seat.log().last().unwrap(), "x in 2");
+        // Not to a window that cannot be seen any more.
+        d.acted -= REST;
+        seat.0.borrow_mut().hidden = vec![1];
+        rest(&mut d, WATCHES);
+        assert_eq!(seat.state(), (2, vec![]));
     }
 
     #[test]
     fn a_busy_user_keeps_the_keyboard() {
         let (mut d, seat) = driver();
-        seat.0.borrow_mut().focus = 1;
-        seat.0.borrow_mut().click = Some(2);
-        act(&mut d, BUSY, |d| d.click(MouseButton::Left, 1));
-        assert_eq!(seat.0.borrow().focus, 1);
+        act(&mut d, BUSY, click);
+        assert_eq!(seat.state(), (1, vec![]));
         seat.log();
-        let write = |d: &mut Borrow<Fake>| {
-            d.face()?;
-            d.text("a")
-        };
         act(&mut d, BUSY, write);
-        assert_eq!(seat.log(), ["key a in 2"]);
-        assert_eq!(seat.0.borrow().focus, 1);
+        assert_eq!(seat.log(), ["x in 2"]);
+        assert_eq!(seat.state(), (1, vec![]));
         // A dialog comes up. It is the model's.
         seat.0.borrow_mut().focus = 4;
-        d.rest(BUSY);
-        assert_eq!(seat.0.borrow().focus, 1);
+        rest(&mut d, BUSY);
+        assert_eq!(seat.state(), (1, vec![]));
         act(&mut d, BUSY, write);
-        assert_eq!(seat.log(), ["key a in 4"]);
+        assert_eq!(seat.log(), ["x in 4"]);
         // The user goes to another window. That one is theirs.
         seat.0.borrow_mut().focus = 5;
-        d.rest(CLICKS);
-        assert_eq!(seat.0.borrow().focus, 5);
+        rest(&mut d, CLICKS);
+        assert_eq!(seat.state(), (5, vec![]));
         act(&mut d, BUSY, write);
-        assert_eq!(seat.log(), ["key a in 4"]);
-        assert_eq!(seat.0.borrow().focus, 5);
+        assert_eq!(seat.log(), ["x in 4"]);
+        assert_eq!(seat.state(), (5, vec![]));
+    }
+
+    #[test]
+    fn a_new_window_belongs_to_whoever_uses_its_program() {
+        let (mut d, seat) = driver();
+        seat.0.borrow_mut().akin = vec![(1, 11), (2, 12)];
+        act(&mut d, BUSY, click);
+        // The user is busy with keys and clicks, but this is a dialog of the model's program.
+        seat.0.borrow_mut().focus = 12;
+        rest(&mut d, SWITCHES);
+        assert_eq!(seat.state(), (1, vec![]));
+        // And this one of the user's.
+        seat.0.borrow_mut().focus = 11;
+        rest(&mut d, BUSY);
+        assert_eq!(seat.state(), (11, vec![]));
+        act(&mut d, BUSY, write);
+        assert_eq!(seat.log().last().unwrap(), "x in 12");
+        assert_eq!(seat.state(), (11, vec![]));
+    }
+
+    #[test]
+    fn a_slow_system_does_not_confuse_it() {
+        let (mut d, seat) = driver();
+        // The keyboard has not come to the clicked window yet.
+        seat.put(2, None);
+        act(&mut d, SWITCHES, click);
+        seat.0.borrow_mut().focus = 2;
+        rest(&mut d, SWITCHES);
+        assert_eq!(seat.state(), (1, vec![]));
+        // Long after that, it is the user who goes there.
+        d.acted -= LATE;
+        seat.0.borrow_mut().focus = 2;
+        seat.put(1, None);
+        rest(&mut d, SWITCHES);
+        assert_eq!(seat.state(), (2, vec![]));
+    }
+
+    #[test]
+    fn the_user_goes_elsewhere_while_the_model_waits_for_the_mouse() {
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        assert_eq!(seat.state(), (2, vec![2]));
+        // They begin to drag over their text, and with that they are back in their window.
+        assert!(d.begin(WATCHES).unwrap());
+        {
+            let mut w = seat.0.borrow_mut();
+            (w.focus, w.down, w.click) = (1, true, None);
+        }
+        let user = seat.clone();
+        let drop = std::cell::Cell::new(0);
+        *seat.1.borrow_mut() = Some(Box::new(move || {
+            drop.set(drop.get() + 1);
+            user.0.borrow_mut().down = drop.get() < 3;
+        }));
+        click(&mut d).unwrap();
+        d.end();
+        seat.0.borrow_mut().focus = 1;
+        act(&mut d, BUSY, write);
+        assert_eq!(seat.log().last().unwrap(), "x in 2");
+        assert_eq!(seat.state(), (1, vec![]));
+    }
+
+    #[test]
+    fn a_menu_is_no_window_to_work_in() {
+        let (mut d, seat) = driver();
+        act(&mut d, BUSY, click);
+        // The menu that it opened has no name, and takes no keyboard.
+        seat.put(0, None);
+        act(&mut d, BUSY, click);
+        seat.log();
+        act(&mut d, BUSY, write);
+        assert_eq!(seat.log(), ["x in 2"]);
+    }
+
+    #[test]
+    fn a_keyboard_that_follows_the_mouse_goes_back_with_it() {
+        let (mut d, seat) = driver();
+        seat.put(2, None);
+        act(&mut d, WATCHES, click);
+        assert_eq!(seat.state(), (1, vec![]));
+        act(&mut d, WATCHES, write);
+        assert_eq!(seat.log().last().unwrap(), "x in 2");
+        // Or only a little later.
+        seat.put(3, Some(3));
+        act(&mut d, WATCHES, click);
+        seat.0.borrow_mut().focus = 1;
+        rest(&mut d, WATCHES);
+        assert_eq!(seat.state(), (1, vec![]));
+        act(&mut d, WATCHES, write);
+        assert_eq!(seat.log().last().unwrap(), "x in 3");
+    }
+
+    #[test]
+    fn the_user_may_write_in_the_models_window() {
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        assert_eq!(seat.state(), (2, vec![2]));
+        // They click into it.
+        rest(&mut d, CLICKS);
+        assert_eq!(seat.state(), (2, vec![]));
+        act(&mut d, WATCHES, write);
+        assert_eq!(seat.state(), (2, vec![]));
+    }
+
+    #[test]
+    fn a_covered_window_comes_back_only_for_somebody_who_was_busy() {
+        // The model's window covers the one that the user looked at.
+        let (mut d, seat) = driver();
+        seat.0.borrow_mut().hidden = vec![1];
+        act(&mut d, WATCHES, click);
+        seat.log();
+        seat.user_types("a");
+        rest(&mut d, WATCHES);
+        assert_eq!(seat.log(), ["user's a in 2"]);
+        // Or the one that they wrote in.
+        let (mut d, seat) = driver();
+        seat.0.borrow_mut().hidden = vec![1];
+        act(&mut d, BUSY, click);
+        rest(&mut d, BUSY);
+        assert_eq!(seat.state(), (2, vec![2]));
+        seat.log();
+        seat.user_types("a");
+        rest(&mut d, BUSY);
+        assert_eq!(seat.log(), ["raise 1", "user's a in 1"]);
+    }
+
+    #[test]
+    fn where_keys_cannot_be_caught_the_keyboard_goes_back_at_once() {
+        let (mut d, seat) = driver();
+        seat.0.borrow_mut().cannot_guard = true;
+        act(&mut d, WATCHES, click);
+        assert_eq!(seat.state(), (1, vec![]));
+        act(&mut d, WATCHES, write);
+        assert_eq!(seat.log().last().unwrap(), "x in 2");
+        assert_eq!(seat.state(), (1, vec![]));
+        seat.0.borrow_mut().focus = 4;
+        rest(&mut d, WATCHES);
+        assert_eq!(seat.state(), (1, vec![]));
+        // Then a busy user has a turn now and then, and nobody types into what they hold.
+        act(&mut d, BUSY, |d| {
+            write(d)?;
+            d.struck = TURN;
+            assert_eq!(d.text("y")?, 0);
+            Ok(())
+        });
+        act(&mut d, WATCHES, |d| {
+            d.face()?;
+            seat.0.borrow_mut().holds = true;
+            assert_eq!(d.text("y")?, 0);
+            seat.0.borrow_mut().holds = false;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_esc_that_stops_the_model_does_nothing_else() {
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        seat.log();
+        seat.user_types("esc");
+        assert!(!d.begin(WATCHES).unwrap());
+        rest(&mut d, WATCHES);
+        assert_eq!(seat.log(), [""; 0]);
+        // There is nothing left to stop.
+        seat.user_types("esc");
+        let idle = User {
+            stops: false,
+            ..WATCHES
+        };
+        rest(&mut d, idle);
+        assert_eq!(seat.log(), ["user's esc in 1"]);
+        // Somebody who types needs it for that.
+        assert!(d.begin(BUSY).unwrap());
+        write(&mut d).unwrap();
+        seat.user_types("esc");
+        d.end();
+        assert_eq!(seat.log(), ["x in 2", "user's esc in 1"]);
     }
 
     #[test]
     fn does_not_write_into_the_window_of_a_busy_user() {
         let (mut d, seat) = driver();
-        d.begin(BUSY).unwrap();
+        assert!(d.begin(BUSY).unwrap());
         assert!(d.face().is_err());
+        d.end();
         // Unless that is where the model clicked.
-        act(&mut d, BUSY, |d| d.click(MouseButton::Left, 1));
+        seat.put(1, None);
+        act(&mut d, BUSY, click);
         seat.log();
-        act(&mut d, BUSY, |d| {
-            d.face()?;
-            d.text("a")
-        });
-        assert_eq!(seat.log(), ["key a in 0"]);
+        act(&mut d, BUSY, write);
+        assert_eq!(seat.log(), ["x in 1"]);
+    }
+
+    #[test]
+    fn writes_where_the_user_is_when_they_come_and_ask_for_it() {
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        d.acted -= REST;
+        rest(&mut d, WATCHES);
+        // They click a field elsewhere, and ask for something to be typed there.
+        seat.0.borrow_mut().focus = 3;
+        seat.log();
+        let again = User { bout: 1, ..WATCHES };
+        act(&mut d, again, write);
+        assert_eq!(seat.log(), ["x in 3"]);
+    }
+
+    #[test]
+    fn a_quarter_of_a_window_is_enough() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        let window = r(100, 100, 400, 300);
+        assert!(shows(window, &[]));
+        assert!(shows(window, &[r(0, 0, 390, 1000)]));
+        assert!(!shows(window, &[r(0, 0, 420, 1000)]));
+        // Two that each leave half of it.
+        assert!(shows(window, &[r(0, 0, 300, 1000), r(300, 0, 900, 250)]));
+        assert!(!shows(window, &[r(0, 0, 300, 1000), r(300, 0, 900, 340)]));
     }
 }

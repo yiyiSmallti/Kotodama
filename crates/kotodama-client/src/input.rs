@@ -123,22 +123,38 @@ pub trait InputDriver {
     /// Positive `dy` scrolls down, positive `dx` scrolls right (wheel clicks).
     fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()>;
     fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()>;
-    fn text(&mut self, s: &str) -> anyhow::Result<()>;
+    /// Taps `keys` with `mods` held down. `false`: the user wants to type first.
+    fn chord(&mut self, mods: &[String], keys: &[String]) -> anyhow::Result<bool> {
+        let mut held = Vec::new();
+        let press = mods.iter().try_for_each(|k| {
+            self.key(k, Dir::Press)?;
+            held.push(k);
+            Ok(())
+        });
+        let r = press.and_then(|()| keys.iter().try_for_each(|k| self.key(k, Dir::Click)));
+        // Whatever happened, none stays down.
+        let up = held.iter().rev().map(|k| self.key(k, Dir::Release));
+        let up: Vec<_> = up.collect();
+        up.into_iter().fold(r, |all, r| all.and(r)).map(|()| true)
+    }
+    /// Types a text, or as much of its beginning as goes at once. Returns how many characters
+    /// that was; none if the user wants to type first.
+    fn text(&mut self, s: &str) -> anyhow::Result<usize>;
     fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
         Ok(None)
     }
 
-    /// An action begins.
-    fn begin(&mut self, _user: User) -> anyhow::Result<()> {
-        Ok(())
+    /// The user pauses, and the model is about to click or to type. `false`: they were quicker.
+    fn begin(&mut self, _user: User) -> anyhow::Result<bool> {
+        Ok(true)
     }
-    /// It is about to use the keyboard.
+    /// It is about to type.
     fn face(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
-    /// It is over, or pauses.
+    /// It is done with that, or pauses.
     fn end(&mut self) {}
-    /// There was nothing to do for a moment. Returns when to call again, if there is still
+    /// There is nothing to do for a moment. Returns when to call again, if there is still
     /// something to look after.
     fn rest(&mut self, _user: User) -> Option<Duration> {
         None
@@ -152,8 +168,15 @@ pub trait InputDriver {
 pub struct User {
     /// Since they last spoke to the model they went on with something of their own.
     pub busy: bool,
-    /// Just now they clicked something or changed windows.
-    pub switching: bool,
+    /// Just now they clicked something,
+    pub clicks: bool,
+    /// or pressed a key together with Ctrl, Alt or the like. That may lead to another window, too.
+    pub switches: bool,
+    /// Counts the times that they came back to the model after something of their own. Where the
+    /// model worked before that means nothing any more.
+    pub bout: u32,
+    /// The model is at something that Esc stops.
+    pub stops: bool,
 }
 
 /// Logs operations instead of performing them. Used by `--dry-run` and tests.
@@ -204,9 +227,9 @@ impl InputDriver for DryRunDriver {
         self.push(format!("key {key} {dir:?}").to_lowercase());
         Ok(())
     }
-    fn text(&mut self, s: &str) -> anyhow::Result<()> {
+    fn text(&mut self, s: &str) -> anyhow::Result<usize> {
         self.push(format!("text {s}"));
-        Ok(())
+        Ok(s.chars().count())
     }
     fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
         Ok(self.pos)
@@ -329,8 +352,9 @@ mod native {
         fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()> {
             Ok(self.enigo.key(Self::map_key(key)?, Self::dir(dir))?)
         }
-        fn text(&mut self, s: &str) -> anyhow::Result<()> {
-            Ok(self.enigo.text(s)?)
+        fn text(&mut self, s: &str) -> anyhow::Result<usize> {
+            self.enigo.text(s)?;
+            Ok(s.chars().count())
         }
         fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
             let (x, y) = self.enigo.location()?;

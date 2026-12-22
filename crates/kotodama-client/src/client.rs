@@ -509,17 +509,17 @@ pub async fn run(
                         };
                         match &m {
                             GatewayMsg::Cancel { .. } | GatewayMsg::TurnDone => {
-                                takeover.turn(false);
+                                takeover.turn(false, clock.now_us());
                                 takeover.ask(false);
                             }
                             GatewayMsg::ConfirmAction { .. } => {
-                                takeover.turn(true);
+                                takeover.turn(true, clock.now_us());
                                 takeover.ask(true);
                             }
                             GatewayMsg::Action { .. }
                             | GatewayMsg::AssistantText { .. }
-                            | GatewayMsg::Vad { speaking: false, .. } => takeover.turn(true),
-                            GatewayMsg::Vad { speaking: true, .. } => takeover.addressed(),
+                            | GatewayMsg::Vad { speaking: false, .. } => takeover.turn(true, clock.now_us()),
+                            GatewayMsg::Vad { speaking: true, .. } => takeover.addressed(false),
                             _ => {}
                         }
                         match &m {
@@ -617,8 +617,8 @@ pub async fn run(
                 match u {
                     Some(UserInput::Text(text)) => {
                         watch.sent();
-                        takeover.addressed();
-                        takeover.turn(true);
+                        takeover.addressed(true);
+                        takeover.turn(true, clock.now_us());
                         send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await;
                     }
                     Some(UserInput::Confirm { action_id, approved }) => {
@@ -660,12 +660,7 @@ pub async fn run(
     let _ = ctl_tx.send(Message::Close(None)).await;
     drop(ctl_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
-    // The process may end now; no key or button may stay down.
-    for _ in 0..100 {
-        if !executor.busy() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // The process may end now.
+    let _ = tokio::time::timeout(Duration::from_secs(2), executor.quit()).await;
     result
 }

@@ -26,7 +26,7 @@
 //! not see input on Wayland.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,10 +41,19 @@ use crate::input::User;
 const REST_US: u64 = 250_000;
 /// Somebody who has not touched a key for this long pauses.
 const PAUSE_US: u64 = 500_000;
+/// After a letter it takes longer: they may be looking for the next one, or
+/// for a character that their input method offers.
+const WORD_US: u64 = 1_200_000;
 /// So long after a key of ours another one is not ours any more,
 const ECHO_US: u64 = 40_000;
-/// and somebody who types has pressed one.
+/// and somebody who types has pressed one. Only for systems that do not tell
+/// the two apart.
 const LISTEN_US: u64 = 250_000;
+/// Somebody who types may need Esc for that. Within this time after another
+/// key it does not stop the model yet,
+const WRITES_US: u64 = 2_000_000;
+/// but it does if they press it once more.
+const INSIST_US: u64 = 1_500_000;
 /// Somebody who has not touched anything for this long is not at it any more.
 const BUSY_US: u64 = 60_000_000;
 /// Nobody holds a key for so long. It is stuck.
@@ -107,11 +116,22 @@ pub struct Takeover {
     trail: Mutex<VecDeque<(i32, i32)>>,
     /// No actions run before this time.
     hold_until_us: AtomicU64,
-    /// When the user last moved the mouse, held a key, or pressed what may
-    /// lead to another window; 0 = never.
+    /// When the user last moved the mouse, held a key, a button of the mouse, or
+    /// keys that may lead to another window; 0 = never.
     moved_us: AtomicU64,
     typed_us: AtomicU64,
+    clicked_us: AtomicU64,
     switched_us: AtomicU64,
+    /// The last key writes a letter,
+    word: AtomicBool,
+    /// and was seen on a keyboard that only the user can press.
+    certain: AtomicBool,
+    /// When the user last did something of their own.
+    touched_us: AtomicU64,
+    /// When the model's last turn ended, and how often the user has come back
+    /// since the start.
+    ended_us: AtomicU64,
+    bout: AtomicU32,
     /// The user holds a button of the mouse.
     pressing: AtomicBool,
     /// What the user still holds belongs to what they said to the model.
@@ -205,12 +225,17 @@ impl Takeover {
         self.moved_us.store(now_us, SeqCst);
         self.hold_until_us.store(0, SeqCst);
         self.ask(false);
-        self.addressed();
+        self.addressed(true);
     }
 
     /// The model has something to answer or to do, or is done with it.
-    pub fn turn(&self, open: bool) {
-        self.turn.store(open, SeqCst);
+    pub fn turn(&self, open: bool, now_us: u64) {
+        let was = self.turn.swap(open, SeqCst);
+        if was && !open {
+            self.ended_us.store(now_us, SeqCst);
+        } else if open && !was && self.touched_us.load(SeqCst) > self.ended_us.load(SeqCst) {
+            self.bout.fetch_add(1, SeqCst);
+        }
     }
 
     pub fn talks_until(&self, us: u64) {
@@ -221,22 +246,41 @@ impl Takeover {
     pub fn occupied(&self, now_us: u64) -> bool {
         let moves = !self.apart && lately(&self.moved_us, now_us, REST_US);
         // Over our own keys we could not hear theirs.
-        let unheard = self.user(now_us).busy && lately(&self.own_keys_until_us, now_us, LISTEN_US);
-        moves || self.pressing.load(SeqCst) || unheard || lately(&self.typed_us, now_us, PAUSE_US)
+        let unheard = !self.certain.load(SeqCst)
+            && self.user(now_us).busy
+            && lately(&self.own_keys_until_us, now_us, LISTEN_US);
+        let pause = match self.word.load(SeqCst) {
+            true => WORD_US,
+            false => PAUSE_US,
+        };
+        moves || self.pressing.load(SeqCst) || unheard || lately(&self.typed_us, now_us, pause)
     }
 
     /// The user turned to the model, and is done with what they did before.
-    pub fn addressed(&self) {
+    /// `by_hand`: what they typed or clicked last was meant for the model.
+    pub fn addressed(&self, by_hand: bool) {
         self.addressed.store(true, SeqCst);
-        self.typed_us.store(0, SeqCst);
-        self.switched_us.store(0, SeqCst);
+        for t in [&self.typed_us, &self.clicked_us, &self.switched_us] {
+            t.store(0, SeqCst);
+        }
+        if by_hand {
+            self.touched_us.store(0, SeqCst);
+        }
+    }
+
+    /// The model does not move the user's cursor.
+    pub fn apart(&self) -> bool {
+        self.apart
     }
 
     pub fn user(&self, now_us: u64) -> User {
         User {
             busy: lately(&self.typed_us, now_us, BUSY_US)
-                || lately(&self.switched_us, now_us, BUSY_US),
-            switching: lately(&self.switched_us, now_us, SWITCH_US),
+                || lately(&self.clicked_us, now_us, BUSY_US),
+            clicks: lately(&self.clicked_us, now_us, SWITCH_US),
+            switches: lately(&self.switched_us, now_us, SWITCH_US),
+            bout: self.bout.load(SeqCst),
+            stops: self.engaged(now_us, false),
         }
     }
 
@@ -276,17 +320,28 @@ pub enum Trip {
     MouseMoved { dx: i32, dy: i32 },
 }
 
-/// One sample of the physical input devices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What is down on a keyboard and a mouse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub escape: bool,
+    /// Any key.
+    pub key: bool,
+    /// One that writes a letter.
+    pub letter: bool,
+    /// Ctrl, Alt or the like, as for changing windows.
+    pub chord: bool,
+    /// A button of the mouse.
+    pub button: bool,
+}
+
+/// One sample of the input devices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputSample {
     pub cursor: (i32, i32),
-    pub escape_down: bool,
-    /// Any key is down.
-    pub key_down: bool,
-    /// A button of the mouse is down.
-    pub button_down: bool,
-    /// Ctrl, Alt or the like is down, as for changing windows.
-    pub chord_down: bool,
+    /// The user holds this, for certain,
+    pub theirs: Held,
+    /// and this the user or the model.
+    pub any: Held,
 }
 
 /// Source of [`InputSample`]s: the OS in production, a fake in tests.
@@ -308,10 +363,12 @@ pub struct Detector {
     changed_us: u64,
     /// How much speaks for the user pulling against the model.
     pull: u32,
-    /// The current Esc press already tripped.
-    esc_tripped: bool,
-    /// Since when some key is down.
-    key_since: Option<u64>,
+    /// The current Esc press has been seen to.
+    esc_seen: bool,
+    /// When Esc was pressed without stopping the model.
+    spared_us: Option<u64>,
+    /// Since when some key is down, for certain the user's or perhaps ours.
+    key_since: [Option<u64>; 2],
 }
 
 impl Detector {
@@ -327,37 +384,57 @@ impl Detector {
     ) -> Option<Trip> {
         let grace_us = cfg.grace_ms * 1000;
         let prev = self.last.replace(s);
+        let (theirs, any) = (s.theirs, s.any);
 
-        if !s.escape_down {
-            self.esc_tripped = false;
-        } else if !self.esc_tripped && model.engaged(now_us, busy) {
+        if !(theirs.escape || any.escape) {
+            self.esc_seen = false;
+        } else if !self.esc_seen && model.engaged(now_us, busy) {
             // Once per press. An Esc we injected is released before the grace
             // period ends; one still held after it is the user's.
             let own = model.own_escape_until_us.load(SeqCst);
-            if own == 0 || now_us >= own.saturating_add(grace_us) {
-                self.esc_tripped = true;
-                return Some(Trip::Escape);
+            if theirs.escape || own == 0 || now_us >= own.saturating_add(grace_us) {
+                self.esc_seen = true;
+                let writes = model.apart && lately(&model.typed_us, now_us, WRITES_US);
+                let spared = self.spared_us.replace(now_us);
+                if !writes || spared.is_some_and(|t| now_us < t + INSIST_US) {
+                    self.spared_us = None;
+                    return Some(Trip::Escape);
+                }
             }
         }
 
         let ours = model.maybe_ours(now_us, grace_us);
         // Our own clicks are where we put the cursor.
-        let button = s.button_down && !(ours && (!model.apart || model.expected(s.cursor)));
+        let button =
+            theirs.button || any.button && !(ours && (!model.apart || model.expected(s.cursor)));
         model.pressing.store(button, SeqCst);
-        let since = s.key_down.then(|| self.key_since.unwrap_or(now_us));
-        self.key_since = since;
+        let [sure, maybe] = [(0, theirs.key), (1, any.key)].map(|(i, down)| {
+            let since = down.then(|| self.key_since[i].unwrap_or(now_us));
+            self.key_since[i] = since;
+            since.is_some_and(|t| now_us < t + STUCK_US)
+        });
         let own_keys = model.own_keys_until_us.load(SeqCst);
         let echo = own_keys != 0 && now_us < own_keys.saturating_add(ECHO_US);
-        let key = !echo && since.is_some_and(|t| now_us < t + STUCK_US);
-        if !s.key_down && !s.button_down {
+        let maybe = maybe && !echo;
+        if !(theirs.key || theirs.button || any.key || any.button) {
             model.addressed.store(false, SeqCst);
         } else if !model.addressed.load(SeqCst) {
             let now_us = now_us.max(1);
+            let key = sure || maybe;
             if key {
+                let letter = if sure { theirs.letter } else { any.letter };
                 model.typed_us.store(now_us, SeqCst);
+                model.word.store(letter, SeqCst);
+                model.certain.store(sure, SeqCst);
             }
-            if button || key && s.chord_down {
+            if button {
+                model.clicked_us.store(now_us, SeqCst);
+            }
+            if sure && theirs.chord || maybe && any.chord {
                 model.switched_us.store(now_us, SeqCst);
+            }
+            if key || button {
+                model.touched_us.store(now_us, SeqCst);
             }
         }
 
@@ -493,12 +570,19 @@ mod native {
         fn sample(&mut self) -> Option<InputSample> {
             let m = self.dev.get_mouse();
             let keys = self.dev.get_keys();
+            // Named by the letter that is on them.
+            let letter = |k: &Keycode| matches!(k.to_string().as_bytes(), [b'A'..=b'Z']);
+            let any = Held {
+                escape: keys.contains(&Keycode::Escape),
+                key: !keys.is_empty(),
+                letter: keys.iter().any(letter),
+                chord: keys.iter().any(|k| CHORD.contains(k)),
+                button: m.button_pressed.contains(&true),
+            };
             Some(InputSample {
                 cursor: m.coords,
-                escape_down: keys.contains(&Keycode::Escape),
-                key_down: !keys.is_empty(),
-                button_down: m.button_pressed.contains(&true),
-                chord_down: keys.iter().any(|k| CHORD.contains(k)),
+                any,
+                ..Default::default()
             })
         }
     }
@@ -514,6 +598,7 @@ mod tests {
         at: (i32, i32),
         esc: bool,
         key: bool,
+        letter: bool,
         button: bool,
         busy: bool,
         model: Takeover,
@@ -527,6 +612,7 @@ mod tests {
                 at: (100, 100),
                 esc: false,
                 key: false,
+                letter: false,
                 button: false,
                 busy: false,
                 model: Takeover::default(),
@@ -550,10 +636,14 @@ mod tests {
                 self.at = (self.at.0 + by.0, self.at.1 + by.1);
                 let s = InputSample {
                     cursor: self.at,
-                    escape_down: self.esc,
-                    key_down: self.esc || self.key,
-                    button_down: self.button,
-                    chord_down: false,
+                    any: Held {
+                        escape: self.esc,
+                        key: self.esc || self.key || self.letter,
+                        letter: self.letter,
+                        chord: false,
+                        button: self.button,
+                    },
+                    theirs: Held::default(),
                 };
                 let trip = self.det.poll(s, self.now, &self.model, self.busy, &cfg);
                 if trip.is_some() {
@@ -625,14 +715,14 @@ mod tests {
     #[test]
     fn between_two_actions_the_model_still_has_the_mouse() {
         let mut d = Desk::new();
-        d.model.turn(true);
+        d.model.turn(true, d.now);
         d.model.end_inject(d.now);
         assert_eq!(d.ms(1000), []);
         assert_eq!(d.hand(50, (10, 0)).len(), 1);
 
         // Later it has let go, even if it is still thinking or talking.
         let mut d = Desk::new();
-        d.model.turn(true);
+        d.model.turn(true, d.now);
         d.model.end_inject(d.now);
         assert_eq!(d.ms(2600), []);
         assert_eq!(d.hand(500, (10, 0)), []);
@@ -662,7 +752,7 @@ mod tests {
     fn a_question_is_answered_with_the_mouse() {
         let mut d = Desk::new();
         d.busy = true;
-        d.model.turn(true);
+        d.model.turn(true, d.now);
         d.model.ask(true);
         assert_eq!(d.hand(3000, (4, 4)), []);
         // They click yes and move on. The model waits for the hand to rest.
@@ -684,7 +774,7 @@ mod tests {
         // Enter sends the text, and is let go a little later.
         d.key = true;
         assert_eq!(d.ms(50), []);
-        d.model.addressed();
+        d.model.addressed(true);
         assert_eq!(d.ms(80), []);
         d.key = false;
         assert_eq!(d.ms(50), []);
@@ -703,10 +793,10 @@ mod tests {
         d.model.end_inject(d.now);
         assert_eq!(d.ms(20), []);
         let user = d.model.user(d.now);
-        assert!(user.busy && user.switching);
+        assert!(user.busy && user.clicks && !user.switches);
         assert_eq!(d.ms(5_000), []);
         let user = d.model.user(d.now);
-        assert!(user.busy && !user.switching);
+        assert!(user.busy && !user.clicks);
         assert_eq!(d.ms(60_000), []);
         assert_eq!(d.model.user(d.now), idle);
         // A stuck key does not keep the model waiting for ever.
@@ -722,7 +812,7 @@ mod tests {
         let mut d = Desk::new();
         d.model = Takeover::new(true);
         d.busy = true;
-        d.model.turn(true);
+        d.model.turn(true, d.now);
         assert_eq!(d.hand(3000, (7, 3)), []);
         assert!(!d.model.occupied(d.now));
         // An action would still come between the letters of a word.
@@ -733,7 +823,16 @@ mod tests {
         assert!(d.model.occupied(d.now));
         assert_eq!(d.ms(150), []);
         assert!(!d.model.occupied(d.now));
+        // After a letter there may be more of the word to come.
+        d.letter = true;
+        assert_eq!(d.ms(80), []);
+        d.letter = false;
+        assert_eq!(d.ms(1100), []);
+        assert!(d.model.occupied(d.now));
+        assert_eq!(d.ms(150), []);
+        assert!(!d.model.occupied(d.now));
         // Esc is what stops it.
+        assert_eq!(d.ms(1500), []);
         d.esc = true;
         assert_eq!(d.ms(20), [Trip::Escape]);
     }
@@ -758,9 +857,9 @@ mod tests {
         d.model.ask(true);
         assert_eq!(press(&mut d), [Trip::Escape]);
         d.model.ask(false);
-        d.model.turn(true);
+        d.model.turn(true, d.now);
         assert_eq!(press(&mut d), [Trip::Escape]);
-        d.model.turn(false);
+        d.model.turn(false, d.now);
         assert_eq!(press(&mut d), []);
         d.model.talks_until(d.now + 1_000_000);
         assert_eq!(press(&mut d), [Trip::Escape]);
@@ -779,6 +878,69 @@ mod tests {
         assert_eq!(d.ms(140), []);
         // unless it stays down longer than the model held it.
         assert_eq!(d.ms(50), [Trip::Escape]);
+    }
+
+    #[test]
+    fn somebody_who_types_can_use_esc_for_that() {
+        let mut d = Desk::new();
+        d.model = Takeover::new(true);
+        d.model.turn(true, d.now);
+        let press = |d: &mut Desk| {
+            d.esc = true;
+            let trips = d.ms(80);
+            d.esc = false;
+            assert_eq!(d.ms(200), []);
+            trips
+        };
+        d.letter = true;
+        assert_eq!(d.ms(80), []);
+        d.letter = false;
+        assert_eq!(d.ms(300), []);
+        assert_eq!(press(&mut d), []);
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        // Later it is no part of that any more.
+        assert_eq!(d.ms(3000), []);
+        assert_eq!(press(&mut d), [Trip::Escape]);
+        // Those who share the mouse with the model do not write beside it.
+        let mut d = Desk::new();
+        d.model.turn(true, d.now);
+        d.letter = true;
+        assert_eq!(d.ms(80), []);
+        d.letter = false;
+        assert_eq!(press(&mut d), [Trip::Escape]);
+    }
+
+    #[test]
+    fn counts_the_times_the_user_comes_back() {
+        let mut d = Desk::new();
+        d.model = Takeover::new(true);
+        let press = |d: &mut Desk| {
+            for down in [false, true, false] {
+                d.key = down;
+                assert_eq!(d.ms(50), []);
+            }
+        };
+        // What they type to the model is nothing of their own.
+        press(&mut d);
+        d.model.addressed(true);
+        d.model.turn(true, d.now);
+        assert_eq!(d.model.user(d.now).bout, 0);
+        // While it works, they do something else, and hurry it up.
+        press(&mut d);
+        d.model.addressed(false);
+        d.model.turn(true, d.now);
+        d.model.turn(false, d.now);
+        d.model.turn(true, d.now);
+        assert_eq!(d.model.user(d.now).bout, 0);
+        // Now they come from something else.
+        d.model.turn(false, d.now);
+        press(&mut d);
+        d.model.addressed(false);
+        d.model.turn(true, d.now);
+        assert_eq!(d.model.user(d.now).bout, 1);
+        d.model.turn(false, d.now);
+        d.model.turn(true, d.now);
+        assert_eq!(d.model.user(d.now).bout, 1);
     }
 
     #[test]
