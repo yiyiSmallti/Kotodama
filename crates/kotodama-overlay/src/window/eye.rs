@@ -189,7 +189,7 @@ impl Eye {
             || l.outline.is_some() && l.opacity == 255 && {
                 // A window with an outline of its own may still have no alpha.
                 px.as_ref()
-                    .is_ok_and(|p| p.chunks_exact(4).all(|p| p[3] == 0))
+                    .is_ok_and(|p| p.as_chunks::<4>().0.iter().all(|p| p[3] == 0))
             };
         blend(
             out,
@@ -246,7 +246,8 @@ fn blend(
             if a >= b {
                 return;
             }
-            for (d, s) in d[a..b].chunks_exact_mut(4).zip(s[a..b].chunks_exact(4)) {
+            let (d, s) = (d[a..b].as_chunks_mut::<4>().0, s[a..b].as_chunks::<4>().0);
+            for (d, s) in d.iter_mut().zip(s) {
                 if solid && opacity == 255 {
                     d.copy_from_slice(&[s[2], s[1], s[0], 255]);
                 } else {
