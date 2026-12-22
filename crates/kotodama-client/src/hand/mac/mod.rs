@@ -554,8 +554,7 @@ impl Seat for Desk {
         Ok(())
     }
 
-    fn tidy(&mut self) -> Result<()> {
-        self.guard.rest();
-        Ok(())
+    fn tidy(&mut self) -> Result<bool> {
+        Ok(self.guard.rest())
     }
 }

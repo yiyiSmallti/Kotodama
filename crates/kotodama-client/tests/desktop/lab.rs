@@ -6,15 +6,21 @@ pub fn main(d: &mut Desk) {
     system::prepare();
     with_words(d, |d| {
         d.run(&[("measure", system::measure)]);
-        for _ in 0..3 {
+        for _ in 0..if cfg!(windows) { 1 } else { 6 } {
             d.run(CHINESE);
         }
     });
-    d.run(&[("afterwards", |d| {
-        d.hands("type Mine still.");
-        d.join();
-        d.note.reads("Mine still.");
-    })]);
+    for _ in 0..5 {
+        with_words(d, |_| {});
+        d.run(&[("afterwards", |d| {
+            d.hands("type Mine still.");
+            d.join();
+            d.note.reads("Mine still.");
+            if d.note.text() != "Mine still." {
+                crate::system::inventory();
+            }
+        })]);
+    }
 }
 
 pub use system::watch;
@@ -579,7 +585,6 @@ say();
 mod system {
     use std::ffi::c_void;
     use std::ptr::{null_mut, NonNull};
-    use std::sync::Mutex;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use objc2_core_foundation::*;
@@ -698,93 +703,147 @@ mod system {
         event.as_ptr()
     }
 
-    /// The windows at the level of the Dock that have to do with input: how many, and how dense.
-    fn offers() -> Vec<(i32, i64)> {
-        let which =
-            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-        let all = CGWindowListCopyWindowInfo(which, 0).unwrap();
-        let all: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
-            unsafe { CFRetained::cast_unchecked(all) };
-        let mut found = Vec::new();
-        for w in all.iter() {
-            let number = |k| w.get(k)?.downcast::<CFNumber>().ok()?.as_f64();
-            unsafe {
-                let level = number(kCGWindowLayer).unwrap_or(0.0) as i32;
-                let owner = w
-                    .get(kCGWindowOwnerName)
-                    .and_then(|n| n.downcast::<CFString>().ok());
-                let owner = owner.map_or(String::new(), |n| n.to_string());
-                if level == 20 && owner != "Dock" {
-                    let alpha = number(kCGWindowAlpha).unwrap_or(0.0);
-                    found.push((level, (alpha * 100.0) as i64));
-                }
-            }
-        }
-        found
+    unsafe extern "C-unwind" fn lets_pass(
+        _: CGEventTapProxy,
+        _: CGEventType,
+        event: NonNull<CGEvent>,
+        _: *mut c_void,
+    ) -> *mut CGEvent {
+        event.as_ptr()
     }
 
-    static TOLD: Mutex<Vec<(Duration, String)>> = Mutex::new(Vec::new());
-
-    /// How long the words that are offered stay on the screen once one has been chosen.
+    /// Whether keys get lost when something that listens to them comes or goes.
     pub fn measure(d: &mut Desk) {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         d.end();
-        let start = Instant::now();
-        let ends = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let over = ends.clone();
-        let watcher = std::thread::spawn(move || {
-            let (mut last, mut n, mut longest) = (Vec::new(), 0, Duration::ZERO);
-            while !over.load(std::sync::atomic::Ordering::SeqCst) {
-                let begun = Instant::now();
-                let now = offers();
-                longest = longest.max(begun.elapsed());
-                n += 1;
-                if now != last {
-                    let what = format!("words are offered: {now:?}");
-                    TOLD.lock().unwrap().push((start.elapsed(), what));
-                    last = now;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            println!("  looked {n} times, {longest:?} at most");
-        });
-        let tell = |what: String| TOLD.lock().unwrap().push((start.elapsed(), what));
-        let tap = |key: &str, held: u64, after: u64| {
-            tell(format!("{key} down"));
-            press(key, true);
-            rest(held);
-            tell(format!("{key} up"));
-            press(key, false);
-            rest(after);
+        const KEY: u16 = 0x69;
+        let states = [
+            CGEventSourceStateID::HIDSystemState,
+            CGEventSourceStateID::CombinedSessionState,
+        ];
+        let count = move || {
+            states.map(|s| {
+                [CGEventType::KeyDown, CGEventType::KeyUp]
+                    .map(|k| CGEventSource::counter_for_event_type(s, k))
+            })
         };
-        for (what, by, last) in [
-            ("space", "space", 1200),
-            ("a digit", "1", 1200),
-            ("return", "return", 1200),
-            ("space, and on after 45 ms", "space", 45),
-            ("space, and on after 100 ms", "space", 100),
-            ("space, and on after 200 ms", "space", 200),
-            ("space, and on after 400 ms", "space", 400),
+        for (what, how) in [
+            ("nobody listens", 0),
+            ("one that stays", 1),
+            ("comes and goes", 2),
+            ("comes, is asked to stop by another thread, and goes", 3),
+            ("comes, is turned off, hears what is left, and goes", 4),
+            ("is turned on and off", 5),
         ] {
-            for round in 0..2 {
-                d.note.clear();
-                tell(format!("== {what}, {round}"));
-                for _ in 0..2 {
-                    for k in ["n", "i", "h", "a", "o"] {
-                        tap(k, 45, 45);
+            d.note.clear();
+            let (before, ends) = (count(), std::sync::Arc::new(AtomicBool::new(false)));
+            let over = ends.clone();
+            let ear = std::thread::spawn(move || {
+                let mode = unsafe { kCFRunLoopDefaultMode }.unwrap();
+                let open = || {
+                    let mask = 1 << CGEventType::KeyDown.0 | 1 << CGEventType::KeyUp.0;
+                    let port = unsafe {
+                        CGEvent::tap_create(
+                            CGEventTapLocation::SessionEventTap,
+                            CGEventTapPlacement::HeadInsertEventTap,
+                            CGEventTapOptions::Default,
+                            mask,
+                            Some(lets_pass),
+                            null_mut(),
+                        )
                     }
-                    tap(by, 45, last);
+                    .unwrap();
+                    let source = CFMachPort::new_run_loop_source(None, Some(&port), 0).unwrap();
+                    CFRunLoop::current()
+                        .unwrap()
+                        .add_source(Some(&source), Some(mode));
+                    CGEvent::tap_enable(&port, true);
+                    (port, source)
+                };
+                let hear = |ms: f64| {
+                    let start = Instant::now();
+                    while start.elapsed().as_secs_f64() * 1000.0 < ms {
+                        CFRunLoop::run_in_mode(Some(mode), 0.0005, true);
+                    }
+                };
+                let close =
+                    |(port, source): (CFRetained<CFMachPort>, CFRetained<CFRunLoopSource>)| {
+                        CGEvent::tap_enable(&port, false);
+                        if how == 4 {
+                            hear(1.5);
+                        }
+                        CFRunLoop::current()
+                            .unwrap()
+                            .remove_source(Some(&source), Some(mode));
+                        port.invalidate();
+                    };
+                let mut n = 0;
+                let mut one = (how == 1 || how == 5).then(open);
+                while !over.load(SeqCst) {
+                    let ms = 1.0 + f64::from(n * 7 % 10) * 0.4;
+                    n += 1;
+                    match how {
+                        0 => rest(5),
+                        1 => hear(5.0),
+                        5 => {
+                            let port = &one.as_ref().unwrap().0;
+                            CGEvent::tap_enable(port, false);
+                            hear(0.5);
+                            CGEvent::tap_enable(port, true);
+                            hear(ms);
+                        }
+                        3 => {
+                            let all = open();
+                            struct Here(CFRetained<CFRunLoop>);
+                            unsafe impl Send for Here {}
+                            let here = Here(CFRunLoop::current().unwrap());
+                            let stop = std::thread::spawn(move || {
+                                let here = here;
+                                std::thread::sleep(Duration::from_micros((ms * 1000.0) as u64));
+                                here.0.stop();
+                            });
+                            CFRunLoop::run_in_mode(Some(mode), 0.1, false);
+                            close(all);
+                            stop.join().unwrap();
+                        }
+                        _ => {
+                            let all = open();
+                            hear(ms);
+                            close(all);
+                        }
+                    }
                 }
-                rest(1000);
-                tell(format!("-- wrote {:?}", d.note.text()));
+                one.take().map(close);
+                n
+            });
+            let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+            let (start, mut posted) = (Instant::now(), 0);
+            while start.elapsed() < Duration::from_secs(5) {
+                for down in [true, false] {
+                    let e = CGEvent::new_keyboard_event(source.as_deref(), KEY, down).unwrap();
+                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&e));
+                    std::thread::sleep(Duration::from_micros(700));
+                }
+                posted += 1;
             }
+            rest(300);
+            ends.store(true, SeqCst);
+            let n = ear.join().unwrap();
+            rest(300);
+            let now = count();
+            let by = [0, 1].map(|s| [0, 1].map(|k| now[s][k].wrapping_sub(before[s][k])));
+            let down = states.map(|s| CGEventSource::key_state(s, KEY));
+            println!(
+                "  {what} ({n} times): {posted} pressed; down and up for the devices {:?}, for the \
+                 session {:?}; the window heard {}; still down: {down:?}",
+                by[0],
+                by[1],
+                d.note.count("key 0x69"),
+            );
         }
-        ends.store(true, std::sync::atomic::Ordering::SeqCst);
-        watcher.join().unwrap();
-        let mut last = Duration::ZERO;
-        for (at, what) in TOLD.lock().unwrap().drain(..) {
-            println!("  {at:>12.3?} {:>10.1?} {what}", at.saturating_sub(last));
-            last = at;
-        }
+        // Whatever is left down goes up.
+        press("a", true);
+        press("a", false);
         d.begin();
     }
 }

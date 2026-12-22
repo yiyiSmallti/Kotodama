@@ -1277,12 +1277,12 @@ impl Seat for Desk {
         self.play()
     }
 
-    fn tidy(&mut self) -> Result<()> {
+    fn tidy(&mut self) -> Result<bool> {
         self.hear()?;
         self.watch_menus(false)?;
         self.give_back_keys()?;
         // The user may choose another layout in the meantime.
         self.keys = None;
-        Ok(())
+        Ok(true)
     }
 }

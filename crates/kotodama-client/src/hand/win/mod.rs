@@ -606,8 +606,7 @@ impl Seat for Desk {
         self.guard.pass_on()
     }
 
-    fn tidy(&mut self) -> Result<()> {
-        self.guard.rest();
-        Ok(())
+    fn tidy(&mut self) -> Result<bool> {
+        Ok(self.guard.rest())
     }
 }

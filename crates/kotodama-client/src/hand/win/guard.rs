@@ -29,6 +29,8 @@ use crate::hand::Caught;
 const COMES: Duration = Duration::from_millis(100);
 /// If nobody asks for what was caught within this time, nobody will.
 const FORGOTTEN: Duration = Duration::from_secs(1);
+/// Nobody types any more.
+const QUIET: Duration = Duration::from_secs(1);
 /// Has the thread give it back.
 const GIVE_UP: u32 = WM_APP;
 
@@ -52,6 +54,8 @@ struct State {
     given: Option<Hwnd>,
     /// They may still hold one that went nowhere.
     dropped: Option<VIRTUAL_KEY>,
+    /// When the last one came past.
+    last: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -65,6 +69,7 @@ impl Shared {
     /// Whether this one is caught.
     fn takes(&self, key: Key) -> bool {
         let mut s = self.state();
+        s.last = Some(Instant::now());
         if s.dropped == Some(key.vk) {
             s.dropped = s.dropped.filter(|_| key.down);
             return true;
@@ -193,12 +198,19 @@ impl Guard {
         self.shared.pass_on()
     }
 
-    /// The hook costs every key a moment, so it does not stay for longer than it is needed.
-    pub fn rest(&mut self) {
-        let idle = self.shared.state().windows.is_empty() && !self.holds();
+    /// The hook costs every key a moment, so it does not stay for longer than it is needed. But it
+    /// waits until nobody types, and does not come and go between their keys. Returns whether it
+    /// is gone.
+    pub fn rest(&mut self) -> bool {
+        let idle = {
+            let s = self.shared.state();
+            let quiet = s.last.is_none_or(|t| t.elapsed() > QUIET);
+            s.windows.is_empty() && s.since.is_none() && quiet
+        };
         if idle {
             self.end();
         }
+        self.hook.is_none()
     }
 
     fn end(&mut self) {

@@ -53,8 +53,9 @@ impl FromIterator<u16> for Set {
     }
 }
 
-/// Nobody holds a key for so long. It is stuck, as happens with remote desktops and the like.
-const STUCK: Duration = Duration::from_secs(10);
+/// Hardly anybody holds a key for so long. It is stuck, as happens with remote desktops and the
+/// like.
+const STUCK: Duration = Duration::from_secs(5);
 /// Between two looks that are further apart, much may have happened.
 const NEAR: Duration = Duration::from_millis(250);
 
@@ -128,7 +129,7 @@ mod tests {
         assert!(all.iter().all(|any| *any));
         assert!(!during(200, 201, &|_| vec![])[0]);
         let all = during(201, 400, &|_| vec![9]);
-        assert!(all[..100].iter().all(|any| *any) && !all[110..].iter().any(|any| *any));
+        assert!(all[..50].iter().all(|any| *any) && !all[60..].iter().any(|any| *any));
         // Others count, and it does again, once it has been up.
         assert_eq!(during(400, 402, &|i| vec![9, i as u16 % 2]), [true; 2]);
         assert_eq!(during(402, 404, &|_| vec![9]), [false; 2]);

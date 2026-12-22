@@ -27,6 +27,8 @@ use crate::hand::Caught;
 const FORGOTTEN: Duration = Duration::from_secs(1);
 /// What we press has come past after this time, or something else keeps it.
 const PASSES: Duration = Duration::from_millis(100);
+/// Nobody types any more.
+const QUIET: Duration = Duration::from_secs(1);
 
 /// A key of the user's that goes down or up.
 struct Key {
@@ -50,6 +52,8 @@ struct State {
     dropped: Option<u16>,
     /// How much of what we have pressed is still to come past.
     underway: usize,
+    /// When the last one came past, whoever pressed it.
+    last: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -238,12 +242,19 @@ impl Guard {
         }
     }
 
-    /// It costs every key a moment, so it does not stay for longer than it is needed.
-    pub fn rest(&mut self) {
-        let idle = self.shared.state().windows.is_empty() && !self.holds();
+    /// It costs every key a moment, so it does not stay for longer than it is needed. But a key
+    /// that comes just when it goes gets lost, so it waits until nobody types. Returns whether it
+    /// is gone.
+    pub fn rest(&mut self) -> bool {
+        let idle = {
+            let s = self.shared.state();
+            let quiet = s.last.is_none_or(|t| t.elapsed() > QUIET);
+            s.windows.is_empty() && s.since.is_none() && quiet
+        };
         if idle {
             self.end();
         }
+        self.tap.is_none()
     }
 
     fn end(&mut self) {
@@ -314,6 +325,7 @@ unsafe extern "C-unwind" fn hear(
     if !KEYS.contains(&kind) {
         return event.as_ptr();
     }
+    shared.state().last = Some(Instant::now());
     if matches!(mark(e), OURS | THEIRS) {
         let mut s = shared.state();
         s.underway = s.underway.saturating_sub(1);

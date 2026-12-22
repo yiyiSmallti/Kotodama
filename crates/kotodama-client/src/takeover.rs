@@ -68,8 +68,8 @@ const REMIND_US: u64 = 60_000_000;
 const BUSY_US: u64 = 60_000_000;
 /// and does not choose any more from what a menu or an input method offers.
 const CHOOSE_US: u64 = 6_000_000;
-/// Nobody holds a key for so long. It is stuck.
-const STUCK_US: u64 = 10_000_000;
+/// Hardly anybody holds a key for so long. It is stuck.
+const STUCK_US: u64 = 5_000_000;
 /// A window that comes to the front so soon after a click is what was clicked.
 const SWITCH_US: u64 = 600_000;
 /// An action waits this long for the hand to rest. Then the user has the mouse.
@@ -930,7 +930,7 @@ mod tests {
         assert_eq!(d.model.user(d.now), idle);
         // A stuck key does not keep the model waiting for ever.
         d.key = true;
-        assert_eq!(d.ms(9_000), []);
+        assert_eq!(d.ms(4_000), []);
         assert!(d.model.occupied(d.now));
         assert_eq!(d.ms(2_000), []);
         assert!(!d.model.occupied(d.now));

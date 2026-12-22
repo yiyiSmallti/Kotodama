@@ -213,9 +213,10 @@ trait Seat {
         Ok(())
     }
 
-    /// Nothing has been done for a while.
-    fn tidy(&mut self) -> Result<()> {
-        Ok(())
+    /// Nothing has been done for a while. Returns whether all is as if we were not there; else
+    /// this is called again.
+    fn tidy(&mut self) -> Result<bool> {
+        Ok(true)
     }
 }
 
@@ -899,8 +900,7 @@ impl<S: Seat> Borrow<S> {
             self.seat.repeat()?;
         }
         if self.untidy && self.acted.elapsed() >= LINGER {
-            self.seat.tidy()?;
-            self.untidy = false;
+            self.untidy = !self.seat.tidy()?;
         }
         Ok(if self.kept || self.loan.is_some() {
             Some(BLINK)
