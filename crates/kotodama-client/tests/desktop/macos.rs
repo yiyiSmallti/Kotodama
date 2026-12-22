@@ -77,6 +77,7 @@ pub fn press(key: &str, down: bool) {
         "shift" => 0x38,
         "ctrl" => 0x3b,
         "escape" => 0x35,
+        "space" => 0x31,
         c => KEYS.chars().position(|k| c == k.to_string()).unwrap() as u16,
     };
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
@@ -93,6 +94,112 @@ pub fn press(key: &str, down: bool) {
     }
     CGEvent::set_flags(Some(&e), flags);
     send(&e);
+}
+
+/// TEMPORARY
+pub fn pinyin(what: &str) {
+    use objc2_core_foundation::CFBoolean;
+    use std::ptr::NonNull;
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C-unwind" {
+        fn TISCreateInputSourceList(
+            with: Option<&CFDictionary>,
+            all: u8,
+        ) -> Option<NonNull<CFArray>>;
+        fn TISEnableInputSource(s: &CFType) -> i32;
+        fn TISSelectInputSource(s: &CFType) -> i32;
+        fn TISCopyCurrentKeyboardInputSource() -> Option<NonNull<CFType>>;
+        fn TISGetInputSourceProperty(s: &CFType, name: &CFString) -> Option<NonNull<CFType>>;
+        static kTISPropertyInputSourceID: &'static CFString;
+        static kTISPropertyInputSourceIsEnabled: &'static CFString;
+        static kTISPropertyInputSourceIsSelected: &'static CFString;
+    }
+    let id = |s: &CFType| {
+        let p = unsafe { TISGetInputSourceProperty(s, kTISPropertyInputSourceID)?.as_ref() };
+        Some(p.downcast_ref::<CFString>()?.to_string())
+    };
+    let is = |s: &CFType, name: &CFString| {
+        let p = unsafe { TISGetInputSourceProperty(s, name) };
+        let p = p.and_then(|p| unsafe { p.as_ref() }.downcast_ref::<CFBoolean>());
+        p.is_some_and(|b| b.as_bool())
+    };
+    if what != "which" {
+        let all = unsafe { TISCreateInputSourceList(None, 1) }.unwrap();
+        let all: CFRetained<CFArray<CFType>> =
+            unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(all)) };
+        let wanted: &[&str] = match what {
+            "on" => &[
+                "com.apple.inputmethod.SCIM",
+                "com.apple.inputmethod.SCIM.ITABC",
+            ],
+            _ => &["com.apple.keylayout.US", "com.apple.keylayout.ABC"],
+        };
+        for s in all.iter() {
+            let Some(name) = id(&s) else { continue };
+            let (enabled, selected) = unsafe {
+                (
+                    is(&s, kTISPropertyInputSourceIsEnabled),
+                    is(&s, kTISPropertyInputSourceIsSelected),
+                )
+            };
+            if enabled || name.contains("SCIM") {
+                println!("  source {name} enabled {enabled} selected {selected}");
+            }
+        }
+        for want in wanted {
+            for s in all.iter().filter(|s| id(s).as_deref() == Some(want)) {
+                let r = unsafe { (TISEnableInputSource(&s), TISSelectInputSource(&s)) };
+                println!("  {want}: enabled, selected {r:?}");
+            }
+        }
+        sleep(Duration::from_millis(500));
+    }
+    let now = unsafe { CFRetained::from_raw(TISCopyCurrentKeyboardInputSource().unwrap()) };
+    println!("  now it is {:?}", id(&now));
+}
+
+/// TEMPORARY: how else one could write.
+pub const WAYS: &[crate::desk::Way] = &[
+    ("keys of the layout, with their character", |t| {
+        for c in t.chars() {
+            let code = KEYS.chars().position(|k| k == c).unwrap_or(0);
+            way(code as u16, &c.to_string(), CGEventFlags(0));
+        }
+    }),
+    ("key 0, with a character", |t| {
+        t.chars()
+            .for_each(|c| way(0, &c.to_string(), CGEventFlags(0)));
+    }),
+    ("key 0xff, with a character", |t| {
+        t.chars()
+            .for_each(|c| way(0xff, &c.to_string(), CGEventFlags(0)));
+    }),
+    ("key 0x7f, with a character", |t| {
+        t.chars()
+            .for_each(|c| way(0x7f, &c.to_string(), CGEventFlags(0)));
+    }),
+    ("key 0, all at once", |t| way(0, t, CGEventFlags(0))),
+    ("key 0xff, all at once", |t| way(0xff, t, CGEventFlags(0))),
+    ("key 0, with a character, Fn", |t| {
+        t.chars()
+            .for_each(|c| way(0, &c.to_string(), CGEventFlags::MaskSecondaryFn));
+    }),
+    ("key 0x52 of the number pad, with a character", |t| {
+        t.chars()
+            .for_each(|c| way(0x52, &c.to_string(), CGEventFlags::MaskNumericPad));
+    }),
+];
+
+fn way(code: u16, text: &str, flags: CGEventFlags) {
+    let source = CGEventSource::new(CGEventSourceStateID::Private);
+    for down in [true, false] {
+        let e = CGEvent::new_keyboard_event(source.as_deref(), code, down).unwrap();
+        CGEvent::set_flags(Some(&e), flags);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        unsafe { CGEvent::keyboard_set_unicode_string(Some(&e), units.len() as _, units.as_ptr()) };
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
+        sleep(Duration::from_millis(10));
+    }
 }
 
 /// What there is on the screen, for those who have only the log.

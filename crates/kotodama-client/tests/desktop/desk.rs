@@ -27,6 +27,8 @@ pub const FIELD: (i32, i32) = (200, 100);
 pub const BLANK: (i32, i32) = (120, 280);
 
 pub type Test = fn(&mut Desk);
+/// TEMPORARY: how to write a text, with a name.
+pub type Way = (&'static str, fn(&str));
 pub const TESTS: &[(&str, Test)] = &[
     ("a click", a_click),
     ("a click with a key", a_click_with_a_key),
@@ -49,6 +51,7 @@ pub fn main() {
     match args.first().map(String::as_str) {
         Some("window") => return system::window(&args[1..]),
         Some("hands") => return hands(&args[1]),
+        Some("pinyin") => return system::pinyin(&args[1]),
         _ => {}
     }
     if std::env::var_os("KOTODAMA_DESKTOP").is_none() {
@@ -67,6 +70,11 @@ pub fn main() {
         model: None,
         hands: None,
     };
+    // TEMPORARY
+    if std::env::var_os("LAB").is_some() {
+        d.run(&[("somebody who writes Chinese", lab)]);
+        std::process::exit(0);
+    }
     d.run(TESTS);
     #[cfg(feature = "overlay")]
     let d = crate::shown::main(d);
@@ -256,6 +264,82 @@ fn a_writer_goes_on(d: &mut Desk) {
     d.join();
     d.note.expect("key escape");
     d.note.reads("I write more");
+}
+
+/// TEMPORARY: what comes of letters while an input method is on.
+fn lab(d: &mut Desk) {
+    let tell = |what: &str| {
+        let r = again(&["pinyin", what]).output().unwrap();
+        print!("{}", String::from_utf8_lossy(&r.stdout));
+        println!("  {what}: {}", r.status);
+    };
+    let picture = |name: &str| {
+        let f = NativeScreen::open(None).and_then(|mut s| s.capture());
+        print(name, &f.unwrap(), 2);
+    };
+    d.model = None;
+    tell("on");
+    d.page = Window::open("Page", (20, 30), 0);
+    d.note = Window::open("Note", (520, 60), 0);
+    rest(1000);
+    d.begin();
+    tell("which");
+    d.hands("type nihao; wait 700; key space; wait 500; type shijie; key space; wait 500");
+    d.join();
+    println!("  THE USER ALONE writes {:?}", d.note.text());
+    picture("alone");
+    d.note.tell();
+
+    d.click(FIELD);
+    d.write("hello, world. 世界 ok");
+    rest(700);
+    println!("  THE MODEL ALONE writes {:?}", d.page.text());
+    picture("model");
+    d.key("a");
+    rest(500);
+    println!("  THE MODEL PRESSES a: {:?}", d.page.text());
+    d.key("escape");
+    d.page.tell();
+
+    d.begin();
+    d.hands("type nihao; wait 5000; key space; wait 300");
+    rest(1200);
+    picture("composing");
+    system::inventory();
+    rest(500);
+    d.click(BLANK);
+    println!("  the model has clicked");
+    rest(300);
+    picture("clicked");
+    d.join();
+    println!("  COMPOSING, AND THE MODEL CLICKS: {:?}", d.note.text());
+    d.note.tell();
+
+    d.begin();
+    d.hands("type nihao; key space; type women; key space; type shijie; key space; type nihao; key space");
+    d.click(FIELD);
+    d.write("the quick brown fox jumps over the lazy dog, and then once more. 完");
+    d.join();
+    rest(500);
+    println!("  BOTH: {:?}", d.page.text());
+    println!("  and   {:?}", d.note.text());
+
+    d.model = None;
+    for (name, write) in system::WAYS {
+        let at = d.page.on(FIELD);
+        d.hands(&format!("move {} {}; click; wait 200", at.0, at.1));
+        d.join();
+        d.page.clear();
+        for c in ["hello, ", "world ", "世界 ", "ok"] {
+            write(c);
+            rest(100);
+        }
+        rest(500);
+        println!("  WAY {name}: {:?}", d.page.text());
+        d.hands("key escape; wait 100; key escape; wait 200");
+        d.join();
+    }
+    tell("off");
 }
 
 /// Prints a picture, for those who have only the log. `less`: how much smaller.

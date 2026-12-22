@@ -58,6 +58,7 @@ pub fn press(key: &str, down: bool) {
         "shift" => VK_LSHIFT,
         "ctrl" => VK_LCONTROL,
         "escape" => VK_ESCAPE,
+        "space" => VK_SPACE,
         c => unsafe { VkKeyScanW(c.encode_utf16().next().unwrap()) as u16 & 0xff },
     };
     let mut input: INPUT = unsafe { zeroed() };
@@ -68,7 +69,126 @@ pub fn press(key: &str, down: bool) {
     send(input);
 }
 
-pub fn inventory() {}
+/// What there is on the screen, for those who have only the log.
+pub fn inventory() {
+    unsafe extern "system" fn one(w: HWND, _: LPARAM) -> windows_sys::core::BOOL {
+        unsafe {
+            if IsWindowVisible(w) != 0 {
+                let mut r = RECT::default();
+                GetWindowRect(w, &mut r);
+                let (thread, pid) = thread(w);
+                println!(
+                    "  {:?} {:?} {:?} thread {thread} program {pid} style {:x} at {} {} size {} {}",
+                    w,
+                    name(w),
+                    title(w),
+                    GetWindowLongW(w, GWL_EXSTYLE),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top
+                );
+            }
+        }
+        1
+    }
+    unsafe { EnumWindows(Some(one), 0) };
+    state();
+}
+
+fn thread(w: HWND) -> (u32, u32) {
+    let mut pid = 0;
+    let t = unsafe { GetWindowThreadProcessId(w, &mut pid) };
+    (t, pid)
+}
+
+fn name(w: HWND) -> String {
+    let mut t = [0; 200];
+    let n = unsafe { GetClassNameW(w, t.as_mut_ptr(), 200) };
+    String::from_utf16_lossy(&t[..n as usize])
+}
+
+fn title(w: HWND) -> String {
+    let mut t = [0; 200];
+    let n = unsafe { GetWindowTextW(w, t.as_mut_ptr(), 200) };
+    String::from_utf16_lossy(&t[..n as usize])
+}
+
+/// TEMPORARY: what can be known of the input method of the window in front.
+fn state() {
+    use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
+    unsafe {
+        let front = GetForegroundWindow();
+        let (t, _) = thread(front);
+        let mut info: GUITHREADINFO = zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        GetGUIThreadInfo(t, &mut info);
+        let ime = ImmGetDefaultIMEWnd(front);
+        let ask = |what: usize| {
+            let mut r = 0;
+            let ok = SendMessageTimeoutW(ime, 0x283, what, 0, SMTO_ABORTIFHUNG, 200, &mut r);
+            (ok != 0).then_some(r)
+        };
+        println!(
+            "  front {:?} {:?} layout {:?} flags {:x} focus {:?} {:?} caret {:?} ime {:?} {:?} \
+             conversion {:x?} sentence {:x?} open {:x?}",
+            front,
+            title(front),
+            GetKeyboardLayout(t),
+            info.flags,
+            info.hwndFocus,
+            name(info.hwndFocus),
+            info.hwndCaret,
+            ime,
+            name(ime),
+            ask(1),
+            ask(3),
+            ask(5),
+        );
+    }
+}
+
+/// TEMPORARY
+pub fn pinyin(what: &str) {
+    if what == "which" {
+        return state();
+    }
+    let list = match what {
+        "on" => "'zh-Hans-CN','en-US'",
+        _ => "'en-US'",
+    };
+    let script = format!(
+        "Set-WinUserLanguageList {list} -Force; Start-Sleep 2; \
+         Get-WinUserLanguageList | Format-List LanguageTag, InputMethodTips"
+    );
+    let r = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    println!("{}", String::from_utf8_lossy(&r.stdout));
+    println!("{}", String::from_utf8_lossy(&r.stderr));
+}
+
+/// TEMPORARY: how else one could write.
+pub const WAYS: &[crate::desk::Way] = &[
+    ("packets", |t| {
+        for unit in t.encode_utf16() {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                let mut input: INPUT = unsafe { zeroed() };
+                input.r#type = INPUT_KEYBOARD;
+                input.Anonymous.ki.wScan = unit;
+                input.Anonymous.ki.dwFlags = flags;
+                send(input);
+            }
+        }
+    }),
+    ("keys", |t| {
+        for c in t.chars().filter(char::is_ascii) {
+            press(&c.to_string(), true);
+            press(&c.to_string(), false);
+        }
+    }),
+];
 
 /// Does something while pictures of the screen show it as the user sees it.
 #[cfg(feature = "overlay")]
