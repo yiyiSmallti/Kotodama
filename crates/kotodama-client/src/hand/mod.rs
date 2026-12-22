@@ -97,9 +97,13 @@ trait Seat {
     fn cursor(&mut self) -> Result<(i32, i32)>;
     /// Whether a button of the mouse is down, whoever holds it.
     fn holding(&mut self) -> Result<bool>;
-    /// Does all of this in one piece, as far as the system can: nothing of the user's gets in
-    /// between.
-    fn act(&mut self, what: &[Act]) -> Result<()>;
+    /// Whether a key is down that changes what a click does.
+    fn bent(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Does all of this in one piece, as far as the system can, `with` these keys held: nothing
+    /// of the user's gets in between.
+    fn act(&mut self, what: &[Act], with: &[Self::Key]) -> Result<()>;
     /// Whether the user, and not we, put the cursor where it is, with something that knows its
     /// place on the screen, such as a pen.
     fn placed(&mut self) -> Result<bool> {
@@ -112,10 +116,10 @@ trait Seat {
 
     /// The key of that name, ready to be pressed.
     fn find(&mut self, key: &str) -> Result<Self::Key>;
-    /// What writes the beginning of a text, and how many characters that is.
-    fn spell(&mut self, text: &str, most: usize) -> Result<(usize, Strokes<Self::Key>)>;
-    /// Presses and releases them in one piece. The guard lets them pass. False if a key of the
-    /// user's was quicker; then none of them is pressed.
+    /// What writes the first characters of a text, one by one.
+    fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<Self::Key>>>;
+    /// Presses and releases these in one piece. The guard lets them pass. False if a key of the
+    /// user's was quicker; then nothing is written.
     fn strike(&mut self, keys: &[(Self::Key, bool)]) -> Result<bool>;
     /// Whether any key is down, whoever holds it.
     fn pressed(&mut self) -> Result<bool>;
@@ -162,7 +166,7 @@ const RESTLESS: Duration = Duration::from_millis(150);
 const HOVER: Duration = Duration::from_secs(8);
 /// The clicked window has the keyboard after this time, if it wants it.
 const SETTLE: Duration = Duration::from_millis(80);
-/// So many characters go at once, and so long we wait for every key, so that programs keep up.
+/// So many characters are looked up at once. After every key we wait, so that programs keep up.
 const BURST: usize = 8;
 const PACE: Duration = Duration::from_millis(2);
 /// Where the user's keys cannot be caught, they have a turn after so many of ours.
@@ -197,9 +201,10 @@ struct Borrow<S: Seat> {
     /// Where the model's pointer is.
     at: Point,
     loan: Option<Loan>,
-    /// How many buttons and keys the model holds.
+    /// How many buttons and keys the model holds, and with which keys it clicks.
     buttons: usize,
     keys: usize,
+    with: Vec<S::Key>,
 
     /// The window the model works in; none before it has done something for the user since they
     /// were at something else.
@@ -270,6 +275,7 @@ impl<S: Seat> Borrow<S> {
             loan: None,
             buttons: 0,
             keys: 0,
+            with: Vec::new(),
             ours: None,
             theirs: None,
             seen: None,
@@ -296,13 +302,20 @@ impl<S: Seat> Borrow<S> {
         )
     }
 
-    /// Waits until the user has nothing on the cursor and, if they do so soon, keeps it still.
+    /// Waits until the user has nothing on the cursor, holds no key that would make another click
+    /// of ours, and, if they do so soon, keeps it still.
     fn free(&mut self) -> Result<()> {
         let start = Instant::now();
         let (mut at, mut dropped) = (None, false);
         loop {
-            let held = self.buttons == 0 && self.seat.holding()?;
-            dropped |= held;
+            if self.caught(true)? == Caught::Something {
+                // They cannot let go of a key that is held back.
+                self.hand_back(true)?;
+                self.kept = true;
+            }
+            let drags = self.buttons == 0 && self.seat.holding()?;
+            let held = drags || self.seat.bent()?;
+            dropped |= drags;
             let was = at.replace(self.seat.cursor()?);
             if !held && (was == at || start.elapsed() > RESTLESS) {
                 if dropped {
@@ -316,7 +329,7 @@ impl<S: Seat> Borrow<S> {
             }
             ensure!(
                 !held || start.elapsed() < DRAG,
-                "the user holds a mouse button"
+                "the user holds a mouse button or a key"
             );
             sleep(STILL);
         }
@@ -333,7 +346,8 @@ impl<S: Seat> Borrow<S> {
         });
         loan.way = (loan.way.0 + to.0 - now.0, loan.way.1 + to.1 - now.1);
         (loan.put, loan.until) = (to, None);
-        self.seat.act(&[&[Act::Go(to)], what].concat())
+        let all = [&[Act::Go(to)], what].concat();
+        self.seat.act(&all, &self.with)
     }
 
     /// The same, but the cursor is back at once, unless it was there already.
@@ -344,14 +358,15 @@ impl<S: Seat> Borrow<S> {
         let to = self.os(self.at);
         let now = self.seat.cursor()?;
         let back = Act::Shift((now.0 - to.0, now.1 - to.1));
-        self.seat.act(&[&[Act::Go(to)], what, &[back]].concat())
+        let all = [&[Act::Go(to)], what, &[back]].concat();
+        self.seat.act(&all, &self.with)
     }
 
     fn give_back(&mut self) -> Result<()> {
         match self.loan.take() {
-            Some(loan) if !self.seat.placed()? => {
-                self.seat.act(&[Act::Shift((-loan.way.0, -loan.way.1))])
-            }
+            Some(loan) if !self.seat.placed()? => self
+                .seat
+                .act(&[Act::Shift((-loan.way.0, -loan.way.1))], &[]),
             _ => Ok(()),
         }
     }
@@ -594,7 +609,7 @@ impl<S: Seat> Borrow<S> {
         Ok(turn || mixes && self.keys == 0 && self.seat.pressed()?)
     }
 
-    /// Presses a few keys at once. False if the user goes first.
+    /// Presses keys that belong together. False if the user goes first.
     fn press(&mut self, keys: &[(S::Key, bool)]) -> Result<bool> {
         if self.wanted()? || !self.seat.strike(keys)? {
             return Ok(false);
@@ -729,6 +744,12 @@ impl<S: Seat> InputDriver for Borrow<S> {
         self.done(b).and(r)
     }
 
+    fn with(&mut self, mods: &[String]) -> Result<bool> {
+        let keys: Result<_> = mods.iter().map(|k| self.seat.find(k)).collect();
+        self.with = keys?;
+        Ok(true)
+    }
+
     fn hover(&mut self) -> Result<()> {
         if self.buttons == 0 {
             self.free()?;
@@ -776,8 +797,13 @@ impl<S: Seat> InputDriver for Borrow<S> {
     }
 
     fn text(&mut self, s: &str) -> Result<usize> {
-        let (n, keys) = self.seat.spell(s, BURST)?;
-        Ok(if self.press(&keys)? { n } else { 0 })
+        let all = self.seat.spell(s, BURST)?;
+        for (n, keys) in all.iter().enumerate() {
+            if !self.press(keys)? {
+                return Ok(n);
+            }
+        }
+        Ok(all.len())
     }
 
     fn cursor(&mut self) -> Result<Option<Point>> {
@@ -870,8 +896,9 @@ mod tests {
         cannot_guard: bool,
         /// What the user typed since the guard caught them.
         caught: Vec<&'static str>,
-        /// They hold a key.
+        /// They hold a key, one that changes clicks, too, for so many looks.
         holds: bool,
+        bent: usize,
         pen: bool,
     }
 
@@ -893,9 +920,15 @@ mod tests {
             }
             Ok(self.0.borrow().down)
         }
-        fn act(&mut self, what: &[Act]) -> Result<()> {
+        fn bent(&mut self) -> Result<bool> {
             let mut w = self.0.borrow_mut();
-            let mut all = Vec::new();
+            let any = w.bent > 0 || w.caught.contains(&"shift");
+            w.bent = w.bent.saturating_sub(1);
+            Ok(any)
+        }
+        fn act(&mut self, what: &[Act], with: &[char]) -> Result<()> {
+            let mut w = self.0.borrow_mut();
+            let mut all: Vec<_> = with.iter().map(|k| format!("with {k}")).collect();
             for a in what {
                 all.push(match *a {
                     Act::Go(to) => {
@@ -927,10 +960,9 @@ mod tests {
         fn find(&mut self, key: &str) -> Result<char> {
             Ok(key.chars().next().unwrap())
         }
-        fn spell(&mut self, text: &str, most: usize) -> Result<(usize, Strokes<char>)> {
-            let some: Vec<char> = text.chars().take(most).collect();
-            let taps = some.iter().flat_map(|c| [(*c, true), (*c, false)]);
-            Ok((some.len(), taps.collect()))
+        fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<char>>> {
+            let some = text.chars().take(most);
+            Ok(some.map(|c| vec![(c, true), (c, false)]).collect())
         }
         fn strike(&mut self, keys: &[(char, bool)]) -> Result<bool> {
             let mut w = self.0.borrow_mut();
@@ -1098,6 +1130,38 @@ mod tests {
     }
 
     #[test]
+    fn modifiers_belong_to_whoever_holds_them() {
+        let (mut d, seat) = driver();
+        assert!(d.with(&["ctrl".into()]).unwrap());
+        click(&mut d).unwrap();
+        d.with(&[]).unwrap();
+        seat.0.borrow_mut().bent = 3;
+        click(&mut d).unwrap();
+        assert_eq!(seat.0.borrow().bent, 0);
+        let tap = "go 1050 5, down, up, back to 500 500";
+        assert_eq!(seat.log(), [&format!("with c, {tap}"), tap]);
+        // Somebody who never lets go of the key.
+        seat.0.borrow_mut().bent = usize::MAX;
+        assert!(click(&mut d).is_err());
+        assert_eq!(seat.log(), [""; 0]);
+    }
+
+    #[test]
+    fn a_key_that_is_held_back_is_not_waited_for() {
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        assert_eq!(seat.state(), (2, vec![2]));
+        seat.log();
+        act(&mut d, WATCHES, |d| {
+            seat.user_types("shift");
+            click(d)
+        });
+        let tap = "go 1050 5, down, up, back to 500 500";
+        assert_eq!(seat.log(), ["user's shift in 1", tap]);
+        assert_eq!(seat.state(), (2, vec![2]));
+    }
+
+    #[test]
     fn a_drag_keeps_it_and_the_users_own_movement_counts() {
         let (mut d, seat) = driver();
         d.move_to(Point::new(0, 0)).unwrap();
@@ -1199,7 +1263,7 @@ mod tests {
         act(&mut d, WATCHES, |d| {
             write(d)?;
             seat.user_types("b");
-            assert_eq!(d.text("y")?, 0);
+            assert_eq!(d.text("yz")?, 0);
             assert!(!d.chord(&["ctrl".into()], &["s".into()])?);
             Ok(())
         });
@@ -1213,16 +1277,17 @@ mod tests {
     }
 
     #[test]
-    fn keys_go_a_few_at_a_time_and_all_together() {
+    fn letters_go_one_by_one_and_chords_in_one_piece() {
         let (mut d, seat) = driver();
         act(&mut d, WATCHES, |d| {
             d.face()?;
-            assert_eq!(d.text("你好abcdefgh")?, BURST);
+            assert_eq!(d.text("你好")?, 2);
+            assert_eq!(d.text("")?, 0);
             assert!(d.chord(&["ctrl".into(), "alt".into()], &["s".into()])?);
             d.key("shift", Dir::Press)?;
             d.key("shift", Dir::Release)
         });
-        let all = ["你好abcdef in 1", "cas in 1", "s in 1", " in 1"];
+        let all = ["你 in 1", "好 in 1", "cas in 1", "s in 1", " in 1"];
         assert_eq!(seat.log(), all);
     }
 

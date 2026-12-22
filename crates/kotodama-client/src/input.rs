@@ -116,6 +116,11 @@ pub trait InputDriver {
     fn click(&mut self, b: MouseButton, count: u32) -> anyhow::Result<()> {
         (0..count).try_for_each(|_| self.button(b, Dir::Click))
     }
+    /// From now on the mouse does everything as if these keys were held. `false`: the caller has
+    /// to hold them.
+    fn with(&mut self, _mods: &[String]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// What lies under the pointer should notice it for a while.
     fn hover(&mut self) -> anyhow::Result<()> {
         Ok(())

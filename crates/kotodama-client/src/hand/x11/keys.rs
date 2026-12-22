@@ -11,6 +11,8 @@ pub struct Keys {
     syms: Vec<Keysym>,
     /// Keys without a meaning, to lend one to.
     pub spare: Vec<Keycode>,
+    /// One that never gets any. Among others it tells how far the server is.
+    pub mark: Option<Keycode>,
     /// Characters that have one for now.
     pub borrowed: Vec<(Keysym, Keycode)>,
 }
@@ -18,7 +20,7 @@ pub struct Keys {
 impl Keys {
     pub fn new(first: Keycode, per: u8, syms: Vec<Keysym>) -> Self {
         let per = (per as usize).max(1);
-        let spare = syms
+        let mut spare: Vec<Keycode> = syms
             .chunks(per)
             .enumerate()
             .filter(|(_, s)| s.iter().all(|x| *x == 0))
@@ -28,6 +30,7 @@ impl Keys {
             first,
             per,
             syms,
+            mark: spare.pop(),
             spare,
             borrowed: Vec::new(),
         }
@@ -144,7 +147,8 @@ mod tests {
 
     #[test]
     fn finds_keys_and_spares() {
-        // Codes 10 to 14: a digit, a letter, an empty one, the keypad, one that has no layouts.
+        // Codes 10 to 15: a digit, a letter, an empty one, the keypad, one that has no layouts,
+        // another empty one.
         let k = Keys::new(
             10,
             4,
@@ -154,6 +158,7 @@ mod tests {
                 0, 0, 0, 0, //
                 0xff9c, 0x31, 0, 0, //
                 0xffe1, 0, 0, 0, //
+                0, 0, 0, 0, //
             ],
         );
         assert_eq!(k.find('1' as u32, 0), Some((10, false)));
@@ -163,7 +168,7 @@ mod tests {
         assert_eq!(k.find(0x6c6, 1), Some((11, false)));
         assert_eq!(k.find(0x6c6, 2), None);
         assert_eq!(k.find(SHIFT, 1), Some((14, false)));
-        assert_eq!(k.spare, [12]);
+        assert_eq!((&k.spare[..], k.mark), (&[12][..], Some(15)));
         let mut set = Set::default();
         set[1] = 1 << 3;
         assert_eq!(k.all(is_letter), set);

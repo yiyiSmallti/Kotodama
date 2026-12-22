@@ -423,8 +423,11 @@ impl Detector {
             let key = sure || maybe;
             if key {
                 let letter = if sure { theirs.letter } else { any.letter };
+                // Shift may be the last to be let go.
+                let still = prev.is_some_and(|p| p.theirs.key || p.any.key);
                 model.typed_us.store(now_us, SeqCst);
-                model.word.store(letter, SeqCst);
+                model.word.fetch_and(still, SeqCst);
+                model.word.fetch_or(letter, SeqCst);
                 model.certain.store(sure, SeqCst);
             }
             if button {

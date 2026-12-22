@@ -44,7 +44,7 @@ kotodama-overlay = { workspace = true, optional = true }
 device_query = { version = "4", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", features = ["xinput", "xtest"], optional = true }
+x11rb = { version = "0.13", features = ["xinput", "xkb", "xtest"], optional = true }
 
 [dev-dependencies]
 kotodama-gateway.workspace = true

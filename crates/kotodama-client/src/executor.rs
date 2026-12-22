@@ -405,6 +405,19 @@ impl Ctx<'_> {
         out
     }
 
+    /// Uses the mouse with some keys held.
+    fn with_mods(
+        &mut self,
+        mods: &[String],
+        f: impl FnOnce(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !self.driver.with(mods)? {
+            return self.with_keys(mods, f);
+        }
+        let r = f(self);
+        r.and(self.driver.with(&[]).map(|_| ()))
+    }
+
     fn mods(list: &[String]) -> anyhow::Result<Vec<String>> {
         let mut out = Vec::new();
         for m in list {
@@ -456,7 +469,7 @@ impl Ctx<'_> {
                 let mods = Self::mods(modifiers)?;
                 let (button, count) = (*button, (*count).clamp(1, 3));
                 self.my_turn()?;
-                self.with_keys(&mods, |c| c.click(button, count))
+                self.with_mods(&mods, |c| c.click(button, count))
             }
             Action::MouseMove { to } => {
                 self.go(self.map(*to))?;
@@ -477,7 +490,7 @@ impl Ctx<'_> {
                 let mods = Self::mods(modifiers)?;
                 self.go(a)?;
                 self.my_turn()?;
-                self.with_keys(&mods, |c| c.drag(a, b))
+                self.with_mods(&mods, |c| c.drag(a, b))
             }
             Action::Scroll {
                 at,
@@ -542,6 +555,7 @@ impl Ctx<'_> {
                 self.with_keys(&keys, |c| {
                     let start = Instant::now();
                     while start.elapsed() < d && !c.cancelled() && !c.rig.occupied() {
+                        c.driver.rest(c.user());
                         std::thread::sleep(LOOK.min(d));
                     }
                     Ok(())
@@ -642,6 +656,9 @@ impl InputDriver for Marked {
         self.inner.cursor()
     }
     // None of these presses anything.
+    fn with(&mut self, mods: &[String]) -> anyhow::Result<bool> {
+        self.inner.with(mods)
+    }
     fn hover(&mut self) -> anyhow::Result<()> {
         self.inner.hover()
     }

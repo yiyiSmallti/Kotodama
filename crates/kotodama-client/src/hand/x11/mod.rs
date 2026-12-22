@@ -16,17 +16,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use kotodama_proto::MouseButton;
-use x11rb::connection::{Connection, SequenceNumber};
+use x11rb::connection::Connection;
 use x11rb::cookie::{Cookie, VoidCookie};
 use x11rb::protocol::xinput::{
     ChangeReason, ConnectionExt as _, DeviceClassData, DeviceId, DeviceType,
     EventMask as DeviceEvents, EventMode, GrabMode22, GrabOwner, GrabType, KeyEventFlags,
     ModifierMask, ValuatorMode, XIDeviceInfo, XIEventMask, XIPassiveGrabDeviceReply,
 };
+use x11rb::protocol::xkb::{ConnectionExt as _, Group};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
-    GrabMode, InputFocus, KeyButMask, Keycode, Keysym, MapState, Window, BUTTON_PRESS_EVENT,
-    BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+    GrabMode, GrabStatus, InputFocus, KeyButMask, Keycode, Keysym, MapState, ModMask, Window,
+    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    MOTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
@@ -35,7 +37,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
 use super::{shows, Act, Caught, Rect, Seat, Strokes, ARRIVE};
-use keys::{keysym, named, Keys, SHIFT};
+use keys::{keysym, named, Keys};
 
 mod keys;
 mod probe;
@@ -69,12 +71,25 @@ pub struct Desk {
     injected: Vec<DeviceId>,
     /// The windows whose keys are caught.
     guarded: Vec<Window>,
-    /// The user's key that the keyboard stands still at.
-    stop: Option<Stop>,
-    /// Keys of ours that the server has yet to come to, after that one.
-    queued: Vec<(Keycode, bool)>,
+    /// The key that the guard went off with. Until it is let go or passed on, the keyboard
+    /// stands still at every one.
+    trigger: Option<Keycode>,
+    /// The user's key that it stands still at.
+    stop: Option<Keycode>,
+    /// Keys of ours that the server has yet to come to. The `late` ones come after a key of the
+    /// user's, and are for nobody any more.
+    sent: Vec<(Keycode, bool)>,
+    late: Vec<(Keycode, bool)>,
+    /// There was one that writes something among those.
+    missed: bool,
     /// Those that we hold.
     held: Vec<Keycode>,
+    /// What is typed is in upper case for now.
+    upper: bool,
+    /// See [`Keys::mark`].
+    mark: Option<Keycode>,
+    /// A key of the user's that we press for them once more.
+    again: Option<Keycode>,
     /// The user may still hold one that went nowhere.
     dropped: Option<Keycode>,
     /// See [`Seat::placed`].
@@ -82,12 +97,6 @@ pub struct Desk {
     /// We want to know when a menu comes up, and one has.
     menus: bool,
     menu: bool,
-}
-
-struct Stop {
-    code: Keycode,
-    /// How far the server was with our requests.
-    at: SequenceNumber,
 }
 
 /// A window and what in it has the keyboard.
@@ -141,14 +150,22 @@ impl Desk {
             keyboard: None,
             injected: Vec::new(),
             guarded: Vec::new(),
+            trigger: None,
             stop: None,
-            queued: Vec::new(),
+            sent: Vec::new(),
+            late: Vec::new(),
+            missed: false,
             held: Vec::new(),
+            upper: false,
+            mark: None,
+            again: None,
             dropped: None,
             placed: false,
             menus: false,
             menu: false,
         };
+        let xkb = desk.conn.xkb_use_extension(1, 0)?.reply();
+        ensure!(xkb.is_ok_and(|x| x.supported), "the X server is too old");
         if let Err(e) = desk.meet_devices() {
             tracing::debug!("the X server does not tell devices apart: {e:#}");
         }
@@ -178,6 +195,61 @@ impl Desk {
         self.conn
             .xtest_fake_input(kind, detail, CURRENT_TIME, self.root, x as i16, y as i16, 0)?;
         Ok(())
+    }
+
+    /// Everything is as if these modifiers were held. Their keys would do, but each can be down
+    /// only once: we would let go of the user's as well.
+    fn lock(&self, mods: ModMask, on: bool) -> Result<()> {
+        let none = ModMask::from(0u16);
+        let now = if on { mods } else { none };
+        self.conn.xkb_latch_lock_state(
+            SHARED_KEYBOARD,
+            mods,
+            now,
+            false,
+            Group::M1,
+            none,
+            false,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// Which modifiers these keys are.
+    fn modifiers(&self, keys: &[Keycode]) -> Result<ModMask> {
+        let map = self.conn.get_modifier_mapping()?.reply()?;
+        let per = map.keycodes.len() / 8;
+        let bits = map.keycodes.chunks(per.max(1)).enumerate();
+        let ours = bits.filter(|(_, codes)| codes.iter().any(|c| keys.contains(c)));
+        Ok(ours.fold(0u16, |all, (i, _)| all | 1 << i).into())
+    }
+
+    /// The user's keys wait from now on. Not if a menu listens to them.
+    fn hush(&self) -> Result<bool> {
+        let (Some(keyboard), None) = (self.keyboard, self.trigger) else {
+            return Ok(false);
+        };
+        let r = self.conn.xinput_xi_grab_device(
+            self.root,
+            CURRENT_TIME,
+            NONE,
+            keyboard,
+            GrabMode::SYNC,
+            GrabMode::ASYNC,
+            GrabOwner::NO_OWNER,
+            &[u32::from(XIEventMask::KEY_PRESS)],
+        )?;
+        Ok(r.reply()?.status == GrabStatus::SUCCESS)
+    }
+
+    fn upper(&mut self, on: bool) -> Result<()> {
+        self.upper = on;
+        self.lock(ModMask::SHIFT, on)
+    }
+
+    fn send(&mut self, key: (Keycode, bool)) -> Result<()> {
+        self.sent.push(key);
+        self.fake_key(key)
     }
 
     fn fake_key(&self, (code, down): (Keycode, bool)) -> Result<()> {
@@ -211,7 +283,9 @@ impl Desk {
 
     fn keys(&mut self) -> Result<&mut Keys> {
         if self.keys.is_none() {
-            self.keys = Some(self.load_keys()?);
+            let keys = self.load_keys()?;
+            self.mark = keys.mark;
+            self.keys = Some(keys);
         }
         Ok(self.keys.as_mut().expect("just loaded"))
     }
@@ -337,7 +411,10 @@ impl Desk {
     }
 
     /// The keyboard goes on from where it stands still.
-    fn go_on(&self, how: EventMode) -> Result<()> {
+    fn go_on(&mut self, how: EventMode) -> Result<()> {
+        if how == EventMode::REPLAY_DEVICE {
+            self.trigger = None;
+        }
         if let Some(k) = self.keyboard {
             let c = &self.conn;
             c.xinput_xi_allow_events(CURRENT_TIME, k, how, 0, NONE)?;
@@ -345,10 +422,27 @@ impl Desk {
         Ok(())
     }
 
+    fn is_modifier(&self, code: Keycode) -> Result<bool> {
+        Ok(self.modifiers(&[code])? != ModMask::from(0u16))
+    }
+
+    /// The user was quicker.
+    fn give_way(&mut self) {
+        let writes = |k: &(Keycode, bool)| k.1 && Some(k.0) != self.mark;
+        self.missed |= self.sent.iter().any(writes);
+        self.late.append(&mut self.sent);
+    }
+
+    /// Whether any key of ours is down for now.
+    fn holds(&self) -> bool {
+        let passed = |k: &&(Keycode, bool)| !k.1 && !self.sent.contains(&(k.0, true));
+        !self.held.is_empty() || self.sent.iter().any(|k| passed(&k))
+    }
+
     /// Takes in what the server has to say. Returns whether it was anything about keys.
     fn hear(&mut self) -> Result<bool> {
         let mut any = false;
-        while let Some((event, at)) = self.conn.poll_for_event_with_sequence()? {
+        while let Some(event) = self.conn.poll_for_event()? {
             let (e, down) = match event {
                 Event::XinputKeyPress(e) => (e, true),
                 Event::XinputKeyRelease(e) => (e, false),
@@ -368,23 +462,56 @@ impl Desk {
                 _ => continue,
             };
             any = true;
-            let code = e.detail as u8;
-            let queued = self.queued.iter().position(|k| *k == (code, down));
-            if let Some(i) = queued.filter(|_| self.injected.contains(&e.sourceid)) {
-                // One of ours that comes too late.
-                self.queued.drain(..=i);
+            let (code, ours) = (e.detail as u8, self.injected.contains(&e.sourceid));
+            if down {
+                self.trigger.get_or_insert(code);
+            }
+            let is = |k: &(Keycode, bool)| ours && *k == (code, down);
+            // One that we hold repeats itself. Then it comes from no device.
+            let again = e.flags.contains(KeyEventFlags::KEY_REPEAT);
+            let passes = again && self.held.contains(&code);
+            if let Some(i) = self.late.iter().position(is) {
+                self.late.drain(..=i);
+            } else if let Some(i) = self.sent.iter().position(is) {
+                self.sent.drain(..=i);
+                if Some(code) != self.mark {
+                    self.go_on(EventMode::REPLAY_DEVICE)?;
+                    continue;
+                }
+                // Before the user's keys, which wait behind this one.
+                self.upper(false)?;
+            } else if passes {
+                self.go_on(EventMode::REPLAY_DEVICE)?;
+                continue;
             } else if down {
-                let again = e.flags.contains(KeyEventFlags::KEY_REPEAT);
-                // With a modifier of ours it would do something that nobody wants.
-                let crossed = !self.held.is_empty() && e.mods.base != 0;
-                if crossed {
+                let mods = e.mods.base | if self.upper { e.mods.locked } else { 0 };
+                let bent = (self.holds() || self.upper) && mods != 0;
+                self.again = self.again.filter(|k| !ours || *k != code);
+                if bent && self.held.is_empty() && !self.is_modifier(code)? {
+                    // The server was slow, and it got into the middle of ours. There it means
+                    // something else, so it has to come once more behind them.
+                    self.upper(false)?;
+                    self.give_way();
+                    self.late.push((code, false));
+                    for down in [false, true, false] {
+                        self.fake_key((code, down))?;
+                    }
+                    self.again = Some(code);
+                } else if bent && !self.held.is_empty() {
+                    // Nobody wants what it would do, and we hold on.
                     self.dropped = Some(code);
                 } else if !again || self.dropped != Some(code) {
-                    self.stop = Some(Stop { code, at });
+                    self.stop = Some(code);
+                    self.give_way();
                     continue;
                 }
             }
-            self.go_on(EventMode::SYNC_DEVICE)?;
+            if down || self.trigger != Some(code) {
+                self.go_on(EventMode::SYNC_DEVICE)?;
+            } else {
+                // The server has gone on by itself, and may stand still at the next one already.
+                self.trigger = None;
+            }
         }
         Ok(any)
     }
@@ -451,6 +578,10 @@ const ALL: DeviceId = 0;
 /// The cursors and keyboards that windows know of, one of each as a rule.
 const ALL_SHARED: DeviceId = 1;
 const ANY_KEY: u32 = 0;
+/// Stands for upper case. No key has this number.
+const UPPER: Keycode = 0;
+/// What XKB calls the keyboard that all windows know.
+const SHARED_KEYBOARD: u16 = 0x100;
 /// What XTEST calls a movement that starts from where the cursor is.
 const RELATIVE: u8 = 1;
 
@@ -473,9 +604,23 @@ impl Seat for Desk {
         Ok(self.state()? & u16::from(any) != 0)
     }
 
-    fn act(&mut self, what: &[Act]) -> Result<()> {
+    fn bent(&mut self) -> Result<bool> {
+        let any = KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
+        Ok(self.state()? & u16::from(any) != 0)
+    }
+
+    fn act(&mut self, what: &[Act], with: &[Keycode]) -> Result<()> {
         let mut clicked = false;
         self.hear()?;
+        let mods = match with {
+            [] => None,
+            _ => Some(self.modifiers(with)?),
+        };
+        // What the user types in the meantime must not become a shortcut.
+        let hushed = mods.is_some() && self.hush()?;
+        if let Some(mods) = mods {
+            self.lock(mods, true)?;
+        }
         (self.placed, self.menu) = (false, false);
         self.watch_menus(what.contains(&Act::Up(MouseButton::Right)))?;
         let number = |b| match b {
@@ -506,6 +651,14 @@ impl Seat for Desk {
             }
             clicked |= matches!(a, Act::Up(_) | Act::Wheel(..));
         }
+        if let Some(mods) = mods {
+            let r = if clicked { self.arrive() } else { Ok(()) };
+            self.lock(mods, false)?;
+            if let Some(keyboard) = self.keyboard.filter(|_| hushed) {
+                self.conn.xinput_xi_ungrab_device(CURRENT_TIME, keyboard)?;
+            }
+            r?;
+        }
         self.conn.flush()?;
         Ok(())
     }
@@ -533,16 +686,18 @@ impl Seat for Desk {
             .with_context(|| format!("no spare key for {key:?}"))
     }
 
-    fn spell(&mut self, text: &str, most: usize) -> Result<(usize, Strokes<Keycode>)> {
+    fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<Keycode>>> {
         let all: Vec<Option<Keysym>> = text.chars().map(keysym).collect();
         let wanted: Vec<Keysym> = all.iter().copied().flatten().collect();
         let (layout, lock) = self.layout()?;
         let there = |k: &Keys, s| k.find(s, layout).is_some();
-        let shift = self.keys()?.find(SHIFT, 0).context("no Shift key")?.0;
         self.lend(&wanted, there)?;
         let mut out = Vec::new();
-        for (i, sym) in all.iter().enumerate().take(most) {
-            let Some(sym) = *sym else { continue };
+        for sym in all.into_iter().take(most) {
+            let Some(sym) = sym else {
+                out.push(Vec::new());
+                continue;
+            };
             let find = |k: &Keys| {
                 let lent = k.lent(sym).map(|code| (code, false));
                 lent.or_else(|| k.find(sym, layout))
@@ -551,7 +706,7 @@ impl Seat for Desk {
             if key.is_none() {
                 // All spare keys are lent.
                 if !out.is_empty() {
-                    return Ok((i, out));
+                    break;
                 }
                 sleep(FORGET);
                 self.give_back_keys()?;
@@ -562,64 +717,64 @@ impl Seat for Desk {
             // Caps Lock turns letters round.
             let letter = u8::try_from(sym).is_ok_and(|c| c.is_ascii_alphabetic());
             let tap = [(code, true), (code, false)];
-            match upper != (lock && letter) {
-                true => out.extend([(shift, true), tap[0], tap[1], (shift, false)]),
-                false => out.extend(tap),
-            }
+            out.push(match upper != (lock && letter) {
+                true => vec![(UPPER, true), tap[0], tap[1], (UPPER, false)],
+                false => tap.to_vec(),
+            });
         }
-        Ok((all.len().min(most), out))
+        Ok(out)
     }
 
     fn strike(&mut self, keys: &[(Keycode, bool)]) -> Result<bool> {
         self.hear()?;
-        if self.stop.is_some() && keys.iter().any(|k| k.1) {
+        let taps = keys.iter().any(|k| k.1);
+        if self.stop.is_some() && taps {
             return Ok(false);
         }
-        // The guard would catch ours, too, so it is off for as long as it takes the server to
-        // press them. All that is one piece.
-        let guarded = std::mem::take(&mut self.guarded);
-        let keyboard = self.keyboard.unwrap_or(ALL);
-        let mut off = None;
-        for w in &guarded {
-            let at = ungrab(&self.conn, keyboard, *w)?.sequence_number();
-            off.get_or_insert(at);
-        }
-        for k in keys {
-            self.fake_key(*k)?;
-        }
-        let mut again = Vec::new();
-        for w in &guarded {
-            again.push((*w, grab(&self.conn, keyboard, *w)?));
-        }
-        self.conn.sync()?;
-        for (w, on) in again {
-            if on.reply().is_ok_and(|r| r.modifiers.is_empty()) {
-                self.guarded.push(w);
+        self.missed = false;
+        let guarded = !self.guarded.is_empty();
+        let mark = self.mark.filter(|_| guarded);
+        for &(code, down) in keys {
+            match (code, down) {
+                (UPPER, true) => self.upper(true)?,
+                (UPPER, false) => {
+                    if let Some(mark) = mark {
+                        self.send((mark, true))?;
+                        self.send((mark, false))?;
+                    }
+                }
+                // None of ours is down that did not get through.
+                (_, false) if !taps && !self.held.contains(&code) => {}
+                key => self.send(key)?,
             }
         }
-        for (code, down) in keys {
-            self.held.retain(|k| k != code);
-            if *down {
-                self.held.push(*code);
+        // The guard stops at ours as well, and lets each of them pass. What the user types in
+        // the meantime waits behind them all.
+        let comes = |k: &(Keycode, bool)| k.1 || Some(k.0) == mark;
+        while guarded && (self.sent.iter().any(comes) || self.again.is_some()) {
+            self.conn.sync()?;
+            // Nothing is heard of them if a menu has the keyboard.
+            if !self.hear()? {
+                break;
             }
         }
-        self.hear()?;
-        let quicker = |s: &Stop| off.is_none_or(|off| s.at < off);
-        if !self.stop.as_ref().is_some_and(quicker) {
-            return Ok(true);
+        self.again = None;
+        if self.upper {
+            self.upper(false)?;
         }
-        // Ours wait behind it. None that is only down must stay so.
-        self.queued.extend(keys);
-        for code in std::mem::take(&mut self.held) {
-            if keys.contains(&(code, true)) {
-                self.fake_key((code, false))?;
-                self.queued.push((code, false));
-            } else {
+        for &(code, down) in keys {
+            self.held.retain(|k| *k != code);
+            if down && !self.missed {
                 self.held.push(code);
+            } else if down && !keys.contains(&(code, false)) {
+                self.fake_key((code, false))?;
+                self.late.push((code, false));
             }
         }
+        // Nothing is heard of keys that go up again.
+        self.sent.clear();
         self.conn.flush()?;
-        Ok(false)
+        Ok(!self.missed)
     }
 
     fn pressed(&mut self) -> Result<bool> {
@@ -744,7 +899,7 @@ impl Seat for Desk {
     fn caught(&mut self) -> Result<Caught> {
         self.hear()?;
         self.conn.flush()?;
-        let Some(code) = self.stop.as_ref().map(|s| s.code) else {
+        let Some(code) = self.stop else {
             return Ok(Caught::Nothing);
         };
         let esc = named("escape").and_then(|esc| self.keys().ok()?.find(esc, 0));
@@ -755,10 +910,10 @@ impl Seat for Desk {
     }
 
     fn forget(&mut self) -> Result<()> {
-        let Some(stop) = self.stop.take() else {
+        if self.stop.is_none() {
             return Ok(());
-        };
-        self.dropped = Some(stop.code);
+        }
+        self.dropped = self.stop.take();
         self.go_on(EventMode::SYNC_DEVICE)?;
         // Ours that wait go the same way. The next one of the user's is another matter.
         loop {
@@ -771,14 +926,14 @@ impl Seat for Desk {
 
     fn pass_on(&mut self) -> Result<()> {
         self.hear()?;
-        if self.stop.is_some() && !self.queued.is_empty() {
+        if self.stop.is_some() && !self.late.is_empty() {
             // Ours that wait behind it must not get there as well.
             let now = self.place()?;
             self.guard(&[now])?;
             self.play()?;
             self.guard(&[])?;
         }
-        self.queued.clear();
+        self.late.clear();
         self.play()
     }
 
