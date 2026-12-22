@@ -36,7 +36,8 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
-use super::{shows, Act, Caught, Rect, Seat, Strokes, ARRIVE};
+use super::set::Set;
+use super::{minus, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, ARRIVE};
 use keys::{keysym, named, Keys};
 
 mod ime;
@@ -54,6 +55,11 @@ const FORGET: Duration = Duration::from_millis(150);
 const EACH: Duration = Duration::from_millis(8);
 /// One that can may take this long, or it hangs.
 const HANGS: Duration = Duration::from_secs(1);
+/// So often a movement is tried.
+const TRIES: usize = 5;
+/// So far the user's mouse moves within the moment that ours take. A way that is not longer is not
+/// worth a second try.
+const HAIR: i32 = 12;
 /// What it has told an input method is there then.
 const ARRIVES: Duration = Duration::from_millis(10);
 /// IBus writes some characters itself and hands the keys of others back to the program, which
@@ -238,10 +244,64 @@ impl Desk {
     }
 
     /// Injects something, when it is sent.
-    fn fake(&self, kind: u8, detail: u8, (x, y): (i32, i32)) -> Result<()> {
+    fn fake(&self, kind: u8, detail: u8, (x, y): Way) -> Result<()> {
         self.conn
             .xtest_fake_input(kind, detail, CURRENT_TIME, self.root, x as i16, y as i16, 0)?;
         Ok(())
+    }
+
+    /// Takes the cursor there from wherever it is, and tells how far that is.
+    fn go(&self, to: Way) -> Result<Way> {
+        let from = self.settled()?;
+        let (now, way) = self.push(from, minus(to, from))?;
+        // The mouse moves on all the time. The rest goes along with what comes next.
+        let rest = minus(to, now);
+        self.fake(MOTION_NOTIFY_EVENT, RELATIVE, rest)?;
+        Ok(plus(way, rest))
+    }
+
+    /// Moves the cursor by so much. Tells where it is then, and how far we have moved it.
+    ///
+    /// The server does not guard our movements against those of the user's mouse. If both come at
+    /// the same moment, it may forget one of them. A click would end up in the user's window then,
+    /// or their cursor would stay in ours. So have a look, and try again.
+    fn push(&self, mut from: Way, by: Way) -> Result<(Way, Way)> {
+        let far = |way: Way| way.0.abs() + way.1.abs();
+        let mut way = (0, 0);
+        for n in 0..TRIES {
+            let left = minus(by, way);
+            match n {
+                0 | 1 => self.fake(MOTION_NOTIFY_EVENT, RELATIVE, left)?,
+                // Desktops may have barriers. This jumps over them.
+                _ => self.fake(MOTION_NOTIFY_EVENT, ABSOLUTE, plus(from, left))?,
+            }
+            let now = self.settled()?;
+            let went = minus(now, from);
+            // The user has moved it a little further, or back.
+            if far(minus(left, went)) <= far(went) || far(left) <= HAIR {
+                return Ok((now, by));
+            }
+            tracing::trace!("the cursor went {went:?} instead of {left:?}");
+            if far(went) > HAIR {
+                way = plus(way, went);
+            }
+            from = now;
+        }
+        Ok((from, way))
+    }
+
+    /// Where the cursor is.
+    fn at(&self) -> Result<Way> {
+        let p = self.conn.query_pointer(self.root)?.reply()?;
+        Ok((p.root_x.into(), p.root_y.into()))
+    }
+
+    /// Where the cursor really is. What the mouse has sent before our last movement may be seen
+    /// to only after it, and the mouse goes on from there. Another one that leads nowhere puts
+    /// that right.
+    fn settled(&self) -> Result<Way> {
+        self.fake(MOTION_NOTIFY_EVENT, RELATIVE, (0, 0))?;
+        self.at()
     }
 
     /// Everything is as if these modifiers were held. Their keys would do, but each can be down
@@ -781,7 +841,8 @@ const ANY_KEY: u32 = 0;
 const UPPER: Keycode = 0;
 /// What XKB calls the keyboard that all windows know.
 const SHARED_KEYBOARD: u16 = 0x100;
-/// What XTEST calls a movement that starts from where the cursor is.
+/// What XTEST calls a movement to a place, and one from wherever the cursor is.
+const ABSOLUTE: u8 = 0;
 const RELATIVE: u8 = 1;
 
 /// Not a device, but what programs inject.
@@ -793,9 +854,8 @@ impl Seat for Desk {
     type Window = Place;
     type Key = Keycode;
 
-    fn cursor(&mut self) -> Result<(i32, i32)> {
-        let p = self.conn.query_pointer(self.root)?.reply()?;
-        Ok((p.root_x as i32, p.root_y as i32))
+    fn cursor(&mut self) -> Result<Way> {
+        self.at()
     }
 
     fn holding(&mut self) -> Result<bool> {
@@ -808,8 +868,8 @@ impl Seat for Desk {
         Ok(self.state()? & u16::from(any) != 0)
     }
 
-    fn act(&mut self, what: &[Act], with: &[Keycode]) -> Result<()> {
-        let mut clicked = false;
+    fn act(&mut self, what: &[Act], with: &[Keycode]) -> Result<Way> {
+        let (mut clicked, mut way) = (false, (0, 0));
         self.hear()?;
         let mods = match with {
             [] => None,
@@ -832,12 +892,17 @@ impl Seat for Desk {
         };
         for a in what {
             match *a {
-                Act::Go(to) => self.fake(MOTION_NOTIFY_EVENT, 0, to)?,
-                Act::Shift(by) => {
+                Act::Go(to) => way = plus(way, self.go(to)?),
+                Act::Back(so_far) => {
                     if clicked {
                         self.arrive()?;
                     }
-                    self.fake(MOTION_NOTIFY_EVENT, RELATIVE, by)?;
+                    self.hear()?;
+                    // Else they have put it somewhere themselves.
+                    if !self.placed {
+                        self.push(self.settled()?, minus((0, 0), plus(so_far, way)))?;
+                    }
+                    way = (0, 0);
                 }
                 Act::Down(b) => self.fake_button(number(b), true)?,
                 Act::Up(b) => self.fake_button(number(b), false)?,
@@ -862,7 +927,7 @@ impl Seat for Desk {
             r?;
         }
         self.conn.flush()?;
-        Ok(())
+        Ok(way)
     }
 
     fn placed(&mut self) -> Result<bool> {
@@ -998,8 +1063,10 @@ impl Seat for Desk {
         r
     }
 
-    fn pressed(&mut self) -> Result<bool> {
-        Ok(self.conn.query_keymap()?.reply()?.keys != [0; 32])
+    fn pressed(&mut self) -> Result<Set> {
+        let down = self.conn.query_keymap()?.reply()?.keys;
+        let is_down = |key: &u16| down[usize::from(key / 8)] >> (key % 8) & 1 != 0;
+        Ok((0..256).filter(is_down).collect())
     }
 
     fn focus(&mut self) -> Result<Option<Place>> {
@@ -1039,7 +1106,7 @@ impl Seat for Desk {
         Ok(())
     }
 
-    fn under(&mut self, (x, y): (i32, i32)) -> Result<Option<Place>> {
+    fn under(&mut self, (x, y): Way) -> Result<Option<Place>> {
         if !self.managed {
             return Ok(None);
         }

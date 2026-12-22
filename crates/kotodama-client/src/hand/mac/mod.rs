@@ -20,9 +20,10 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{CGEventFlags as Flags, *};
 use tracing::debug;
 
-use super::{off, shows, Act, Caught, Rect, Seat, Strokes, SETTLE};
+use super::set::Set;
+use super::{minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, SETTLE};
 use guard::Guard;
-use keys::{layout, modifier, named, shifted, CAPS_LOCK, RETURN, TAB};
+use keys::{layout, modifier, named, shifted, IDLE, RETURN, TAB};
 
 mod guard;
 mod keys;
@@ -100,7 +101,7 @@ pub struct Desk {
     before: Vec<u32>,
     came: Vec<u32>,
     /// The last click, and how many it was in a row.
-    last: Option<(Instant, MouseButton, (i32, i32), i64)>,
+    last: Option<(Instant, MouseButton, Way, i64)>,
     /// What we hold: a button, modifiers, and keys, and when the last of these is due once more.
     button: Option<MouseButton>,
     flags: Flags,
@@ -109,7 +110,7 @@ pub struct Desk {
 }
 
 /// Where the cursor is. It has no place while somebody else uses the computer.
-fn cursor() -> Option<(i32, i32)> {
+fn cursor() -> Option<Way> {
     let e = CGEvent::new(None)?;
     let at = CGEvent::location(Some(&e));
     Some((at.x.round() as i32, at.y.round() as i32))
@@ -235,7 +236,7 @@ impl Desk {
         })
     }
 
-    fn mouse(&self, what: CGEventType, b: MouseButton, at: (i32, i32), with: Flags) -> Result<()> {
+    fn mouse(&self, what: CGEventType, b: MouseButton, at: Way, with: Flags) -> Result<()> {
         let b = match b {
             MouseButton::Left => CGMouseButton::Left,
             MouseButton::Right => CGMouseButton::Right,
@@ -254,7 +255,7 @@ impl Desk {
         Ok(())
     }
 
-    fn go(&self, at: (i32, i32), with: Flags) -> Result<()> {
+    fn go(&self, at: Way, with: Flags) -> Result<()> {
         let what = match self.button {
             None => CGEventType::MouseMoved,
             Some(MouseButton::Left) => CGEventType::LeftMouseDragged,
@@ -264,7 +265,7 @@ impl Desk {
         self.mouse(what, self.button.unwrap_or(MouseButton::Left), at, with)
     }
 
-    fn click(&mut self, b: MouseButton, down: bool, at: (i32, i32), with: Flags) -> Result<()> {
+    fn click(&mut self, b: MouseButton, down: bool, at: Way, with: Flags) -> Result<()> {
         let what = match (b, down) {
             (MouseButton::Left, true) => CGEventType::LeftMouseDown,
             (MouseButton::Left, false) => CGEventType::LeftMouseUp,
@@ -283,7 +284,7 @@ impl Desk {
         self.mouse(what, b, at, with)
     }
 
-    fn wheel(&self, dx: i32, dy: i32, at: (i32, i32), with: Flags) -> Result<()> {
+    fn wheel(&self, dx: i32, dy: i32, at: Way, with: Flags) -> Result<()> {
         for i in 0..dx.unsigned_abs().max(dy.unsigned_abs()) as i32 {
             let step = |n: i32| if i < n.abs() { n.signum() * LINES } else { 0 };
             // Up is where the finger goes, not the page, and left as well.
@@ -299,7 +300,7 @@ impl Desk {
     }
 
     /// The window that is about to be clicked gets the keyboard.
-    fn go_ahead(&mut self, to: (i32, i32)) -> Result<()> {
+    fn go_ahead(&mut self, to: Way) -> Result<()> {
         let Some(w) = self.under(to)? else {
             return Ok(());
         };
@@ -347,7 +348,7 @@ impl Desk {
     }
 }
 
-fn place((x, y): (i32, i32)) -> CGPoint {
+fn place((x, y): Way) -> CGPoint {
     CGPoint::new(x.into(), y.into())
 }
 
@@ -355,7 +356,7 @@ impl Seat for Desk {
     type Window = Win;
     type Key = Key;
 
-    fn cursor(&mut self) -> Result<(i32, i32)> {
+    fn cursor(&mut self) -> Result<Way> {
         cursor().context("there is no cursor; is the screen locked?")
     }
 
@@ -363,7 +364,7 @@ impl Seat for Desk {
         Ok(button_down())
     }
 
-    fn act(&mut self, what: &[Act], with: &[Key]) -> Result<()> {
+    fn act(&mut self, what: &[Act], with: &[Key]) -> Result<Way> {
         let flags = with.iter().filter_map(|k| modifier(k.code));
         let flags = flags.fold(self.flags, |all, (f, side)| {
             all | f | Flags::from_bits_retain(side)
@@ -377,15 +378,20 @@ impl Seat for Desk {
             self.before = menus();
             self.came.clear();
             self.go_ahead(to.unwrap_or(at))?;
+            // That took a moment.
+            at = self.cursor()?;
         }
+        let mut way = (0, 0);
         for a in what {
             match *a {
                 Act::Go(to) => {
+                    way = plus(way, minus(to, at));
                     at = to;
                     self.go(at, flags)?;
                 }
-                Act::Shift(by) => {
-                    at = (at.0 + by.0, at.1 + by.1);
+                Act::Back(so_far) => {
+                    at = minus(at, plus(so_far, way));
+                    way = (0, 0);
                     self.go(at, Flags::empty())?;
                 }
                 Act::Down(b) => self.click(b, true, at, flags)?,
@@ -398,7 +404,7 @@ impl Seat for Desk {
         while start.elapsed() < MOVES && off(at, self.cursor()?) {
             sleep(Duration::from_micros(500));
         }
-        Ok(())
+        Ok(way)
     }
 
     fn menu(&mut self) -> Result<bool> {
@@ -476,8 +482,9 @@ impl Seat for Desk {
         Ok(())
     }
 
-    fn pressed(&mut self) -> Result<bool> {
-        Ok((0..0x7f).any(|k| k != CAPS_LOCK && is_down(k)))
+    fn pressed(&mut self) -> Result<Set> {
+        let keys = (0..0x7f).filter(|k| !IDLE.contains(k));
+        Ok(keys.filter(|k| is_down(*k)).collect())
     }
 
     fn focus(&mut self) -> Result<Option<Win>> {
@@ -494,7 +501,7 @@ impl Seat for Desk {
         Ok(())
     }
 
-    fn under(&mut self, (x, y): (i32, i32)) -> Result<Option<Win>> {
+    fn under(&mut self, (x, y): Way) -> Result<Option<Win>> {
         for w in shown() {
             let r = w.rect;
             let there = (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y);

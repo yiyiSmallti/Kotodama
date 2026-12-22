@@ -12,8 +12,11 @@ use crate::hand::set::Set;
 pub const ESCAPE: u16 = 0x35;
 pub const RETURN: u16 = 0x24;
 pub const TAB: u16 = 0x30;
-/// It says whether it is on, not whether somebody holds it.
-pub const CAPS_LOCK: u16 = 0x39;
+const CAPS_LOCK: u16 = 0x39;
+const FN: u16 = 0x3f;
+/// These do nothing by themselves. The first one says whether it is on, not whether somebody
+/// holds it, and the other one may stay down for ever.
+pub const IDLE: [u16; 2] = [CAPS_LOCK, FN];
 
 /// The number of a key that has a name.
 pub fn named(key: &str) -> Option<u16> {
@@ -62,7 +65,7 @@ pub fn modifier(code: u16) -> Option<(Flags, u64)> {
         0x3b => (Flags::MaskControl, 0x0001),
         0x3e => (Flags::MaskControl, 0x2000),
         CAPS_LOCK => (Flags::MaskAlphaShift, 0),
-        0x3f => (Flags::MaskSecondaryFn, 0),
+        FN => (Flags::MaskSecondaryFn, 0),
         _ => return None,
     })
 }

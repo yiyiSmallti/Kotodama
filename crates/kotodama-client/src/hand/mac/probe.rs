@@ -11,7 +11,7 @@ use anyhow::{ensure, Result};
 use objc2_core_foundation::{CFRetained, CFRunLoopMode, CFString};
 use objc2_core_graphics::*;
 
-use super::keys::{is_chord, is_end, is_letter, CAPS_LOCK, ESCAPE};
+use super::keys::{is_chord, is_end, is_letter, ESCAPE, IDLE};
 use super::tap::{mark, stroke, Tap, KEYS};
 use super::{button_down, cursor, is_down, sys, OURS, THEIRS};
 use crate::hand::set::Set;
@@ -140,7 +140,7 @@ impl InputProbe for Probe {
         let mut tapped = Down::default();
         for s in all {
             let (now, once, n) = match s.what {
-                What::Key(CAPS_LOCK) => continue,
+                What::Key(n) if IDLE.contains(&n) => continue,
                 What::Key(n) => (&mut self.down.keys, &mut tapped.keys, n),
                 What::Button(n) => (&mut self.down.buttons, &mut tapped.buttons, n),
             };

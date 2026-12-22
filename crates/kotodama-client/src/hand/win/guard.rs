@@ -22,12 +22,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::probe::heard;
-use super::{front, ime, send, stroke, Hwnd, OURS, THEIRS};
+use super::{front, send, stroke, Hwnd, OURS, THEIRS};
 use crate::hand::Caught;
 
-/// An input method is there for a window so long after that has got the keyboard. What is typed
-/// earlier may be lost.
-const WARMS_UP: Duration = Duration::from_millis(60);
+/// A window that is given the keyboard and does not have it by then does not want it.
+const COMES: Duration = Duration::from_millis(100);
 /// If nobody asks for what was caught within this time, nobody will.
 const FORGOTTEN: Duration = Duration::from_secs(1);
 /// Has the thread give it back.
@@ -48,9 +47,9 @@ struct State {
     /// What the user has typed since the first was caught, and when that was.
     waiting: VecDeque<Key>,
     since: Option<Instant>,
-    /// When their own window was about to get the keyboard back. Until it is ready for them, keys
-    /// are caught there, too.
-    given: Option<Instant>,
+    /// Their own window, which is about to get the keyboard back. As long as nobody has it, keys
+    /// would get lost. So they are caught until then.
+    given: Option<Hwnd>,
     /// They may still hold one that went nowhere.
     dropped: Option<VIRTUAL_KEY>,
 }
@@ -137,6 +136,10 @@ impl Guard {
         Ok(())
     }
 
+    pub fn guards(&self, w: Hwnd) -> bool {
+        self.shared.state().windows.contains(&w)
+    }
+
     /// Whether the user types, and waits for us to let it through.
     pub fn holds(&self) -> bool {
         self.shared.state().since.is_some()
@@ -179,15 +182,13 @@ impl Guard {
     /// This window gets the keyboard at any moment.
     pub fn about_to(&self, w: Hwnd) {
         let mut s = self.shared.state();
-        if !s.windows.is_empty() && !s.windows.contains(&w) {
-            s.given = Some(Instant::now());
-        }
+        s.given = Some(w).filter(|w| !s.windows.is_empty() && !s.windows.contains(w));
     }
 
     pub fn pass_on(&self) -> Result<()> {
-        let given = self.shared.state().given;
-        if let Some(t) = given.filter(|_| ime::is_on()) {
-            sleep(WARMS_UP.saturating_sub(t.elapsed()));
+        let (given, start) = (self.shared.state().given, Instant::now());
+        while given.is_some_and(|w| !w.listens()) && start.elapsed() < COMES {
+            sleep(Duration::from_millis(1));
         }
         self.shared.pass_on()
     }

@@ -27,10 +27,10 @@ use tracing::{debug, warn};
 
 use crate::input::{Dir, InputDriver, User};
 use crate::takeover::{InputProbe, NativeProbe};
+use set::{Held, Set};
 
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg(not(target_os = "linux"))]
 mod set;
 #[cfg(windows)]
 mod win;
@@ -93,12 +93,24 @@ pub fn probe() -> Result<Box<dyn InputProbe>> {
     Ok(Box::new(NativeProbe::open()?))
 }
 
+/// A place, or how far it is from one to another.
+type Way = (i32, i32);
+
+fn plus(a: Way, b: Way) -> Way {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+fn minus(a: Way, b: Way) -> Way {
+    (a.0 - b.0, a.1 - b.1)
+}
+
 /// What is done with the mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Act {
-    Go((i32, i32)),
-    /// By so much, from wherever it is by then.
-    Shift((i32, i32)),
+    Go(Way),
+    /// The way that all this has taken it, and this one, but in the other direction, from wherever
+    /// it is by then.
+    Back(Way),
     Down(MouseButton),
     Up(MouseButton),
     /// By so many notches to the right and down.
@@ -123,7 +135,7 @@ trait Seat {
     type Window: Copy + PartialEq + Debug;
     type Key: Copy;
 
-    fn cursor(&mut self) -> Result<(i32, i32)>;
+    fn cursor(&mut self) -> Result<Way>;
     /// Whether a button of the mouse is down, whoever holds it.
     fn holding(&mut self) -> Result<bool>;
     /// Whether a key is down that changes what a click does.
@@ -131,8 +143,9 @@ trait Seat {
         Ok(false)
     }
     /// Does all of this in one piece, as far as the system can, `with` these keys held: nothing
-    /// of the user's gets in between.
-    fn act(&mut self, what: &[Act], with: &[Self::Key]) -> Result<()>;
+    /// of the user's gets in between. Tells how far that has taken the cursor, without what the
+    /// user themselves has moved it.
+    fn act(&mut self, what: &[Act], with: &[Self::Key]) -> Result<Way>;
     /// Whether the user, and not we, put the cursor where it is, with something that knows its
     /// place on the screen, such as a pen.
     fn placed(&mut self) -> Result<bool> {
@@ -168,14 +181,14 @@ trait Seat {
         Ok(())
     }
     /// Whether any key is down, whoever holds it.
-    fn pressed(&mut self) -> Result<bool>;
+    fn pressed(&mut self) -> Result<Set>;
 
     /// The window that has the keyboard.
     fn focus(&mut self) -> Result<Option<Self::Window>>;
     /// Gives a window the keyboard, and brings it to the front if it `raise`s.
     fn activate(&mut self, w: Self::Window, raise: bool) -> Result<()>;
     /// The window at that place, if a click gives it the keyboard.
-    fn under(&mut self, at: (i32, i32)) -> Result<Option<Self::Window>>;
+    fn under(&mut self, at: Way) -> Result<Option<Self::Window>>;
     /// Whether enough of a window can be seen to work in it.
     fn visible(&mut self, w: Self::Window) -> Result<bool>;
     /// Whether they belong to the same program.
@@ -236,9 +249,9 @@ const GLANCE: Duration = Duration::from_millis(20);
 /// The user's cursor is with the model.
 struct Loan {
     /// How far the model has moved it, all in all.
-    way: (i32, i32),
+    way: Way,
     /// Where the model put it.
-    put: (i32, i32),
+    put: Way,
     /// It only hovers, until then.
     until: Option<Instant>,
 }
@@ -277,6 +290,8 @@ struct Borrow<S: Seat> {
     busy: bool,
     /// When they last had a menu open.
     chose: Option<Instant>,
+    /// The keys that they hold.
+    held: Held,
     /// See [`User::bout`].
     bout: u32,
     /// The window it clicked into, and when. That may be about to get the keyboard.
@@ -285,7 +300,7 @@ struct Borrow<S: Seat> {
     /// When it last clicked at all.
     tapped: Option<Instant>,
     /// Where the user kept the mouse still just before a click, and when.
-    still: Option<((i32, i32), Instant)>,
+    still: Option<(Way, Instant)>,
     /// When it was done.
     acted: Instant,
     /// What comes up until then is its doing.
@@ -294,8 +309,9 @@ struct Borrow<S: Seat> {
 }
 
 /// How far the cursor is from there. Systems round, so a hair's breadth is nothing.
-fn off(from: (i32, i32), to: (i32, i32)) -> bool {
-    (to.0 - from.0).abs().max((to.1 - from.1).abs()) > 2
+fn off(from: Way, to: Way) -> bool {
+    let way = minus(to, from);
+    way.0.abs().max(way.1.abs()) > 2
 }
 
 /// A window on the desktop.
@@ -343,6 +359,7 @@ impl<S: Seat> Borrow<S> {
             struck: 0,
             busy: false,
             chose: None,
+            held: Held::new(now),
             bout: 0,
             hit: None,
             clicked: None,
@@ -354,7 +371,7 @@ impl<S: Seat> Borrow<S> {
         }
     }
 
-    fn os(&self, p: Point) -> (i32, i32) {
+    fn os(&self, p: Point) -> Way {
         let (o, s) = (self.realm.origin, self.realm.scale.max(0.1));
         (
             o.0 + (p.x as f32 / s).round() as i32,
@@ -400,17 +417,17 @@ impl<S: Seat> Borrow<S> {
 
     /// Takes the cursor to the model's pointer, and does something there.
     fn act(&mut self, what: &[Act]) -> Result<()> {
-        let to = self.os(self.at);
-        let now = self.seat.cursor()?;
-        let loan = self.loan.get_or_insert(Loan {
-            way: (0, 0),
-            put: now,
+        let put = self.os(self.at);
+        let way = self
+            .seat
+            .act(&[&[Act::Go(put)], what].concat(), &self.with)?;
+        let so_far = self.loan.take().map_or((0, 0), |l| l.way);
+        self.loan = Some(Loan {
+            way: plus(so_far, way),
+            put,
             until: None,
         });
-        loan.way = (loan.way.0 + to.0 - now.0, loan.way.1 + to.1 - now.1);
-        (loan.put, loan.until) = (to, None);
-        let all = [&[Act::Go(to)], what].concat();
-        self.seat.act(&all, &self.with)
+        Ok(())
     }
 
     /// The same, but the cursor is back at once, unless it was there already.
@@ -418,18 +435,16 @@ impl<S: Seat> Borrow<S> {
         if self.loan.is_some() {
             return self.act(what);
         }
-        let to = self.os(self.at);
-        let now = self.seat.cursor()?;
-        let back = Act::Shift((now.0 - to.0, now.1 - to.1));
-        let all = [&[Act::Go(to)], what, &[back]].concat();
-        self.seat.act(&all, &self.with)
+        let there = [Act::Go(self.os(self.at))];
+        let all = [&there, what, &[Act::Back((0, 0))]].concat();
+        self.seat.act(&all, &self.with).map(|_| ())
     }
 
     fn give_back(&mut self) -> Result<()> {
         match self.loan.take() {
-            Some(loan) if !self.seat.placed()? => self
-                .seat
-                .act(&[Act::Shift((-loan.way.0, -loan.way.1))], &[]),
+            Some(loan) if !self.seat.placed()? => {
+                self.seat.act(&[Act::Back(loan.way)], &[]).map(|_| ())
+            }
             _ => Ok(()),
         }
     }
@@ -722,7 +737,7 @@ impl<S: Seat> Borrow<S> {
         // Keys that are not caught would mix with ours.
         let mixes = !self.guarded || self.theirs == self.seen;
         let turn = self.busy && !self.guarded && self.struck >= TURN;
-        Ok(turn || mixes && self.keys == 0 && self.seat.pressed()?)
+        Ok(turn || mixes && self.keys == 0 && self.pressed()?)
     }
 
     /// Presses keys that belong together. False if the user goes first.
@@ -734,6 +749,11 @@ impl<S: Seat> Borrow<S> {
         self.struck += n;
         sleep(PACE * n as u32);
         Ok(true)
+    }
+
+    /// Whether a key is down.
+    fn pressed(&mut self) -> Result<bool> {
+        Ok(self.held.any(self.seat.pressed()?, Instant::now()))
     }
 
     /// Whether the user has a menu or the like open. Finding that out may take a while, and we
@@ -760,7 +780,7 @@ impl<S: Seat> Borrow<S> {
                 return Ok(false);
             }
         }
-        if self.seat.pressed()? || user.lately && self.chooses(user.word)? {
+        if self.pressed()? || user.lately && self.chooses(user.word)? {
             return Ok(false);
         }
         if !self.kept {
@@ -873,7 +893,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
         self.wait_for_it(DRAG)?;
         // The click may take the keyboard elsewhere, and an input method does not like that in the
         // middle of a word.
-        Ok(!self.seat.pressed()?)
+        Ok(!self.pressed()?)
     }
 
     fn click(&mut self, b: MouseButton, count: u32) -> Result<()> {
@@ -1038,7 +1058,7 @@ mod tests {
     impl Seat for Fake {
         type Window = u32;
         type Key = char;
-        fn cursor(&mut self) -> Result<(i32, i32)> {
+        fn cursor(&mut self) -> Result<Way> {
             Ok(self.0.borrow().cursor)
         }
         fn holding(&mut self) -> Result<bool> {
@@ -1053,17 +1073,20 @@ mod tests {
             w.bent = w.bent.saturating_sub(1);
             Ok(any)
         }
-        fn act(&mut self, what: &[Act], with: &[char]) -> Result<()> {
+        fn act(&mut self, what: &[Act], with: &[char]) -> Result<Way> {
             let mut w = self.0.borrow_mut();
+            let mut way = (0, 0);
             let mut all: Vec<_> = with.iter().map(|k| format!("with {k}")).collect();
             for a in what {
                 all.push(match *a {
                     Act::Go(to) => {
+                        way = plus(way, minus(to, w.cursor));
                         w.cursor = to;
                         format!("go {} {}", to.0, to.1)
                     }
-                    Act::Shift(by) => {
-                        w.cursor = (w.cursor.0 + by.0, w.cursor.1 + by.1);
+                    Act::Back(so_far) => {
+                        w.cursor = minus(w.cursor, plus(so_far, way));
+                        way = (0, 0);
                         format!("back to {} {}", w.cursor.0, w.cursor.1)
                     }
                     Act::Down(_) => {
@@ -1079,7 +1102,7 @@ mod tests {
                 });
             }
             w.log.push(all.join(", "));
-            Ok(())
+            Ok(way)
         }
         fn placed(&mut self) -> Result<bool> {
             Ok(self.0.borrow().pen)
@@ -1119,8 +1142,8 @@ mod tests {
             w.log.push(line);
             Ok(true)
         }
-        fn pressed(&mut self) -> Result<bool> {
-            Ok(self.0.borrow().holds)
+        fn pressed(&mut self) -> Result<Set> {
+            Ok(Set::from_iter(self.0.borrow().holds.then_some(7)))
         }
         fn focus(&mut self) -> Result<Option<u32>> {
             Ok(Some(self.0.borrow().focus).filter(|w| *w != 0))
@@ -1134,7 +1157,7 @@ mod tests {
             }
             Ok(())
         }
-        fn under(&mut self, _: (i32, i32)) -> Result<Option<u32>> {
+        fn under(&mut self, _: Way) -> Result<Option<u32>> {
             Ok(Some(self.0.borrow().under).filter(|w| *w != 0))
         }
         fn visible(&mut self, w: u32) -> Result<bool> {

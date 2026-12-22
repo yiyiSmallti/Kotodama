@@ -18,7 +18,8 @@ use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{shows, Act, Caught, Rect, Seat, Strokes, SETTLE};
+use super::set::Set;
+use super::{minus, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, SETTLE};
 use guard::Guard;
 use keys::{is_chord, is_modifier, is_shift, named, scan, shifted, writes};
 use probe::PLACED;
@@ -36,6 +37,8 @@ const THEIRS: usize = super::THEIRS as usize;
 /// A key that is held repeats itself after a while.
 const REPEAT: Duration = Duration::from_millis(500);
 const REPEATS: Duration = Duration::from_millis(33);
+/// What looks like a menu and stays for longer is something else.
+const STAYS: Duration = Duration::from_secs(6);
 
 pub struct Desk {
     guard: Guard,
@@ -44,6 +47,8 @@ pub struct Desk {
     /// What could be seen before the last click, and what came up after it.
     before: Vec<Hwnd>,
     came: Vec<Hwnd>,
+    /// What is on the screen, and since when we know of it, if it was not there before us.
+    known: Vec<(Hwnd, Option<Instant>)>,
     /// Those that we hold, with what was pressed for each, and when the last one is due once more.
     held: Vec<(Key, Key)>,
     due: Option<Instant>,
@@ -111,8 +116,42 @@ impl Hwnd {
         (thread, program)
     }
 
+    /// What its thread is at.
+    fn busy(self) -> Option<GUITHREADINFO> {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..GUITHREADINFO::default()
+        };
+        let ok = unsafe { GetGUIThreadInfo(self.thread().0, &mut info) } != 0;
+        ok.then_some(info)
+    }
+
+    /// Whether what is typed gets there.
+    fn listens(self) -> bool {
+        front() == Some(self) && self.busy().is_none_or(|i| !i.hwndFocus.is_null())
+    }
+
+    fn class(self) -> String {
+        let mut name = [0; 64];
+        let n = unsafe { GetClassNameW(self.raw(), name.as_mut_ptr(), name.len() as i32) };
+        String::from_utf16_lossy(&name[..n.max(0) as usize])
+    }
+
+    fn owner(self) -> Option<Self> {
+        Self::of(unsafe { GetWindow(self.raw(), GW_OWNER) })
+    }
+
     fn style(self) -> u32 {
         unsafe { GetWindowLongW(self.raw(), GWL_EXSTYLE) as u32 }
+    }
+
+    /// Whether this looks like a menu or a list of that window: it has no place of its own among
+    /// the windows, and leaves the keyboard where it is.
+    fn pops_up(self, from: Self) -> bool {
+        let popup = unsafe { GetWindowLongW(self.raw(), GWL_STYLE) as u32 } & WS_POPUP != 0;
+        let aside = self.style() & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) != 0;
+        let belongs = self.owner() == Some(from) || self.thread() == from.thread();
+        popup && aside && belongs && self != from && self.class() != "tooltips_class32"
     }
 
     fn attribute<T: Default>(self, name: DWMWINDOWATTRIBUTE) -> Option<T> {
@@ -184,7 +223,7 @@ fn send(all: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
-fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32, (dx, dy): (i32, i32)) -> INPUT {
+fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32, (dx, dy): Way) -> INPUT {
     let mi = MOUSEINPUT {
         dx,
         dy,
@@ -232,7 +271,7 @@ fn press(vk: VIRTUAL_KEY, down: bool) -> INPUT {
 
 /// The cursor goes there. How far it goes would depend on how fast the user likes it, so it is
 /// told the place, in parts of the whole desktop.
-fn go((x, y): (i32, i32)) -> INPUT {
+fn go((x, y): Way) -> INPUT {
     let size = |n| unsafe { GetSystemMetrics(n) };
     let part = |at: i32, from: i32, size: i32| {
         let size = i64::from(size.max(1));
@@ -268,6 +307,7 @@ impl Desk {
             front: None,
             before: Vec::new(),
             came: Vec::new(),
+            known: shown().into_iter().map(|w| (w, None)).collect(),
             held: Vec::new(),
             due: None,
         })
@@ -300,7 +340,7 @@ impl Seat for Desk {
     type Window = Hwnd;
     type Key = Key;
 
-    fn cursor(&mut self) -> Result<(i32, i32)> {
+    fn cursor(&mut self) -> Result<Way> {
         let mut at = POINT::default();
         let ok = unsafe { GetCursorPos(&mut at) } != 0;
         ensure!(ok, "there is no cursor; is the screen locked?");
@@ -318,7 +358,7 @@ impl Seat for Desk {
         Ok(all.into_iter().any(is_down))
     }
 
-    fn act(&mut self, what: &[Act], with: &[Key]) -> Result<()> {
+    fn act(&mut self, what: &[Act], with: &[Key]) -> Result<Way> {
         if !with.is_empty() {
             self.go_ahead(what)?;
         }
@@ -334,15 +374,17 @@ impl Seat for Desk {
         };
         let mut all: Vec<INPUT> = keys(true).collect();
         PLACED.store(false, SeqCst);
-        let mut at = self.cursor()?;
+        let (mut at, mut way) = (self.cursor()?, (0, 0));
         for a in what {
             match *a {
                 Act::Go(to) => {
+                    way = plus(way, minus(to, at));
                     at = to;
                     all.push(go(at));
                 }
-                Act::Shift(by) => {
-                    at = (at.0 + by.0, at.1 + by.1);
+                Act::Back(so_far) => {
+                    at = minus(at, plus(so_far, way));
+                    way = (0, 0);
                     all.push(go(at));
                 }
                 Act::Down(b) => all.push(button(b, true)),
@@ -358,7 +400,8 @@ impl Seat for Desk {
             }
         }
         all.extend(keys(false));
-        send(&all)
+        send(&all)?;
+        Ok(way)
     }
 
     fn placed(&mut self) -> Result<bool> {
@@ -375,11 +418,33 @@ impl Seat for Desk {
     }
 
     fn chooses(&mut self, word: bool) -> Result<bool> {
-        let all = shown();
-        let ours = self.came.iter().any(|w| all.contains(w));
-        let menu = !ours && ime::menu();
+        let (all, Some(front)) = (shown(), front()) else {
+            return Ok(false);
+        };
         // Not all input methods show what they offer in a window that we know.
-        Ok(menu || all.into_iter().any(ime::offers) || word && ime::is_on())
+        if all.iter().any(|w| ime::offers(*w)) || word && ime::is_on() {
+            return Ok(true);
+        }
+        // What the model has opened is its own.
+        if self.guard.guards(front) || self.came.iter().any(|w| all.contains(w)) {
+            return Ok(false);
+        }
+        let menu = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+        if front.busy().is_some_and(|i| i.flags & menu != 0) {
+            return Ok(true);
+        }
+        // Many programs draw their own, and do not tell the system what it is.
+        self.known.retain(|k| all.contains(&k.0));
+        for w in &all {
+            if !self.known.iter().any(|k| k.0 == *w) {
+                self.known.push((*w, Some(Instant::now())));
+            }
+        }
+        let new = self
+            .known
+            .iter()
+            .filter(|k| k.1.is_some_and(|t| t.elapsed() < STAYS));
+        Ok(new.into_iter().any(|k| k.0.pops_up(front)))
     }
 
     fn find(&mut self, key: &str) -> Result<Key> {
@@ -481,9 +546,9 @@ impl Seat for Desk {
         Ok(())
     }
 
-    fn pressed(&mut self) -> Result<bool> {
+    fn pressed(&mut self) -> Result<Set> {
         // The first few are the buttons of the mouse.
-        Ok((VK_BACK..=VK_OEM_102).any(is_down))
+        Ok((VK_BACK..=VK_OEM_102).filter(|k| is_down(*k)).collect())
     }
 
     fn focus(&mut self) -> Result<Option<Hwnd>> {
@@ -505,7 +570,7 @@ impl Seat for Desk {
         Ok(())
     }
 
-    fn under(&mut self, (x, y): (i32, i32)) -> Result<Option<Hwnd>> {
+    fn under(&mut self, (x, y): Way) -> Result<Option<Hwnd>> {
         let w = Hwnd::of(unsafe { WindowFromPoint(POINT { x, y }) });
         Ok(w.filter(|w| w.style() & WS_EX_NOACTIVATE == 0))
     }
@@ -521,8 +586,7 @@ impl Seat for Desk {
 
     fn akin(&mut self, a: Hwnd, b: Hwnd) -> Result<bool> {
         // Its dialogs may be another one's. They say where they belong.
-        let owner = Hwnd::of(unsafe { GetWindow(b.raw(), GW_OWNER) });
-        let mut all = [Some(b), owner].into_iter().flatten();
+        let mut all = [Some(b), b.owner()].into_iter().flatten();
         Ok(all.any(|w| w.thread().1 == a.thread().1))
     }
 
