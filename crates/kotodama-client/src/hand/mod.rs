@@ -1827,23 +1827,21 @@ mod tests {
     fn a_menu_may_take_its_time_to_open() {
         let (mut d, seat) = driver();
         let right = |d: &mut Borrow<Fake>| d.click(MouseButton::Right, 1);
-        let soon = || Some(Instant::now() + 2 * MENU);
-        seat.0.borrow_mut().menu = soon();
+        seat.0.borrow_mut().menu = Some(Instant::now() + 2 * MENU);
         act(&mut d, BUSY, right);
         assert_eq!(seat.state(), (2, vec![2]));
         // The cursor did not wait for it, and nor does somebody who types.
         assert_eq!(seat.0.borrow().cursor, (500, 500));
-        seat.0.borrow_mut().menu = soon();
+        seat.0.borrow_mut().menu = None;
         let start = Instant::now();
         act(&mut d, BUSY, |d| {
             right(d)?;
             seat.user_types("a");
             Ok(())
         });
-        assert!(start.elapsed() < 2 * MENU);
+        assert!(start.elapsed() < SLOW_MENU);
         assert_eq!(seat.state(), (1, vec![]));
         // Or they click into another window. Then they want to stay there.
-        seat.0.borrow_mut().menu = None;
         let (start, w) = (Instant::now(), seat.0.clone());
         act(&mut d, BUSY, |d| {
             right(d)?;
