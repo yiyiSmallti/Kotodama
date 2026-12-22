@@ -18,7 +18,7 @@ use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{shows, Act, Caught, Rect, Seat, Strokes, ARRIVE, SETTLE};
+use super::{shows, Act, Caught, Rect, Seat, Strokes, SETTLE};
 use guard::Guard;
 use keys::{is_modifier, named, scan, writes};
 use probe::PLACED;
@@ -33,9 +33,6 @@ pub use probe::Probe;
 pub const OURS: usize = 0x6b74_6f31;
 const THEIRS: usize = 0x6b74_6f32;
 
-/// A program that answers so quickly, and so often in a row, has nothing else to do.
-const PROMPT: Duration = Duration::from_millis(1);
-const TIMES: usize = 4;
 /// A key that is held repeats itself after a while.
 const REPEAT: Duration = Duration::from_millis(500);
 const REPEATS: Duration = Duration::from_millis(33);
@@ -49,8 +46,6 @@ pub struct Desk {
     /// Those that we hold, and when the last one is due once more.
     held: Vec<Key>,
     due: Option<Instant>,
-    /// Some that we have pressed may still be on their way.
-    fresh: bool,
 }
 
 /// The number of a window that a program has opened.
@@ -252,7 +247,6 @@ impl Desk {
             before: Vec::new(),
             held: Vec::new(),
             due: None,
-            fresh: false,
         })
     }
 
@@ -305,7 +299,7 @@ impl Seat for Desk {
         if !with.is_empty() {
             self.go_ahead(what)?;
         }
-        if what.contains(&Act::Up(MouseButton::Right)) {
+        if what.iter().any(|a| matches!(a, Act::Down(_))) {
             self.before = shown();
         }
         let keys = |down| {
@@ -348,7 +342,10 @@ impl Seat for Desk {
     }
 
     fn menu(&mut self) -> Result<bool> {
-        Ok(shown().iter().any(|w| !self.before.contains(w)))
+        // A dialog would have the keyboard itself.
+        let front = front();
+        let new = |w: &Hwnd| Some(*w) != front && !self.before.contains(w);
+        Ok(shown().iter().any(new))
     }
 
     fn find(&mut self, key: &str) -> Result<Key> {
@@ -410,7 +407,6 @@ impl Seat for Desk {
             }
         }
         send(&out)?;
-        self.fresh = true;
         for &(key, down) in keys {
             self.held.retain(|k| *k != key);
             if down {
@@ -428,42 +424,6 @@ impl Seat for Desk {
             send(&[press(*vk, true)])?;
             self.due = Some(Instant::now() + REPEATS);
         }
-        Ok(())
-    }
-
-    fn digest(&mut self) -> Result<()> {
-        if !std::mem::take(&mut self.fresh) {
-            return Ok(());
-        }
-        let mut all = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // Of the window in front: the part that has the keyboard may be another program's.
-        unsafe { GetGUIThreadInfo(0, &mut all) };
-        let all = [all.hwndFocus, all.hwndActive];
-        let Some(w) = all.into_iter().find(|w| !w.is_null()) else {
-            return Ok(());
-        };
-        let start = Instant::now();
-        let mut idle = 0;
-        while idle < TIMES && start.elapsed() < ARRIVE {
-            let asked = Instant::now();
-            let (wait, mut answer) = (ARRIVE.as_millis() as u32, 0);
-            let r = unsafe {
-                SendMessageTimeoutW(w, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, wait, &mut answer)
-            };
-            if r == 0 {
-                break;
-            }
-            idle = if asked.elapsed() < PROMPT {
-                idle + 1
-            } else {
-                0
-            };
-            sleep(PROMPT);
-        }
-        tracing::trace!("the keys took {:?}", start.elapsed());
         Ok(())
     }
 

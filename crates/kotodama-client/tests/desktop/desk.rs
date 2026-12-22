@@ -117,7 +117,14 @@ fn more_of_the_mouse(d: &mut Desk) {
         amount: 3,
     });
     rest(200);
-    check(d.page.count("wheel 1") == 3, "three notches down");
+    let all = d.page.heard();
+    let turned = all.iter().filter_map(|l| l.strip_prefix("wheel "));
+    let n: i32 = turned.map(|n| n.parse::<i32>().unwrap()).sum();
+    check(n == 3, &format!("{n} notches down"));
+    if n != 3 {
+        d.page.tell();
+        d.note.tell();
+    }
     is_at(was);
 }
 

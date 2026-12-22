@@ -11,10 +11,9 @@
 //! long as they can see it, wherever the model works:
 //!
 //! - Somebody who is busy with something of their own (see [`User`]) gets the keyboard back after
-//!   every action.
-//! - While somebody watches, it stays where the model works, so that lists and menus do not close.
-//!   But that window is guarded: the first key that they press brings the keyboard back to them,
-//!   and gets there itself, too.
+//!   every action, unless the model has a menu open. That would close.
+//! - While somebody watches, it stays where the model works. But that window is guarded: the first
+//!   key that they press brings the keyboard back to them, and gets there itself, too.
 //!
 //! The model remembers the window it works in, and goes on there.
 
@@ -131,7 +130,8 @@ trait Seat {
     fn placed(&mut self) -> Result<bool> {
         Ok(false)
     }
-    /// Whether a menu has come up since the last act.
+    /// Whether a menu, or something else that closes if the keyboard goes elsewhere, has come up
+    /// since the last click, and is there.
     fn menu(&mut self) -> Result<bool> {
         Ok(false)
     }
@@ -184,7 +184,7 @@ trait Seat {
 
 /// How long the second click of a double click takes to follow.
 const AGAIN: Duration = Duration::from_millis(10);
-/// Some programs ask where the cursor is before they open a context menu there. None takes longer.
+/// So long it may take until a menu is there. Some programs ask only then where the cursor is.
 const MENU: Duration = Duration::from_millis(70);
 /// A press or a window that does not arrive within this time never will.
 const ARRIVE: Duration = Duration::from_millis(400);
@@ -262,6 +262,8 @@ struct Borrow<S: Seat> {
     /// The window it clicked into, and when. That may be about to get the keyboard.
     hit: Option<S::Window>,
     clicked: Option<Instant>,
+    /// When it last clicked at all.
+    tapped: Option<Instant>,
     /// When it was done.
     acted: Instant,
     /// What comes up until then is its doing.
@@ -320,6 +322,7 @@ impl<S: Seat> Borrow<S> {
             bout: 0,
             hit: None,
             clicked: None,
+            tapped: None,
             acted: now,
             aftermath: None,
             untidy: false,
@@ -439,6 +442,7 @@ impl<S: Seat> Borrow<S> {
             sleep(Duration::from_millis(1));
         }
         self.clicked = Some(Instant::now());
+        self.tapped = self.clicked;
         Ok(())
     }
 
@@ -568,12 +572,24 @@ impl<S: Seat> Borrow<S> {
         })
     }
 
+    /// Whether the model's last click has opened a menu.
+    fn opens(&mut self) -> Result<bool> {
+        while !self.seat.menu()? {
+            let soon = self.tapped.is_some_and(|t| t.elapsed() < MENU);
+            if !soon || self.caught(true)? != Caught::Nothing {
+                return Ok(false);
+            }
+            sleep(BLINK);
+        }
+        Ok(true)
+    }
+
     /// The model has the keyboard, but does not need it for now.
     fn pause(&mut self) -> Result<()> {
         let typed = self.caught(true)? == Caught::Something;
         let back = match self.theirs {
             Some(w) if Some(w) != self.seen => {
-                !self.guarded || self.busy && self.seat.visible(w)?
+                !self.guarded || self.busy && self.seat.visible(w)? && !self.opens()?
             }
             _ => true,
         };
@@ -928,6 +944,7 @@ mod tests {
         hidden: Vec<u32>,
         /// Which belong to the same program.
         akin: Vec<(u32, u32)>,
+        menu: bool,
         guarded: Vec<u32>,
         cannot_guard: bool,
         /// What the user typed since the guard caught them.
@@ -992,6 +1009,9 @@ mod tests {
         }
         fn placed(&mut self) -> Result<bool> {
             Ok(self.0.borrow().pen)
+        }
+        fn menu(&mut self) -> Result<bool> {
+            Ok(self.0.borrow().menu)
         }
         fn find(&mut self, key: &str) -> Result<char> {
             Ok(key.chars().next().unwrap())
@@ -1437,6 +1457,29 @@ mod tests {
         seat.log();
         act(&mut d, BUSY, write);
         assert_eq!(seat.log(), ["x in 2"]);
+    }
+
+    #[test]
+    fn a_menu_stays_open_until_a_busy_user_types() {
+        let (mut d, seat) = driver();
+        seat.0.borrow_mut().menu = true;
+        act(&mut d, BUSY, click);
+        rest(&mut d, BUSY);
+        assert_eq!(seat.state(), (2, vec![2]));
+        // The model takes something from it.
+        act(&mut d, BUSY, |d| {
+            write(d)?;
+            seat.0.borrow_mut().menu = false;
+            Ok(())
+        });
+        assert_eq!(seat.state(), (1, vec![]));
+        seat.0.borrow_mut().menu = true;
+        act(&mut d, BUSY, click);
+        seat.log();
+        seat.user_types("a");
+        rest(&mut d, BUSY);
+        assert_eq!(seat.log(), ["user's a in 1"]);
+        assert_eq!(seat.state(), (1, vec![]));
     }
 
     #[test]

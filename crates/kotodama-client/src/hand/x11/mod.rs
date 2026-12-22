@@ -94,9 +94,9 @@ pub struct Desk {
     dropped: Option<Keycode>,
     /// See [`Seat::placed`].
     placed: bool,
-    /// We want to know when a menu comes up, and one has.
-    menus: bool,
-    menu: bool,
+    /// We want to know when a menu comes up, and these have.
+    listens: bool,
+    menus: Vec<Window>,
 }
 
 /// A window and what in it has the keyboard.
@@ -161,8 +161,8 @@ impl Desk {
             again: None,
             dropped: None,
             placed: false,
-            menus: false,
-            menu: false,
+            listens: false,
+            menus: Vec::new(),
         };
         let xkb = desk.conn.xkb_use_extension(1, 0)?.reply();
         ensure!(xkb.is_ok_and(|x| x.supported), "the X server is too old");
@@ -456,7 +456,9 @@ impl Desk {
                     continue;
                 }
                 Event::MapNotify(e) => {
-                    self.menu |= e.override_redirect;
+                    if e.override_redirect {
+                        self.menus.push(e.window);
+                    }
                     continue;
                 }
                 _ => continue,
@@ -531,7 +533,7 @@ impl Desk {
     }
 
     fn watch_menus(&mut self, on: bool) -> Result<()> {
-        if self.menus != on {
+        if self.listens != on {
             let what = if on {
                 EventMask::SUBSTRUCTURE_NOTIFY
             } else {
@@ -540,7 +542,7 @@ impl Desk {
             let aux = ChangeWindowAttributesAux::new().event_mask(what);
             self.conn.change_window_attributes(self.root, &aux)?;
             self.conn.flush()?;
-            self.menus = on;
+            self.listens = on;
         }
         Ok(())
     }
@@ -621,8 +623,11 @@ impl Seat for Desk {
         if let Some(mods) = mods {
             self.lock(mods, true)?;
         }
-        (self.placed, self.menu) = (false, false);
-        self.watch_menus(what.contains(&Act::Up(MouseButton::Right)))?;
+        self.placed = false;
+        if what.iter().any(|a| matches!(a, Act::Down(_))) {
+            self.menus.clear();
+            self.watch_menus(true)?;
+        }
         let number = |b| match b {
             MouseButton::Left => 1,
             MouseButton::Middle => 2,
@@ -671,7 +676,16 @@ impl Seat for Desk {
 
     fn menu(&mut self) -> Result<bool> {
         self.hear()?;
-        Ok(self.menu)
+        let c = &self.conn;
+        let there = |w: &Window| {
+            let a = c
+                .get_window_attributes(*w)
+                .ok()
+                .and_then(|a| a.reply().ok());
+            a.is_some_and(|a| a.map_state == MapState::VIEWABLE)
+        };
+        self.menus.retain(there);
+        Ok(!self.menus.is_empty())
     }
 
     fn find(&mut self, key: &str) -> Result<Keycode> {
