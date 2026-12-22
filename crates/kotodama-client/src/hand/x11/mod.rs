@@ -23,12 +23,12 @@ use x11rb::protocol::xinput::{
     EventMask as DeviceEvents, EventMode, GrabMode22, GrabOwner, GrabType, KeyEventFlags,
     ModifierMask, ValuatorMode, XIDeviceInfo, XIEventMask, XIPassiveGrabDeviceReply,
 };
-use x11rb::protocol::xkb::{ConnectionExt as _, Group};
+use x11rb::protocol::xkb::{ConnectionExt as _, DeviceSpec, Group};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
-    GetWindowAttributesReply, GrabMode, GrabStatus, InputFocus, KeyButMask, Keycode, Keysym,
-    MapState, ModMask, Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT,
-    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+    GetGeometryReply, GetWindowAttributesReply, GrabMode, GrabStatus, InputFocus, KeyButMask,
+    Keycode, Keysym, MapState, ModMask, Property, Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
@@ -37,7 +37,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
 use super::set::Set;
-use super::{minus, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, ARRIVE};
+use super::{minus, plus, shows, Act, Caught, Rect, Seat, Strokes, Way};
 use keys::{keysym, named, Keys};
 
 mod ime;
@@ -61,6 +61,10 @@ const TRIES: usize = 5;
 /// So far the user's mouse moves within the moment that ours take. A way that is not longer is not
 /// worth a second try.
 const HAIR: i32 = 12;
+/// A window manager stops the cursor at a click, to have a look. If it is busy, the user's mouse
+/// stands still for as long.
+const LOOKS: Duration = Duration::from_secs(2);
+const STEP: Duration = Duration::from_millis(20);
 /// What it has told an input method is there then.
 const ARRIVES: Duration = Duration::from_millis(10);
 /// If the input method has heard nothing more for so long, that was all. Where a program takes its
@@ -70,6 +74,10 @@ const SLOWER: u32 = 4;
 /// IBus writes some characters itself and hands the keys of others back to the program, which
 /// takes longer. In between, those of one kind could overtake the others.
 const SORT: Duration = Duration::from_millis(20);
+/// Some programs talk to it by way of the server, through Xlib. That loses what IBus has written if
+/// the answer to another key is there as well, be it only that this one goes up. So those come one
+/// by one there, and an answer gets at least this long.
+const WRITES: Duration = Duration::from_millis(12);
 
 pub struct Desk {
     conn: RustConnection,
@@ -99,6 +107,8 @@ pub struct Desk {
     /// See [`SORT`]: whether that is the one, and whether the last key was a lent one.
     sorts: bool,
     lent: bool,
+    /// See [`WRITES`]: if we write into such a program, this is where it gets the answers.
+    letterbox: Option<Letterbox>,
     keys: Option<Keys>,
     /// The window that had the keyboard when we last looked, and the one before we gave it to
     /// another.
@@ -109,6 +119,8 @@ pub struct Desk {
     mouse: Option<DeviceId>,
     keyboard: Option<DeviceId>,
     injected: Vec<DeviceId>,
+    /// The keyboard that we type on. It is the shared one if there is none for that.
+    types: DeviceSpec,
     /// The windows whose keys are caught.
     guarded: Vec<Window>,
     /// The key that the guard went off with. Until it is let go or passed on, the keyboard
@@ -134,9 +146,43 @@ pub struct Desk {
     dropped: Option<Keycode>,
     /// See [`Seat::placed`].
     placed: bool,
+    /// A button of ours went down, and nothing has moved since.
+    pressed: bool,
     /// We want to know when a menu comes up, and these have.
     listens: bool,
     menus: Vec<Window>,
+}
+
+/// A window that nobody sees. An input method leaves its answers there, one for each key that goes
+/// down or up, and the program takes them out.
+struct Letterbox {
+    window: Window,
+    /// So many have yet to come.
+    owed: u32,
+    /// Those that we stopped waiting for: Xlib now and then does not ask about a key. Or they are
+    /// only late.
+    lost: u32,
+    /// Where those are that have come.
+    full: Vec<Atom>,
+    /// When something last happened there, since we wait.
+    last: Option<Instant>,
+    /// So long it took at most until all had come.
+    takes: Duration,
+}
+
+impl Letterbox {
+    fn changes(&mut self, what: Atom, there: bool) {
+        self.full.retain(|a| *a != what);
+        if there {
+            self.full.push(what);
+            let from = match self.owed {
+                0 => &mut self.lost,
+                _ => &mut self.owed,
+            };
+            *from = from.saturating_sub(1);
+        }
+        self.last = Some(Instant::now());
+    }
 }
 
 /// A window and what in it has the keyboard.
@@ -204,12 +250,14 @@ impl Desk {
             methods: ime::Methods::default(),
             sorts: false,
             lent: false,
+            letterbox: None,
             keys: None,
             front: None,
             from: None,
             mouse: None,
             keyboard: None,
             injected: Vec::new(),
+            types: SHARED_KEYBOARD,
             guarded: Vec::new(),
             trigger: None,
             stop: None,
@@ -222,6 +270,7 @@ impl Desk {
             again: None,
             dropped: None,
             placed: false,
+            pressed: false,
             listens: false,
             menus: Vec::new(),
         };
@@ -248,6 +297,10 @@ impl Desk {
         let shared = |t| all.iter().find(|d| d.type_ == t).map(|d| d.deviceid);
         self.mouse = shared(DeviceType::MASTER_POINTER);
         self.keyboard = shared(DeviceType::MASTER_KEYBOARD);
+        let of = |d: &&XIDeviceInfo| Some(d.attachment) == self.keyboard && is_xtest(d);
+        if let Some(d) = all.iter().find(of) {
+            self.types = d.deviceid;
+        }
         Ok(())
     }
 
@@ -259,7 +312,7 @@ impl Desk {
     }
 
     /// Takes the cursor there from wherever it is, and tells how far that is.
-    fn go(&self, to: Way) -> Result<Way> {
+    fn go(&mut self, to: Way) -> Result<Way> {
         let from = self.settled()?;
         let (now, way) = self.push(from, minus(to, from))?;
         // The mouse moves on all the time. The rest goes along with what comes next.
@@ -273,9 +326,13 @@ impl Desk {
     /// The server does not guard our movements against those of the user's mouse. If both come at
     /// the same moment, it may forget one of them. A click would end up in the user's window then,
     /// or their cursor would stay in ours. So have a look, and try again.
-    fn push(&self, mut from: Way, by: Way) -> Result<(Way, Way)> {
+    fn push(&mut self, mut from: Way, by: Way) -> Result<(Way, Way)> {
         let far = |way: Way| way.0.abs() + way.1.abs();
         let mut way = (0, 0);
+        if by != (0, 0) && std::mem::take(&mut self.pressed) {
+            way = self.feel(from, (by.0.signum(), by.1.signum()))?;
+            from = self.settled()?;
+        }
         for n in 0..TRIES {
             let left = minus(by, way);
             match n {
@@ -296,6 +353,28 @@ impl Desk {
             from = now;
         }
         Ok((from, way))
+    }
+
+    /// If a window manager has stopped the cursor (see [`LOOKS`]), whatever we send in the
+    /// meantime waits and adds up. So this takes small steps until one shows. Tells how far they
+    /// went.
+    fn feel(&self, from: Way, step: Way) -> Result<Way> {
+        let (start, mut way) = (Instant::now(), (0, 0));
+        loop {
+            self.fake(MOTION_NOTIFY_EVENT, RELATIVE, step)?;
+            way = plus(way, step);
+            let sent = Instant::now();
+            while sent.elapsed() < STEP {
+                if self.at()? != from {
+                    tracing::trace!("the cursor stood still for {:?}", start.elapsed());
+                    return Ok(way);
+                }
+                sleep(Duration::from_micros(500));
+            }
+            if start.elapsed() > LOOKS {
+                return Ok(way);
+            }
+        }
     }
 
     /// Where the cursor is.
@@ -398,61 +477,62 @@ impl Desk {
 
     fn keys(&mut self) -> Result<&mut Keys> {
         if self.keys.is_none() {
-            let keys = self.load_keys()?;
+            // The user's keyboard may have another layout.
+            let keys = Keys::read(&self.conn, self.types)?;
             self.mark = keys.mark;
             self.keys = Some(keys);
         }
         Ok(self.keys.as_mut().expect("just loaded"))
     }
 
-    fn load_keys(&self) -> Result<Keys> {
-        let s = self.conn.setup();
-        let (first, count) = (s.min_keycode, s.max_keycode - s.min_keycode + 1);
-        // The user's keyboard may have another layout than the one that we type on.
-        for id in self.injected.iter().filter_map(|id| u8::try_from(*id).ok()) {
-            let map = self.conn.xinput_get_device_key_mapping(id, first, count)?;
-            if let Ok(map) = map.reply() {
-                return Ok(Keys::new(first, map.keysyms_per_keycode, map.keysyms));
-            }
-        }
-        let map = self.conn.get_keyboard_mapping(first, count)?.reply()?;
-        Ok(Keys::new(first, map.keysyms_per_keycode, map.keysyms))
-    }
-
-    /// Lends spare keys to the characters that are on none, as far as they go round.
-    fn lend(&mut self, wanted: &[Keysym], find: impl Fn(&Keys, Keysym) -> bool) -> Result<()> {
-        let keys = self.keys()?;
-        let mut fresh = Vec::new();
+    /// Lends spare keys to the characters that are on none, as far as they go round. For a
+    /// shortcut they do without Shift.
+    fn lend(
+        &mut self,
+        wanted: &[Keysym],
+        shortcut: bool,
+        there: impl Fn(&Keys, Keysym) -> bool,
+    ) -> Result<()> {
+        let (keys, mut fresh) = (self.keys()?, Vec::new());
         for &sym in wanted {
-            if keys.lent(sym).is_none() && !find(keys, sym) {
-                let Some(code) = keys.spare.pop() else { break };
-                keys.borrowed.push((sym, code));
-                fresh.push((sym, code));
+            if !there(keys, sym) {
+                let Some(code) = keys.lend(sym, shortcut) else {
+                    break;
+                };
+                fresh.push(code);
             }
         }
-        for &(sym, code) in &fresh {
-            self.conn.change_keyboard_mapping(1, code, 2, &[sym, sym])?;
-        }
-        if !fresh.is_empty() {
-            self.conn.sync()?;
+        if let Some(code) = fresh.first() {
+            self.tell(&fresh)?;
+            // Programs get to know when it is this keyboard's turn. One of its keys that goes up
+            // without having been down is enough for that, and nobody hears of it.
+            self.fake_key((*code, false))?;
+            self.conn.flush()?;
             sleep(LEARN);
         }
         Ok(())
     }
 
     fn give_back_keys(&mut self) -> Result<()> {
-        if self.keys.as_ref().is_some_and(|k| !k.borrowed.is_empty()) {
+        if self.keys.as_ref().is_some_and(Keys::lends) {
             // Before a key changes its meaning, the program should have looked up the old one.
             self.catch_up(FORGET)?;
         }
-        if let Some(keys) = &mut self.keys {
-            for (_, code) in keys.borrowed.drain(..) {
-                self.conn.change_keyboard_mapping(1, code, 1, &[0])?;
-                keys.spare.push(code);
-            }
-            self.conn.sync()?;
-        }
-        Ok(())
+        let all = self.keys.as_mut().map(Keys::take_back);
+        self.tell(&all.unwrap_or_default())
+    }
+
+    /// See [`Keys::write`].
+    fn tell(&self, keys: &[Keycode]) -> Result<()> {
+        let Some(all) = self.keys.as_ref().filter(|_| !keys.is_empty()) else {
+            return Ok(());
+        };
+        // Nobody else changes any in the meantime.
+        self.conn.grab_server()?;
+        let r = all.write(&self.conn, self.types, keys);
+        self.conn.ungrab_server()?;
+        self.conn.flush()?;
+        r
     }
 
     /// Whether a window is another one or in it.
@@ -521,7 +601,7 @@ impl Desk {
         };
         loop {
             let now = self.conn.xinput_xi_query_pointer(self.root, mouse)?;
-            if now.reply()?.buttons.iter().all(|b| *b == 0) || start.elapsed() > ARRIVE {
+            if now.reply()?.buttons.iter().all(|b| *b == 0) || start.elapsed() > LOOKS {
                 tracing::trace!("the click took {:?}", start.elapsed());
                 return Ok(());
             }
@@ -586,6 +666,12 @@ impl Desk {
                         if what == self.ping {
                             self.answered = which;
                         }
+                    }
+                    continue;
+                }
+                Event::PropertyNotify(e) => {
+                    if let Some(l) = self.letterbox.as_mut().filter(|l| l.window == e.window) {
+                        l.changes(e.atom, e.state == Property::NEW_VALUE);
                     }
                     continue;
                 }
@@ -655,7 +741,112 @@ impl Desk {
         Ok(now == front.focus || front.window != NONE && self.inside(now, front.window)?)
     }
 
+    /// The letterbox of the program that we write into, if it has one. From now on we hear of it.
+    fn open_letterbox(&mut self) -> Result<()> {
+        self.close_letterbox()?;
+        let Some(p) = self.front else {
+            return Ok(());
+        };
+        let whose = self.program(if p.window == NONE { p.focus } else { p.window });
+        let mut all = self.conn.query_tree(self.root)?.reply()?.children;
+        all.retain(|w| self.program(*w) == whose);
+        let asked: Result<Vec<_>, _> = all.iter().map(|w| self.conn.get_geometry(*w)).collect();
+        for (window, asked) in all.into_iter().zip(asked?) {
+            // Xlib makes them all the same.
+            let is = |g: GetGeometryReply| (g.width, g.height, g.border_width) == (1, 1, 1);
+            if asked.reply().is_ok_and(is) {
+                let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+                self.conn.change_window_attributes(window, &aux)?;
+                self.letterbox = Some(Letterbox {
+                    window,
+                    owed: 0,
+                    lost: 0,
+                    full: Vec::new(),
+                    last: None,
+                    takes: Duration::ZERO,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn close_letterbox(&mut self) -> Result<()> {
+        if let Some(l) = self.letterbox.take() {
+            let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT);
+            self.conn.change_window_attributes(l.window, &aux)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until the program has taken out all the answers. The first one has to come within
+    /// `else_`.
+    fn emptied(&mut self, else_: Duration, most: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            self.hear()?;
+            let Some(l) = &mut self.letterbox else {
+                return Ok(());
+            };
+            let (all, took) = (l.owed == 0 && l.full.is_empty(), start.elapsed());
+            let quiet = match l.last {
+                Some(t) => t.elapsed() >= CALM.max(l.takes * 2),
+                None => took >= else_.max(l.takes * SLOWER),
+            };
+            if all || quiet || took >= most {
+                tracing::trace!("{} answers less after {took:?}", l.owed);
+                if all && l.last.is_some() {
+                    l.takes = l.takes.max(took);
+                }
+                l.lost += std::mem::take(&mut l.owed);
+                l.last = None;
+                return Ok(());
+            }
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Writes for the letterbox, see [`WRITES`].
+    fn post(&mut self, keys: &[(Keycode, bool)], lent: bool) -> Result<bool> {
+        if !lent {
+            let done = self.write(keys)?;
+            self.emptied(WRITES, HANGS)?;
+            return Ok(done);
+        }
+        for key in keys {
+            if !self.write(std::slice::from_ref(key))? {
+                return Ok(false);
+            }
+            if !key.1 {
+                self.emptied(WRITES, HANGS)?;
+                continue;
+            }
+            // Most characters come in a way of their own, and there is no other answer.
+            let takes = self.letterbox.as_ref().map_or(Duration::ZERO, |l| l.takes);
+            sleep(WRITES.max(takes));
+            self.hear()?;
+            if let Some(l) = &mut self.letterbox {
+                (l.owed, l.last) = (0, None);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Everything that a program has on the server gets a number out of the same range.
+    fn program(&self, w: Window) -> u32 {
+        w & !self.conn.setup().resource_id_mask
+    }
+
     fn write(&mut self, keys: &[(Keycode, bool)]) -> Result<bool> {
+        // For so long the server listens to nobody else. A click of the user's may be about to
+        // take the keyboard to another window, and ours would go there as well.
+        self.conn.grab_server()?;
+        let r = self.write_now(keys);
+        self.conn.ungrab_server()?;
+        self.conn.flush()?;
+        r
+    }
+
+    fn write_now(&mut self, keys: &[(Keycode, bool)]) -> Result<bool> {
         self.hear()?;
         let taps = keys.iter().any(|k| k.1);
         if taps && (self.stop.is_some() || !self.stays()?) {
@@ -677,6 +868,9 @@ impl Desk {
                 (_, false) if !taps && !self.held.contains(&code) => {}
                 key => self.send(key)?,
             }
+        }
+        if let Some(l) = &mut self.letterbox {
+            l.owed += self.sent.iter().filter(|k| Some(k.0) != mark).count() as u32;
         }
         // The guard stops at ours as well, and lets each of them pass. What the user types in
         // the meantime waits behind them all.
@@ -806,18 +1000,36 @@ impl Desk {
     /// so.
     fn catch_up(&mut self, else_: Duration) -> Result<()> {
         let typed = std::mem::take(&mut self.typed);
-        self.ask(self.front, else_ + EACH * typed.min(100), HANGS)
+        self.ask(self.front, else_ + EACH * typed.min(100), HANGS)?;
+        Ok(())
     }
 
-    fn ask(&mut self, whom: Option<Place>, else_: Duration, most: Duration) -> Result<()> {
+    /// Presses a key that means nothing to any program, and waits until it is through with it. If
+    /// it uses an input method, that has seen it as well.
+    fn knock(&mut self) -> Result<()> {
+        if let Some(code) = self.keys()?.blank {
+            self.write(&[(code, true), (code, false)])?;
+            self.catch_up(match self.letterbox {
+                Some(_) => SLOW,
+                None => LEARN,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether it has answered.
+    fn ask(&mut self, whom: Option<Place>, else_: Duration, most: Duration) -> Result<bool> {
         let w = whom.map_or(NONE, |f| f.window);
         if w == NONE
             || !self
                 .list(w, self.protocols, AtomEnum::ATOM)?
                 .contains(&self.ping)
         {
-            sleep(else_);
-            return Ok(());
+            match self.letterbox {
+                Some(_) => self.emptied(else_, most)?,
+                None => sleep(else_),
+            }
+            return Ok(false);
         }
         self.asked += 1;
         self.listen(true)?;
@@ -830,10 +1042,14 @@ impl Desk {
             sleep(Duration::from_millis(1));
             self.hear()?;
         }
-        if self.answered != self.asked {
+        let answers = self.answered == self.asked;
+        if !answers {
             tracing::debug!("the program does not answer");
         }
-        self.listen(self.listens)
+        self.listen(self.listens)?;
+        // It may answer us before it has heard of them all.
+        self.emptied(CALM.max(start.elapsed() * SLOWER), most)?;
+        Ok(answers)
     }
 }
 
@@ -872,7 +1088,7 @@ const ANY_KEY: u32 = 0;
 /// Stands for upper case. No key has this number.
 const UPPER: Keycode = 0;
 /// What XKB calls the keyboard that all windows know.
-const SHARED_KEYBOARD: u16 = 0x100;
+const SHARED_KEYBOARD: DeviceSpec = 0x100;
 /// What XTEST calls a movement to a place, and one from wherever the cursor is.
 const ABSOLUTE: u8 = 0;
 const RELATIVE: u8 = 1;
@@ -934,12 +1150,19 @@ impl Seat for Desk {
                     self.hear()?;
                     // Else they have put it somewhere themselves.
                     if !self.placed {
-                        self.push(self.settled()?, minus((0, 0), plus(so_far, way)))?;
+                        let now = self.settled()?;
+                        self.push(now, minus((0, 0), plus(so_far, way)))?;
                     }
                     way = (0, 0);
                 }
-                Act::Down(b) => self.fake_button(number(b), true)?,
-                Act::Up(b) => self.fake_button(number(b), false)?,
+                Act::Down(b) => {
+                    self.fake_button(number(b), true)?;
+                    self.pressed = true;
+                }
+                Act::Up(b) => {
+                    self.fake_button(number(b), false)?;
+                    self.pressed = false;
+                }
                 Act::Wheel(dx, dy) => {
                     for (n, back, on) in [(dy, 4, 5), (dx, 6, 7)] {
                         let notch = if n < 0 { back } else { on };
@@ -1001,30 +1224,49 @@ impl Seat for Desk {
         if !on {
             if self.methods.are_off() {
                 // Otherwise it would get the last keys.
+                if let Some(l) = &mut self.letterbox {
+                    l.owed += std::mem::take(&mut l.lost);
+                }
                 self.catch_up(FORGET)?;
                 sleep(ARRIVES);
                 self.methods.turn_on();
             }
-            return Ok(());
+            return self.close_letterbox();
         }
         let all = self.methods()?;
         self.sorts = all.contains(&ime::Kind::Ibus);
-        if !all.is_empty() {
-            // Until then, it may take another window for the one that has the keyboard.
+        if all.is_empty() {
+            return Ok(());
+        }
+        // Until this window has told it that it has the keyboard, it means another one.
+        self.open_letterbox()?;
+        let answers = self.letterbox.is_some();
+        if answers {
+            // Some hand on a key before they look at what else has happened. The next one comes
+            // after that.
+            self.knock()?;
+            self.knock()?;
+        } else {
             self.catch_up(LEARN)?;
             sleep(ARRIVES);
             if !self.methods.see(&all) {
-                if let Some(code) = self.keys()?.spare.last().copied() {
-                    // It means nothing to any program.
-                    self.strike(&[(code, true), (code, false)], false)?;
-                    self.catch_up(LEARN)?;
-                    sleep(ARRIVES);
-                }
+                self.knock()?;
+                sleep(ARRIVES);
             }
-            let display = std::env::var("DISPLAY").unwrap_or_default();
-            // The number is between the computer and the screen, as in `:0.0`.
-            let number = display.rsplit(':').next().and_then(|n| n.split('.').next());
-            self.methods.turn_off(&all, number.unwrap_or("0"));
+        }
+        let display = std::env::var("DISPLAY").unwrap_or_default();
+        // The number is between the computer and the screen, as in `:0.0`.
+        let number = display.rsplit(':').next().and_then(|n| n.split('.').next());
+        let number = number.unwrap_or("0");
+        if self.stop.is_none() {
+            self.methods.turn_off(&all, number);
+        }
+        if answers && all.contains(&ime::Kind::Fcitx) {
+            // Each window has a state of its own there. If it was another one's, it is not by now.
+            self.knock()?;
+            if self.stop.is_none() {
+                self.methods.turn_off(&all, number);
+            }
         }
         Ok(())
     }
@@ -1032,46 +1274,40 @@ impl Seat for Desk {
     fn find(&mut self, key: &str) -> Result<Keycode> {
         let sym = named(key).with_context(|| format!("no key for {key:?}"))?;
         let (layout, _) = self.layout()?;
-        let plain = |k: &Keys, s| matches!(k.find(s, layout), Some((_, false)));
+        // Programs do without Caps Lock in shortcuts.
+        let plain = |k: &Keys, s| matches!(k.find(s, layout, false), Some((_, false)));
         // One that takes Shift or is on none gets a key where it does not.
-        self.lend(&[sym], plain)?;
-        let keys = self.keys()?;
-        keys.lent(sym)
-            .or_else(|| keys.find(sym, layout).map(|(code, _)| code))
-            .with_context(|| format!("no spare key for {key:?}"))
+        self.lend(&[sym], true, plain)?;
+        let found = self.keys()?.find(sym, layout, false);
+        let (code, _) = found.with_context(|| format!("no spare key for {key:?}"))?;
+        Ok(code)
     }
 
     fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<Keycode>>> {
         let all: Vec<Option<Keysym>> = text.chars().map(keysym).collect();
         let wanted: Vec<Keysym> = all.iter().copied().flatten().collect();
         let (layout, lock) = self.layout()?;
-        let there = |k: &Keys, s| k.find(s, layout).is_some();
-        self.lend(&wanted, there)?;
+        let there = |k: &Keys, s| k.find(s, layout, lock).is_some();
+        self.lend(&wanted, false, there)?;
         let mut out = Vec::new();
         for sym in all.into_iter().take(most) {
             let Some(sym) = sym else {
                 out.push(Vec::new());
                 continue;
             };
-            let find = |k: &Keys| {
-                let lent = k.lent(sym).map(|code| (code, false));
-                lent.or_else(|| k.find(sym, layout))
-            };
-            let mut key = find(self.keys()?);
+            let mut key = self.keys()?.find(sym, layout, lock);
             if key.is_none() {
                 // All spare keys are lent.
                 if !out.is_empty() {
                     break;
                 }
                 self.give_back_keys()?;
-                self.lend(&wanted, there)?;
-                key = find(self.keys()?);
+                self.lend(&wanted, false, there)?;
+                key = self.keys()?.find(sym, layout, lock);
             }
             let (code, upper) = key.context("no spare key")?;
-            // Caps Lock turns letters round.
-            let letter = u8::try_from(sym).is_ok_and(|c| c.is_ascii_alphabetic());
             let tap = [(code, true), (code, false)];
-            out.push(match upper != (lock && letter) {
+            out.push(match upper {
                 true => vec![(UPPER, true), tap[0], tap[1], (UPPER, false)],
                 false => tap.to_vec(),
             });
@@ -1083,19 +1319,19 @@ impl Seat for Desk {
     fn strike(&mut self, keys: &[(Keycode, bool)], _first: bool) -> Result<bool> {
         let first = keys.iter().find(|k| k.1 && k.0 != UPPER);
         if let (true, Some((code, _)), Some(all)) = (self.sorts, first, &self.keys) {
-            let lent = all.borrowed.iter().any(|(_, c)| c == code);
+            let lent = all.is_lent(*code);
+            if self.letterbox.is_some() {
+                return self.post(keys, lent);
+            }
             if std::mem::replace(&mut self.lent, lent) != lent {
                 self.catch_up(Duration::ZERO)?;
                 sleep(SORT);
             }
         }
-        // For so long the server listens to nobody else. A click of the user's may be about to
-        // take the keyboard to another window, and ours would go there as well.
-        self.conn.grab_server()?;
-        let r = self.write(keys);
-        self.conn.ungrab_server()?;
-        self.conn.flush()?;
-        r
+        match self.letterbox {
+            Some(_) if self.methods.are_off() => self.post(keys, false),
+            _ => self.write(keys),
+        }
     }
 
     fn pressed(&mut self) -> Result<Set> {
@@ -1182,13 +1418,12 @@ impl Seat for Desk {
     }
 
     fn akin(&mut self, a: Place, b: Place) -> Result<bool> {
-        // Everything that a program has on the server gets a number out of the same range.
-        let of = |w: Window| w & !self.conn.setup().resource_id_mask;
         // Its dialogs may be another one's. That one says where they belong.
         let parent = AtomEnum::WM_TRANSIENT_FOR.into();
         let parent = self.list(b.window, parent, AtomEnum::WINDOW)?;
         let all = [b.window, b.focus].into_iter().chain(parent);
-        Ok(all.filter(|w| *w > 1).any(|w| of(w) == of(a.window)))
+        let whose = self.program(a.window);
+        Ok(all.filter(|w| *w > 1).any(|w| self.program(w) == whose))
     }
 
     // Every program tells an input method itself when it gets the keyboard, and when it loses it.
@@ -1201,8 +1436,10 @@ impl Seat for Desk {
         }
         self.guard(&Vec::from_iter(self.front))?;
         let start = Instant::now();
-        self.ask(from, LEARN, SLOW)?;
-        let calm = CALM.max(start.elapsed() * SLOWER);
+        let calm = match self.ask(from, LEARN, SLOW)? {
+            true => CALM.max(start.elapsed() * SLOWER),
+            false => CALM,
+        };
         let (mut focus, mut since) = (self.methods.focus(&all), Instant::now());
         while since.elapsed() < calm && start.elapsed() < SLOW {
             sleep(Duration::from_millis(3));
@@ -1242,8 +1479,8 @@ impl Seat for Desk {
         let Some(code) = self.stop else {
             return Ok(Caught::Nothing);
         };
-        let esc = named("escape").and_then(|esc| self.keys().ok()?.find(esc, 0));
-        Ok(match esc.is_some_and(|(esc, _)| esc == code) {
+        let is = self.keys().map(|k| k.plain(code, 0)).ok();
+        Ok(match is.is_some_and(|is| Some(is) == named("escape")) {
             true => Caught::Esc,
             false => Caught::Something,
         })

@@ -70,16 +70,13 @@ impl Methods {
     /// Turns off what is on in the window that has the keyboard. `display`: the number of the X
     /// server.
     pub fn turn_off(&mut self, all: &[Kind], display: &str) {
-        if self.are_off() {
-            return;
-        }
         for kind in all {
             let r = match kind {
                 Kind::Fcitx => block_on(self.turn_off_fcitx(display)),
                 Kind::Ibus => block_on(self.turn_off_ibus()),
             };
             match r {
-                Ok(off) => self.off.extend(off),
+                Ok(off) => self.off.extend(off.filter(|o| !self.off.contains(o))),
                 Err(e) => self.lost("turning the input method off", &e),
             }
         }

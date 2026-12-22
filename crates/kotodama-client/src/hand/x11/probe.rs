@@ -8,12 +8,13 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xinput::{
     ConnectionExt as _, DeviceType, EventMask, InputStateData, XIEventMask,
 };
+use x11rb::protocol::xkb::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use super::keys::{is_chord, is_end, is_letter, named, Keys, Set};
-use super::{is_xtest, ALL};
+use super::{is_xtest, ALL, SHARED_KEYBOARD};
 use crate::takeover::{Held, InputProbe, InputSample};
 
 pub struct Probe {
@@ -51,6 +52,7 @@ impl Probe {
     pub fn open() -> Result<Self> {
         let (conn, screen) = x11rb::connect(None).context("connecting to the X server")?;
         let root = conn.setup().roots[screen].root;
+        conn.xkb_use_extension(1, 0)?.reply()?;
         // Raw events come even while a program has grabbed the devices, from 2.1 on.
         let v = conn.xinput_xi_query_version(2, 2)?.reply()?;
         ensure!(
@@ -81,10 +83,7 @@ impl Probe {
 
     fn kinds(&mut self) -> Result<&Kinds> {
         if self.kinds.is_none() {
-            let s = self.conn.setup();
-            let (first, count) = (s.min_keycode, s.max_keycode - s.min_keycode + 1);
-            let map = self.conn.get_keyboard_mapping(first, count)?.reply()?;
-            let keys = Keys::new(first, map.keysyms_per_keycode, map.keysyms);
+            let keys = Keys::read(&self.conn, SHARED_KEYBOARD)?;
             self.kinds = Some(Kinds {
                 escape: keys.all(|k| Some(k) == named("escape")),
                 letters: keys.all(is_letter),
