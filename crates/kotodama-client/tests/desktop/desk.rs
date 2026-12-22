@@ -27,8 +27,6 @@ pub const FIELD: (i32, i32) = (200, 100);
 pub const BLANK: (i32, i32) = (120, 280);
 
 pub type Test = fn(&mut Desk);
-/// TEMPORARY: how to write a text, with a name.
-pub type Way = (&'static str, fn(&str));
 pub const TESTS: &[(&str, Test)] = &[
     ("a click", a_click),
     ("a click with a key", a_click_with_a_key),
@@ -44,6 +42,7 @@ pub const TESTS: &[(&str, Test)] = &[
     ("the user holds shift", the_user_holds_shift),
     ("a watcher presses Esc", a_watcher_stops_it),
     ("a writer presses Esc", a_writer_goes_on),
+    ("the user has a menu open", the_user_has_a_menu),
 ];
 
 pub fn main() {
@@ -51,7 +50,9 @@ pub fn main() {
     match args.first().map(String::as_str) {
         Some("window") => return system::window(&args[1..]),
         Some("hands") => return hands(&args[1]),
-        Some("pinyin") => return system::pinyin(&args[1]),
+        Some("pinyin") => return system::pinyin(),
+        #[cfg(target_os = "macos")]
+        Some("select") => return system::select(&args[1]),
         _ => {}
     }
     if std::env::var_os("KOTODAMA_DESKTOP").is_none() {
@@ -62,9 +63,10 @@ pub fn main() {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or("warn".into()))
         .init();
     hand::prepare();
+    let (page, note) = windows();
     let mut d = Desk {
-        page: Window::open("Page", (20, 30), 0),
-        note: Window::open("Note", (520, 60), 0),
+        page,
+        note,
         watch: Arc::new(Unwatched),
         glide: false,
         model: None,
@@ -72,10 +74,12 @@ pub fn main() {
     };
     // TEMPORARY
     if std::env::var_os("LAB").is_some() {
-        d.run(&[("somebody who writes Chinese", lab)]);
+        crate::lab::main(&mut d);
         std::process::exit(0);
     }
     d.run(TESTS);
+    println!("--- with an input method ---");
+    with_words(&mut d, |d| d.run(CHINESE));
     #[cfg(feature = "overlay")]
     let d = crate::shown::main(d);
     let n = WRONG.load(SeqCst);
@@ -266,80 +270,114 @@ fn a_writer_goes_on(d: &mut Desk) {
     d.note.reads("I write more");
 }
 
-/// TEMPORARY: what comes of letters while an input method is on.
-fn lab(d: &mut Desk) {
-    let tell = |what: &str| {
-        let r = again(&["pinyin", what]).output().unwrap();
-        print!("{}", String::from_utf8_lossy(&r.stdout));
-        println!("  {what}: {}", r.status);
-    };
-    let picture = |name: &str| {
-        let f = NativeScreen::open(None).and_then(|mut s| s.capture());
-        print(name, &f.unwrap(), 2);
-    };
-    d.model = None;
-    tell("on");
-    d.page = Window::open("Page", (20, 30), 0);
-    d.note = Window::open("Note", (520, 60), 0);
+fn the_user_has_a_menu(d: &mut Desk) {
+    let at = d.note.on(BLANK);
+    d.hands(&format!(
+        "move {} {}; right; wait 1500; key down; key return",
+        at.0, at.1
+    ));
     rest(1000);
-    d.begin();
-    tell("which");
-    d.hands("type nihao; wait 700; key space; wait 500; type shijie; key space; wait 500");
+    d.click(BUTTON);
+    // It had to wait until they were done.
+    d.note.expect("chosen 1");
     d.join();
-    println!("  THE USER ALONE writes {:?}", d.note.text());
-    picture("alone");
-    d.note.tell();
+    d.page.expect("pressed");
+}
 
+/// Where letters become words.
+pub const CHINESE: &[(&str, Test)] = &[
+    ("the model writes among words", the_model_among_words),
+    ("the user looks for a word", the_user_looks_for_a_word),
+    (
+        "a watcher begins to write Chinese",
+        a_watcher_writes_chinese,
+    ),
+    ("somebody who writes Chinese", a_writer_of_chinese),
+];
+
+/// The one that the model works with, and the user's.
+fn windows() -> (Window, Window) {
+    let page = Window::open("Page", (20, 30), 0);
+    (page, Window::open("Note", (520, 60), 0))
+}
+
+/// Turns an input method on for as long as this takes. It takes letters from the keyboard, and
+/// writes the words that they stand for.
+pub fn with_words(d: &mut Desk, f: impl FnOnce(&mut Desk)) {
+    let mut helper = again(&["pinyin"]).spawn().unwrap();
+    let mut told = BufReader::new(helper.stdout.take().unwrap()).lines();
+    let on = told.by_ref().map_while(Result::ok).find(|l| {
+        println!("  {l}");
+        l == "on" || l.starts_with("none")
+    });
+    if on.as_deref() == Some("on") {
+        // Programs may get to know of it only when they start.
+        (d.page, d.note) = windows();
+        // And it may take its time to start itself.
+        let works = (0..4).any(|_| {
+            d.begin();
+            d.hands("type nihao; key space");
+            d.end();
+            let is = d.note.text();
+            println!("  nihao is {is:?}");
+            is == "你好"
+        });
+        match works {
+            true => f(d),
+            false => println!("skipped: it does nothing"),
+        }
+    }
+    // It goes when there is nobody left to talk to.
+    drop(helper.stdin.take());
+    told.map_while(Result::ok).for_each(|l| println!("  {l}"));
+    let _ = helper.wait();
+    (d.page, d.note) = windows();
+}
+
+fn the_model_among_words(d: &mut Desk) {
     d.click(FIELD);
     d.write("hello, world. 世界 ok");
-    rest(700);
-    println!("  THE MODEL ALONE writes {:?}", d.page.text());
-    picture("model");
     d.key("a");
-    rest(500);
-    println!("  THE MODEL PRESSES a: {:?}", d.page.text());
-    d.key("escape");
-    d.page.tell();
+    d.key("shift+b");
+    d.key("b");
+    d.key("backspace");
+    d.write("!");
+    d.page.reads("hello, world. 世界 okaB!");
+}
 
-    d.begin();
-    d.hands("type nihao; wait 5000; key space; wait 300");
+fn the_user_looks_for_a_word(d: &mut Desk) {
+    d.hands("type nihao; wait 2500; key space; wait 200; type shijie; key space");
     rest(1200);
-    picture("composing");
-    system::inventory();
-    rest(500);
-    d.click(BLANK);
-    println!("  the model has clicked");
-    rest(300);
-    picture("clicked");
+    d.click(BUTTON);
+    // Otherwise the letters would have stayed what they are.
+    check(d.note.text().starts_with("你好"), "the model waits for it");
     d.join();
-    println!("  COMPOSING, AND THE MODEL CLICKS: {:?}", d.note.text());
-    d.note.tell();
+    d.page.expect("pressed");
+    d.note.reads("你好世界");
+}
 
-    d.begin();
-    d.hands("type nihao; key space; type women; key space; type shijie; key space; type nihao; key space");
+fn a_watcher_writes_chinese(d: &mut Desk) {
     d.click(FIELD);
-    d.write("the quick brown fox jumps over the lazy dog, and then once more. 完");
+    d.hands("wait 300; type nihao; key space; wait 200; type shijie; key space");
+    d.write(&MODEL.repeat(10));
     d.join();
-    rest(500);
-    println!("  BOTH: {:?}", d.page.text());
-    println!("  and   {:?}", d.note.text());
+    d.page.reads(&MODEL.repeat(10));
+    d.note.reads("你好世界");
+}
 
-    d.model = None;
-    for (name, write) in system::WAYS {
-        let at = d.page.on(FIELD);
-        d.hands(&format!("move {} {}; click; wait 200", at.0, at.1));
-        d.join();
-        d.page.clear();
-        for c in ["hello, ", "world ", "世界 ", "ok"] {
-            write(c);
-            rest(100);
-        }
-        rest(500);
-        println!("  WAY {name}: {:?}", d.page.text());
-        d.hands("key escape; wait 100; key escape; wait 200");
-        d.join();
+fn a_writer_of_chinese(d: &mut Desk) {
+    const WORDS: &str = "type nihao; key space; type shijie; key space; ";
+    d.hands(WORDS.repeat(6).trim_end_matches("; "));
+    rest(300);
+    for _ in 0..3 {
+        d.click(FIELD);
+        d.write(MODEL);
+        d.click(BUTTON);
     }
-    tell("off");
+    d.join();
+    d.page.reads(&MODEL.repeat(3));
+    check(d.page.count("pressed") == 3, "the button, three times");
+    d.note.reads(&"你好世界".repeat(6));
 }
 
 /// Prints a picture, for those who have only the log. `less`: how much smaller.
@@ -415,7 +453,7 @@ impl Desk {
     }
 
     /// The user is at the note, and has written nothing yet.
-    fn begin(&mut self) {
+    pub fn begin(&mut self) {
         let at = self.note.on(FIELD);
         self.hands(&format!("move {} {}; click", at.0, at.1));
         self.join();
@@ -424,7 +462,7 @@ impl Desk {
         self.model = Some(Model::new(self.watch.clone(), self.glide));
     }
 
-    fn end(&mut self) {
+    pub fn end(&mut self) {
         self.join();
         self.model = None;
         rest(100);
@@ -451,11 +489,11 @@ impl Desk {
         rest(200);
     }
 
-    fn write(&mut self, t: &str) {
+    pub fn write(&mut self, t: &str) {
         self.act(text(t));
     }
 
-    fn key(&mut self, combo: &str) {
+    pub fn key(&mut self, combo: &str) {
         self.act(Action::Key {
             combo: combo.into(),
             repeat: 1,
@@ -477,7 +515,7 @@ impl Desk {
 }
 
 /// This program once more, in another role.
-fn again(args: &[&str]) -> Command {
+pub fn again(args: &[&str]) -> Command {
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
     system::prepare(&mut c);
@@ -528,14 +566,14 @@ impl Window {
     }
 
     /// Empties it, and forgets what has been.
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         let to = self.program.stdin.as_mut().unwrap();
         writeln!(to, "clear").unwrap();
         self.wait_for("clear").expect("the window hangs");
         self.heard.lock().unwrap().clear();
     }
 
-    fn heard(&self) -> Vec<String> {
+    pub fn heard(&self) -> Vec<String> {
         self.heard.lock().unwrap().clone()
     }
 
@@ -567,7 +605,7 @@ impl Window {
     }
 
     /// What is written in it.
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         let last = self.heard().into_iter().rfind(|l| l.starts_with("text "));
         last.map_or(String::new(), |l| l[5..].replace("\\n", "\n"))
     }
@@ -590,7 +628,7 @@ impl Window {
         }
     }
 
-    fn tell(&self) {
+    pub fn tell(&self) {
         let all = self.heard();
         for l in &all[all.len().saturating_sub(25)..] {
             println!("        | {l}");
@@ -692,6 +730,11 @@ fn hands(script: &str) {
             "release" => system::press(rest_, false),
             "down" => system::button(true),
             "up" => system::button(false),
+            "right" => {
+                system::right(true);
+                rest(60);
+                system::right(false);
+            }
             "click" => {
                 system::button(true);
                 rest(60);

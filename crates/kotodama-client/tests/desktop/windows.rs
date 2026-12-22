@@ -53,12 +53,21 @@ pub fn button(down: bool) {
     mouse(flag, (0, 0));
 }
 
+pub fn right(down: bool) {
+    let flag = [MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_RIGHTDOWN][usize::from(down)];
+    mouse(flag, (0, 0));
+}
+
 pub fn press(key: &str, down: bool) {
     let vk = match key {
         "shift" => VK_LSHIFT,
         "ctrl" => VK_LCONTROL,
+        "alt" => VK_LMENU,
         "escape" => VK_ESCAPE,
         "space" => VK_SPACE,
+        "return" => VK_RETURN,
+        "backspace" => VK_BACK,
+        "down" => VK_DOWN,
         c => unsafe { VkKeyScanW(c.encode_utf16().next().unwrap()) as u16 & 0xff },
     };
     let mut input: INPUT = unsafe { zeroed() };
@@ -93,102 +102,45 @@ pub fn inventory() {
         1
     }
     unsafe { EnumWindows(Some(one), 0) };
-    state();
 }
 
-fn thread(w: HWND) -> (u32, u32) {
+pub fn thread(w: HWND) -> (u32, u32) {
     let mut pid = 0;
     let t = unsafe { GetWindowThreadProcessId(w, &mut pid) };
     (t, pid)
 }
 
-fn name(w: HWND) -> String {
+pub fn name(w: HWND) -> String {
     let mut t = [0; 200];
     let n = unsafe { GetClassNameW(w, t.as_mut_ptr(), 200) };
     String::from_utf16_lossy(&t[..n as usize])
 }
 
-fn title(w: HWND) -> String {
+pub fn title(w: HWND) -> String {
     let mut t = [0; 200];
     let n = unsafe { GetWindowTextW(w, t.as_mut_ptr(), 200) };
     String::from_utf16_lossy(&t[..n as usize])
 }
 
-/// TEMPORARY: what can be known of the input method of the window in front.
-fn state() {
-    use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-    unsafe {
-        let front = GetForegroundWindow();
-        let (t, _) = thread(front);
-        let mut info: GUITHREADINFO = zeroed();
-        info.cbSize = size_of::<GUITHREADINFO>() as u32;
-        GetGUIThreadInfo(t, &mut info);
-        let ime = ImmGetDefaultIMEWnd(front);
-        let ask = |what: usize| {
-            let mut r = 0;
-            let ok = SendMessageTimeoutW(ime, 0x283, what, 0, SMTO_ABORTIFHUNG, 200, &mut r);
-            (ok != 0).then_some(r)
-        };
-        println!(
-            "  front {:?} {:?} layout {:?} flags {:x} focus {:?} {:?} caret {:?} ime {:?} {:?} \
-             conversion {:x?} sentence {:x?} open {:x?}",
-            front,
-            title(front),
-            GetKeyboardLayout(t),
-            info.flags,
-            info.hwndFocus,
-            name(info.hwndFocus),
-            info.hwndCaret,
-            ime,
-            name(ime),
-            ask(1),
-            ask(3),
-            ask(5),
-        );
-    }
-}
-
-/// TEMPORARY
-pub fn pinyin(what: &str) {
-    if what == "which" {
-        return state();
-    }
-    let list = match what {
-        "on" => "'zh-Hans-CN','en-US'",
-        _ => "'en-US'",
-    };
-    let script = format!(
-        "Set-WinUserLanguageList {list} -Force; Start-Sleep 2; \
-         Get-WinUserLanguageList | Format-List LanguageTag, InputMethodTips"
-    );
+/// Turns the input method for Chinese on that Windows has, until nobody listens any more.
+pub fn pinyin() {
+    const SCRIPT: &str = r"
+        $ErrorActionPreference = 'Stop'
+        $old = Get-WinUserLanguageList
+        $new = New-WinUserLanguageList 'zh-Hans-CN'
+        $old | ? LanguageTag -ne 'zh-Hans-CN' | % { $new.Add($_) }
+        if (-not $new[0].InputMethodTips) { 'none: Windows has no such thing here'; exit }
+        Set-WinUserLanguageList $new -Force -WarningAction SilentlyContinue
+        Start-Sleep 2
+        'on'
+        [Console]::In.ReadToEnd() | Out-Null
+        Set-WinUserLanguageList $old -Force -WarningAction SilentlyContinue
+        'off'";
     let r = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .unwrap();
-    println!("{}", String::from_utf8_lossy(&r.stdout));
-    println!("{}", String::from_utf8_lossy(&r.stderr));
+        .args(["-NoProfile", "-Command", SCRIPT])
+        .status();
+    println!("{r:?}");
 }
-
-/// TEMPORARY: how else one could write.
-pub const WAYS: &[crate::desk::Way] = &[
-    ("packets", |t| {
-        for unit in t.encode_utf16() {
-            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
-                let mut input: INPUT = unsafe { zeroed() };
-                input.r#type = INPUT_KEYBOARD;
-                input.Anonymous.ki.wScan = unit;
-                input.Anonymous.ki.dwFlags = flags;
-                send(input);
-            }
-        }
-    }),
-    ("keys", |t| {
-        for c in t.chars().filter(char::is_ascii) {
-            press(&c.to_string(), true);
-            press(&c.to_string(), false);
-        }
-    }),
-];
 
 /// Does something while pictures of the screen show it as the user sees it.
 #[cfg(feature = "overlay")]

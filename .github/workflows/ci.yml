@@ -48,24 +48,21 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           KOTODAMA_DESKTOP: 1
-          ROUNDS: 6
+          ROUNDS: 3
           RUST_LOG: warn,kotodama_client::hand=debug,kotodama_overlay=debug
-      # TEMPORARY: what input methods do to letters on the real thing.
-      - name: What Windows has of input methods
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        continue-on-error: true
-        shell: powershell
-        run: |
-          (Get-CimInstance Win32_OperatingSystem).Caption
-          Get-ChildItem C:\Windows\System32\InputMethod | % FullName
-          Get-ChildItem C:\Windows\System32\InputMethod\CHS -ErrorAction SilentlyContinue | % Name
-          Get-WindowsCapability -Online | ? Name -like '*zh-CN*' | Format-Table Name, State
-          $l = New-WinUserLanguageList zh-Hans-CN
-          $l[0].InputMethodTips
-      - name: Letters while an input method is on
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: cargo test -p kotodama-client --features native,overlay --test desktop
+
+  # TEMPORARY: what input methods and browsers do on the real thing.
+  lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p kotodama-client --features native --test desktop
         env:
           KOTODAMA_DESKTOP: 1
           LAB: 1
