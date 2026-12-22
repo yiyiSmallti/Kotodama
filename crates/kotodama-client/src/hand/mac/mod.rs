@@ -450,14 +450,14 @@ impl Seat for Desk {
         Ok(text.chars().take(most).map(one).collect())
     }
 
-    fn strike(&mut self, keys: &[(Key, bool)]) -> Result<bool> {
+    fn strike(&mut self, keys: &[(Key, bool)], first: bool) -> Result<bool> {
         if keys.iter().any(|k| k.1) {
             let was = self.front;
             let moved = match self.looked.elapsed() < SURE {
                 true => sys::front() != was.map(|w| w.pid),
                 false => self.focus()? != was,
             };
-            if moved || self.guard.holds() {
+            if moved || self.guard.holds() && !first {
                 return Ok(false);
             }
         }

@@ -53,8 +53,9 @@ const LEARN: Duration = Duration::from_millis(30);
 /// through what we typed.
 const FORGET: Duration = Duration::from_millis(150);
 const EACH: Duration = Duration::from_millis(8);
-/// One that can may take this long, or it hangs.
+/// One that can may take this long, or it hangs. The user does not wait that long for it.
 const HANGS: Duration = Duration::from_secs(1);
+const SLOW: Duration = Duration::from_millis(150);
 /// So often a movement is tried.
 const TRIES: usize = 5;
 /// So far the user's mouse moves within the moment that ours take. A way that is not longer is not
@@ -62,6 +63,10 @@ const TRIES: usize = 5;
 const HAIR: i32 = 12;
 /// What it has told an input method is there then.
 const ARRIVES: Duration = Duration::from_millis(10);
+/// If the input method has heard nothing more for so long, that was all. Where a program takes its
+/// time to answer us, everything does.
+const CALM: Duration = Duration::from_millis(20);
+const SLOWER: u32 = 4;
 /// IBus writes some characters itself and hands the keys of others back to the program, which
 /// takes longer. In between, those of one kind could overtake the others.
 const SORT: Duration = Duration::from_millis(20);
@@ -95,8 +100,10 @@ pub struct Desk {
     sorts: bool,
     lent: bool,
     keys: Option<Keys>,
-    /// The window that had the keyboard when we last looked.
+    /// The window that had the keyboard when we last looked, and the one before we gave it to
+    /// another.
     front: Option<Place>,
+    from: Option<Place>,
     /// The shared cursor and keyboard, and what programs inject into them. None if the server
     /// does not tell devices apart.
     mouse: Option<DeviceId>,
@@ -199,6 +206,7 @@ impl Desk {
             lent: false,
             keys: None,
             front: None,
+            from: None,
             mouse: None,
             keyboard: None,
             injected: Vec::new(),
@@ -714,16 +722,36 @@ impl Desk {
         }
     }
 
-    /// The input method that runs, by the name that it has here.
-    fn method(&self) -> Result<Option<String>> {
-        for name in self.list(self.root, self.servers, AtomEnum::ATOM)? {
-            let name = self.conn.get_atom_name(name)?.reply()?.name;
-            let name = String::from_utf8_lossy(&name).into_owned();
-            if [ime::FCITX, ime::IBUS].contains(&&*name) {
-                return Ok(Some(name));
+    /// Guards these windows, too.
+    fn watch(&mut self, all: &[Window]) -> Result<()> {
+        let mut asked = Vec::new();
+        for w in all.iter().filter(|w| !self.guarded.contains(w)) {
+            if let Some(keyboard) = self.keyboard {
+                asked.push((*w, grab(&self.conn, keyboard, *w)?));
             }
         }
-        Ok(None)
+        for (w, on) in asked {
+            if on.reply().is_ok_and(|r| r.modifiers.is_empty()) {
+                self.guarded.push(w);
+            }
+        }
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// The input methods that run. Those that are gone may still be on the list.
+    fn methods(&self) -> Result<Vec<ime::Kind>> {
+        let mut all = Vec::new();
+        for name in self.list(self.root, self.servers, AtomEnum::ATOM)? {
+            let kind = ime::Kind::of(&self.conn.get_atom_name(name)?.reply()?.name);
+            let lives = || anyhow::Ok(self.conn.get_selection_owner(name)?.reply()?.owner != NONE);
+            if let Some(kind) = kind.filter(|k| !all.contains(k)) {
+                if lives()? {
+                    all.push(kind);
+                }
+            }
+        }
+        Ok(all)
     }
 
     /// Whether a window belongs to an input method.
@@ -777,14 +805,18 @@ impl Desk {
     /// it answers our question when it comes to it. One that knows no answers gets `else_` to do
     /// so.
     fn catch_up(&mut self, else_: Duration) -> Result<()> {
-        let w = self.front.map_or(NONE, |f| f.window);
         let typed = std::mem::take(&mut self.typed);
+        self.ask(self.front, else_ + EACH * typed.min(100), HANGS)
+    }
+
+    fn ask(&mut self, whom: Option<Place>, else_: Duration, most: Duration) -> Result<()> {
+        let w = whom.map_or(NONE, |f| f.window);
         if w == NONE
             || !self
                 .list(w, self.protocols, AtomEnum::ATOM)?
                 .contains(&self.ping)
         {
-            sleep(else_ + EACH * typed.min(100));
+            sleep(else_);
             return Ok(());
         }
         self.asked += 1;
@@ -794,7 +826,7 @@ impl Desk {
         self.conn.send_event(false, w, EventMask::NO_EVENT, ask)?;
         self.conn.flush()?;
         let start = Instant::now();
-        while self.answered != self.asked && start.elapsed() < HANGS {
+        while self.answered != self.asked && start.elapsed() < most {
             sleep(Duration::from_millis(1));
             self.hear()?;
         }
@@ -853,6 +885,8 @@ fn is_xtest(d: &XIDeviceInfo) -> bool {
 impl Seat for Desk {
     type Window = Place;
     type Key = Keycode;
+    // It hears about the keyboard first.
+    const DEAF: Duration = Duration::ZERO;
 
     fn cursor(&mut self) -> Result<Way> {
         self.at()
@@ -973,16 +1007,16 @@ impl Seat for Desk {
             }
             return Ok(());
         }
-        let server = self.method()?;
-        self.sorts = server.as_deref() == Some(ime::IBUS);
-        if let Some(server) = server {
+        let all = self.methods()?;
+        self.sorts = all.contains(&ime::Kind::Ibus);
+        if !all.is_empty() {
             // Until then, it may take another window for the one that has the keyboard.
             self.catch_up(LEARN)?;
             sleep(ARRIVES);
-            if !self.methods.sees(&server) {
+            if !self.methods.see(&all) {
                 if let Some(code) = self.keys()?.spare.last().copied() {
                     // It means nothing to any program.
-                    self.strike(&[(code, true), (code, false)])?;
+                    self.strike(&[(code, true), (code, false)], false)?;
                     self.catch_up(LEARN)?;
                     sleep(ARRIVES);
                 }
@@ -990,7 +1024,7 @@ impl Seat for Desk {
             let display = std::env::var("DISPLAY").unwrap_or_default();
             // The number is between the computer and the screen, as in `:0.0`.
             let number = display.rsplit(':').next().and_then(|n| n.split('.').next());
-            self.methods.turn_off(&server, number.unwrap_or("0"));
+            self.methods.turn_off(&all, number.unwrap_or("0"));
         }
         Ok(())
     }
@@ -1045,7 +1079,8 @@ impl Seat for Desk {
         Ok(out)
     }
 
-    fn strike(&mut self, keys: &[(Keycode, bool)]) -> Result<bool> {
+    // The keyboard stands still as soon as a key of the user's waits, so theirs always goes first.
+    fn strike(&mut self, keys: &[(Keycode, bool)], _first: bool) -> Result<bool> {
         let first = keys.iter().find(|k| k.1 && k.0 != UPPER);
         if let (true, Some((code, _)), Some(all)) = (self.sorts, first, &self.keys) {
             let lent = all.borrowed.iter().any(|(_, c)| c == code);
@@ -1087,6 +1122,9 @@ impl Seat for Desk {
     }
 
     fn activate(&mut self, w: Place, raise: bool) -> Result<()> {
+        self.from = self.front.filter(|f| *f != w).or(self.from);
+        // What the user types there waits until it is theirs. See `returned`.
+        self.watch(&[w.focus])?;
         // The window manager goes along with this one, but it does not raise the window.
         if !raise || w.window == NONE {
             self.conn
@@ -1153,6 +1191,30 @@ impl Seat for Desk {
         Ok(all.filter(|w| *w > 1).any(|w| of(w) == of(a.window)))
     }
 
+    // Every program tells an input method itself when it gets the keyboard, and when it loses it.
+    // Browsers take their time for that, and change their mind in between. If the user has begun a
+    // word by then, it falls apart.
+    fn returned(&mut self) -> Result<()> {
+        let (from, all) = (self.from.take(), self.methods()?);
+        if from.is_none() || all.is_empty() {
+            return Ok(());
+        }
+        self.guard(&Vec::from_iter(self.front))?;
+        let start = Instant::now();
+        self.ask(from, LEARN, SLOW)?;
+        let calm = CALM.max(start.elapsed() * SLOWER);
+        let (mut focus, mut since) = (self.methods.focus(&all), Instant::now());
+        while since.elapsed() < calm && start.elapsed() < SLOW {
+            sleep(Duration::from_millis(3));
+            let now = self.methods.focus(&all);
+            if now != focus {
+                (focus, since) = (now, Instant::now());
+            }
+        }
+        tracing::debug!("the input method is calm after {:?}", start.elapsed());
+        Ok(())
+    }
+
     fn guard(&mut self, places: &[Place]) -> Result<bool> {
         let Some(keyboard) = self.keyboard else {
             return Ok(false);
@@ -1170,18 +1232,7 @@ impl Seat for Desk {
             }
         }
         self.guarded.retain(|w| wanted.contains(w));
-        let mut asked = Vec::new();
-        for w in &wanted {
-            if !self.guarded.contains(w) {
-                asked.push((*w, grab(&self.conn, keyboard, *w)?));
-            }
-        }
-        for (w, on) in asked {
-            if on.reply().is_ok_and(|r| r.modifiers.is_empty()) {
-                self.guarded.push(w);
-            }
-        }
-        self.conn.flush()?;
+        self.watch(&wanted)?;
         Ok(self.guarded.len() == wanted.len())
     }
 

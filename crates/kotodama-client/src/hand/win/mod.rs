@@ -484,9 +484,9 @@ impl Seat for Desk {
         Ok(text.chars().take(most).map(one).collect())
     }
 
-    fn strike(&mut self, keys: &[(Key, bool)]) -> Result<bool> {
+    fn strike(&mut self, keys: &[(Key, bool)], first: bool) -> Result<bool> {
         let taps = keys.iter().any(|k| k.1);
-        if taps && (self.guard.holds() || front() != self.front) {
+        if taps && (self.guard.holds() && !first || front() != self.front) {
             return Ok(false);
         }
         let held = self.held.iter().map(|k| k.0);

@@ -10,9 +10,23 @@ use zbus::{block_on, Connection, OwnedVariant, Variant};
 /// The windows in which they show what there is to choose from.
 pub const CLASSES: [&str; 2] = ["fcitx", "ibus-ui-gtk3"];
 
-/// How the one that runs calls itself on the X server. Several versions share a name.
-pub const FCITX: &str = "@server=fcitx";
-pub const IBUS: &str = "@server=ibus";
+/// Those that we know. All versions of one share a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Fcitx,
+    Ibus,
+}
+
+impl Kind {
+    /// `name`: how it calls itself on the X server.
+    pub fn of(name: &[u8]) -> Option<Self> {
+        match name {
+            b"@server=fcitx" => Some(Self::Fcitx),
+            b"@server=ibus" => Some(Self::Ibus),
+            _ => None,
+        }
+    }
+}
 
 /// The engine of IBus that leaves everything as it is. The others of this kind do so, too.
 const PLAIN: &str = "xkb:us::eng";
@@ -43,71 +57,85 @@ enum Off {
     Ibus(String),
 }
 
-/// The line to the one that runs.
+/// The lines to those that run. A desktop may come with one of them, and the user may prefer
+/// another.
 #[derive(Default)]
 pub struct Methods {
     session: Option<Connection>,
     ibus: Option<Connection>,
-    off: Option<Off>,
+    off: Vec<Off>,
 }
 
 impl Methods {
-    /// Turns off what is on in the window that has the keyboard. `server`: the name of what runs
-    /// on the X server, `display`: the number of that.
-    pub fn turn_off(&mut self, server: &str, display: &str) {
-        if self.off.is_some() {
+    /// Turns off what is on in the window that has the keyboard. `display`: the number of the X
+    /// server.
+    pub fn turn_off(&mut self, all: &[Kind], display: &str) {
+        if self.are_off() {
             return;
         }
-        let r = match server {
-            FCITX => block_on(self.turn_off_fcitx(display)),
-            IBUS => block_on(self.turn_off_ibus()),
-            _ => return,
-        };
-        match r {
-            Ok(off) => self.off = off,
-            Err(e) => self.lost("turning the input method off", &e),
+        for kind in all {
+            let r = match kind {
+                Kind::Fcitx => block_on(self.turn_off_fcitx(display)),
+                Kind::Ibus => block_on(self.turn_off_ibus()),
+            };
+            match r {
+                Ok(off) => self.off.extend(off),
+                Err(e) => self.lost("turning the input method off", &e),
+            }
         }
     }
 
-    /// Whether it knows which window has the keyboard. GTK programs tell Fcitx only when a key
+    /// Whether they know which window has the keyboard. GTK programs tell Fcitx only when a key
     /// comes. Until then it speaks of the window that had it before.
-    pub fn sees(&mut self, server: &str) -> bool {
-        if server != FCITX || self.off.is_some() {
-            return true;
-        }
-        let r = block_on(async {
-            let bus = session(&mut self.session).await?;
-            let f = Fcitx::new();
-            if !runs(bus, &f.name).await? {
-                return Ok(false);
+    pub fn see(&mut self, all: &[Kind]) -> bool {
+        !all.contains(&Kind::Fcitx) || self.are_off() || !self.focus(&[Kind::Fcitx]).is_empty()
+    }
+
+    /// The window that has the keyboard, as they see it, in words of their own.
+    pub fn focus(&mut self, all: &[Kind]) -> String {
+        let mut out = String::new();
+        for kind in all {
+            let r = match kind {
+                Kind::Fcitx => block_on(async {
+                    let bus = session(&mut self.session).await?;
+                    let f = Fcitx::new();
+                    match runs(bus, &f.name).await? {
+                        true => f.focus(bus).await,
+                        false => Ok(String::new()),
+                    }
+                }),
+                Kind::Ibus => block_on(async {
+                    let bus = ibus(&mut self.ibus).await?;
+                    Ok(format!("{:?}", property(bus, "CurrentInputContext").await?))
+                }),
+            };
+            match r {
+                Ok(focus) => out += &focus,
+                Err(e) => tracing::debug!("which window has the keyboard: {e:#}"),
             }
-            let all: String = f.call(bus, "DebugInfo").await?.body().deserialize()?;
-            Ok(all.contains("focus:1"))
-        });
-        r.unwrap_or_else(|e: anyhow::Error| {
-            tracing::debug!("which window has the keyboard: {e:#}");
-            false
-        })
+        }
+        out
     }
 
     pub fn are_off(&self) -> bool {
-        self.off.is_some()
+        !self.off.is_empty()
     }
 
     pub fn turn_on(&mut self) {
-        let r = match self.off.take() {
-            None => return,
-            Some(Off::Fcitx(f)) => block_on(async {
-                let bus = session(&mut self.session).await?;
-                f.turn(bus, true).await
-            }),
-            Some(Off::Ibus(engine)) => block_on(async {
-                let bus = ibus(&mut self.ibus).await?;
-                set_engine(bus, &engine).await
-            }),
-        };
-        if let Err(e) = r {
-            self.lost("turning the input method on again", &e);
+        for off in std::mem::take(&mut self.off) {
+            let r = match off {
+                Off::Fcitx(f) => block_on(async {
+                    let bus = session(&mut self.session).await?;
+                    f.turn(bus, true).await
+                }),
+                Off::Ibus(engine) => block_on(async {
+                    let bus = ibus(&mut self.ibus).await?;
+                    set_engine(bus, &engine).await
+                }),
+            };
+            if let Err(e) = r {
+                self.lost("turning the input method on again", &e);
+            }
         }
     }
 
@@ -205,6 +233,12 @@ impl Fcitx {
         Ok(self.call(bus, self.state).await?.body().deserialize()?)
     }
 
+    /// What it knows of each window is on a line.
+    async fn focus(&self, bus: &Connection) -> Result<String> {
+        let all: String = self.call(bus, "DebugInfo").await?.body().deserialize()?;
+        Ok(all.lines().filter(|l| l.contains("focus:1")).collect())
+    }
+
     async fn turn(&self, bus: &Connection, on: bool) -> Result<()> {
         self.call(bus, self.turn[usize::from(on)]).await.map(|_| ())
     }
@@ -213,12 +247,14 @@ impl Fcitx {
 const NAME: &str = "org.freedesktop.IBus";
 const PATH: &str = "/org/freedesktop/IBus";
 
-async fn engine(bus: &Connection) -> Result<String> {
-    let get = Some("org.freedesktop.DBus.Properties");
-    let which = (NAME, "GlobalEngine");
+async fn property(bus: &Connection, name: &str) -> Result<OwnedVariant> {
+    let (get, which) = (Some("org.freedesktop.DBus.Properties"), (NAME, name));
     let r = bus.call_method(Some(NAME), PATH, get, "Get", &which);
-    let body = r.await?.body();
-    let all: OwnedVariant = body.deserialize()?;
+    Ok(r.await?.body().deserialize()?)
+}
+
+async fn engine(bus: &Connection) -> Result<String> {
+    let all = property(bus, "GlobalEngine").await?;
     name_of(&all).context("IBus does not say which engine it has")
 }
 
@@ -267,9 +303,11 @@ mod tests {
 
     #[test]
     fn others_are_left_alone() {
+        assert_eq!(Kind::of(b"@server=xim"), None);
+        assert_eq!(Kind::of(b"@server=ibus"), Some(Kind::Ibus));
         let mut m = Methods::default();
-        m.turn_off("@server=xim", "0");
-        assert_eq!(m.off, None);
+        m.turn_off(&[], "0");
+        assert!(!m.are_off() && m.see(&[]));
         m.turn_on();
     }
 }

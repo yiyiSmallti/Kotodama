@@ -365,18 +365,25 @@ fn a_watcher_writes_chinese(d: &mut Desk) {
 }
 
 fn a_writer_of_chinese(d: &mut Desk) {
-    const WORDS: &str = "type nihao; key space; type shijie; key space; ";
-    d.hands(WORDS.repeat(6).trim_end_matches("; "));
+    // They take a breath after every word, and never a break.
+    const WORDS: &str = "type nihao; key space; wait 120; type shijie; key space; wait 120; ";
+    d.hands(WORDS.repeat(12).trim_end_matches("; "));
     rest(300);
+    let mut beside = 0;
     for _ in 0..3 {
         d.click(FIELD);
         d.write(MODEL);
         d.click(BUTTON);
+        beside += usize::from(d.is_at_it());
     }
+    check(
+        beside > 0,
+        &format!("{beside} of 3 rounds beside somebody who writes"),
+    );
     d.join();
     d.page.reads(&MODEL.repeat(3));
     check(d.page.count("pressed") == 3, "the button, three times");
-    d.note.reads(&"你好世界".repeat(6));
+    d.note.reads(&"你好世界".repeat(12));
 }
 
 /// Prints a picture, for those who have only the log. `less`: how much smaller.
@@ -515,6 +522,12 @@ impl Desk {
     pub fn hands(&mut self, script: &str) {
         self.join();
         self.hands = Some(again(&["hands", script]).spawn().unwrap());
+    }
+
+    /// Whether the user has more to do.
+    fn is_at_it(&mut self) -> bool {
+        let done = |h: &mut Child| h.try_wait().unwrap().is_some();
+        self.hands.as_mut().is_some_and(|h| !done(h))
     }
 
     pub fn join(&mut self) {

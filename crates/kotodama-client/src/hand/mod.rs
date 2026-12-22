@@ -15,6 +15,9 @@
 //! - While somebody watches, it stays where the model works. But that window is guarded: the first
 //!   key that they press brings the keyboard back to them, and gets there itself, too.
 //!
+//! While the model clicks or types something, what the user types waits, wherever they are, so that
+//! the keyboard never leaves them in the middle of a word. That takes some hundredths of a second.
+//!
 //! The model remembers the window it works in, and goes on there.
 
 use std::fmt::Debug;
@@ -134,6 +137,8 @@ trait Seat {
     /// A window that can have the keyboard.
     type Window: Copy + PartialEq + Debug;
     type Key: Copy;
+    /// So long it takes until one that has just got it hears every key.
+    const DEAF: Duration = Duration::from_millis(20);
 
     fn cursor(&mut self) -> Result<Way>;
     /// Whether a button of the mouse is down, whoever holds it.
@@ -173,8 +178,9 @@ trait Seat {
     /// What writes the first characters of a text, one by one.
     fn spell(&mut self, text: &str, most: usize) -> Result<Vec<Strokes<Self::Key>>>;
     /// Presses and releases these in one piece. The guard lets them pass. False if a key of the
-    /// user's was quicker; then nothing is written.
-    fn strike(&mut self, keys: &[(Self::Key, bool)]) -> Result<bool>;
+    /// user's was quicker; then nothing is written, unless theirs may wait (`first`) and the
+    /// system can do that.
+    fn strike(&mut self, keys: &[(Self::Key, bool)], first: bool) -> Result<bool>;
     /// Keys that we hold repeat themselves. This is called often enough to do it for a system
     /// that does not.
     fn repeat(&mut self) -> Result<()> {
@@ -202,6 +208,10 @@ trait Seat {
     fn forget(&mut self) -> Result<()>;
     /// What was caught goes to the window that has the keyboard now.
     fn pass_on(&mut self) -> Result<()>;
+    /// The keyboard is back in the user's window, and what they type gets there next.
+    fn returned(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Nothing has been done for a while.
     fn tidy(&mut self) -> Result<()> {
@@ -232,6 +242,8 @@ const BURST: usize = 8;
 const PACE: Duration = Duration::from_millis(2);
 /// Where the user's keys cannot be caught, they have a turn after so many of ours.
 const TURN: usize = 32;
+/// Where they can, somebody who types without a break waits for so long while we do.
+const ROOM: Duration = Duration::from_millis(60);
 /// After this time what was clicked or typed has been seen to.
 const DIGEST: Duration = Duration::from_millis(20);
 /// If the system is slow, the clicked window may have the keyboard only after this time.
@@ -281,6 +293,11 @@ struct Borrow<S: Seat> {
     /// the model's window is guarded, if possible.
     kept: bool,
     guarded: bool,
+    /// The user's window is guarded as well. It has been since a moment in which they did not
+    /// type, so nothing has begun there.
+    room: bool,
+    /// Since when a key of theirs has been waiting.
+    waits: Option<Instant>,
 
     /// The model is at it.
     acts: bool,
@@ -355,6 +372,8 @@ impl<S: Seat> Borrow<S> {
             lost: None,
             kept: false,
             guarded: false,
+            room: false,
+            waits: None,
             acts: false,
             struck: 0,
             busy: false,
@@ -386,13 +405,13 @@ impl<S: Seat> Borrow<S> {
         let still = self.still.take().filter(|s| s.1.elapsed() < BRIEFLY);
         let (mut at, mut dropped) = (still.map(|s| s.0), false);
         loop {
-            if self.caught(true)? == Caught::Something {
-                // They cannot let go of a key that is held back.
+            let drags = self.buttons == 0 && self.seat.holding()?;
+            let held = drags || self.seat.bent()?;
+            if held && self.caught(true)? == Caught::Something {
+                // This may take a while, and they cannot let go of a key that is held back.
                 self.hand_back(true)?;
                 self.kept = true;
             }
-            let drags = self.buttons == 0 && self.seat.holding()?;
-            let held = drags || self.seat.bent()?;
             dropped |= drags;
             let now = self.seat.cursor()?;
             let was = at.replace(now);
@@ -513,7 +532,8 @@ impl<S: Seat> Borrow<S> {
         Ok(())
     }
 
-    /// Guards the model's window, and one that is about to become it.
+    /// Guards the model's window, and one that is about to become it, and the user's if there has
+    /// to be `room`.
     fn guard(&mut self) -> Result<()> {
         let mut all: Vec<S::Window> = Vec::new();
         for w in [self.ours, self.hit].into_iter().flatten() {
@@ -521,8 +541,26 @@ impl<S: Seat> Borrow<S> {
                 all.push(w);
             }
         }
+        if self.room {
+            let n = all.len();
+            all.extend(self.theirs);
+            self.guarded = self.seat.guard(&all)?;
+            if self.guarded {
+                return Ok(());
+            }
+            self.room = false;
+            all.truncate(n);
+        }
         self.guarded = self.seat.guard(&all)?;
         Ok(())
+    }
+
+    /// The user's window is theirs again.
+    fn close(&mut self) -> Result<()> {
+        match std::mem::take(&mut self.room) {
+            true => self.guard(),
+            false => Ok(()),
+        }
     }
 
     /// Finds out which window the model's click led to.
@@ -660,13 +698,15 @@ impl<S: Seat> Borrow<S> {
     fn back_to_theirs(&mut self, typed: bool) -> Result<()> {
         if let Some(theirs) = self.theirs.filter(|w| Some(*w) != self.seen) {
             sleep(DIGEST.saturating_sub(self.acted.elapsed()));
+            self.close()?;
             let visible = self.seat.visible(theirs)?;
             // Somebody who types on wants the window back that the model's has covered. Otherwise
             // they can only mean the one that they see.
             let back = (visible || typed && self.busy) && self.give(theirs, !visible)?;
             debug!("the keyboard goes back to {theirs:?}: {back}");
-            if !back {
-                self.theirs = self.seen;
+            match back {
+                true => self.seat.returned()?,
+                false => self.theirs = self.seen,
             }
         }
         Ok(())
@@ -675,6 +715,7 @@ impl<S: Seat> Borrow<S> {
     /// The keyboard is all the user's again, wherever they are.
     fn let_go(&mut self) -> Result<()> {
         (self.kept, self.guarded, self.untidy) = (false, false, true);
+        (self.room, self.waits) = (false, None);
         let r = self.seat.guard(&[]);
         self.seat.pass_on().and(r).map(|_| ())
     }
@@ -722,7 +763,7 @@ impl<S: Seat> Borrow<S> {
                 "cannot get back to the window that the model worked in; click into it first"
             );
             self.guard()?;
-            sleep(DIGEST);
+            sleep(S::DEAF);
         }
         Ok(())
     }
@@ -730,19 +771,30 @@ impl<S: Seat> Borrow<S> {
     /// The user types, or may want to.
     fn wanted(&mut self) -> Result<bool> {
         // A click may take the keyboard to another window, and what we type after it.
-        let clicks = self.buttons == 0 && self.seat.holding()?;
-        if clicks || self.caught(true)? != Caught::Nothing {
+        if self.buttons == 0 && self.seat.holding()? {
             return Ok(true);
         }
+        match self.caught(true)? {
+            Caught::Nothing => {}
+            Caught::Something if self.first() => {}
+            _ => return Ok(true),
+        }
         // Keys that are not caught would mix with ours.
-        let mixes = !self.guarded || self.theirs == self.seen;
+        let mixes = !self.guarded || !self.room && self.theirs == self.seen;
         let turn = self.busy && !self.guarded && self.struck >= TURN;
         Ok(turn || mixes && self.keys == 0 && self.pressed()?)
     }
 
+    /// Whether the model writes on although a key of the user's waits. Somebody who types without
+    /// a break would leave it no time for anything.
+    fn first(&mut self) -> bool {
+        let since = *self.waits.get_or_insert_with(Instant::now);
+        self.busy && since.elapsed() < ROOM
+    }
+
     /// Presses keys that belong together. False if the user goes first.
     fn press(&mut self, keys: &[(S::Key, bool)]) -> Result<bool> {
-        if self.wanted()? || !self.seat.strike(keys)? {
+        if self.wanted()? || !self.seat.strike(keys, self.busy)? {
             return Ok(false);
         }
         let n = keys.iter().filter(|k| k.1).count();
@@ -783,13 +835,23 @@ impl<S: Seat> Borrow<S> {
         if self.pressed()? || user.lately && self.chooses(user.word)? {
             return Ok(false);
         }
-        if !self.kept {
+        let kept = std::mem::replace(&mut self.kept, true);
+        if !kept {
             self.theirs = self.seen;
         }
-        (self.kept, self.acts, self.struck) = (true, true, 0);
+        (self.room, self.waits) = (true, None);
+        self.guard()?;
+        if self.room && self.pressed()? {
+            // That one was quicker.
+            match kept {
+                true => self.close()?,
+                false => self.let_go()?,
+            }
+            return Ok(false);
+        }
+        (self.acts, self.struck) = (true, 0);
         (self.busy, self.untidy) = (user.busy, true);
         self.aftermath = Some(Instant::now() + AFTERMATH);
-        self.guard()?;
         Ok(true)
     }
 
@@ -804,6 +866,7 @@ impl<S: Seat> Borrow<S> {
             self.seat.plain(false)?;
             self.settle()?;
             self.pause()?;
+            self.close()?;
         }
         Ok(())
     }
@@ -893,7 +956,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
         self.wait_for_it(DRAG)?;
         // The click may take the keyboard elsewhere, and an input method does not like that in the
         // middle of a word.
-        Ok(!self.pressed()?)
+        Ok(self.room || !self.pressed()?)
     }
 
     fn click(&mut self, b: MouseButton, count: u32) -> Result<()> {
@@ -932,7 +995,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
         if dir == Dir::Release {
             // This one cannot wait.
             self.keys = self.keys.saturating_sub(1);
-            return self.seat.strike(&[(key, false)]).map(|_| ());
+            return self.seat.strike(&[(key, false)], true).map(|_| ());
         }
         let taps = [(key, true), (key, false)];
         let n = if dir == Dir::Press { 1 } else { 2 };
@@ -1039,6 +1102,8 @@ mod tests {
         cannot_guard: bool,
         /// What the user typed since the guard caught them.
         caught: Vec<&'static str>,
+        /// They press a key just before there is a guard.
+        quick: bool,
         /// They hold a key, one that changes clicks, too, for so many looks.
         holds: bool,
         bent: usize,
@@ -1131,10 +1196,10 @@ mod tests {
             let some = text.chars().take(most);
             Ok(some.map(|c| vec![(c, true), (c, false)]).collect())
         }
-        fn strike(&mut self, keys: &[(char, bool)]) -> Result<bool> {
+        fn strike(&mut self, keys: &[(char, bool)], first: bool) -> Result<bool> {
             let mut w = self.0.borrow_mut();
             let down: String = keys.iter().filter(|k| k.1).map(|k| k.0).collect();
-            if !w.caught.is_empty() && !down.is_empty() {
+            if !w.caught.is_empty() && !first && !down.is_empty() {
                 return Ok(false);
             }
             let method = if w.method.contains(&w.focus) { "?" } else { "" };
@@ -1171,6 +1236,7 @@ mod tests {
             if !w.cannot_guard {
                 w.guarded = windows.to_vec();
             }
+            w.holds |= !windows.is_empty() && std::mem::take(&mut w.quick);
             Ok(!w.cannot_guard)
         }
         fn caught(&mut self) -> Result<Caught> {
@@ -1436,6 +1502,56 @@ mod tests {
         // It goes on where it was.
         act(&mut d, BUSY, write);
         assert_eq!(seat.log(), ["x in 2"]);
+        assert_eq!(seat.state(), (1, vec![]));
+    }
+
+    #[test]
+    fn what_the_user_types_waits_until_the_click_is_done() {
+        for user in [WATCHES, BUSY] {
+            let (mut d, seat) = driver();
+            act(&mut d, user, |d| {
+                assert_eq!(seat.state(), (1, vec![1]));
+                seat.user_types("a");
+                seat.0.borrow_mut().holds = true;
+                assert!(d.free()?);
+                click(d)?;
+                seat.user_types("b");
+                Ok(())
+            });
+            let tap = "go 1050 5, down, up, back to 500 500";
+            assert_eq!(seat.log(), [tap, "user's a in 1", "user's b in 1"]);
+            assert_eq!(seat.state(), (1, vec![]));
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_quicker_than_the_guard_goes_first() {
+        let (mut d, seat) = driver();
+        seat.0.borrow_mut().quick = true;
+        assert!(!d.begin(BUSY).unwrap());
+        assert_eq!(seat.state(), (1, vec![]));
+        seat.0.borrow_mut().holds = false;
+        // While they watch, the model keeps the keyboard.
+        act(&mut d, WATCHES, click);
+        seat.0.borrow_mut().quick = true;
+        assert!(!d.begin(WATCHES).unwrap());
+        assert_eq!(seat.state(), (2, vec![2]));
+    }
+
+    #[test]
+    fn somebody_who_never_pauses_waits_for_a_few_keys() {
+        let (mut d, seat) = driver();
+        act(&mut d, BUSY, click);
+        seat.log();
+        act(&mut d, BUSY, |d| {
+            d.face()?;
+            seat.user_types("a");
+            assert_eq!(d.text("xy")?, 2);
+            d.waits = d.waits.map(|t| t - ROOM);
+            assert_eq!(d.text("z")?, 0);
+            Ok(())
+        });
+        assert_eq!(seat.log(), ["x in 2", "y in 2", "user's a in 1"]);
         assert_eq!(seat.state(), (1, vec![]));
     }
 
