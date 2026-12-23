@@ -13,7 +13,7 @@ dependencies = ["websockets>=13"]
 image = ["pillow"]
 llm = ["httpx>=0.24"]
 bridge = ["httpx>=0.24", "funasr", "numpy", "pillow"]
-dev = ["pytest", "pillow"]
+dev = ["pytest", "pillow", "httpx>=0.24"]
 
 [tool.setuptools]
 packages = ["kotodama_model"]
