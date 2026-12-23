@@ -35,6 +35,7 @@ ACTIONS = [
     "left_click_drag",
     "type",
     "key",
+    "hold_key",
     "scroll",
     "zoom",
     "wait",
@@ -119,7 +120,8 @@ def _tool(pixel_coords: bool) -> dict:
                         "enum": ACTIONS,
                         "description": (
                             "`zoom`: look at `region` in full resolution, then click in that image; use it "
-                            "instead of guessing when the target is small. `terminate`: the task is over."
+                            "instead of guessing when the target is small. `hold_key`: keep `keys` down for `time`, where one "
+                            "press is not enough. `terminate`: the task is over."
                         ),
                     },
                     "coordinate": {
@@ -143,13 +145,13 @@ def _tool(pixel_coords: bool) -> dict:
                     "keys": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": 'Keys to press together for `key`, e.g. ["ctrl", "s"].',
+                        "description": 'Keys to press together for `key` and `hold_key`, e.g. ["ctrl", "s"].',
                     },
                     "pixels": {
                         "type": "integer",
                         "description": "How far to `scroll`: positive is up, negative is down. 100 is one notch.",
                     },
-                    "time": {"type": "number", "description": "Seconds to `wait`."},
+                    "time": {"type": "number", "description": "Seconds to `wait`, or for `hold_key`; 8 at most."},
                     "status": {
                         "type": "string",
                         "enum": ["success", "failure"],
@@ -227,7 +229,7 @@ _CLICKS = {
     "right_click": ("right", 1),
     "middle_click": ("middle", 1),
 }
-# Longer waits outlast the bridge's patience for a result; the model can wait again.
+# Longer ones outlast the bridge's patience for a result; the model can wait again.
 MAX_WAIT_S = 8.0
 
 
@@ -673,6 +675,12 @@ def to_action(call: Call, to_px: Callable[[float, float], tuple[int, int]], curs
         return {"type": "type_text", "text": str(text)}
     if a == "key":
         return {"type": "key", "combo": _combo(args.get("keys", args.get("key", args.get("text"))))}
+    if a == "hold_key":
+        combo = _combo(args.get("keys", args.get("key", args.get("text"))))
+        n = _numbers(args.get("time", args.get("duration", 1)))
+        if not n or n[0] <= 0:
+            raise ValueError("hold_key needs a time in seconds")
+        return {"type": "hold_key", "combo": combo, "duration_ms": round(min(n[0], MAX_WAIT_S) * 1000)}
     if a == "scroll":
         direction, amount = _scroll(args)
         action = {"type": "scroll", "direction": direction, "amount": amount}

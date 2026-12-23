@@ -292,8 +292,13 @@ def test_other_actions():
         act(qwen)
     assert act("left_double(start_box='(1,2,3,4)')") == {**CLICK, "at": {"x": 2, "y": 3}, "count": 2}
     assert to_action(Call("wait", {"time": 60}), px)["duration_ms"] == 8000
+    held = {"type": "hold_key", "combo": "shift+right", "duration_ms": 1500}
+    assert to_action(Call("hold_key", {"keys": ["shift", "right"], "time": 1.5}), px) == held
+    assert to_action(Call("hold_key", {"text": "shift+right", "duration": 1.5}), px) == held  # as Claude's own tool
+    assert act('{"name":"hold_key","arguments":{"keys":["w"],"time":"60"}}')["duration_ms"] == 8000
     assert parse_reply("FAIL()").calls[0].args["status"] == "failure"
     assert region(Call("zoom", {"region": [30, 40, 10, 20]})) == (10, 20, 30, 40)
-    for bad in (Call("left_click"), Call("key"), Call("type"), Call("scroll", {"pixels": 0}), Call("zoom")):
+    for bad in (Call("left_click"), Call("key"), Call("type"), Call("scroll", {"pixels": 0}), Call("zoom"),
+                Call("hold_key", {"time": 1}), Call("hold_key", {"keys": ["w"], "time": 0})):
         with pytest.raises(ValueError):
             to_action(bad, px)
