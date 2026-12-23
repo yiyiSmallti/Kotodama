@@ -176,3 +176,18 @@ def test_export_over_the_tools_of_the_benchmark():
         while not bench.ended:
             bench.look(newer_than=max(bench.given))
     assert bench.ended == "the task is over" and bench.game.verdict == "won"
+
+
+def test_notice_only_counts_the_right_news():
+    from fake_bench import Notice
+
+    for seed in range(5):
+        g = Notice(seed)
+        g.draw(0)
+        x, y = g.button[0] + 5, g.button[1] + 5
+        assert g.file in g.goal and g.news[-1] == (g.happens, f"{g.file} has been uploaded") and g.happens < 26
+        g.do(g.happens - 0.1, {"action": "click", "x": x, "y": y})
+        assert g.verdict == "lost"
+        g = Notice(seed)
+        g.do(g.happens + 1, {"action": "click", "x": x, "y": y})
+        assert g.verdict == "won" and g.reaction == 1

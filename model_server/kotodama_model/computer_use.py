@@ -80,8 +80,16 @@ def tool(pixel_coords: bool = False, extras: Iterable[str] = ()) -> dict:
                 "type": "array",
                 "items": {"type": "integer"},
                 "description": (
-                    "[x1, y1, x2, y2]: another place than `region`, which `then` relies on, e.g. the mark that says "
-                    f"which button is right. If it changes first, `when` is dropped and you are asked again. In {unit}"
+                    "[x1, y1, x2, y2]: another place than `region`, which `then` relies on, and that is still now. "
+                    f"If it changes first, `when` is dropped and you are asked again. In {unit}"
+                ),
+            },
+            "only_if": {
+                "type": "string",
+                "description": (
+                    "A short sentence that has to be true of `region` for `then`, for a place where other things may "
+                    "show too. Whenever `region` changes, only that part of the screen is checked against it, which "
+                    "takes about a second or two; if it is not true, `when` goes on waiting. Without it, any change counts."
                 ),
             },
             "expires_s": {"type": "number", "description": "How long `when` waits; 20 by default."},

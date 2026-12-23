@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from kotodama_model import reflex
 from kotodama_model.protocol import Frame
-from kotodama_model.reflex import Reflex, Reflexes, open_jpeg
+from kotodama_model.reflex import busy, open_jpeg, Reflex, Reflexes
 
 SIZE = (1280, 720)
 REGION = (600, 20, 1000, 120)
@@ -371,3 +371,167 @@ def test_a_broken_frame_is_passed_over():
         assert (await screen.outcome()).kind == "fired"
 
     asyncio.run(go())
+
+
+# --- what is always changing ---
+
+LINE = (40, 640, 900, 700)
+
+
+def clock(t, line="", caret=False):
+    image = Image.new("RGB", SIZE, (30, 34, 42))
+    d = ImageDraw.Draw(image)
+    text(d, (1100, 20), f"00:{t // 60:02}:{t % 60:02}", 24)
+    text(d, (60, 660), line, 20)
+    if caret:
+        d.rectangle((300, 300, 301, 318), fill="white")
+    return image
+
+
+def test_a_clock_is_always_changing_down_to_its_tens_but_news_are_not():
+    [box] = busy([clock(t, f"news {t // 3}") for t in range(4, 10)])
+    assert box[0] <= 1100 and box[2] >= 1200 and box[3] < 100
+    before, after = clock(9), clock(70)
+    for region in ((1080, 0, 1270, 60), (600, 0, 1270, 200)):
+        assert plan(region=region, before=before).check(after) == "yes"
+        assert plan(region=region, before=before, ignore=[box]).check(after) == "no"
+    assert plan(region=LINE, unless=(600, 0, 1270, 200), before=before, ignore=[box]).check(after) == "no"
+    assert plan(region=LINE, before=before, ignore=[box]).check(clock(70, "news")) == "yes"
+
+
+def test_a_caret_or_a_short_history_is_nothing_to_ignore():
+    assert busy([Image.new("RGB", SIZE)] * 6) == []
+    assert busy([clock(1, caret=bool(i % 2)) for i in range(8)]) == []
+    assert busy([clock(t) for t in range(3)]) == []
+
+
+def test_a_condition_on_nothing_but_a_clock_is_refused():
+    reflexes = Screen().reflexes
+    ignore = busy([clock(t) for t in range(6)])
+    with pytest.raises(ValueError, match="all the time"):
+        reflexes.arm(plan(region=(1090, 15, 1210, 50), before=clock(5), ignore=ignore))
+    reflexes.arm(plan(region=LINE, before=clock(5), ignore=ignore))
+
+
+def test_the_past_is_kept_about_a_second_apart(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("kotodama_model.reflex.time.monotonic", lambda: now[0])
+    reflexes = Screen().reflexes
+    for i in range(80):
+        now[0] += 0.125
+        reflexes.saw(Frame(i, 0, *SIZE, jpeg(clock(i // 8), 80)))
+    assert len(reflexes._past) == 9
+    [box] = reflexes.busy()
+    assert box[0] <= 1100
+
+
+# --- only_if ---
+
+
+class Judge:
+    """Answers from what the frame says, each after a while."""
+
+    def __init__(self, screen, answers, takes=0.2):
+        self.answers, self.takes, self.asked, self.cancelled = answers, takes, [], 0
+        screen.reflexes._is_met = self
+
+    async def __call__(self, reflex, frame):
+        self.asked.append(frame.seq)
+        try:
+            await asyncio.sleep(self.takes)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        answer = self.answers[frame.seq]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def conditional(**changes):
+    return plan(region=LINE, before=clock(0), only_if="it is done", **changes)
+
+
+def test_the_wrong_change_does_not_fire_and_the_right_one_does_later():
+    async def go():
+        screen = Screen(clock(0))
+        judge = Judge(screen, {1: False, 2: True})
+        screen.reflexes.arm(conditional())
+        screen.show(clock(0, "something else"))
+        assert await screen.outcome(0.6) is None and screen.reflexes.armed
+        screen.show(clock(0, "it is done"))
+        got = await screen.outcome()
+        assert (got.kind, got.frame.seq, judge.asked) == ("fired", 2, [1, 2])
+        assert screen.reflexes.armed == []
+
+    asyncio.run(go())
+
+
+def test_the_right_change_does_not_wait_for_the_answer_about_the_wrong_one():
+    async def go():
+        screen = Screen(clock(0))
+        judge = Judge(screen, {1: False, 2: True}, takes=0.8)
+        screen.reflexes.CHECK_GAP_S = 0.1
+        screen.reflexes.arm(conditional())
+        screen.show(clock(0, "something else"))
+        start = time.monotonic()
+        assert await screen.outcome(0.3) is None
+        screen.show(clock(0, "it is done"))
+        assert (await screen.outcome(2)).kind == "fired"
+        assert time.monotonic() - start < 1.5 and judge.asked == [1, 2]
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("answer", [None, RuntimeError("no server")])
+def test_without_an_answer_the_model_is_to_look_itself(answer):
+    async def go():
+        screen = Screen(clock(0))
+        Judge(screen, {1: answer}, takes=0)
+        screen.reflexes.arm(conditional())
+        screen.show(clock(0, "it is done"))
+        assert (await screen.outcome()).kind == "unsure"
+        assert screen.reflexes.armed == []
+
+    asyncio.run(go())
+
+
+def test_a_check_ends_with_its_plan():
+    async def go():
+        for end in ("clear", "void"):
+            screen = Screen(clock(0))
+            judge = Judge(screen, {1: True}, takes=0.5)
+            screen.reflexes.arm(conditional(unless=(1050, 0, 1280, 100)))
+            screen.show(clock(0, "it is done"))
+            assert await screen.outcome(0.3) is None and judge.asked == [1]
+            if end == "clear":
+                screen.reflexes.clear()
+                assert await screen.outcome(0.6) is None
+            else:
+                screen.show(clock(8, "it is done"))
+                assert (await screen.outcome()).kind == "void"
+                assert await screen.outcome(0.6) is None
+            assert judge.cancelled == 1
+
+    asyncio.run(go())
+
+
+def test_a_color_that_stays_is_checked_once():
+    async def go():
+        screen = Screen(CLOSED)
+        judge = Judge(screen, {1: False, 3: True}, takes=0)
+        r = plan(event="becomes_color", color=(200, 160, 40), only_if="it is the street door")
+        screen.reflexes.arm(r)
+        screen.show(desk(door=True))
+        assert await screen.outcome(0.8) is None and judge.asked == [1]
+        screen.show(CLOSED)
+        assert await screen.outcome(0.2) is None
+        screen.show(desk(door=True))
+        assert (await screen.outcome()).kind == "fired"
+
+    asyncio.run(go())
+
+
+def test_only_if_needs_somebody_to_ask():
+    with pytest.raises(ValueError, match="cannot be checked"):
+        Screen().reflexes.arm(conditional())

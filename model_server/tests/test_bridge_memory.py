@@ -528,3 +528,30 @@ def test_the_model_starts_anew_when_the_screen_changes_while_it_thinks():
         await gw.recv("turn_done", 1.5)  # long before the old answer
 
     play(brain, script, reflex=True)
+
+
+def test_a_plan_with_a_condition_asks_about_its_region_only():
+    looks = []
+
+    async def glance(images, prompt):
+        looks.append((Image.open(io.BytesIO(images[0])).size, prompt))
+        return "No." if len(looks) == 1 else "Yes"
+
+    brain = Script(Reply(calls=[when(only_if="the door is yellow")]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.2)
+        await show(screen(door="red"))
+        with pytest.raises(asyncio.TimeoutError):
+            await gw.recv("action", 0.7)
+        assert len(brain.prompts) == 1  # the plan goes on without the model
+        await show(screen(door="yellow"))
+        await gw.done(await gw.recv("action", 1))
+        await show(screen(door="yellow"))
+        await gw.recv("turn_done")
+
+    play(brain, script, reflex=True, glance=staticmethod(glance))
+    assert len(looks) == 2 and "the door is yellow" in looks[0][1]
+    assert looks[0][0][0] < 640 and looks[0][0][1] < 360
