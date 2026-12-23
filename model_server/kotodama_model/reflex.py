@@ -9,7 +9,12 @@ Frames are JPEGs, so two pictures of the same screen are never quite equal.
 What counts as a change is the average brightness or colour of a small cell,
 which noise hardly moves, but a word or a small lamp does; or a clear difference
 at one point, as between two digits. A bar as thin and upright as a text caret
-does not count: it blinks all the time.
+does not count: it blinks all the time. Nor does what was changing all the time
+before the condition was set, such as a clock or a film: see :meth:`Reflexes.busy`.
+
+A change is not yet the right change. With ``only_if``, a sentence that has to be
+true of the area, a model looks at that area alone when it has changed, and the
+condition goes on until the answer is yes.
 """
 
 from __future__ import annotations
@@ -17,13 +22,16 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import time
-from dataclasses import dataclass
-from typing import Awaitable, Callable
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Iterable, Iterator
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter
 
 from .protocol import Frame
+from .server import within
 
 log = logging.getLogger("kotodama_model")
 
@@ -58,16 +66,18 @@ def _at_least(channel: Image.Image, limit: float) -> Image.Image:
     return channel.point([255 if v >= limit else 0 for v in range(256)])
 
 
-def _changed(before: Image.Image, after: Image.Image, box: Box) -> bool:
-    """Whether the area looks different, apart from JPEG noise and a blinking caret."""
-    a, b = (image.crop(box).convert("YCbCr") for image in (before, after))
+def _cells(a: Image.Image, b: Image.Image) -> Image.Image:
+    """One pixel for each cell of two YCbCr pictures: not 0 where they differ by more than JPEG noise."""
     points = ImageChops.difference(a.getchannel(0).reduce(2), b.getchannel(0).reduce(2))
     cells = _at_least(points, POINT_CHANGED).reduce(CELL // 2)  # not 0 where any of its points is not
     for channel, limit in zip(ImageChops.difference(a.reduce(CELL), b.reduce(CELL)).split(), CHANGED):
         cells = ImageChops.lighter(cells, _at_least(channel, limit))
+    return cells
+
+
+def _groups(cells: Image.Image) -> Iterator[Box]:
+    """The pixels around each group of cells that touch."""
     todo = {(i % cells.width, i // cells.width) for i, v in enumerate(cells.tobytes()) if v}
-    if len(todo) > 32:
-        return True  # no caret is that large
     while todo:
         group, queue = [], [todo.pop()]
         while queue:
@@ -77,23 +87,56 @@ def _changed(before: Image.Image, after: Image.Image, box: Box) -> bool:
             todo -= near
             queue += near
         xs, ys = zip(*group)
-        right, bottom = min((max(xs) + 1) * CELL, a.width), min((max(ys) + 1) * CELL, a.height)
-        if not _is_caret(a, b, (min(xs) * CELL, min(ys) * CELL, right, bottom)):
-            return True
-    return False
+        yield min(xs) * CELL, min(ys) * CELL, (max(xs) + 1) * CELL, (max(ys) + 1) * CELL
+
+
+def _blank(image: Image.Image, boxes: Iterable[Box]) -> Image.Image:
+    image = image.copy()
+    for box in boxes:
+        if box := _inside(box, image):
+            image.paste(0, box)
+    return image
+
+
+def _changed(before: Image.Image, after: Image.Image, box: Box, ignore: Iterable[Box] = ()) -> bool:
+    """Whether the area looks different, apart from JPEG noise and a blinking caret."""
+    x, y = box[:2]
+    inner = [(x1 - x, y1 - y, x2 - x, y2 - y) for x1, y1, x2, y2 in ignore]
+    a, b = (_blank(image.crop(box), inner).convert("YCbCr") for image in (before, after))
+    cells = _cells(a, b)
+    if sum(map(bool, cells.tobytes())) > 32:
+        return True  # no caret is that large
+    return any(not _is_caret(a, b, (x1, y1, min(x2, a.width), min(y2, a.height))) for x1, y1, x2, y2 in _groups(cells))
+
+
+def busy(images: list[Image.Image]) -> list[Box]:
+    """What was changing nearly all the time in pictures of one screen, about a second apart."""
+    images = [i.convert("YCbCr") for i in images if i.size == images[-1].size]
+    if len(images) < 4:
+        return []  # too few to tell a clock from something that happened
+    counts, pairs = None, list(zip(images, images[1:]))
+    for a, b in pairs:
+        # With its neighbours: from one digit to the next, a part of it may stay the same.
+        one = _cells(a, b).point([0] + [1] * 255).filter(ImageFilter.MaxFilter(3))
+        counts = one if counts is None else ImageChops.add(counts, one)
+    boxes = []
+    for x1, y1, x2, y2 in _groups(_at_least(counts, len(pairs) * 0.75)):
+        core = x1 + CELL, y1 + CELL, min(x2 - CELL, images[0].width), min(y2 - CELL, images[0].height)
+        if core[0] < core[2] and core[1] < core[3] and (
+            sum(_is_caret(a, b, core) for a, b in pairs) * 2 > len(pairs)
+        ):
+            continue  # not counted as a change anyway
+        # The tens of a clock are next to its seconds, and change too seldom to be seen here.
+        wide = 2 * (y2 - y1) if y2 - y1 <= 64 else 16
+        boxes.append((max(x1 - wide, 0), y1, x2 + wide, y2))
+    return boxes
 
 
 def _changed_outside(before: Image.Image, after: Image.Image, regions: list[Box]) -> bool:
     if before.size != after.size:
         return True
-    a, b = before.copy(), after.copy()
-    for region in regions:
-        if box := _inside(region, a):
-            # A cell more on each side: the compression spreads a change that far.
-            box = _inside((box[0] - 16, box[1] - 16, box[2] + 16, box[3] + 16), a)
-            a.paste(0, box)
-            b.paste(0, box)
-    return _changed(a, b, (0, 0, *a.size))
+    # A cell more on each side: the compression spreads a change that far.
+    return _changed(before, after, (0, 0, *after.size), [(x1 - 16, y1 - 16, x2 + 16, y2 + 16) for x1, y1, x2, y2 in regions])
 
 
 def _is_caret(a: Image.Image, b: Image.Image, box: Box) -> bool:
@@ -127,24 +170,28 @@ class Reflex:
     color: tuple[int, int, int] | None = None
     unless: Box | None = None  # when this changes, the plan is void
     expires_s: float = 20.0
+    only_if: str | None = None  # what the region has to show then, in words
+    ignore: list[Box] = field(default_factory=list)  # see busy()
 
-    def check(self, image: Image.Image) -> str:
-        """ "yes", "no", or "void", which wins: then the screen is not the one the plan was made for."""
+    def check(self, image: Image.Image, last: Image.Image | None = None) -> str:
+        """ "yes", "no", or "void", which wins: then the screen is not the one the plan was made for.
+        ``last``: the region is to look different from this picture instead of ``before``."""
         if image.size != self.before.size:
             return "void"
-        if self.unless and (box := _inside(self.unless, image)) and _changed(self.before, image, box):
+        if self.unless and (box := _inside(self.unless, image)) and _changed(self.before, image, box, self.ignore):
             return "void"
         box = _inside(self.region, image)
         if box is None:
             return "no"
         if self.event == "becomes_color":
             return "yes" if _has_color(image, box, self.color) else "no"
-        return "yes" if _changed(self.before, image, box) else "no"
+        return "yes" if _changed(last or self.before, image, box, self.ignore) else "no"
 
 
 @dataclass
 class Outcome:
-    kind: str  # "fired" | "void" | "expiring" | "expired" | "elsewhere": see Reflexes.looked
+    # "fired" | "void" | "expiring" | "expired" | "elsewhere": see Reflexes.looked | "unsure": only_if got no answer
+    kind: str
     reflex: Reflex
     frame: Frame | None  # the newest frame it was judged on; None for "expired"
 
@@ -160,6 +207,11 @@ class _Armed:
     verdict: str = "no"
     since: float | None = None  # when it became "yes"
     warned: bool = False
+    image: Image.Image | None = None  # of ``frame``
+    checks: dict = field(default_factory=dict)  # task -> the frame that a model is looking at, for only_if
+    last: Image.Image | None = None  # the newest of those
+    checked_at: float = -math.inf
+    color_seen: bool = False  # it has the color still, and was checked
 
 
 class Reflexes:
@@ -170,11 +222,17 @@ class Reflexes:
     EARLY_S = 5.0
     GAP_S, MAX_GAP_S = 1.0, 8.0  # between two looks that only the rest of the screen asks for; longer if it goes on
 
+    CHECKS, CHECK_GAP_S, CHECK_S = 3, 0.5, 10.0  # at once, from one to the next, and how long each may take
+
     def __init__(
         self,
         newest: Callable[[], Frame | None],
         wait_newer: Callable[[int, float], Awaitable[Frame | None]],
+        is_met: Callable[[Reflex, Frame], Awaitable[bool | None]] | None = None,
     ):
+        """``is_met`` tells whether the region of the frame shows what ``only_if`` says; None: no telling."""
+        self._is_met = is_met
+        self._past: deque[tuple[float, Frame]] = deque(maxlen=9)
         self._newest = newest
         self._wait_newer = wait_newer
         self._all: list[_Armed] = []
@@ -202,6 +260,12 @@ class Reflexes:
         region = _inside(r.region, r.before)
         if region is None:
             raise ValueError("the region is empty or off the screen; it is x1, y1, x2, y2 with x1 < x2 and y1 < y2")
+        if r.ignore:
+            mask = _blank(Image.new("L", r.before.size, 255), r.ignore).crop(region)
+            if mask.histogram()[255] * 5 < mask.width * mask.height:
+                raise ValueError("the region changes all the time, so that says nothing; watch where only the event shows")
+        if r.only_if and self._is_met is None:
+            raise ValueError("only_if cannot be checked here; leave it out")
         if r.unless is not None:
             unless = _inside(r.unless, r.before)
             if unless is None:
@@ -219,6 +283,24 @@ class Reflexes:
         self._all.append(_Armed(r, time.monotonic() + r.expires_s))
         self._touched.set()
 
+    def saw(self, frame: Frame) -> None:
+        """Every frame, also while nothing is armed: to know what is always changing."""
+        now = time.monotonic()
+        while self._past and now - self._past[0][0] > 12:
+            self._past.popleft()
+        if not self._past or now - self._past[-1][0] >= 0.9:
+            self._past.append((now, frame))
+
+    def busy(self) -> list[Box]:
+        """What is always changing now, for ``Reflex.ignore``. Takes a tenth of a second: not for the event loop."""
+        images = []
+        for _, frame in list(self._past):
+            try:
+                images.append(open_jpeg(frame.jpeg))
+            except OSError:
+                pass
+        return busy(images) if images else []
+
     def looked(self, frame: Frame) -> None:
         """The model was asked about this frame. Once anything else than the regions looks different from it,
         :meth:`wait` says "elsewhere", once: a model often forgets to name what its plan relies on."""
@@ -229,9 +311,15 @@ class Reflexes:
         self._touched.set()
 
     def clear(self) -> None:
-        self._all.clear()
+        self._drop(*self._all)
         self._ended.clear()
         self._touched.set()
+
+    def _drop(self, *gone: _Armed) -> None:
+        for a in gone:
+            self._all.remove(a)
+            for task in a.checks:
+                task.cancel()
 
     async def wait(self) -> Outcome:
         """The next thing that happens to a condition. Can be cancelled and called again: nothing is lost."""
@@ -255,18 +343,18 @@ class Reflexes:
         todo = [a for a in self._all if a.seen < frame.seq]
 
         looked, before = self._looked if self._rest_unseen(frame) else None, self._looked_image
-        regions = [a.reflex.region for a in self._all]
+        regions = [box for a in self._all for box in (a.reflex.region, *a.reflex.ignore)]
 
-        def look() -> tuple[list[str], Image.Image | None, bool]:
+        def look() -> tuple[Image.Image, list[str], Image.Image | None, bool]:
             image = open_jpeg(frame.jpeg)
-            verdicts = [a.reflex.check(image) for a in todo]
+            verdicts = [a.reflex.check(image, a.last) for a in todo]
             if not looked:
-                return verdicts, before, False
+                return image, verdicts, before, False
             first = before or open_jpeg(looked.jpeg)
-            return verdicts, first, _changed_outside(first, image, regions)
+            return image, verdicts, first, _changed_outside(first, image, regions)
 
         try:
-            verdicts, before, elsewhere = await asyncio.to_thread(look)
+            image, verdicts, before, elsewhere = await asyncio.to_thread(look)
         except OSError as e:
             log.warning("frame %d cannot be read: %s", frame.seq, e)
             for a in todo:
@@ -276,8 +364,9 @@ class Reflexes:
         if looked and looked is self._looked:  # the model may have looked again meanwhile
             self._rest_seen, self._looked_image, self._elsewhere = frame.seq, before, elsewhere
         for a, verdict in zip(todo, verdicts):
-            a.seen, a.frame, a.verdict = frame.seq, frame, verdict
-            if verdict != "yes":
+            a.seen, a.frame, a.image, a.verdict = frame.seq, frame, image, verdict
+            a.color_seen = a.color_seen and verdict == "yes"
+            if verdict != "yes" or a.color_seen:
                 a.since = None
             elif a.since is None:
                 a.since = came
@@ -286,18 +375,28 @@ class Reflexes:
         self._expire()
         now = time.monotonic()
         for a in self._all:
-            if a.since is not None and now >= a.since + self.HOLD_S:
-                self._all.clear()
-                self._ended.clear()
-                return Outcome("fired", a.reflex, a.frame)
+            for task, shown in list(a.checks.items()):
+                if task.done():
+                    del a.checks[task]
+                    if task.result() and a.verdict != "void":
+                        return self._fired(a, shown)
+                    if task.result() is None:
+                        self._drop(a)
+                        return Outcome("unsure", a.reflex, shown)
         for a in self._all:
             if a.verdict == "void":
-                self._all.remove(a)
+                self._drop(a)
                 return Outcome("void", a.reflex, a.frame)
+        for a in self._all:
+            if a.since is not None and now >= self._due(a):
+                if not a.reflex.only_if:
+                    return self._fired(a, a.frame)
+                if len(a.checks) < self.CHECKS:
+                    self._check(a)
         if self._ended:
             return Outcome("expired", self._ended.pop(0), None)
         for a in self._all:
-            if not a.warned and a.since is None and now >= a.ends - self._early(a):
+            if not a.warned and a.since is None and not a.checks and now >= a.ends - self._early(a):
                 a.warned = True
                 return Outcome("expiring", a.reflex, frame)
         about_to = any(a.since is not None for a in self._all)
@@ -316,6 +415,31 @@ class Reflexes:
         self._told = [t for t in self._told if t > since]
         return min(self.GAP_S * 2 ** max(len(self._told) - 3, 0), self.MAX_GAP_S)
 
+    def _fired(self, a: _Armed, frame: Frame) -> Outcome:
+        self._drop(*self._all)
+        self._ended.clear()
+        return Outcome("fired", a.reflex, frame)
+
+    def _due(self, a: _Armed) -> float:
+        return max(a.since + self.HOLD_S, a.checked_at + self.CHECK_GAP_S)
+
+    def _check(self, a: _Armed) -> None:
+        """Has a model look at the region as it is now. The next change is another check, beside this one:
+        what came first may be the wrong thing, and the right one must not wait for the answer."""
+
+        async def ask(frame: Frame) -> bool | None:
+            try:
+                return await within(self._is_met(a.reflex, frame), self.CHECK_S)
+            except Exception as e:
+                log.warning("cannot check a condition: %s", e or type(e).__name__)
+                return None
+
+        task = asyncio.ensure_future(ask(a.frame))
+        task.add_done_callback(lambda _: self._touched.set())
+        a.checks[task] = a.frame
+        a.last, a.checked_at, a.since = a.image, time.monotonic(), None
+        a.color_seen = a.reflex.event == "becomes_color"
+
     def _rest_unseen(self, frame: Frame) -> bool:
         return bool(self._all and self._looked and self._rest_seen < frame.seq)
 
@@ -323,13 +447,13 @@ class Reflexes:
         """Until there is a newer frame, a condition was armed or cleared, or something is due."""
         due = []
         for a in self._all:
-            if a.since is not None:
-                due.append(a.since + self.HOLD_S)
-            else:
+            if a.since is not None and len(a.checks) < self.CHECKS:
+                due.append(self._due(a))
+            elif not a.checks:
                 due.append(a.ends if a.warned else a.ends - self._early(a))
         if self._elsewhere and all(a.since is None for a in self._all):
             due.append(self._looked_at + self._gap())
-        timeout = max(min(due) - time.monotonic(), 0.001)
+        timeout = max(min([*due, time.monotonic() + 30]) - time.monotonic(), 0.001)
         tasks = [
             asyncio.ensure_future(self._wait_newer(seq, timeout)),
             asyncio.ensure_future(self._touched.wait()),
@@ -346,6 +470,6 @@ class Reflexes:
         """Disarms what is past its end. One that turned "yes" just before may still finish its hold."""
         now = time.monotonic()
         for a in list(self._all):
-            if now >= a.ends + (0 if a.since is None else 2 * self.HOLD_S):
-                self._all.remove(a)
+            if not a.checks and now >= a.ends + (0 if a.since is None else 2 * self.HOLD_S):
+                self._drop(a)
                 self._ended.append(a.reflex)

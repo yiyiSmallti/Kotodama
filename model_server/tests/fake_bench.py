@@ -205,6 +205,64 @@ class FalseDoor(Door):
         return "a false alarm" if self.verdict == "lost" else "no GO"
 
 
+class Notice:
+    """Press a button once a status line says one thing; other news come first, and a clock runs all the time."""
+
+    seconds = 35.0
+    window_s = 5.0
+
+    def __init__(self, seed: int = 0):
+        r = random.Random(f"notice {seed}")
+        names = r.sample(("report.pdf", "photos.zip", "budget.xlsx", "notes.txt", "slides.key", "video.mp4"), 3)
+        self.file = names[0]
+        news = [f"{names[1]} has been uploaded", f"{names[0]} is being uploaded", f"{names[2]} has been uploaded",
+                f"{names[0]} could not be reached, trying again"]
+        self.news, t = [(0.0, "Waiting for uploads")], r.uniform(6, 9)
+        for text in r.sample(news, r.randint(2, 3)):
+            self.news.append((t, text))
+            t += r.uniform(3, 5)
+        self.happens = t
+        self.news.append((t, f"{self.file} has been uploaded"))
+        self.began = r.randint(100, 3000)  # what the clock shows at first
+        x, y = r.randint(100, 1000), r.randint(150, 450)
+        self.button = x, y, x + 160, y + 50
+        self.goal = (
+            f"The status line at the bottom of the window tells about uploads. Once it says that {self.file} has been "
+            "uploaded, press Publish within 5 seconds. Press it only once, and not before."
+        )
+        self.pointer = Pointer()
+        self.verdict: str | None = None
+        self.log: list[tuple[float, str]] = []
+        self.reaction: float | None = None
+
+    def draw(self, t: float) -> Image.Image:
+        image = Image.new("RGB", SIZE, (236, 238, 242))
+        d = ImageDraw.Draw(image)
+        d.rectangle((0, 0, 1280, 44), fill=(60, 80, 120))
+        now = self.began + int(t)
+        d.text((20, 9), "Uploader", font=font(22), fill="white")
+        d.text((1130, 9), f"{now // 3600:02}:{now // 60 % 60:02}:{now % 60:02}", font=font(22), fill="white")
+        d.rectangle(self.button, fill=(40, 120, 60))
+        d.text((self.button[0] + 40, self.button[1] + 12), "Publish", font=font(20), fill="white")
+        d.rectangle((0, 670, 1280, 720), fill=(214, 218, 226))
+        d.text((20, 682), [text for since, text in self.news if since <= t][-1], font=font(20), fill="black")
+        if not self.verdict and t >= self.happens + self.window_s:
+            self.verdict = "lost"
+            self.log.append((round(t, 1), "too late"))
+        return image
+
+    def do(self, t: float, action: dict) -> None:
+        clicks = self.pointer.clicks(action)
+        if self.verdict or not clicks or not inside(self.button, *self.pointer.at):
+            return
+        self.reaction = round(t - self.happens, 2)
+        self.verdict = "won" if clicks == 1 and 0 <= self.reaction < self.window_s else "lost"
+        self.log.append((round(t, 1), "pressed"))
+
+    def score(self) -> str:
+        return "not pressed in time" if self.reaction is None else f"pressed {self.reaction:+.1f} s from the news"
+
+
 class Export:
     """Five steps in a small app: File, Export, the field, the name, Save. To learn on one seed and repeat on others.
 
@@ -375,6 +433,7 @@ GAMES = {
     "buttons": lambda seed: Buttons(),  # always the same
     "door": Door,
     "false-door": FalseDoor,
+    "notice": Notice,
     "export": Export,
     "export-popup": lambda seed: Export(seed, popup=True),
 }
