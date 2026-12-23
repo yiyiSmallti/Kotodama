@@ -44,7 +44,7 @@ run(MyAgent, port=9000)
 | `request_crop(x, y, w, h)` | 要一块原图 1:1 的高清裁剪，返回 `Crop`；之后 `act(..., crop=crop)` 可以直接用裁剪图里的像素坐标 |
 | `say` / `transcript` / `speak(pcm)` | 文字回复 / 用户语音的识别结果 / 模型语音（s16le） |
 | `escalate(reason, context)` | 交给更慢的规划器或人来处理 |
-| `turn_done()` | 这一轮说完、做完 |
+| `turn_done()` | 这一轮说完、做完，每一轮都要调用。同样会自动带上 `after_interrupt` |
 
 ## 例子
 

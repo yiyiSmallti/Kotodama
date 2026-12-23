@@ -130,7 +130,7 @@ offset size field
 {"type":"escalate","reason":"登录需要二次验证","context":{"goal":"…","frame_seq":41}}   // context 可选，任意 JSON
 {"type":"text","text":"好的，正在保存","is_final":true}
 {"type":"user_transcript","text":"把这个文件保存一下","is_final":true}
-{"type":"turn_done"}
+{"type":"turn_done","after_interrupt":1}   // after_interrupt 和 action 的一样，可选
 {"type":"error","message":"…"}
 ```
 
@@ -149,6 +149,8 @@ offset size field
 - 要填**做出这个动作的那一轮**所知道的 id。已经排队等着发的旧动作，不要在发送前改成新的 id。
 - 这个字段可选，协议版本不变。不带它的动作照常执行，也就是说，旧的模型服务照样能用，
   但和 `interrupt` 擦肩而过的动作仍然会在用户的桌面上执行。
+- `turn_done` 也请带上，规则相同。过时的 `turn_done` 说的是被打断的那一轮，网关会忽略它，也不会转告用户；
+  不带的话，网关会以为模型现在这一轮也结束了，用户这时再改口，就可能打断不了还在想的模型。
 - 旧网关的 `interrupt` 没有 `interrupt_id`，也会忽略 `after_interrupt`；这时一直填 `0` 即可。
 
 ### 升级（escalate）

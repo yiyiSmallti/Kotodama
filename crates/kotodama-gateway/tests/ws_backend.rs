@@ -624,9 +624,40 @@ async fn a_thinking_model_is_interrupted(by: By) {
     }
 
     // Once the model is done, the next turn cuts nothing short.
-    put_out(ModelOutput::TurnDone);
+    put_out(ModelOutput::TurnDone {
+        after_interrupt: None,
+    });
     while !matches!(next_client(&mut crx).await, Ok(GatewayMsg::TurnDone)) {}
     assert!(turn("thanks", &mut seen).await.is_empty());
+
+    // It answers that, and the user goes on before `turn_done` gets here. That one ends the turn
+    // before the interrupt: the model still thinks about the new one.
+    let turn_done = |after_interrupt| {
+        put_out(ModelOutput::TurnDone {
+            after_interrupt: Some(after_interrupt),
+        })
+    };
+    assert_eq!(turn("wait", &mut seen).await, [2]);
+    turn_done(1);
+    // The gateway takes messages in order: once it refuses this one, it has got the other.
+    act("late", 1);
+    match next_seen(&mut seen, |s| matches!(s, Seen::Result(_))).await {
+        Seen::Result(r) => assert_eq!(r.action_id, "late"),
+        _ => unreachable!(),
+    }
+    assert_eq!(turn("something else", &mut seen).await, [3]);
+    turn_done(3);
+    // The user is told of the end of the last turn only.
+    let mut cancels = 0;
+    loop {
+        match next_client(&mut crx).await {
+            Ok(GatewayMsg::Cancel { .. }) => cancels += 1,
+            Ok(GatewayMsg::TurnDone) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(cancels, 2);
+    assert!(turn("bye", &mut seen).await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
