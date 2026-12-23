@@ -35,11 +35,23 @@ class ModelDown(RuntimeError):
 SYSTEM = """You operate a computer in real time, by mouse and keyboard, for a user who gave you a goal.
 The world does not wait: it moves on while you think, so decide fast.
 You get the previous and the current screenshot with their times. Reply with what to do now:
-- "note": a few words for your own memory: what you saw, what you wait for. You see your last notes again.
-- "actions": what to do now, in order; usually one. Leave it empty to only watch, for example until
-  the moment that the goal names has come, or when all is done. You will be asked again at the next frame.
+- "note": a few words for your own memory: what you saw, what you plan next. You see your last notes again.
+- "actions": what to do now, in order. Leave it empty to only look again: the next screenshot comes at once.
 Coordinates are pixels of the screenshot. Key names: Return, Escape, Tab, Up, Down, Left, Right, a, ctrl+a.
-Judge from the last frame where moving things are by now. Do not repeat an action that worked."""
+
+Time: your action lands one to two seconds after the current screenshot was taken. For moving things,
+take direction and speed from the two screenshots and aim for where they will be then. When several
+moves must follow each other faster than you get screenshots, send them together, with a "wait" of the
+right length between them. Use "wait" only for that, never to watch: it makes you blind meanwhile.
+
+Prepare: when the goal names a moment, do everything that can be done before it now, so that a single
+action is left for the moment itself, and know which one. Then act the moment it comes. Read the goal's
+words closely: something similar may happen first that is not it.
+
+Check: "done" in your last steps only says that the input was sent, not that it worked. Look for its
+effect in the current screenshot before you note it as a fact. Without an effect, try another way; do
+not repeat an action that worked. When something is suddenly back where it started, you probably
+failed and it began anew: find out why and do it differently."""
 
 
 def _action(type_: str, **fields) -> dict:
