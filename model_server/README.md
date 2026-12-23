@@ -51,6 +51,7 @@ run(MyAgent, port=9000)
 - `examples/echo_agent.py`：不需要模型，只认几条打字命令（`click X Y`、`zoom X Y W H CX CY`、`escalate 原因`），用来联调。
 - `examples/vllm_sensevoice.py`：用 vLLM（OpenAI 兼容接口）跑视觉语言模型，用 SenseVoice 做语音识别。
   模型输出 0..1000 坐标的 JSON；目标太小时先 `zoom` 要高清裁剪，再在裁剪图里点。
+- [`examples/realtime_bench/`](examples/realtime_bench/README.md)：把网关接到 Realtime-Bench 上，用 Claude 玩它的任务。
 
 ```bash
 pip install -e ".[bridge]"

@@ -1,0 +1,8 @@
+# What a run records as its agent. Keep the model and its effort in step with --claude and --effort.
+name: kotodama-gateway
+version: "0.1.2"
+models:
+  - model: anthropic/claude-haiku-5-5
+    reasoning_effort: low
+    role: main
+observation: screenshot
