@@ -9,7 +9,7 @@
 # Relative paths are relative to this file.
 
 [client]
-gateway = "ws://127.0.0.1:7878"
+gateway = "ws://127.0.0.1:7878"  # wss:// if a TLS proxy stands in front of the gateway
 screen = "native"          # "native" = the real display, "synthetic" = test pattern
 # monitor = 0              # default: primary
 live = false               # true = really click and type; false = only log actions
@@ -41,7 +41,7 @@ poll_ms = 5
 
 [gateway]
 listen = "127.0.0.1:7878"
-model = "mock"             # or "ws://HOST:PORT" of your realtime model server
+model = "mock"             # or "ws://HOST:PORT" / "wss://HOST" of your realtime model server
 # record = "sessions"      # record sessions for kotodama-train
 barge_in = true            # your speech interrupts the model
 vad_end_ms = 400           # silence that ends your turn
