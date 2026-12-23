@@ -255,8 +255,29 @@ fn driver(
     }
 }
 
+/// What keeps a device going, and what comes from it or goes there.
+type Device<T> = (Option<Box<dyn std::any::Any>>, Option<T>);
+
+/// The microphone, if there is one. Without it, there is still the keyboard to talk to the model.
+#[cfg(feature = "mic")]
+fn microphone() -> anyhow::Result<Device<mpsc::Receiver<Vec<i16>>>> {
+    let (tx, rx) = mpsc::channel(256);
+    Ok(match kotodama_client::audio::MicSource::start(tx) {
+        Ok(guard) => (Some(Box::new(guard)), Some(rx)),
+        Err(e) => {
+            tracing::warn!("the model will not hear you: {e:#}");
+            (None, None)
+        }
+    })
+}
+
+#[cfg(not(feature = "mic"))]
+fn microphone() -> anyhow::Result<Device<mpsc::Receiver<Vec<i16>>>> {
+    anyhow::bail!("--mic needs a build with `--features mic`")
+}
+
 /// The loudspeaker, if there is one. The guard keeps it playing.
-fn speaker(watch: Arc<dyn Watch>) -> (Option<Box<dyn std::any::Any>>, Option<Player>) {
+fn speaker(watch: Arc<dyn Watch>) -> Device<Player> {
     #[cfg(feature = "speaker")]
     match kotodama_client::playback::Speaker::start(watch) {
         Ok((guard, player)) => return (Some(Box::new(guard)), Some(player)),
@@ -457,30 +478,20 @@ fn main() -> anyhow::Result<()> {
     }
     cfg.own_pointer = own_pointer;
     cfg.glide = args.look.glide && stage.is_some();
-    let hears = args.mic || args.audio_file.is_some();
-    let watch = match &stage {
-        Some(s) => s.watch(geometry, own_pointer, hears),
-        None => Arc::new(Unwatched),
-    };
 
     // Audio.
-    #[cfg(feature = "mic")]
-    let mut _mic_guard: Option<kotodama_client::audio::MicSource> = None;
-    let audio = if let Some(path) = &args.audio_file {
+    let (_microphone, audio) = if let Some(path) = &args.audio_file {
         let (tx, rx) = mpsc::channel(256);
         spawn_file_source(read_wav(path)?, tx);
-        Some(rx)
+        (None, Some(rx))
     } else if args.mic {
-        #[cfg(feature = "mic")]
-        {
-            let (tx, rx) = mpsc::channel(256);
-            _mic_guard = Some(kotodama_client::audio::MicSource::start(tx)?);
-            Some(rx)
-        }
-        #[cfg(not(feature = "mic"))]
-        anyhow::bail!("--mic needs a build with `--features mic`")
+        microphone()?
     } else {
-        None
+        (None, None)
+    };
+    let watch = match &stage {
+        Some(s) => s.watch(geometry, own_pointer, audio.is_some()),
+        None => Arc::new(Unwatched),
     };
     let (_speaker, player) = if args.speaker {
         speaker(watch.clone())
