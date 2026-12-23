@@ -308,10 +308,10 @@ pub fn with_words(d: &mut Desk, f: impl FnOnce(&mut Desk)) {
         l == "on" || l.starts_with("none")
     });
     if on.as_deref() == Some("on") {
-        // Programs may get to know of it only when they start.
-        (d.page, d.note) = windows();
-        // And it may take its time to start itself.
-        let works = (0..4).any(|_| {
+        let works = (0..6).any(|_| {
+            // Programs may get to know of it only when they start, and on macOS not even all of
+            // them do. And it may take its time to start itself.
+            (d.page, d.note) = windows();
             d.begin();
             d.hands("type nihao; key space");
             d.end();
