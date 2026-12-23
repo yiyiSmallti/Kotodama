@@ -124,7 +124,8 @@ struct State {
     closed_ids: HashSet<String>,
     /// Id of the last interrupt on its way to the model, 0 before the first.
     interrupt_id: u64,
-    /// The model has produced output since the user last finished speaking.
+    /// It is the model's turn: from the moment the user is done talking or typing, even if the
+    /// model only thinks so far, or from an output of its own accord, until `turn_done`.
     model_active: bool,
     /// Gateway time of the last speech end still waiting for a first output / action.
     pending_speech_end: Option<u64>,
@@ -496,7 +497,7 @@ async fn speech_ended(st: &mut State, model_in: &mpsc::Sender<ModelIn>, out: &mp
     }
     st.pending_speech_end = Some(now);
     st.pending_speech_end_action = Some(now);
-    st.model_active = false;
+    st.model_active = true;
     to_model(
         st,
         model_in,
@@ -650,7 +651,7 @@ async fn on_client(
             }
             st.pending_speech_end = Some(now);
             st.pending_speech_end_action = Some(now);
-            st.model_active = false;
+            st.model_active = true;
             to_model(
                 st,
                 model_in,
