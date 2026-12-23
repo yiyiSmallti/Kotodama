@@ -209,7 +209,7 @@ def test_a_plan_overtakes_a_zoom():
         prompts.append(prompt)
         if len(prompts) == 1:
             return Reply(calls=[when(), Call("zoom", {"region": [0, 0, 1000, 1000]})])
-        if images[0][0] == "zoom":
+        if images[0][0] == "look":
             await asyncio.sleep(10)
         return DONE
 

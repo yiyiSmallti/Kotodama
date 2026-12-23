@@ -21,7 +21,7 @@ import html
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Generator, Iterable, Iterator
 
 TOOL_NAME = "computer_use"
 
@@ -119,8 +119,10 @@ def _tool(pixel_coords: bool) -> dict:
                         "type": "string",
                         "enum": ACTIONS,
                         "description": (
-                            "`zoom`: look at `region` in full resolution, then click in that image; use it "
-                            "instead of guessing when the target is small. `hold_key`: keep `keys` down for `time`, where one "
+                            "`zoom`: look at `region` in full resolution; you are told in words what it shows, and "
+                            "nothing is clicked. To hit a small target, do not guess and do not look first: call "
+                            "`zoom` with `click`, which finds it there and clicks on it. "
+                            "`hold_key`: keep `keys` down for `time`, where one "
                             "press is not enough. `terminate`: the task is over."
                         ),
                     },
@@ -142,6 +144,13 @@ def _tool(pixel_coords: bool) -> dict:
                         "description": f"[x1, y1, x2, y2] for `zoom`. In {unit}.",
                     },
                     "text": {"type": "string", "description": "What to `type`, or what to look for in a `zoom`."},
+                    "click": {
+                        "type": "string",
+                        "description": (
+                            "For `zoom`: the thing in `region` to click on at once, in words, e.g. \"the gear icon\". "
+                            "Leave it out if you only want to see."
+                        ),
+                    },
                     "keys": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -282,8 +291,8 @@ def _json_call(v: Any) -> Call:
     return _call(str(name), json.loads(args) if isinstance(args, str) else args)
 
 
-def _json_calls(text: str) -> Iterator[Call]:
-    """Objects or lists of them, one after the other; ends at anything else."""
+def _json_calls(text: str) -> Generator[Call, None, str]:
+    """Objects or lists of them, one after the other; ends at anything else, and returns that."""
     decoder, found = json.JSONDecoder(), False
     while (text := text.lstrip(" \t\r\n;,")).startswith(("{", "[")):
         v, end = decoder.raw_decode(text)
@@ -293,6 +302,7 @@ def _json_calls(text: str) -> Iterator[Call]:
         text = text[end:]
     if not found:
         raise ValueError("no call where one was announced")
+    return text
 
 
 def _arguments(body: str, pattern: re.Pattern, value: Callable[[str], Any] = lambda v: v) -> dict:
@@ -460,6 +470,31 @@ def _after(marker: str) -> Callable[[str], Iterator[Call]]:
     return lambda text: _json_calls(re.sub(rf"\A(?:{marker})", "", text))
 
 
+_KNOWN = "|".join(sorted({TOOL_NAME} | _ACTIONS | set(_ALIASES)))
+# JSON that calls this tool, by its name or that of an action; any other JSON is something the model talks about.
+_CALLS_US = (
+    r'(?=(?:\[\s*)?\{\s*(?:"(?:id|type|tool_call_id)"\s*:\s*"[^"]*"\s*,\s*)*'
+    r'(?:"function"\s*:\s*\{\s*|"(?:arguments|parameters)"\s*:\s*\{\s*)?'
+    rf'"(?:name|tool_name|action)"\s*:\s*"(?:{_KNOWN})")'
+)
+# Without any tag, after some text: on a line of its own, or as the last thing of the reply. In the middle of a
+# sentence it is an example.
+_BARE = re.compile(
+    rf"^[ \t]*(?:```\w*\s*)?{_CALLS_US}|(?<=[\s:.,!?。：，！？]){_CALLS_US}(?=.*[}}\]]\s*(?:```)?\s*\Z)",
+    re.M | re.S | re.I,
+)
+
+
+def _bare(text: str) -> Iterator[Call]:
+    """JSON without a tag around it, each perhaps in a fence, and with text between."""
+    text = re.sub(r"\A\s*(?:```\w*\s*)?", "", text)
+    while True:
+        text = yield from _json_calls(text)
+        if not (m := _BARE.search(text)):
+            return
+        text = text[m.end() :]
+
+
 def _unknown(text: str) -> Iterator[Call]:
     raise ValueError("it is in a format of the model's own; let the server read it")
 
@@ -480,7 +515,8 @@ _FORMATS: list[tuple[re.Pattern, Callable[[str], Iterable[Call]]]] = [
     (re.compile(r"\[TOOL_CALLS\]"), _mistral),
     (re.compile(r"<\|tool_call>"), _gemma),
     (re.compile(_JSON_MARKER + r"(?=[\[{]\s*[\"{])"), _after(_JSON_MARKER)),
-    (re.compile(r"\A\s*(?:```(?:json)?\s*)?(?=[\[{]\s*[\"{])"), _after(r"\s*(?:```(?:json)?\s*)?")),
+    (re.compile(r"\A\s*(?:```(?:json)?\s*)?(?=[\[{]\s*[\"{])"), _bare),
+    (_BARE, _bare),
     (_WRITTEN, _written),
     (re.compile(r"<[|｜][^<>]*(?:tool|call)|<function\b"), _unknown),
 ]
@@ -528,6 +564,8 @@ def parse_reply(text: str | None, calls: Iterable[tuple[str, Any]] | None = None
             return r
         found = [(m.start(), i) for i, (p, _) in enumerate(_FORMATS) if (m := p.search(text))]
         if not found:
+            if re.search(rf'"{TOOL_NAME}"', text):  # not to be taken for a plain answer, which ends the task
+                raise ValueError("it is in the middle of a text; put it on a line of its own")
             r.text = text
             return r
         start, i = min(found)
@@ -594,6 +632,17 @@ def nested(call: Call, name: str) -> dict:
     if not isinstance(v, dict):
         raise ValueError(f"{name} is not an object")
     return v
+
+
+def clicks_in(call: Call) -> str:
+    """What a ``zoom`` is to click on; empty if it is only to look."""
+    v = call.args.get("click")
+    if v is True or str(v).strip().lower() == "true":  # what is meant is in the other field then
+        return str(call.args.get("text") or "").strip()
+    v = v.strip() if isinstance(v, str) else ""
+    if v.lower() in _ACTIONS or v.lower() in _ALIASES:  # how to click, not on what
+        return str(call.args.get("text") or "").strip()
+    return "" if v.lower() in ("false", "no", "none", "null") else v
 
 
 def then_call(call: Call) -> Call | None:

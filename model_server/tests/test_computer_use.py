@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from kotodama_model.computer_use import Call, parse_reply, region, to_action, uses_pixels
+from kotodama_model.computer_use import Call, clicks_in, parse_reply, region, to_action, uses_pixels
 
 
 def px(x, y):
@@ -148,14 +148,16 @@ FORMATS = {
     "gemma 4": f'<|tool_call>call:computer_use{{action:<|"|>type<|"|>,text:<|"|>{TEXT}<|"|>}}<tool_call|>'
     '<|tool_call>call:computer_use{action:<|"|>left_click<|"|>,coordinate:[500,250]}<tool_call|>',
     "json in a fence": f"```json\n{json.dumps([CALL, CLICK_ARGS])}\n```",
+    "json, a fence each": "\nThen:\n".join(
+        f"```json\n{json.dumps({'name': 'computer_use', 'arguments': a}, indent=2)}\n```" for a in (CALL, CLICK_ARGS)
+    ),
+    "json only": "\n".join(json.dumps({"name": "computer_use", "arguments": a}) for a in (CALL, CLICK_ARGS)),
 }
 
 
 @pytest.mark.parametrize("name", FORMATS)
 def test_text_formats_of_each_vendor(name):
     for before, said in (("", ""), ("Saving.\n", "Saving."), ("<think>click(x=1)</think>", "")):
-        if before == "Saving.\n" and name == "json in a fence":
-            continue
         r = parse_reply(before + FORMATS[name])
         assert r.error is None
         assert to_action(r.calls[0], px) == {"type": "type_text", "text": TEXT}
@@ -302,3 +304,55 @@ def test_other_actions():
                 Call("hold_key", {"time": 1}), Call("hold_key", {"keys": ["w"], "time": 0})):
         with pytest.raises(ValueError):
             to_action(bad, px)
+
+
+BARE = json.dumps({"name": "computer_use", "arguments": CLICK_ARGS})
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        BARE,
+        json.dumps({"name": "computer_use", **CLICK_ARGS}),
+        json.dumps({"name": "computer_use", "parameters": CLICK_ARGS}),
+        json.dumps({"name": "computer_use", "arguments": json.dumps(CLICK_ARGS)}),
+        json.dumps({"arguments": CLICK_ARGS, "name": "computer_use"}),
+        json.dumps({"id": "1", "type": "function", "function": {"name": "computer_use", "arguments": CLICK_ARGS}}),
+        json.dumps([{"name": "left_click", "arguments": {"coordinate": [500, 250]}}]),
+        json.dumps(CLICK_ARGS),
+        BARE + "\n</tool_call>",
+        BARE + "\nThis starts the cue.",
+    ],
+)
+@pytest.mark.parametrize("said", ["The advice is right: {S16} is next.\n\n", "看到了，按 GO。\n", "<think>so</think>I press it.\n"])
+def test_json_without_a_tag_after_some_text_is_a_call(call, said):
+    r = parse_reply(said + call)
+    assert r.error is None and [to_action(c, px) for c in r.calls] == [CLICK]
+    assert r.text == said.replace("<think>so</think>", "").strip()
+
+
+def test_json_without_a_tag_that_ends_a_sentence_is_a_call():
+    for said in ("I press it. ", "我来按：", "Action: "):
+        r = parse_reply(said + BARE)
+        assert r.error is None and len(r.calls) == 1 and r.text == said.strip()
+
+
+def test_json_that_is_only_talked_about_is_not_run():
+    for text in ('The file has {"name": "x"} in it.', 'It says:\n{"name": "report", "action": "none"}', "A set {a, b}."):
+        r = parse_reply(text)
+        assert r.calls == [] and r.error is None and r.text == text
+    # It may have been meant as a call. A plain answer would end the task, so the model is told instead.
+    r = parse_reply(f"I would write {BARE} to press it.")
+    assert r.calls == [] and "line of its own" in r.error
+    r = parse_reply("I press it.\n" + BARE[:-9])
+    assert r.calls == [] and r.error
+
+
+def test_what_a_zoom_is_to_click_on():
+    for args, target in (
+        ({}, ""), ({"text": "the state"}, ""), ({"click": "gear"}, "gear"), ({"click": " gear ", "text": "x"}, "gear"),
+        ({"click": True, "text": "gear"}, "gear"), ({"click": True}, ""), ({"click": False, "text": "gear"}, ""),
+        ({"click": "false", "text": "gear"}, ""), ({"click": None}, ""), ({"click": [1, 2]}, ""),
+        ({"click": "left_click"}, ""), ({"click": "left_click", "text": "gear"}, "gear"),
+    ):  # fmt: skip
+        assert clicks_in(Call("zoom", args)) == target, args

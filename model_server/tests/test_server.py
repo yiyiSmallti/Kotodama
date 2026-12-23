@@ -205,7 +205,7 @@ def test_vision_agent_with_fake_brain(run):
     agent = vision_agent(
         [
             "ok" + call(action="left_click", coordinate=[500, 500]),
-            call(action="zoom", region=[100, 100, 150, 150], text="gear"),
+            call(action="zoom", region=[100, 100, 150, 150], click="gear"),
             call(action="left_click", coordinate=[500, 250]),
             "login wall" + call(action="terminate", status="failure"),
         ],
@@ -236,6 +236,62 @@ def test_vision_agent_with_fake_brain(run):
             assert [p[0] for p in prompts] == ["screen", "screen", "zoom", "screen"]
             assert "found it in the crop and did left_click on it: done" in prompts[-1][1]
             assert all("0..1000" in p[1] for p in prompts)
+        finally:
+            await ws.close()
+            await s.__aexit__(None, None, None)
+
+    run(go())
+
+
+@pytest.mark.parametrize("own_look", [True, False])
+@pytest.mark.parametrize("args", [{}, {"text": "which cue is playing"}, {"text": "the state", "click": ""}])
+def test_a_zoom_only_looks_unless_told_what_to_click(run, args, own_look):
+    async def glance(images, prompt):
+        looks.append(prompt)
+        return "Cue 7 is\nplaying."
+
+    prompts, looks = [], []
+    replies = [call(action="zoom", region=[100, 100, 150, 150], **args)]
+    if not own_look:  # a model that is offered the tool at every question may use it
+        replies.append("Cue 7 is playing." + call(action="left_click", coordinate=[500, 250]))
+    agent = vision_agent([*replies, call(action="terminate", status="success")], prompts)
+    agent.glance = staticmethod(glance) if own_look else None
+
+    async def go():
+        s, ws, gw = await session(agent)
+        try:
+            await gw.frame()
+            await gw.send(type="user_text", text="press GO on the next cue", ts_us=1)
+            await gw.answer_crop(await gw.recv("request_crop"))
+            await gw.recv("turn_done")  # an action would have to be answered first
+        finally:
+            await ws.close()
+            await s.__aexit__(None, None, None)
+        look = looks[0] if own_look else prompts[1][1]
+        assert "press GO on the next cue" in look and args.get("text", "") in look
+        assert [p[0] for p in prompts] == (["screen", "screen"] if own_look else ["screen", "look", "screen"])
+        assert "it shows: Cue 7 is playing." in prompts[-1][1]
+        assert "left_click" not in prompts[-1][1]
+
+    run(go())
+
+
+def test_a_call_without_a_tag_after_some_text_is_run_and_does_not_end_the_task(run):
+    prompts = []
+    bare = json.dumps({"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}})
+    agent = vision_agent([f"The advice is right.\n{bare}", call(action="terminate", status="success")], prompts)
+
+    async def go():
+        s, ws, gw = await session(agent)
+        try:
+            await gw.frame()
+            await gw.send(type="user_text", text="go", ts_us=1)
+            assert (await gw.recv("text"))["text"] == "The advice is right."
+            a = await gw.recv("action")
+            assert a["action"]["at"] == {"x": 640, "y": 360}
+            await gw.send(type="action_result", action_id=a["action_id"], status="done", ts_us=2)
+            await gw.recv("turn_done")
+            assert len(prompts) == 2
         finally:
             await ws.close()
             await s.__aexit__(None, None, None)
