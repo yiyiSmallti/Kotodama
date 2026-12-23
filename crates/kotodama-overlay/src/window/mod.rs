@@ -51,6 +51,8 @@ pub const SIDES: [Sheet; 4] = [Sheet::Top, Sheet::Right, Sheet::Bottom, Sheet::L
 
 /// Something happened to a window.
 #[derive(Clone, Copy, Debug, PartialEq)]
+// Only on X11 can the last two happen.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum Event {
     /// A click on the island; logical pixels of the monitor.
     Click([f32; 2]),

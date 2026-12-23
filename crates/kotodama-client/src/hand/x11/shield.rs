@@ -55,8 +55,8 @@ pub struct Did {
     pub most: Duration,
 }
 
-/// It is up from before the model clicks until there is no menu, or none any more. And for as long
-/// as it holds a key, or that would go on in the user's window.
+/// It is up from before the model clicks until there is no menu, or none any more. And while it
+/// holds a key, or that one would go on in the user's window.
 #[derive(Default)]
 pub struct Shield {
     up: bool,
@@ -230,6 +230,49 @@ impl Desk {
         if self.shield.up {
             return Ok(());
         }
+        self.shield = Shield {
+            up: true,
+            keyboards: self.theirs()?,
+            ..Shield::default()
+        };
+        self.listen_to_devices()?;
+        let mut asked = Vec::new();
+        for (d, _) in &self.shield.keyboards {
+            asked.push((*d, self.conn.xinput_query_device_state(*d as u8)?));
+        }
+        let from = self.slow_down()?;
+        let (mut before, mut known) = (Vec::new(), Vec::new());
+        for (keyboard, now) in asked {
+            known.push((keyboard, now.sequence_number()));
+            for class in now.reply().map(|now| now.classes).unwrap_or_default() {
+                let InputStateData::Key(k) = class.data else {
+                    continue;
+                };
+                let is_down = |key: &Keycode| k.keys[usize::from(key / 8)] >> (key % 8) & 1 != 0;
+                before.extend((0..=Keycode::MAX).filter(is_down).map(|key| Stroke {
+                    keyboard,
+                    key,
+                    down: true,
+                    number: 0,
+                }));
+            }
+        }
+        self.conn.sync()?;
+        self.hear()?;
+        // Some of what they typed in the meantime still went where it always goes.
+        let all = std::mem::take(&mut self.shield.typed);
+        let (went, typed): (Vec<_>, _) = all.into_iter().partition(|s| s.number < from);
+        // The server has told of the older ones already.
+        let new = |s: &Stroke| known.iter().any(|k| k.0 == s.keyboard && k.1 <= s.number);
+        before.extend(went.into_iter().filter(new));
+        (self.shield.typed, self.shield.from) = (typed, from);
+        self.shield.before = self.modifiers_of(held(&before))?;
+        Ok(())
+    }
+
+    /// The user's keyboards, and for how long a key has to be held if they ever need that. From
+    /// now on the server puts them back by itself if we die.
+    fn theirs(&self) -> Result<Vec<(DeviceId, u16)>> {
         let c = &self.conn;
         let all = c.xinput_xi_query_device(ALL)?.reply()?.infos;
         let theirs = |d: &&XIDeviceInfo| {
@@ -240,57 +283,40 @@ impl Desk {
         let ids = all.iter().filter(theirs).map(|d| d.deviceid);
         let mut asked = Vec::new();
         for d in ids.filter(|d| u8::try_from(*d).is_ok()) {
-            let now = c.xinput_query_device_state(d as u8)?;
-            asked.push((d, c.xkb_get_controls(d)?, now));
+            asked.push((d, c.xkb_get_controls(d)?));
         }
-        let slow = BoolCtrl::SLOW_KEYS;
-        let (mut keyboards, mut before) = (Vec::new(), Vec::new());
-        for (keyboard, controls, now) in asked {
+        let (slow, off) = (BoolCtrl::SLOW_KEYS, BoolCtrl::from(0u32));
+        let mut out = Vec::new();
+        for (keyboard, controls) in asked {
             // One may be gone by now, and those who need it have it on already.
-            let (Ok(controls), Ok(now)) = (controls.reply(), now.reply()) else {
+            let Ok(now) = controls.reply() else {
                 continue;
             };
-            if u32::from(controls.enabled_controls) & u32::from(slow) != 0 {
-                continue;
-            }
-            keyboards.push((keyboard, controls.slow_keys_delay.max(1)));
-            for class in now.classes {
-                let InputStateData::Key(k) = class.data else {
-                    continue;
-                };
-                let is_down = |key: &Keycode| k.keys[usize::from(key / 8)] >> (key % 8) & 1 != 0;
-                for key in (0..=Keycode::MAX).filter(is_down) {
-                    if self.is_modifier(key)? {
-                        before.push(Stroke {
-                            keyboard,
-                            key,
-                            down: true,
-                            number: 0,
-                        });
-                    }
-                }
+            if u32::from(now.enabled_controls) & u32::from(slow) == 0 {
+                out.push((keyboard, now.slow_keys_delay.max(1)));
             }
         }
-        // The server turns it off if we die. The shared keyboard has what the last one had that
-        // was used.
+        // The shared keyboard has what the last one had that was used.
         let mut asked = Vec::new();
-        for d in keyboards.iter().map(|k| k.0).chain([SHARED_KEYBOARD]) {
-            let (flag, off) = (PerClientFlag::AUTO_RESET_CONTROLS, BoolCtrl::from(0u32));
+        for d in out.iter().map(|k| k.0).chain([SHARED_KEYBOARD]) {
+            let flag = PerClientFlag::AUTO_RESET_CONTROLS;
             asked.push(c.xkb_per_client_flags(d, flag, flag, slow, slow, off)?);
         }
         for r in asked {
             r.reply()?;
         }
-        self.shield = Shield {
-            up: true,
-            keyboards,
-            before,
-            ..Shield::default()
-        };
-        self.listen_to_devices()?;
-        self.shield.from = self.slow_down()?;
-        self.conn.flush()?;
-        Ok(())
+        Ok(out)
+    }
+
+    /// Shift and the like, as those that were down before anything was typed.
+    fn modifiers_of(&self, all: Vec<Stroke>) -> Result<Vec<Stroke>> {
+        let mut out = Vec::new();
+        for s in all {
+            if self.is_modifier(s.key)? {
+                out.push(Stroke { number: 0, ..s });
+            }
+        }
+        Ok(out)
     }
 
     /// Has the server keep what they type, from the request on that this tells.
@@ -308,7 +334,7 @@ impl Desk {
         let slow = BoolCtrl::SLOW_KEYS;
         let what = Control::from(u32::from(slow));
         let now = if on { slow } else { b };
-        // All but these three is left as it is.
+        // Everything but these two stays as it is.
         let sent = self.conn.xkb_set_controls(
             keyboard, m, m, m, m, v, v, v, v, 1, 0, a, slow, now, what, 1, 1, held, 1, 1, 1, 1, 1,
             0, 1, b, b, a, a, &[0; 32],
@@ -355,56 +381,72 @@ impl Desk {
     fn try_lower(&mut self) -> Result<bool> {
         self.hear()?;
         let typed = std::mem::take(&mut self.shield.typed);
+        let before = std::mem::take(&mut self.shield.before);
+        let all = Vec::from_iter(before.iter().chain(&typed).copied());
+        let (goes, holds) = (wanted(&all), held(&all));
+        let again = held(&goes);
+        // The server listens to them between any two of our requests. So their next key must not
+        // find the way free until the first of those that wait is about to go there, or it would
+        // be in front of them.
+        let used = |d: DeviceId| typed.iter().any(|s| s.keyboard == d);
+        self.shield.keyboards.sort_by_key(|k| used(k.0));
+        let mut ours = Vec::new();
         // Even if they have only let go of a key, the shared keyboard is as theirs was then. Else
         // it is still ours, and programs do not like it to change hands.
-        let stirred = !typed.is_empty();
-        let all = Vec::from_iter(self.shield.before.drain(..).chain(typed));
-        // All of this goes out in one piece, so that nothing they type comes in between.
-        for (d, _) in self.shield.keyboards.iter().filter(|_| stirred) {
-            // The server waits for the last key that went down, and would press it when its time
-            // has come, even after this. It forgets that one for another.
-            for down in [true, false] {
-                self.stroke(*d, self.nobodys(), down)?;
-            }
-        }
-        let mut ends = 0;
-        for (d, held) in &self.shield.keyboards {
-            ends = self.slow(*d, *held, false)?;
-        }
-        if stirred {
-            ends = self.pass_the_keyboard()?;
-        }
-        let mut ours = Vec::new();
-        for s in wanted(&all) {
-            if s.down {
-                // They may hold it, and one that is down does not go down.
+        let mut passed = 0;
+        if !typed.is_empty() {
+            for s in &again {
+                // One that is down does not go down.
                 ours.push(self.stroke(s.keyboard, s.key, false)?);
             }
+            for (d, _) in self.shield.keyboards.iter().filter(|k| used(k.0)) {
+                // The server waits for the last key that went down, and would press it when its
+                // time has come, even after this. It forgets that one for another.
+                for down in [true, false] {
+                    self.stroke(*d, self.nobodys(), down)?;
+                }
+            }
+            passed = self.pass_the_keyboard()?;
+        }
+        let mut free = Vec::new();
+        for (d, held) in &self.shield.keyboards {
+            free.push((*d, self.slow(*d, *held, false)?));
+        }
+        for s in &goes {
             ours.push(self.stroke(s.keyboard, s.key, s.down)?);
         }
         self.conn.sync()?;
         self.hear()?;
         let mut late = without(std::mem::take(&mut self.shield.typed), &ours);
-        let mut held = held(&all);
-        if !ours.is_empty() {
-            tracing::debug!("{} strokes go where they belong", ours.len());
+        let waits = |s: &Stroke| free.iter().any(|f| f.0 == s.keyboard && s.number < f.1);
+        if late.iter().any(|s| waits(s) && s.number >= passed) {
+            // That has made the shared keyboard like theirs was, and nobody got any of this.
+            tracing::debug!("the user was quicker, once more");
+            let from = self.slow_down()?;
+            self.conn.sync()?;
+            self.hear()?;
+            let more = std::mem::take(&mut self.shield.typed);
+            self.shield.typed = typed.into_iter().chain(late).chain(more).collect();
+            (self.shield.before, self.shield.from) = (before, from);
+            return Ok(false);
+        }
+        if !goes.is_empty() {
+            tracing::debug!("{} strokes go where they belong", goes.len());
+        }
+        for h in &again {
             // By now they may have let go of one that we have pressed only after that.
-            for h in &held {
-                let up = |s: &Stroke| (s.keyboard, s.key, s.down) == (h.keyboard, h.key, false);
-                if late.iter().any(up) {
-                    self.stroke(h.keyboard, h.key, false)?;
-                }
+            let up = |s: &Stroke| (s.keyboard, s.key, s.down) == (h.keyboard, h.key, false);
+            if late.iter().any(up) {
+                self.stroke(h.keyboard, h.key, false)?;
             }
         }
-        late.retain(|s| s.number < ends);
-        if !late.iter().any(|s| s.down || !stirred) {
+        late.retain(waits);
+        if !late.iter().any(|s| s.down) {
             return Ok(true);
         }
         tracing::debug!("the user was quicker");
         self.shield.from = self.slow_down()?;
-        held.retain(|s| self.is_modifier(s.key).unwrap_or(false));
-        held.iter_mut().for_each(|s| s.number = 0);
-        (self.shield.before, self.shield.typed) = (held, late);
+        (self.shield.before, self.shield.typed) = (self.modifiers_of(holds)?, late);
         Ok(false)
     }
 

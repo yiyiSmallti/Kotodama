@@ -84,8 +84,3 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "CATransaction",
     "objc2-core-foundation",
 ] }
-
-[dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
-serde_json.workspace = true
-tracing-subscriber.workspace = true

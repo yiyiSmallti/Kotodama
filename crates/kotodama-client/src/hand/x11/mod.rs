@@ -29,8 +29,8 @@ use x11rb::protocol::xkb::{ConnectionExt as _, DeviceSpec, Group};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _,
     CreateWindowAux, EventMask, GetGeometryReply, GetWindowAttributesReply, GrabMode, GrabStatus,
-    InputFocus, KeyButMask, Keycode, Keysym, MapState, ModMask, Property, Window, WindowClass,
-    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    InputFocus, KeyButMask, Keycode, Keysym, MapState, Mapping, ModMask, Property, Window,
+    WindowClass, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
     MOTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -179,6 +179,8 @@ pub struct Desk {
     did: Option<Did>,
     stirs: Option<Instant>,
     shield: Shield,
+    /// See [`Desk::buttons`]. Empty if it has changed.
+    buttons: Vec<u8>,
     /// The keys that the model holds.
     holds: Vec<Keycode>,
     /// The user has their keyboard back.
@@ -323,6 +325,7 @@ impl Desk {
             did: None,
             stirs: None,
             shield: Shield::default(),
+            buttons: Vec::new(),
             holds: Vec::new(),
             loose: true,
         };
@@ -532,6 +535,14 @@ impl Desk {
             BUTTON_RELEASE_EVENT
         };
         self.fake(kind, button, (0, 0)).map(|_| ())
+    }
+
+    /// What programs take the buttons for, from the first one on.
+    fn buttons(&mut self) -> Result<Vec<u8>> {
+        if self.buttons.is_empty() {
+            self.buttons = self.conn.get_pointer_mapping()?.reply()?.map;
+        }
+        Ok(self.buttons.clone())
     }
 
     fn state(&self) -> Result<u16> {
@@ -756,6 +767,12 @@ impl Desk {
                             DeviceClassData::Valuator(v) => v.mode == ValuatorMode::ABSOLUTE,
                             _ => false,
                         });
+                    }
+                    continue;
+                }
+                Event::MappingNotify(e) => {
+                    if e.request == Mapping::POINTER {
+                        self.buttons.clear();
                     }
                     continue;
                 }
@@ -1260,6 +1277,9 @@ impl Seat for Desk {
         if let Some(mods) = mods {
             self.lock(mods, true)?;
         }
+        // Lefties have two of them the other way round, and some a wheel.
+        let map = self.buttons()?;
+        let real = |n: u8| map.iter().position(|b| *b == n).map_or(n, |i| i as u8 + 1);
         self.placed = false;
         let right = what.contains(&Act::Down(MouseButton::Right));
         if what.iter().any(|a| matches!(a, Act::Down(_))) {
@@ -1269,9 +1289,9 @@ impl Seat for Desk {
             self.may_come(if right { SLOW_MENU } else { MENU });
         }
         let number = |b| match b {
-            MouseButton::Left => 1,
-            MouseButton::Middle => 2,
-            MouseButton::Right => 3,
+            MouseButton::Left => real(1),
+            MouseButton::Middle => real(2),
+            MouseButton::Right => real(3),
         };
         for a in what {
             self.up = None;
@@ -1295,7 +1315,7 @@ impl Seat for Desk {
                 }
                 Act::Wheel(dx, dy) => {
                     for (n, back, on) in [(dy, 4, 5), (dx, 6, 7)] {
-                        let notch = if n < 0 { back } else { on };
+                        let notch = real(if n < 0 { back } else { on });
                         for _ in 0..n.unsigned_abs() {
                             self.fake_button(notch, true)?;
                             self.fake_button(notch, false)?;
