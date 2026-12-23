@@ -1,5 +1,7 @@
 //! Mouse/keyboard drivers and key-combo parsing.
 
+use std::time::Duration;
+
 use kotodama_proto::{MouseButton, Point};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,21 +104,106 @@ pub fn is_modifier(k: &str) -> bool {
 /// Low-level input operations, in physical screen pixels.
 pub trait InputDriver {
     fn move_to(&mut self, p: Point) -> anyhow::Result<()>;
+    /// One position on the way of a gliding pointer.
+    fn pass(&mut self, p: Point) -> anyhow::Result<()> {
+        self.move_to(p)
+    }
+    /// The units in which the OS tells where the cursor is.
+    fn to_os(&self, p: Point) -> (i32, i32) {
+        (p.x, p.y)
+    }
     fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()>;
+    fn click(&mut self, b: MouseButton, count: u32) -> anyhow::Result<()> {
+        (0..count).try_for_each(|_| self.button(b, Dir::Click))
+    }
+    /// From now on the mouse does everything as if these keys were held. `false`: the caller has
+    /// to hold them.
+    fn with(&mut self, _mods: &[String]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Waits until the user has let go of the mouse. The model clicks next. `false`: the user
+    /// goes on typing.
+    fn free(&mut self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    /// What lies under the pointer should notice it for a while.
+    fn hover(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Positive `dy` scrolls down, positive `dx` scrolls right (wheel clicks).
     fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()>;
     fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()>;
-    fn text(&mut self, s: &str) -> anyhow::Result<()>;
+    /// Taps `keys` with `mods` held down. `false`: the user wants to type first.
+    fn chord(&mut self, mods: &[String], keys: &[String]) -> anyhow::Result<bool> {
+        let mut held = Vec::new();
+        let press = mods.iter().try_for_each(|k| {
+            self.key(k, Dir::Press)?;
+            held.push(k);
+            Ok(())
+        });
+        let r = press.and_then(|()| keys.iter().try_for_each(|k| self.key(k, Dir::Click)));
+        // Whatever happened, none stays down.
+        let up = held.iter().rev().map(|k| self.key(k, Dir::Release));
+        let up: Vec<_> = up.collect();
+        up.into_iter().fold(r, |all, r| all.and(r)).map(|()| true)
+    }
+    /// Types a text, or as much of its beginning as goes at once. Returns how many characters
+    /// that was; none if the user wants to type first.
+    fn text(&mut self, s: &str) -> anyhow::Result<usize>;
     fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
         Ok(None)
     }
+
+    /// The user pauses, and the model is about to click or to type. `false`: they were quicker.
+    fn begin(&mut self, _user: User) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    /// It is about to type.
+    fn face(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// It is done with that, or pauses.
+    fn end(&mut self) {}
+    /// There is nothing to do for a moment. Returns when to call again, if there is still
+    /// something to look after.
+    fn rest(&mut self, _user: User) -> Option<Duration> {
+        None
+    }
+    /// Gives back what was borrowed from the user.
+    fn leave(&mut self) {}
+    /// Whether the user has pressed Esc to stop the model since this was asked last. It keeps such
+    /// a one from every program.
+    fn stopped(&mut self) -> bool {
+        false
+    }
+}
+
+/// What the user is at, as far as the kill switch can tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct User {
+    /// Since they last spoke to the model they went on with something of their own.
+    pub busy: bool,
+    /// They did something a few seconds ago, and no more than that,
+    pub lately: bool,
+    /// and may be in the middle of a word;
+    pub word: bool,
+    /// or just now they clicked something,
+    pub clicks: bool,
+    /// or pressed a key together with Ctrl, Alt or the like. That may lead to another window, too.
+    pub switches: bool,
+    /// Counts the times that they came back to the model after something of their own. Where the
+    /// model worked before that means nothing any more.
+    pub bout: u32,
+    /// The model is at something that Esc stops.
+    pub stops: bool,
 }
 
 /// Logs operations instead of performing them. Used by `--dry-run` and tests.
 #[derive(Default)]
 pub struct DryRunDriver {
     pub log: Vec<String>,
-    pos: Option<Point>,
+    /// Where the pointer would be.
+    pub pos: Option<Point>,
     pub echo: bool,
 }
 
@@ -143,6 +230,10 @@ impl InputDriver for DryRunDriver {
         self.push(format!("move {} {}", p.x, p.y));
         Ok(())
     }
+    fn pass(&mut self, p: Point) -> anyhow::Result<()> {
+        self.pos = Some(p);
+        Ok(())
+    }
     fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
         self.push(format!("button {b:?} {dir:?}").to_lowercase());
         Ok(())
@@ -155,9 +246,9 @@ impl InputDriver for DryRunDriver {
         self.push(format!("key {key} {dir:?}").to_lowercase());
         Ok(())
     }
-    fn text(&mut self, s: &str) -> anyhow::Result<()> {
+    fn text(&mut self, s: &str) -> anyhow::Result<usize> {
         self.push(format!("text {s}"));
-        Ok(())
+        Ok(s.chars().count())
     }
     fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
         Ok(self.pos)
@@ -184,8 +275,13 @@ mod native {
     impl NativeDriver {
         /// `input_scale`: physical pixels per input unit (2.0 on a Retina Mac, 1.0 elsewhere).
         pub fn new(origin: (i32, i32), input_scale: f32) -> anyhow::Result<Self> {
-            let enigo = Enigo::new(&Settings::default())
-                .context("initialising input (accessibility permission?)")?;
+            let settings = Settings {
+                windows_dw_extra_info: Some(crate::hand::OURS as usize),
+                event_source_user_data: Some(crate::hand::OURS.into()),
+                ..Settings::default()
+            };
+            let enigo =
+                Enigo::new(&settings).context("initialising input (accessibility permission?)")?;
             Ok(Self {
                 enigo,
                 origin,
@@ -251,9 +347,14 @@ mod native {
 
     impl InputDriver for NativeDriver {
         fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
-            let x = (p.x as f32 / self.input_scale).round() as i32 + self.origin.0;
-            let y = (p.y as f32 / self.input_scale).round() as i32 + self.origin.1;
+            let (x, y) = self.to_os(p);
             Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)
+        }
+        fn to_os(&self, p: Point) -> (i32, i32) {
+            (
+                (p.x as f32 / self.input_scale).round() as i32 + self.origin.0,
+                (p.y as f32 / self.input_scale).round() as i32 + self.origin.1,
+            )
         }
         fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
             let b = match b {
@@ -275,8 +376,9 @@ mod native {
         fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()> {
             Ok(self.enigo.key(Self::map_key(key)?, Self::dir(dir))?)
         }
-        fn text(&mut self, s: &str) -> anyhow::Result<()> {
-            Ok(self.enigo.text(s)?)
+        fn text(&mut self, s: &str) -> anyhow::Result<usize> {
+            self.enigo.text(s)?;
+            Ok(s.chars().count())
         }
         fn cursor(&mut self) -> anyhow::Result<Option<Point>> {
             let (x, y) = self.enigo.location()?;

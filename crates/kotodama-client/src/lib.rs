@@ -5,9 +5,14 @@ pub mod audio;
 pub mod capture;
 pub mod client;
 pub mod executor;
+#[cfg(feature = "native")]
+pub mod hand;
 pub mod input;
+pub mod playback;
 pub mod settings;
 pub mod takeover;
+pub mod ui;
+pub mod watch;
 
 pub use client::{run, ClientConfig, ClientIo, DriverFactory, UserInput};
-pub use settings::{ClientSettings, Screen};
+pub use settings::{ClientSettings, Mouse, Overlay, Screen};

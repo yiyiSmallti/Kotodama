@@ -1,13 +1,19 @@
-use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use anyhow::Context;
 use clap::Parser;
 use kotodama_client::audio::{read_wav, spawn_file_source};
 use kotodama_client::capture::{ScreenSource, SyntheticScreen};
 use kotodama_client::input::{DryRunDriver, InputDriver};
-use kotodama_client::{run, ClientIo, ClientSettings, DriverFactory, Screen, UserInput};
-use kotodama_proto::GatewayMsg;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use kotodama_client::playback::Player;
+use kotodama_client::takeover::{ProbeFactory, Trip};
+use kotodama_client::ui::{Monitor, Pending, Stage};
+use kotodama_client::watch::{Unwatched, Watch};
+use kotodama_client::{
+    run, ClientIo, ClientSettings, DriverFactory, Mouse, Overlay, Screen, UserInput,
+};
+use kotodama_proto::{GatewayMsg, Point};
 use tokio::sync::mpsc;
 
 /// Realtime computer-use client: streams your screen and voice, runs the model's actions.
@@ -33,15 +39,24 @@ struct Args {
     /// Monitor index for `--screen native` (default: primary).
     #[arg(long)]
     monitor: Option<usize>,
-    /// Actually move the mouse and press keys. Without it, actions are only logged.
+    /// Actually click and press keys. Without it, actions are only logged.
     #[arg(long, conflicts_with = "dry_run")]
     live: bool,
+    /// Whose pointer the model uses [default: virtual].
+    #[arg(long, value_enum)]
+    mouse: Option<Mouse>,
+    /// Show on the screen what goes on (build with `--features overlay`) [default: auto].
+    #[arg(long, value_enum)]
+    overlay: Option<Overlay>,
     /// Only log actions, even if the config file says `live = true`.
     #[arg(long)]
     dry_run: bool,
     /// Capture the default microphone (build with `--features mic`).
     #[arg(long, conflicts_with = "audio_file")]
     mic: bool,
+    /// Do not play the model's voice.
+    #[arg(long)]
+    no_speaker: bool,
     /// Stream a 16-bit PCM WAV file as if it were the microphone.
     #[arg(long)]
     audio_file: Option<PathBuf>,
@@ -70,9 +85,11 @@ struct Args {
     /// Standing instructions for the model.
     #[arg(long)]
     instructions: Option<String>,
-    /// Local kill switch: moving the mouse or pressing Esc stops the model at once
-    /// (build with `--features kill-switch`; X11, macOS with accessibility permission, Windows).
+    /// Do not let Esc stop the model at once, nor moving the mouse if the model uses yours.
     #[arg(long)]
+    no_kill_switch: bool,
+    /// The opposite, which is the default.
+    #[arg(long, conflicts_with = "no_kill_switch")]
     kill_switch: bool,
 }
 
@@ -85,6 +102,8 @@ fn settings(args: &Args) -> anyhow::Result<(ClientSettings, Option<PathBuf>)> {
     set!(
         gateway,
         screen,
+        mouse,
+        overlay,
         max_edge,
         fps,
         idle_fps,
@@ -107,35 +126,51 @@ fn settings(args: &Args) -> anyhow::Result<(ClientSettings, Option<PathBuf>)> {
         s.mic = true;
         s.audio_file = None;
     }
+    if args.no_speaker {
+        s.speaker = false;
+    }
     if args.live {
         s.live = true;
     }
     if args.dry_run {
         s.live = false;
     }
-    if args.kill_switch {
-        s.kill_switch = true;
+    if args.kill_switch || args.no_kill_switch {
+        s.kill_switch = args.kill_switch;
     }
     Ok((s, path))
 }
 
-/// Screen source, its origin in the OS input space, and physical pixels per input unit.
-type OpenedScreen = (Box<dyn ScreenSource>, (i32, i32), f32);
+/// The screen to stream, and where it lies on the desktop.
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+struct Captured {
+    source: Box<dyn ScreenSource>,
+    /// Its top left corner in the units of the system's input.
+    origin: (i32, i32),
+    /// Pixels per such unit.
+    scale: f32,
+}
 
-fn open_screen(args: &ClientSettings) -> anyhow::Result<OpenedScreen> {
+fn open_screen(args: &ClientSettings) -> anyhow::Result<Captured> {
     match args.screen {
-        Screen::Synthetic => Ok((Box::new(SyntheticScreen::new(1920, 1080)), (0, 0), 1.0)),
+        Screen::Synthetic => Ok(Captured {
+            source: Box::new(SyntheticScreen::new(1920, 1080)),
+            origin: (0, 0),
+            scale: 1.0,
+        }),
         #[cfg(feature = "native")]
         Screen::Native => {
             let s = kotodama_client::capture::NativeScreen::open(args.monitor)?;
-            let origin = s.origin();
-            // macOS input works in logical points; elsewhere input matches capture pixels.
-            let input_scale = if cfg!(target_os = "macos") {
-                s.scale_factor()
-            } else {
-                1.0
-            };
-            Ok((Box::new(s), origin, input_scale))
+            Ok(Captured {
+                origin: s.origin(),
+                // macOS input works in logical points; elsewhere input matches capture pixels.
+                scale: if cfg!(target_os = "macos") {
+                    s.scale_factor()
+                } else {
+                    1.0
+                },
+                source: Box::new(s),
+            })
         }
         #[cfg(not(feature = "native"))]
         Screen::Native => {
@@ -144,34 +179,270 @@ fn open_screen(args: &ClientSettings) -> anyhow::Result<OpenedScreen> {
     }
 }
 
-fn driver_factory(
-    live: bool,
-    origin: (i32, i32),
-    input_scale: f32,
-) -> anyhow::Result<DriverFactory> {
-    if !live {
-        return Ok(Box::new(|| {
-            Ok(Box::new(DryRunDriver::new(true)) as Box<dyn InputDriver>)
-        }));
+/// Opens the overlay if it is wanted. From then on pictures of the screen are taken without it.
+fn open_overlay(args: &ClientSettings, screen: &mut Captured) -> anyhow::Result<Option<Stage>> {
+    let native = args.screen == Screen::Native;
+    let force = match args.overlay {
+        Overlay::Off => return Ok(None),
+        Overlay::Auto if !native || !cfg!(feature = "overlay") => return Ok(None),
+        Overlay::Auto => false,
+        Overlay::On => true,
+    };
+    anyhow::ensure!(
+        native,
+        "the overlay needs the real display (--screen native)"
+    );
+    let monitor = Monitor {
+        origin: screen.origin,
+        size: screen.source.size(),
+    };
+    match Stage::open(monitor, &args.look, force) {
+        Ok((stage, eye)) => {
+            if let Some(eye) = eye {
+                screen.source = eye;
+            }
+            Ok(Some(stage))
+        }
+        Err(e) if force => Err(e.context("opening the overlay")),
+        Err(e) => {
+            tracing::warn!("nothing is shown on the screen: {e:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// Chooses who carries out the actions, and tells whether they have a pointer of their own.
+fn driver(
+    args: &ClientSettings,
+    screen: &Captured,
+    start: Point,
+) -> anyhow::Result<(DriverFactory, bool)> {
+    if !args.live {
+        let dry = move || {
+            let mut d = DryRunDriver::new(true);
+            d.pos = Some(start);
+            Ok(Box::new(d) as Box<dyn InputDriver>)
+        };
+        return Ok((Box::new(dry), true));
     }
     #[cfg(feature = "native")]
     {
-        Ok(Box::new(move || {
-            Ok(Box::new(kotodama_client::input::NativeDriver::new(
+        use kotodama_client::hand::{self, Realm};
+        let (origin, scale) = (screen.origin, screen.scale);
+        if args.mouse == Mouse::Virtual {
+            let realm = Realm {
                 origin,
-                input_scale,
-            )?) as Box<dyn InputDriver>)
-        }))
+                scale,
+                start,
+            };
+            match hand::open(realm) {
+                Ok(d) => return Ok((Box::new(move || Ok(d as Box<dyn InputDriver>)), true)),
+                Err(e) => {
+                    tracing::warn!("the model has no pointer of its own and moves yours: {e:#}")
+                }
+            }
+        }
+        let real = move || {
+            let d = kotodama_client::input::NativeDriver::new(origin, scale)?;
+            Ok(Box::new(d) as Box<dyn InputDriver>)
+        };
+        Ok((Box::new(real), false))
     }
     #[cfg(not(feature = "native"))]
     {
-        let _ = (origin, input_scale);
+        let _ = (screen, Mouse::Real);
         anyhow::bail!("--live needs a build with `--features native`")
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// What keeps a device going, and what comes from it or goes there.
+type Device<T> = (Option<Box<dyn std::any::Any>>, Option<T>);
+
+/// The microphone, if there is one. Without it, there is still the keyboard to talk to the model.
+#[cfg(feature = "mic")]
+fn microphone() -> anyhow::Result<Device<mpsc::Receiver<Vec<i16>>>> {
+    let (tx, rx) = mpsc::channel(256);
+    Ok(match kotodama_client::audio::MicSource::start(tx) {
+        Ok(guard) => (Some(Box::new(guard)), Some(rx)),
+        Err(e) => {
+            tracing::warn!("the model will not hear you: {e:#}");
+            (None, None)
+        }
+    })
+}
+
+#[cfg(not(feature = "mic"))]
+fn microphone() -> anyhow::Result<Device<mpsc::Receiver<Vec<i16>>>> {
+    anyhow::bail!("--mic needs a build with `--features mic`")
+}
+
+/// The loudspeaker, if there is one. The guard keeps it playing.
+fn speaker(watch: Arc<dyn Watch>) -> Device<Player> {
+    #[cfg(feature = "speaker")]
+    match kotodama_client::playback::Speaker::start(watch) {
+        Ok((guard, player)) => return (Some(Box::new(guard)), Some(player)),
+        Err(e) => tracing::warn!("the model's voice will not be heard: {e:#}"),
+    }
+    #[cfg(not(feature = "speaker"))]
+    let _ = watch;
+    (None, None)
+}
+
+/// Sees what the user does with mouse and keyboard, where that matters.
+#[cfg(feature = "native")]
+fn probe(args: &ClientSettings, own_pointer: bool) -> Option<ProbeFactory> {
+    use kotodama_client::takeover::InputProbe;
+    let live = args.live;
+    if args.screen == Screen::Synthetic || !(args.kill_switch || live && own_pointer) {
+        return None;
+    }
+    Some(Box::new(move || match kotodama_client::hand::probe() {
+        Err(e) if !live => {
+            tracing::warn!("Esc will not stop the model: {e:#}");
+            Ok(Box::new(Blind) as Box<dyn InputProbe>)
+        }
+        p => p,
+    }))
+}
+
+#[cfg(feature = "native")]
+struct Blind;
+
+#[cfg(feature = "native")]
+impl kotodama_client::takeover::InputProbe for Blind {
+    fn sample(&mut self) -> Option<kotodama_client::takeover::InputSample> {
+        None
+    }
+}
+
+#[cfg(not(feature = "native"))]
+fn probe(_: &ClientSettings, _: bool) -> Option<ProbeFactory> {
+    None
+}
+
+/// What a line typed at a question means, if it is an answer. Empty is a no.
+fn answer(line: &str) -> Option<bool> {
+    match line.to_lowercase().as_str() {
+        "y" | "yes" | "是" | "好" => Some(true),
+        "" | "n" | "no" | "否" | "不" => Some(false),
+        _ => None,
+    }
+}
+
+/// Prints what the gateway says.
+async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>, pending: Arc<Pending>) {
+    while let Some(m) = events.recv().await {
+        match m {
+            GatewayMsg::Welcome { session_id, .. } => eprintln!(
+                "connected, session {session_id}. Type to talk; /stop cancels, /quit exits."
+            ),
+            GatewayMsg::AssistantText {
+                text,
+                is_final: true,
+            } => eprintln!("model: {text}"),
+            GatewayMsg::UserTranscript {
+                text,
+                is_final: true,
+            } => eprintln!("you: {text}"),
+            GatewayMsg::Action {
+                action_id, action, ..
+            } => eprintln!(
+                "action {action_id}: {}",
+                serde_json::to_string(&action).unwrap_or_default()
+            ),
+            GatewayMsg::ConfirmAction {
+                action_id,
+                action,
+                reason,
+            } => {
+                eprintln!(
+                    "CONFIRM {action_id}: {} ({reason}) — approve? [y/N]",
+                    serde_json::to_string(&action).unwrap_or_default()
+                );
+                pending.set(Some(action_id));
+            }
+            GatewayMsg::Cancel { reason, .. } => {
+                pending.set(None);
+                eprintln!("cancelled queued actions ({reason})")
+            }
+            GatewayMsg::Vad { speaking, .. } => {
+                eprintln!("{}", if speaking { "[listening…]" } else { "[…]" })
+            }
+            GatewayMsg::Escalate { reason, context } => eprintln!(
+                "ESCALATED: {reason}{}",
+                context.map(|c| format!(" {c}")).unwrap_or_default()
+            ),
+            GatewayMsg::Error { message } => eprintln!("gateway error: {message}"),
+            _ => {}
+        }
+    }
+}
+
+/// Hears what the user types. `quit`: the end of the input ends the program.
+fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, quit: bool) {
+    for line in std::io::stdin().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        let input = match line {
+            "/stop" => UserInput::Stop,
+            "/quit" => UserInput::Quit,
+            l => match answer(l).and_then(|a| Some((pending.take()?, a))) {
+                Some((action_id, approved)) => UserInput::Confirm {
+                    action_id,
+                    approved,
+                },
+                // Anything else is said to the model, which settles the question, too.
+                None if l.is_empty() => continue,
+                None => UserInput::Text(l.into()),
+            },
+        };
+        let last = input == UserInput::Quit;
+        if user.blocking_send(input).is_err() || last {
+            return;
+        }
+    }
+    if quit {
+        let _ = user.blocking_send(UserInput::Quit);
+    }
+}
+
+/// Ends the session in order when somebody presses Ctrl+C, closes the terminal or logs out: the
+/// model may have borrowed something of the user's just then. Whoever insists need not wait.
+fn quit_when_told(user: &mpsc::Sender<UserInput>) {
+    macro_rules! on {
+        ($signal:expr) => {
+            if let Ok(mut signal) = $signal {
+                let user = user.clone();
+                tokio::spawn(async move {
+                    signal.recv().await;
+                    let _ = user.send(UserInput::Quit).await;
+                    signal.recv().await;
+                    std::process::exit(130);
+                });
+            }
+        };
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        on!(signal(SignalKind::interrupt()));
+        on!(signal(SignalKind::terminate()));
+        on!(signal(SignalKind::hangup()));
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows as signal;
+        on!(signal::ctrl_c());
+        on!(signal::ctrl_break());
+        on!(signal::ctrl_close());
+        on!(signal::ctrl_logoff());
+        on!(signal::ctrl_shutdown());
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "native")]
+    kotodama_client::hand::prepare();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -187,144 +458,98 @@ async fn main() -> anyhow::Result<()> {
         Some(p) => tracing::info!("config: {}", p.display()),
         None => tracing::debug!("no config file; using defaults and flags"),
     }
+    // Windows may be opened on the main thread only, so everything else runs on others.
+    let rt = tokio::runtime::Runtime::new().context("starting the runtime")?;
+    let _here = rt.enter();
 
-    let (screen, origin, input_scale) = open_screen(&args)?;
-    let make_driver = driver_factory(args.live, origin, input_scale)?;
+    let mut screen = open_screen(&args)?;
+    let stage = open_overlay(&args, &mut screen)?;
+    let mut cfg = args.client_config();
+    let geometry = cfg.geometry(screen.source.size());
+    let start = match &stage {
+        Some(s) => s.start(),
+        None => Point::new(geometry.screen.width as i32 / 2, 40),
+    };
+    let (make_driver, own_pointer) = driver(&args, &screen, start)?;
     if !args.live {
         eprintln!(
             "dry run: actions are logged, not performed (pass --live to control the desktop)"
         );
     }
+    cfg.own_pointer = own_pointer;
+    cfg.glide = args.look.glide && stage.is_some();
 
     // Audio.
-    #[cfg(feature = "mic")]
-    let mut _mic_guard: Option<kotodama_client::audio::MicSource> = None;
-    let audio = if let Some(path) = &args.audio_file {
+    let (_microphone, audio) = if let Some(path) = &args.audio_file {
         let (tx, rx) = mpsc::channel(256);
         spawn_file_source(read_wav(path)?, tx);
-        Some(rx)
+        (None, Some(rx))
     } else if args.mic {
-        #[cfg(feature = "mic")]
-        {
-            let (tx, rx) = mpsc::channel(256);
-            _mic_guard = Some(kotodama_client::audio::MicSource::start(tx)?);
-            Some(rx)
-        }
-        #[cfg(not(feature = "mic"))]
-        anyhow::bail!("--mic needs a build with `--features mic`")
+        microphone()?
     } else {
-        None
+        (None, None)
+    };
+    let watch = match &stage {
+        Some(s) => s.watch(geometry, own_pointer, audio.is_some()),
+        None => Arc::new(Unwatched),
+    };
+    let (_speaker, player) = if args.speaker {
+        speaker(watch.clone())
+    } else {
+        (None, None)
     };
 
-    let takeover_probe = if args.kill_switch {
-        #[cfg(feature = "kill-switch")]
-        {
-            Some(Box::new(|| {
-                Ok(Box::new(kotodama_client::takeover::NativeProbe::open()?)
-                    as Box<dyn kotodama_client::takeover::InputProbe>)
-            }) as kotodama_client::takeover::ProbeFactory)
-        }
-        #[cfg(not(feature = "kill-switch"))]
-        anyhow::bail!("--kill-switch needs a build with `--features kill-switch`")
-    } else {
-        None
-    };
+    let takeover_probe = probe(&args, own_pointer);
     let (trip_tx, mut trip_rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
+    rt.spawn(async move {
         while let Some(trip) = trip_rx.recv().await {
-            eprintln!("STOPPED: you took over ({trip:?}); the model is paused for a moment");
-        }
-    });
-
-    let (user_tx, user_rx) = mpsc::channel(64);
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<GatewayMsg>();
-    let pending = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::<String>::new()));
-
-    // Gateway events -> terminal.
-    let p2 = pending.clone();
-    tokio::spawn(async move {
-        while let Some(m) = ev_rx.recv().await {
-            match m {
-                GatewayMsg::Welcome { session_id, .. } => eprintln!(
-                    "connected, session {session_id}. Type to talk; /stop cancels, /quit exits."
-                ),
-                GatewayMsg::AssistantText {
-                    text,
-                    is_final: true,
-                } => eprintln!("model: {text}"),
-                GatewayMsg::UserTranscript {
-                    text,
-                    is_final: true,
-                } => eprintln!("you: {text}"),
-                GatewayMsg::Action {
-                    action_id, action, ..
-                } => eprintln!(
-                    "action {action_id}: {}",
-                    serde_json::to_string(&action).unwrap_or_default()
-                ),
-                GatewayMsg::ConfirmAction {
-                    action_id,
-                    action,
-                    reason,
-                } => {
-                    eprintln!(
-                        "CONFIRM {action_id}: {} ({reason}) — approve? [y/N]",
-                        serde_json::to_string(&action).unwrap_or_default()
-                    );
-                    p2.lock().unwrap().push_back(action_id);
+            let what = match trip {
+                Trip::Once => {
+                    eprintln!("Esc once more stops the model");
+                    continue;
                 }
-                GatewayMsg::Cancel { reason, .. } => {
-                    eprintln!("cancelled queued actions ({reason})")
-                }
-                GatewayMsg::Vad { speaking, .. } => {
-                    eprintln!("{}", if speaking { "[listening…]" } else { "[…]" })
-                }
-                GatewayMsg::Escalate { reason, context } => eprintln!(
-                    "ESCALATED: {reason}{}",
-                    context.map(|c| format!(" {c}")).unwrap_or_default()
-                ),
-                GatewayMsg::Error { message } => eprintln!("gateway error: {message}"),
-                _ => {}
-            }
-        }
-    });
-
-    // Terminal -> user input.
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let line = line.trim().to_string();
-            let confirm = pending.lock().unwrap().pop_front();
-            let input = match (confirm, line.as_str()) {
-                (Some(id), l) => UserInput::Confirm {
-                    action_id: id,
-                    approved: matches!(l, "y" | "Y" | "yes"),
-                },
-                (None, "") => continue,
-                (None, "/stop") => UserInput::Stop,
-                (None, "/quit") => UserInput::Quit,
-                (None, _) => UserInput::Text(line),
+                Trip::Escape => "you pressed Esc",
+                Trip::MouseMoved { .. } => "you took the mouse",
             };
-            let quit = input == UserInput::Quit;
-            if user_tx.send(input).await.is_err() || quit {
-                break;
-            }
+            eprintln!("STOPPED: {what}; the model is paused for a moment");
         }
-        let _ = user_tx.send(UserInput::Quit).await;
     });
 
-    let cfg = args.client_config();
-    run(
-        cfg,
-        screen,
-        make_driver,
-        ClientIo {
-            audio,
-            user: user_rx,
-            events: ev_tx,
-            takeover_probe,
-            takeovers: Some(trip_tx),
-        },
-    )
-    .await
+    let (user, user_rx) = mpsc::channel(64);
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let pending = Arc::new(Pending::default());
+    rt.spawn(report(ev_rx, pending.clone()));
+    {
+        // Reading cannot be interrupted, so nobody waits for this thread.
+        let (user, pending, quit) = (user.clone(), pending.clone(), stage.is_none());
+        std::thread::spawn(move || listen(user, pending, quit));
+    }
+    quit_when_told(&user);
+
+    let io = ClientIo {
+        audio,
+        player,
+        takeover_probe,
+        takeovers: Some(trip_tx),
+        watch: watch.clone(),
+        ..ClientIo::new(user_rx, ev_tx)
+    };
+    let client = rt.spawn(async move {
+        let r = run(cfg, screen.source, make_driver, io).await;
+        watch.ended();
+        r
+    });
+    if let Some(stage) = stage {
+        let act = |input: UserInput| {
+            // Somebody may have answered in the terminal just before.
+            let late = matches!(&input, UserInput::Confirm { action_id, .. } if !pending.settle(action_id));
+            if !late {
+                let _ = user.blocking_send(input);
+            }
+        };
+        if let Err(e) = stage.run(act) {
+            tracing::warn!("{e:#}; the session goes on in the terminal");
+        }
+    }
+    rt.block_on(client)?
 }

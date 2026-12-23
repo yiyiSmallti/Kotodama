@@ -10,6 +10,61 @@ pub const SAMPLE_RATE: u32 = 16_000;
 pub const CHUNK_MS: u32 = 20;
 pub const CHUNK_SAMPLES: usize = (SAMPLE_RATE * CHUNK_MS / 1000) as usize;
 
+/// How loud a sound is to the eye, 0 to 1: quick to rise and slower to fall.
+pub struct Meter {
+    /// Level of the quiet between words, in dBFS.
+    floor: f32,
+    /// A room has noise of its own, which has to be learned.
+    learns: bool,
+    level: f32,
+}
+
+impl Meter {
+    /// For a microphone.
+    pub fn mic() -> Self {
+        Self {
+            floor: -60.0,
+            learns: true,
+            level: 0.0,
+        }
+    }
+
+    /// For the model's voice, which has no noise.
+    pub fn voice() -> Self {
+        Self {
+            floor: -52.0,
+            learns: false,
+            level: 0.0,
+        }
+    }
+
+    /// Hears samples in [-1, 1] that last `secs` seconds.
+    pub fn hear(&mut self, samples: &[f32], secs: f32) -> f32 {
+        let power = samples.iter().map(|v| v * v).sum::<f32>() / samples.len().max(1) as f32;
+        // Nothing at all: muted, or a gap.
+        let to = if power < 1e-10 {
+            0.0
+        } else {
+            let db = 10.0 * power.log10();
+            if self.learns {
+                let rate = match db - self.floor {
+                    d if d < 0.0 => 15.0,
+                    d if d < 10.0 => 1.0,
+                    _ => 0.1,
+                };
+                self.floor += (db - self.floor) * (1.0 - (-rate * secs).exp());
+            }
+            ((db - self.floor - 6.0) / 30.0).clamp(0.0, 1.0)
+        };
+        let slow = if to > self.level { 0.015 } else { 0.12 };
+        self.level = to + (self.level - to) * (-secs / slow).exp();
+        if self.level < 1e-3 {
+            self.level = 0.0;
+        }
+        self.level
+    }
+}
+
 /// Linear-interpolation resampler + mono downmix, streaming.
 pub struct Resampler {
     in_rate: u32,
@@ -218,6 +273,37 @@ mod tests {
             .sum();
         assert_eq!(one, many);
         assert!((one as i64 - 16_000).abs() <= CHUNK_SAMPLES as i64);
+    }
+
+    #[test]
+    fn meter_follows_a_voice_over_the_noise_of_the_room() {
+        let tone = |db: f32| -> Vec<f32> {
+            let a = 10f32.powf(db / 20.0);
+            (0..320)
+                .map(|i| if (i / 8) % 2 == 0 { a } else { -a })
+                .collect()
+        };
+        let mut m = Meter::mic();
+        let mut hear = |db: f32, secs: f32| {
+            let mut last = 0.0;
+            for _ in 0..(secs / 0.02) as usize {
+                last = m.hear(&tone(db), 0.02);
+            }
+            last
+        };
+        assert!(hear(-48.0, 5.0) < 0.01, "the room is quiet");
+        let loud = hear(-20.0, 0.1);
+        assert!((0.6..0.95).contains(&loud), "{loud}");
+        let end = hear(-48.0, 0.1);
+        assert!((0.2..0.6).contains(&end), "falls slowly: {end}");
+        assert_eq!(hear(-48.0, 1.5), 0.0);
+        // Muted for a while: the room's noise is still known.
+        assert_eq!(m.hear(&[0.0; 320], 20.0), 0.0);
+        assert!(m.hear(&tone(-48.0), 0.02) < 0.01);
+
+        let mut m = Meter::voice();
+        assert!(m.hear(&tone(-18.0), 0.1) > 0.9);
+        assert_eq!(m.hear(&[0.0; 320], 2.0), 0.0);
     }
 
     #[test]

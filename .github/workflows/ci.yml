@@ -21,15 +21,34 @@ jobs:
           sudo apt-get install -y libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev libx11-dev pkg-config
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy -p kotodama-client --features native,mic,kill-switch --all-targets -- -D warnings
+      - run: cargo clippy -p kotodama-client --features native,mic,speaker,overlay,kill-switch --all-targets -- -D warnings
       - name: Clippy for macOS and Windows (type-check only; release.yml builds them for real)
         run: |
           for t in aarch64-apple-darwin x86_64-pc-windows-msvc; do
             rustup target add "$t"
-            cargo clippy --target "$t" -p kotodama-client -p kotodama-gateway -p kotodama-train \
-              --features kotodama-client/native,kotodama-client/mic,kotodama-client/kill-switch --all-targets -- -D warnings
+            cargo clippy --target "$t" -p kotodama-client -p kotodama-overlay -p kotodama-gateway -p kotodama-train \
+              --features kotodama-client/native,kotodama-client/mic,kotodama-client/speaker,kotodama-client/overlay,kotodama-client/kill-switch \
+              --all-targets -- -D warnings
           done
       - run: cargo test --workspace
+
+  # The model and a user work at the same time, on the real thing.
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p kotodama-client -p kotodama-overlay --features kotodama-client/native,kotodama-client/overlay --lib
+      - run: cargo test -p kotodama-client --features native,overlay --test desktop
+        if: ${{ !cancelled() }}
+        env:
+          KOTODAMA_DESKTOP: 1
+          RUST_LOG: warn,kotodama_client::hand=debug,kotodama_overlay=debug
 
   python:
     runs-on: ubuntu-latest

@@ -118,6 +118,10 @@ impl CropInfo {
 
 // ---------------------------------------------------------------- client link
 
+/// Reason of a [`ClientMsg::Stop`] by a user who muted the microphone: what was
+/// heard of an unfinished sentence was not meant for the model.
+pub const STOP_MUTED: &str = "muted";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -143,7 +147,7 @@ pub enum ClientMsg {
     /// everything in flight. The client has already dropped its own queue.
     Stop {
         ts_us: u64,
-        /// Why, e.g. `"physical_takeover"`; default `"user_stop"`.
+        /// Why, e.g. `"physical_takeover"` or [`STOP_MUTED`]; default `"user_stop"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },

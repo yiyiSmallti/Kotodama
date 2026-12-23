@@ -1,16 +1,19 @@
 //! End-to-end: real gateway (mock model, recording on) + real client
 //! (synthetic screen, dry-run input) over localhost WebSockets.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kotodama_client::capture::SyntheticScreen;
+use kotodama_client::capture::{ScreenSource, SyntheticScreen};
 use kotodama_client::input::{Dir, DryRunDriver, InputDriver};
+use kotodama_client::playback::{self, Outlet};
 use kotodama_client::takeover::{InputProbe, InputSample, TakeoverConfig};
 use kotodama_client::{run, ClientConfig, ClientIo, UserInput};
 use kotodama_gateway::{serve, BackendConfig, MockConfig, SessionConfig};
+use kotodama_media::RawFrame;
 use kotodama_proto::record::{self, RecordEvent, SessionMeta};
-use kotodama_proto::{GatewayMsg, MouseButton, Point};
+use kotodama_proto::{GatewayMsg, MouseButton, Point, Size};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -32,8 +35,40 @@ impl InputDriver for Shared {
     fn key(&mut self, k: &str, d: Dir) -> anyhow::Result<()> {
         self.0.lock().unwrap().key(k, d)
     }
-    fn text(&mut self, s: &str) -> anyhow::Result<()> {
+    fn text(&mut self, s: &str) -> anyhow::Result<usize> {
         self.0.lock().unwrap().text(s)
+    }
+}
+
+/// Like [`Shared`], but with a pointer of its own.
+struct Apart(Arc<Mutex<DryRunDriver>>);
+impl InputDriver for Apart {
+    fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
+        self.0.lock().unwrap().move_to(p)
+    }
+    fn button(&mut self, b: MouseButton, d: Dir) -> anyhow::Result<()> {
+        self.0.lock().unwrap().button(b, d)
+    }
+    fn scroll(&mut self, dx: i32, dy: i32) -> anyhow::Result<()> {
+        self.0.lock().unwrap().scroll(dx, dy)
+    }
+    fn key(&mut self, k: &str, d: Dir) -> anyhow::Result<()> {
+        self.0.lock().unwrap().key(k, d)
+    }
+    fn text(&mut self, s: &str) -> anyhow::Result<usize> {
+        self.0.lock().unwrap().text(s)
+    }
+}
+
+/// Counts the pictures that the client takes.
+struct Counted(SyntheticScreen, Arc<AtomicU32>);
+impl ScreenSource for Counted {
+    fn size(&self) -> Size {
+        self.0.size()
+    }
+    fn capture(&mut self) -> anyhow::Result<RawFrame> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.capture()
     }
 }
 
@@ -50,12 +85,20 @@ struct Harness {
     audio: mpsc::Sender<Vec<i16>>,
     events: mpsc::UnboundedReceiver<GatewayMsg>,
     log: Arc<Mutex<DryRunDriver>>,
+    pictures: Arc<AtomicU32>,
+    /// Where the model's voice comes out.
+    outlet: Option<Outlet>,
     client: tokio::task::JoinHandle<anyhow::Result<()>>,
     record_root: tempfile::TempDir,
 }
 
 impl Harness {
+    /// The model and the user share one mouse.
     async fn start() -> Self {
+        Self::with(false).await
+    }
+
+    async fn with(own_pointer: bool) -> Self {
         let record_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -67,10 +110,7 @@ impl Harness {
 
         let log = Arc::new(Mutex::new(DryRunDriver::new(false)));
         let l2 = log.clone();
-        let devices: Devices = Arc::new(Mutex::new(InputSample {
-            cursor: (0, 0),
-            escape_down: false,
-        }));
+        let devices = Devices::default();
         let (d2, d3) = (devices.clone(), devices.clone());
         let (user, user_rx) = mpsc::channel(16);
         let (audio, audio_rx) = mpsc::channel(256);
@@ -81,24 +121,33 @@ impl Harness {
             max_pixels: 960 * 540,
             max_fps: 20.0,
             idle_fps: 2.0,
+            own_pointer,
             takeover: TakeoverConfig {
                 hold_ms: 300,
                 ..Default::default()
             },
             ..Default::default()
         };
+        let (player, outlet) = playback::pair();
+        let pictures = Arc::new(AtomicU32::new(0));
+        let screen = Counted(SyntheticScreen::new(1920, 1080), pictures.clone());
         let client = tokio::spawn(run(
             cfg,
-            Box::new(SyntheticScreen::new(1920, 1080)),
-            Box::new(move || Ok(Box::new(Shared(l2, d2)) as Box<dyn InputDriver>)),
+            Box::new(screen),
+            Box::new(move || {
+                Ok(if own_pointer {
+                    Box::new(Apart(l2)) as Box<dyn InputDriver>
+                } else {
+                    Box::new(Shared(l2, d2))
+                })
+            }),
             ClientIo {
                 audio: Some(audio_rx),
-                user: user_rx,
-                events: ev_tx,
+                player: Some(player),
                 takeover_probe: Some(Box::new(move || {
                     Ok(Box::new(Probe(d3)) as Box<dyn InputProbe>)
                 })),
-                takeovers: None,
+                ..ClientIo::new(user_rx, ev_tx)
             },
         ));
         let mut h = Self {
@@ -107,6 +156,8 @@ impl Harness {
             audio,
             events,
             log,
+            pictures,
+            outlet: Some(outlet),
             client,
             record_root,
         };
@@ -130,6 +181,45 @@ impl Harness {
 
     async fn say(&self, text: &str) {
         self.user.send(UserInput::Text(text.into())).await.unwrap();
+    }
+
+    /// Waits for a question and gives its id.
+    async fn asked(&mut self) -> String {
+        match self
+            .wait_for(|m| matches!(m, GatewayMsg::ConfirmAction { .. }))
+            .await
+        {
+            GatewayMsg::ConfirmAction { action_id, .. } => action_id,
+            _ => unreachable!(),
+        }
+    }
+
+    async fn answer(&self, action_id: String, approved: bool) {
+        let a = UserInput::Confirm {
+            action_id,
+            approved,
+        };
+        self.user.send(a).await.unwrap();
+    }
+
+    /// The user moves the mouse for a while.
+    async fn wiggle(&self, ms: u64) {
+        for i in 0..ms / 10 {
+            let by = if i % 40 < 20 { 6 } else { -6 };
+            self.devices.lock().unwrap().cursor.0 += by;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn done(&self) -> Vec<String> {
+        self.log.lock().unwrap().log.clone()
+    }
+
+    /// Nothing that the gateway said since then matches.
+    fn silent(&mut self, pred: impl Fn(&GatewayMsg) -> bool) {
+        while let Ok(m) = self.events.try_recv() {
+            assert!(!pred(&m), "{m:?}");
+        }
     }
 
     async fn audio(&self, amp: i16, chunks: usize) {
@@ -265,8 +355,9 @@ fn read_events(dir: &std::path::Path) -> Vec<RecordEvent> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crop_roundtrip_and_exact_click() {
     let mut h = Harness::start().await;
-    // Let a frame through so the client has something to crop.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The client keeps a picture to crop before it takes the next one.
+    let pictures = h.pictures.clone();
+    wait_until(|| pictures.load(Ordering::SeqCst) > 1).await;
     // Stream (100,50)+(200x100) is screen (200,100)+(400x200): a 400x200 crop at 1:1.
     // (11,21) in the crop is screen (211,121) — unreachable on the 2x stream grid.
     h.say("crop 100 50 200 100; cclick 11 21; cclick 500 5; type after")
@@ -375,7 +466,7 @@ async fn physical_takeover_stops_the_model_locally() {
     h.say("wait 5000").await;
     h.wait_for(|m| matches!(m, GatewayMsg::Action { .. })).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    h.devices.lock().unwrap().escape_down = true;
+    h.devices.lock().unwrap().any.escape = true;
     h.wait_for(|m| matches!(m, GatewayMsg::Cancel { reason, .. } if reason == "physical_takeover"))
         .await;
 
@@ -475,4 +566,154 @@ async fn speech_barges_in_and_cancels_queued_actions() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (log, _) = h.quit().await;
     assert!(!log.iter().any(|l| l.contains("should-not-run")), "{log:?}");
+}
+
+fn is_cancel(why: &'static str) -> impl Fn(&GatewayMsg) -> bool {
+    move |m| matches!(m, GatewayMsg::Cancel { reason, .. } if reason == why)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_follows_a_question_waits_for_the_answer() {
+    let mut h = Harness::start().await;
+    h.say("type first; type sudo ls; type second; type sudo cat; type third")
+        .await;
+    let one = h.asked().await;
+    h.wait_for(|m| matches!(m, GatewayMsg::TurnDone)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.done(), ["text first"]);
+    // One question at a time, and everything in the order it was planned.
+    h.silent(|m| matches!(m, GatewayMsg::ConfirmAction { .. }));
+    h.answer(one, true).await;
+    let two = h.asked().await;
+    let log = h.log.clone();
+    wait_until(|| log.lock().unwrap().log.len() >= 3).await;
+    assert_eq!(h.done(), ["text first", "text sudo ls", "text second"]);
+    // A no cancels what was planned on top of it.
+    h.answer(two, false).await;
+    h.say("type after").await;
+    wait_until(|| log.lock().unwrap().log.len() >= 4).await;
+    assert_eq!(h.done()[3..], ["text after"]);
+    h.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_words_settle_a_question() {
+    let mut h = Harness::start().await;
+    h.say("type sudo ls; type second").await;
+    let id = h.asked().await;
+    h.say("type instead").await;
+    h.wait_for(is_cancel("new_user_text")).await;
+    // A late yes changes nothing.
+    h.answer(id, true).await;
+    let log = h.log.clone();
+    wait_until(|| !log.lock().unwrap().log.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.done(), ["text instead"]);
+    h.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn muting_ends_the_sentence_without_an_answer() {
+    let is_vad = |on: bool| move |m: &GatewayMsg| matches!(m, GatewayMsg::Vad { speaking, .. } if *speaking == on);
+    let heard = |m: &GatewayMsg| matches!(m, GatewayMsg::AssistantText { text, .. } if text.contains("heard"));
+    let mut h = Harness::start().await;
+    h.audio(30, 15).await;
+    h.audio(9000, 15).await;
+    h.wait_for(is_vad(true)).await;
+    h.user.send(UserInput::Listen(false)).await.unwrap();
+    h.wait_for(is_vad(false)).await;
+    h.wait_for(is_cancel("muted")).await;
+    // They go on talking, to somebody else.
+    h.audio(9000, 40).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.silent(|m| heard(m) || is_vad(true)(m));
+    h.user.send(UserInput::Listen(true)).await.unwrap();
+    h.audio(9000, 15).await;
+    h.wait_for(is_vad(true)).await;
+    h.audio(30, 30).await;
+    h.wait_for(is_vad(false)).await;
+    h.wait_for(heard).await;
+    h.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_voice_breaks_off_when_the_user_speaks() {
+    let mut h = Harness::start().await;
+    h.audio(30, 15).await;
+    let mut outlet = h.outlet.take().unwrap();
+    outlet.open(24_000);
+    let level = Arc::new(Mutex::new((0.0, false)));
+    let l2 = level.clone();
+    tokio::spawn(async move {
+        let mut card = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            card.tick().await;
+            *l2.lock().unwrap() = outlet.pull(&mut [0.0; 240]);
+        }
+    });
+    let sounding = || level.lock().unwrap().1;
+    h.say("speak 20000 a long story").await;
+    wait_until(sounding).await;
+    // The model has said all it has to say, but it can still be heard.
+    h.wait_for(|m| matches!(m, GatewayMsg::TurnDone)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(level.lock().unwrap().0 > 0.05);
+    h.audio(20_000, 15).await;
+    h.wait_for(is_cancel("barge_in")).await;
+    wait_until(|| !sounding()).await;
+    h.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pointer_of_its_own_leaves_the_mouse_to_the_user() {
+    let mut h = Harness::with(true).await;
+    h.say("click 100 50; wait 200; drag 10 10 300 200; wait 200; click 7 7; type end")
+        .await;
+    h.wiggle(900).await;
+    let log = h.log.clone();
+    wait_until(|| log.lock().unwrap().log.iter().any(|l| l == "text end")).await;
+    h.silent(|m| matches!(m, GatewayMsg::Cancel { .. }));
+    // The model did not touch the user's cursor.
+    assert!(h.devices.lock().unwrap().cursor.0 < 200);
+    // Esc still stops it.
+    h.say("wait 5000; type should-not-run").await;
+    h.wait_for(|m| matches!(m, GatewayMsg::Action { .. })).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.devices.lock().unwrap().any.escape = true;
+    h.wait_for(is_cancel("physical_takeover")).await;
+    let (log, _) = h.quit().await;
+    assert_eq!(log.last().unwrap(), "text end");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mouse_may_answer_a_question() {
+    let mut h = Harness::start().await;
+    h.say("click 100 50; type sudo ls").await;
+    let id = h.asked().await;
+    h.wiggle(500).await;
+    h.silent(|m| matches!(m, GatewayMsg::Cancel { .. }));
+    h.answer(id, true).await;
+    h.wiggle(200).await;
+    let log = h.log.clone();
+    wait_until(|| log.lock().unwrap().log.iter().any(|l| l == "text sudo ls")).await;
+    h.silent(|m| matches!(m, GatewayMsg::Cancel { .. }));
+    h.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_model_does_not_mind_the_user() {
+    let mut h = Harness::start().await;
+    h.wiggle(300).await;
+    h.devices.lock().unwrap().any.escape = true;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.devices.lock().unwrap().any.escape = false;
+    // It waits for the hand to rest, and then acts.
+    h.say("type hello").await;
+    h.wiggle(300).await;
+    assert_eq!(h.done(), [""; 0]);
+    let log = h.log.clone();
+    wait_until(|| !log.lock().unwrap().log.is_empty()).await;
+    assert_eq!(h.done(), ["text hello"]);
+    h.silent(|m| matches!(m, GatewayMsg::Cancel { .. }));
+    h.quit().await;
 }

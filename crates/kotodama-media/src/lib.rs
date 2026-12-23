@@ -8,7 +8,7 @@ use std::time::Instant;
 
 pub use frame::{decode_jpeg, encode_jpeg, Change, ChangeDetector, DirtyRect, RawFrame};
 pub use pacer::{FrameScheduler, LatestSlot};
-pub use vad::{dbfs, Vad, VadConfig, VadEvent};
+pub use vad::{dbfs, Vad, VadConfig, VadEvent, SILENCE};
 
 /// Monotonic microsecond clock anchored at session start.
 #[derive(Clone, Copy, Debug)]

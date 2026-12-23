@@ -3,7 +3,7 @@
 Real-time multimodal desktop computer-use client, low-latency vision + voice gateway, and training pipeline.
 
 实时多模态桌面操控：屏幕和麦克风**持续流式**送进一个实时视频流模型，模型边看边听，
-随时输出鼠标/键盘动作，用户可以随时开口打断。思路类似 OpenAI Skydive：
+随时输出鼠标/键盘动作，用户可以随时开口打断。模型有自己的虚拟鼠标，不抢用户的光标和键盘。思路类似 OpenAI Skydive：
 不再是"截图 → 推理 → 执行 → 再截图"的回合制，而是一条一直开着的视频 + 语音流。
 
 纯 Rust 实现，不依赖任何模型厂商的 SDK。模型通过一个开放的 WebSocket 协议接入
@@ -17,7 +17,7 @@ Real-time multimodal desktop computer-use client, low-latency vision + voice gat
 │                                           │        │      └─ barge-in: interrupt +    │        │  video-stream  │
 │ executor (ordered, cancellable) ◀─action──┼────────│         cancel client queue      │        │  model         │
 │   └─ result + "send a frame now" ─────────┼─result▶│ safety: allow / confirm / block ◀┼─action─│                │
-│ terminal: confirm y/N, /stop, text input  │        │ recorder ─▶ sessions/ (training) │        └────────────────┘
+│ overlay: pointer, light, island, y/n      │        │ recorder ─▶ sessions/ (training) │        └────────────────┘
 └───────────────────────────────────────────┘        └──────────────────────────────────┘
 ```
 
@@ -28,7 +28,8 @@ Real-time multimodal desktop computer-use client, low-latency vision + voice gat
 | `kotodama-proto` | 线协议：二进制媒体包、JSON 控制消息、动作定义、坐标映射、录制格式 |
 | `kotodama-media` | 画面变化检测、缩放/JPEG、帧节拍、只保留最新帧的槽、能量 VAD |
 | `kotodama-gateway` | 网关：会话循环、模型后端（外部 WebSocket / mock）、安全策略、打断、延迟统计、会话录制 |
-| `kotodama-client` | 桌面客户端 `kotodama`：截屏流、麦克风、动作执行器、终端交互 |
+| `kotodama-client` | 桌面客户端 `kotodama`：截屏流、麦克风和喇叭、动作执行器、虚拟鼠标、终端交互 |
+| `kotodama-overlay` | 客户端画在屏幕上的东西：模型的指针、屏幕四边的一圈光、顶部的灵动岛 |
 | `kotodama-train` | 训练管线 `kotodama-train`：会话统计、导出数据集、PCM 转 WAV |
 
 ## 低延迟设计
@@ -89,16 +90,20 @@ wait 5000; type later   ← 执行期间输入 /stop 可以取消
 ### 控制真实桌面
 
 ```bash
-cargo run --release -p kotodama-client --features native,mic,kill-switch --bin kotodama -- --screen native --live --mic --kill-switch
+cargo run --release -p kotodama-client --features native,mic,speaker,overlay --bin kotodama -- --screen native --live --mic
 ```
 
 - `--live` 才会真的操作鼠标键盘；不加就只打印。
-- `--kill-switch`（需要 `kill-switch` 编译特性）：本地物理接管熔断。只要你动了鼠标，或者按了 Esc，客户端就会**在本地立刻**清空动作队列，不经过网络；
-  之后 1.5 秒内（你还在操作的话会一直顺延）不执行新动作，然后再通知网关以 `physical_takeover` 为原因打断模型。
-  判断是不是你本人操作的依据是：执行器在注入鼠标/键盘事件的那一刻（加 150 ms 余量）之外出现的输入，都算你的。
-  实现方式是每 5 ms 轮询一次光标和 Esc（X11、macOS、Windows 都支持，macOS 需要"辅助功能"权限），不支持 Wayland。
+- **虚拟鼠标**（默认）：模型有自己的指针，你的光标和键盘还是你的，可以一边在自己的窗口里干活，一边让模型在另一个窗口里操作。
+  怎么分鼠标和键盘、各系统有哪些限制，见 [docs/virtual-mouse.md](docs/virtual-mouse.md)。`--mouse real` 换回直接移动你的光标。
+- **Esc 急停**（默认开，`--no-kill-switch` 关掉）：客户端**在本地立刻**清空动作队列，不经过网络，之后 1.5 秒内不执行新动作，
+  再通知网关以 `physical_takeover` 为原因打断模型。你自己正在打字、点鼠标的时候要按两次，第一次留给你自己的程序。
+  用 `--mouse real` 时，动一下鼠标也会停。
+- **屏幕上的提示**（`overlay` 编译特性，`--overlay off` 关掉）：模型的指针；屏幕四边一圈很淡的光，你说话时和它说话时颜色不同；
+  屏幕顶部中间的灵动岛显示双方说的话，要你确认的动作也在那里点按钮。平时点一下灵动岛，可以关掉或打开麦克风。
+  模型看到的画面里没有这些。
 - macOS 需要给终端开"屏幕录制"和"辅助功能"权限。
-- Linux 编译 `native` / `mic` / `kill-switch` 需要这些系统库：`libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev libx11-dev`。
+- Linux 编译 `native` / `mic` / `speaker` / `overlay` 需要这些系统库：`libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev libx11-dev`。
 - `--audio-file x.wav` 可以用一个 16-bit WAV 文件代替麦克风，方便测 VAD 和打断。
 
 ## 接入你的实时视频流模型
@@ -128,7 +133,7 @@ cargo run -p kotodama-gateway -- --model ws://127.0.0.1:9000 --record sessions
 - **confirm**：关闭/锁屏类快捷键、含 `sudo` / `password` 的输入、配置里划定的屏幕区域。这些要用户在客户端按 `y` 同意才执行；
 - 其他动作直接放行。
 
-此外，客户端默认是演练模式，用户可以随时输入 `/stop` 打断，说话也会打断；开了 `--kill-switch` 的话，动鼠标或按 Esc 会在本地立刻停下。
+此外，客户端默认是演练模式；真的操作时，用户可以随时按 Esc 在本地立刻停下模型，输入 `/stop` 或者开口说话也会打断它。
 `--unsafe-allow-all` 会关闭所有策略，只建议在沙箱里用。
 
 ## 训练管线
@@ -173,7 +178,7 @@ cargo run -p kotodama-train -- wav sessions/<id> --out mic.wav
 ## 发布
 
 打 `vX.Y.Z` 标签就会触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：三个平台各自编译
-（带 `native,mic,kill-switch`）、打包、冒烟测试，再连同 Python wheel 和 `SHA256SUMS` 发到 GitHub Release。
+（带 `native,mic,speaker,overlay`）、打包、冒烟测试，再连同 Python wheel 和 `SHA256SUMS` 发到 GitHub Release。
 改到打包相关文件的 PR 只构建不发布。本地打包：`packaging/package.sh linux-x86_64 x86_64-unknown-linux-gnu`。
 
 签名不是必须的，但没签名时用户第一次打开会被拦一下：
@@ -194,10 +199,17 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+虚拟鼠标在真的桌面上还有一组测试：模型和用户各用一个窗口，同时点击、打字。它会占用鼠标键盘，所以只在没人用的
+Windows 或 macOS 机器上跑，CI 里每次都跑：
+
+```bash
+KOTODAMA_DESKTOP=1 cargo test -p kotodama-client --features native,overlay --test desktop
+```
+
 测试覆盖：协议编解码、坐标映射、变化检测、VAD、帧节拍、安全策略、执行器取消、
 WAV 和重采样、mock 模型；端到端测试会在本机起真实的网关、mock 模型和客户端，覆盖动作链路、
 确认流程、语音打断和录制；外部模型协议用一个假模型服务做了测试；训练导出也有测试。
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE)。屏幕上的光效和圆点球按 Libraries.dev 的组件重画，出处和许可见 [THIRD-PARTY.md](THIRD-PARTY.md)。

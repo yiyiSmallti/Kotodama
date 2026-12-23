@@ -9,6 +9,8 @@
 //! click X Y [right|middle] [x2|x3]    move X Y          drag X1 Y1 X2 Y2
 //! scroll up|down|left|right N [X Y]   type TEXT         key COMBO [N]
 //! wait MS                             say TEXT
+//! speak MS [TEXT]   hum for that long, as if saying TEXT
+//! hear TEXT         pretend the user said TEXT
 //! crop X Y W H      request a 1:1 crop of a stream rectangle (waits for it)
 //! cclick X Y        click at crop pixels of the last crop received
 //! escalate REASON   hand over to the slow brain / a human
@@ -17,7 +19,9 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use kotodama_proto::{Action, ModelInput, ModelOutput, MouseButton, Point, Rect, ScrollDirection};
+use kotodama_proto::{
+    Action, AudioChunk, ModelInput, ModelOutput, MouseButton, Point, Rect, ScrollDirection,
+};
 use tokio::time::Instant;
 
 use super::{BackendEnd, ModelEvent, ModelIn};
@@ -49,6 +53,10 @@ pub enum Step {
     /// An action whose points are crop pixels of the last crop received.
     ActInCrop(Action),
     Say(String),
+    /// Milliseconds of speech, and what it says.
+    Speak(u32, String),
+    /// What the user is supposed to have said.
+    Hear(String),
     Crop(Rect),
     Escalate(String),
 }
@@ -151,6 +159,16 @@ pub fn parse_commands(line: &str) -> Result<Vec<Step>, String> {
                 out.push(Step::Say(rest.to_string()));
                 continue;
             }
+            "speak" => {
+                let ms = num(it.next())?.clamp(1, 60_000) as u32;
+                let text = rest.split_once(' ').map_or("", |(_, t)| t.trim());
+                out.push(Step::Speak(ms, text.to_string()));
+                continue;
+            }
+            "hear" => {
+                out.push(Step::Hear(rest.to_string()));
+                continue;
+            }
             "escalate" => {
                 out.push(Step::Escalate(rest.to_string()));
                 continue;
@@ -160,6 +178,41 @@ pub fn parse_commands(line: &str) -> Result<Vec<Step>, String> {
         out.push(Step::Act(item?));
     }
     Ok(out)
+}
+
+/// Sample rate of the mock's voice; most speech models use this one.
+const VOICE_RATE: u32 = 24_000;
+
+/// `ms` of humming in syllables, in chunks of 100 ms like a speech model's.
+fn hum(ms: u32, first_seq: u32) -> Vec<AudioChunk> {
+    let total = (VOICE_RATE as u64 * ms as u64 / 1000) as usize;
+    let samples: Vec<i16> = (0..total)
+        .map(|i| {
+            let t = i as f32 / VOICE_RATE as f32;
+            let left = (total - i) as f32 / VOICE_RATE as f32;
+            let tau = std::f32::consts::TAU;
+            // Four syllables a second, not all of them equally loud.
+            let beat = (0.5 - 0.5 * (tau * 4.0 * t).cos()) * (0.75 + 0.25 * (tau * 0.7 * t).sin());
+            let tone = [1.0, 0.5, 0.35, 0.2]
+                .iter()
+                .enumerate()
+                .map(|(n, a)| a * (tau * 180.0 * (n + 1) as f32 * t).sin())
+                .sum::<f32>();
+            let fade = (t.min(left) / 0.03).min(1.0);
+            (tone * beat * fade * 0.25 * i16::MAX as f32) as i16
+        })
+        .collect();
+    samples
+        .chunks(VOICE_RATE as usize / 10)
+        .enumerate()
+        .map(|(i, c)| AudioChunk {
+            seq: first_seq + i as u32,
+            ts_us: i as u64 * 100_000,
+            sample_rate: VOICE_RATE,
+            channels: 1,
+            samples: c.to_vec(),
+        })
+        .collect()
 }
 
 pub fn spawn(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
@@ -180,6 +233,7 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
     let mut due: Option<Instant> = None;
     let mut last_frame: Option<u32> = None;
     let mut next_id = 0u64;
+    let mut next_audio = 0u32;
     let mut speech_started_us = 0u64;
     // A requested crop the plan waits for, and the last crop received.
     let mut waiting_crop: Option<String> = None;
@@ -251,6 +305,20 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
                         Some(ModelOutput::Action { action_id: format!("{session}-m{next_id}"), action, frame_seq: last_frame, crop })
                     }
                     Some(Step::Say(text)) => Some(ModelOutput::Text { text, is_final: true }),
+                    Some(Step::Speak(ms, text)) => {
+                        if !text.is_empty() && !send(ModelOutput::Text { text, is_final: true }).await {
+                            return;
+                        }
+                        // All at once: speech comes faster than it is spoken.
+                        for chunk in hum(ms, next_audio) {
+                            next_audio = chunk.seq + 1;
+                            if events.send(ModelEvent::Audio(chunk)).await.is_err() {
+                                return;
+                            }
+                        }
+                        None
+                    }
+                    Some(Step::Hear(text)) => Some(ModelOutput::UserTranscript { text, is_final: true }),
                     Some(Step::Escalate(reason)) => Some(ModelOutput::Escalate {
                         reason,
                         context: Some(serde_json::json!({ "frame_seq": last_frame })),
@@ -335,7 +403,30 @@ mod tests {
                 })
             ]
         );
+        assert_eq!(
+            parse_commands("hear open the mail; speak 800 On it. ; speak 50").unwrap(),
+            vec![
+                Step::Hear("open the mail".into()),
+                Step::Speak(800, "On it.".into()),
+                Step::Speak(50, String::new()),
+            ]
+        );
+        assert!(parse_commands("speak up").is_err());
         assert!(parse_commands("fly 1 2").is_err());
         assert!(parse_commands("click 1").is_err());
+    }
+
+    #[test]
+    fn hums_in_chunks() {
+        let v = hum(250, 7);
+        let lens: Vec<usize> = v.iter().map(|c| c.samples.len()).collect();
+        assert_eq!(lens, [2400, 2400, 1200]);
+        assert_eq!(v.iter().map(|c| c.seq).collect::<Vec<_>>(), [7, 8, 9]);
+        assert_eq!(v.iter().map(AudioChunk::duration_us).sum::<u64>(), 250_000);
+        let loudest = v.iter().flat_map(|c| &c.samples).map(|s| s.abs()).max();
+        assert!((4_000..20_000).contains(&loudest.unwrap()), "{loudest:?}");
+        // Neither end clicks.
+        assert_eq!(v[0].samples[0], 0);
+        assert!(v[2].samples[1199].abs() < 50);
     }
 }

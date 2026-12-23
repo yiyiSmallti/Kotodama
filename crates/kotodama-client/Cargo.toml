@@ -13,10 +13,25 @@ path = "src/main.rs"
 [features]
 default = []
 # Real screen capture (xcap) and mouse/keyboard control (enigo).
-native = ["dep:xcap", "dep:enigo"]
+native = [
+    "dep:xcap",
+    "dep:enigo",
+    "dep:libc",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:windows-sys",
+    "dep:x11rb",
+    "dep:zbus",
+    "kill-switch",
+]
 # Microphone capture (cpal).
 mic = ["dep:cpal"]
-# Local kill switch: physical mouse movement or Esc stops the model (device_query).
+# Plays the model's voice (cpal).
+speaker = ["dep:cpal"]
+# Shows on the screen what goes on: the model's pointer, who talks, words, questions.
+overlay = ["native", "dep:kotodama-overlay"]
+# Sees what the user does with mouse and keyboard (device_query): the model waits while they type,
+# and Esc stops it.
 kill-switch = ["dep:device_query"]
 
 [dependencies]
@@ -35,8 +50,90 @@ clap.workspace = true
 xcap = { version = "0.10", optional = true }
 enigo = { version = "0.6", optional = true }
 cpal = { version = "0.18", optional = true }
+kotodama-overlay = { workspace = true, optional = true }
 device_query = { version = "4", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xinput", "xkb", "xtest"], optional = true }
+# Speaks to input methods. The screen capture needs it for the portals of Wayland anyway.
+zbus = { version = "6", default-features = false, features = ["default-rt", "ibus"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { version = "0.2", optional = true }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFMachPort",
+    "CFNumber",
+    "CFPreferences",
+    "CFRunLoop",
+    "CFString",
+], optional = true }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGRemoteOperation",
+    "CGWindow",
+], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+], optional = true }
 
 [dev-dependencies]
 kotodama-gateway.workspace = true
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSEvent",
+    "NSGraphics",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSText",
+    "NSTextView",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDate",
+    "NSGeometry",
+    "NSObjCRuntime",
+    "NSRunLoop",
+    "NSString",
+    "objc2-core-foundation",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_Input_Ime"] }
+
+# The real desktop of the systems that have one in CI.
+[[test]]
+name = "desktop"
+harness = false
+required-features = ["native"]

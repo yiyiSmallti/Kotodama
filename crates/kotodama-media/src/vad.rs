@@ -49,15 +49,18 @@ pub struct Vad {
     boost_db: f32,
 }
 
-/// RMS level of i16 samples in dBFS (-100 for silence).
+/// The level of no sound at all, in dBFS.
+pub const SILENCE: f32 = -100.0;
+
+/// RMS level of i16 samples in dBFS ([`SILENCE`] for silence).
 pub fn dbfs(samples: &[i16]) -> f32 {
     if samples.is_empty() {
-        return -100.0;
+        return SILENCE;
     }
     let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
     let rms = (sum / samples.len() as f64).sqrt() / i16::MAX as f64;
     if rms <= 1e-5 {
-        -100.0
+        SILENCE
     } else {
         (20.0 * rms.log10()) as f32
     }
@@ -87,6 +90,13 @@ impl Vad {
         self.speaking
     }
 
+    /// Ends an open segment without waiting for silence. Returns whether there was one.
+    pub fn close(&mut self) -> bool {
+        self.voiced_ms = 0;
+        self.silent_ms = 0;
+        std::mem::take(&mut self.speaking)
+    }
+
     /// Feeds one chunk (mono or interleaved; level is what matters).
     pub fn push(&mut self, ts_us: u64, duration_us: u64, samples: &[i16]) -> Option<VadEvent> {
         let level = dbfs(samples);
@@ -94,7 +104,9 @@ impl Vad {
         let voiced = level > self.cfg.min_dbfs + self.boost_db
             && level > self.noise_db + self.cfg.margin_db + self.boost_db;
 
-        if !voiced {
+        // A muted microphone is silent, not quiet: nothing to learn from it.
+        // Else the room's own noise would be speech once it is back.
+        if !voiced && level > SILENCE {
             // Track the floor quickly downward, slowly upward.
             let alpha = if level < self.noise_db { 0.3 } else { 0.02 };
             self.noise_db += alpha * (level - self.noise_db);
@@ -201,8 +213,52 @@ mod tests {
     }
 
     #[test]
+    fn a_muted_microphone_teaches_nothing() {
+        let mut v = Vad::new(VadConfig::default());
+        let mut ts = 0;
+        // A noisy room, the microphone muted for a while, and the room again.
+        for (amp, n) in [(130, 200), (0, 100), (250, 50)] {
+            for _ in 0..n {
+                assert_eq!(v.push(ts, 20_000, &tone(amp, 320)), None, "{amp} at {ts}");
+                ts += 20_000;
+            }
+        }
+        // Muted in the middle of a sentence, which ends it.
+        let mut events = vec![];
+        for (amp, n) in [(8000, 10), (0, 30)] {
+            for _ in 0..n {
+                events.extend(v.push(ts, 20_000, &tone(amp, 320)));
+                ts += 20_000;
+            }
+        }
+        assert!(matches!(
+            events[..],
+            [VadEvent::SpeechStart { .. }, VadEvent::SpeechEnd { .. }]
+        ));
+    }
+
+    #[test]
     fn dbfs_levels() {
-        assert_eq!(dbfs(&[0; 10]), -100.0);
+        assert_eq!(dbfs(&[0; 10]), SILENCE);
         assert!((dbfs(&[i16::MAX; 10])).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_closed_segment_does_not_end_twice() {
+        let mut v = Vad::new(VadConfig::default());
+        let loud = [8000i16; 320];
+        let mut starts = 0;
+        for i in 0..10u64 {
+            starts += v.push(i * 20_000, 20_000, &loud).is_some() as u32;
+        }
+        assert_eq!(starts, 1);
+        assert!(v.close());
+        assert!(!v.close());
+        for i in 10..60u64 {
+            assert_eq!(v.push(i * 20_000, 20_000, &[0; 320]), None);
+        }
+        // The next words open a new one.
+        let on = (60..70u64).any(|i| v.push(i * 20_000, 20_000, &loud).is_some());
+        assert!(on && v.is_speaking());
     }
 }
