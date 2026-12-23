@@ -30,7 +30,7 @@ struct Args {
     /// Print the effective `[client]` settings as TOML and exit.
     #[arg(long)]
     print_config: bool,
-    /// Gateway URL [default: ws://127.0.0.1:7878].
+    /// Gateway URL, ws:// or wss:// [default: ws://127.0.0.1:7878].
     #[arg(long)]
     gateway: Option<String>,
     /// Screen source [default: synthetic].

@@ -374,10 +374,11 @@ pub async fn run(
         from.width, from.height, to.width, to.height
     );
 
-    let (ws, _) = tokio_tungstenite::connect_async(&cfg.gateway_url).await?;
-    if let tokio_tungstenite::MaybeTlsStream::Plain(s) = ws.get_ref() {
-        let _ = s.set_nodelay(true);
-    }
+    // For wss://. Fails if there is a provider already, which is as good.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // No Nagle, with or without TLS: latency matters more than throughput.
+    let (ws, _) =
+        tokio_tungstenite::connect_async_with_config(&cfg.gateway_url, None, true).await?;
     let (mut sink, mut stream) = ws.split();
 
     let hello = ClientMsg::Hello {

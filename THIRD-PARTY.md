@@ -36,3 +36,10 @@ All four are under this licence:
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
+
+## TLS
+
+The programs encrypt `wss://` connections with [rustls](https://github.com/rustls/rustls) and
+[AWS-LC](https://github.com/aws/aws-lc), which are compiled into them. AWS-LC comes from BoringSSL
+and OpenSSL. The licences and copyright notices of these libraries, and of those that they need, are
+in [`licenses/tls.txt`](licenses/tls.txt).
