@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from .skills import SkillStore  # here, so that --help works without Pillow and numpy
     except ImportError as e:
-        print(f'{e.name} is missing: pip install "kotodama-model[memory]"', file=sys.stderr)
+        print(f"{e.name} is missing: pip install numpy pillow", file=sys.stderr)
         return 1
 
     if hasattr(sys.stdout, "reconfigure"):  # a console that cannot show Chinese must not end the command

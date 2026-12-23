@@ -7,7 +7,7 @@
 hosted services offer; ``responses`` its successor; ``anthropic`` the Messages
 API of Claude; ``gemini`` Google's ``generateContent``.
 
-Needs httpx (``pip install "kotodama-model[llm]"``). Cancelling a call closes
+Needs httpx (``pip install -e ".[llm]"``). Cancelling a call closes
 its connection, so that an interrupted model stops costing time.
 """
 
