@@ -1,8 +1,8 @@
-"""A stand-in for an episode of Realtime-Bench: the same MCP tools, with the same words, and a small game.
+"""A stand-in for an episode of Realtime-Bench: the same MCP tools, with the same words, and some small games.
 
-    python tests/fake_bench.py --gateway ws://127.0.0.1:7878
+    python tests/fake_bench.py --gateway ws://127.0.0.1:7878 --game door --seed 3
 
-plays it with the model behind that gateway, through ``examples/realtime_bench.py``,
+plays one with the model behind that gateway, through ``examples/realtime_bench.py``,
 to try both before a real episode. Standard library and Pillow only.
 """
 
@@ -14,16 +14,44 @@ import base64
 import io
 import json
 import logging
+import math
+import random
 import sys
 import threading
 import time
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 SIZE = (1280, 720)
 TOKEN = "0123abcd"
+Box = tuple  # x1, y1, x2, y2
+
+
+def inside(box: Box, x: float, y: float) -> bool:
+    return box[0] <= x < box[2] and box[1] <= y < box[3]
+
+
+@lru_cache
+def font(size: int):
+    return ImageFont.load_default(size)
+
+
+class Pointer:
+    """Where the pointer is: a click may come without a place of its own."""
+
+    def __init__(self):
+        self.at = (SIZE[0] / 2, SIZE[1] / 2)
+
+    def clicks(self, action: dict) -> int:
+        """Moves it; how many clicks with the left button that was."""
+        if "x" in action:
+            self.at = (action["x"], action["y"])
+        if action.get("button", "left") != "left":
+            return 0
+        return {"click": 1, "double_click": 2, "triple_click": 3}.get(action["action"], 0)
 
 
 class Buttons:
@@ -34,6 +62,7 @@ class Buttons:
         "somewhere else. Click every green button once while it is there. Never click a red one. "
         "The game is won when three green buttons have been clicked."
     )
+    seconds = 65.0
     half = (90, 45)
 
     def __init__(self, shown_s: float = 9.0, gap_s: float = 1.5):
@@ -79,13 +108,285 @@ class Buttons:
             if len(self.hit) == 3:
                 self.verdict = "won"
 
+    def score(self) -> str:
+        return f"{len(self.hit)} of 3 buttons"
+
+
+class Door:
+    """Wait for the right one of two doors, then press one button of 24 within 5 seconds."""
+
+    goal = (
+        "You run the sound desk of a play. The desk lists cues S1 to S24, each with its own GO button. When the "
+        "STREET DOOR opens, press GO once on the cue that is then marked STANDBY, within 5 seconds of the opening. "
+        "The standby cue may change before that. The kitchen door is not the street door. "
+        "One GO only: a wrong, early or second one loses."
+    )
+    seconds = 30.0
+    window_s = 5.0
+    rows = [(250 + (n // 8) * 390, 190 + (n % 8) * 62) for n in range(24)]
+
+    def __init__(self, seed: int = 0):
+        r = random.Random(f"door {seed}")
+        self.kitchen = k = r.uniform(6, 12), r.uniform(3, 5)  # opens at, for how long
+        self.opens = sum(k) + r.uniform(1, 3)
+        # The last change comes early enough to be noticed, and to a cue that was not standing by before.
+        last = self.opens - r.uniform(3, 5)
+        times = [0.0, *sorted(r.uniform(3, last - 2) for _ in range(r.randint(0, 2))), last]
+        self.standby = list(zip(times, r.sample(range(24), len(times))))
+        self.pointer = Pointer()
+        self.verdict: str | None = None
+        self.log: list[tuple[float, str]] = []
+        self.reaction: float | None = None  # seconds from the opening to GO, less than 0 if that was early
+
+    def stands_by(self, t: float) -> int:
+        """The index of the cue: 0 for S1."""
+        return [cue for since, cue in self.standby if since <= t][-1]
+
+    @staticmethod
+    def go(cue: int) -> Box:
+        x, y = Door.rows[cue]
+        return x + 100, y - 20, x + 170, y + 20
+
+    def draw(self, t: float) -> Image.Image:
+        image = Image.new("RGB", SIZE, (30, 34, 42))
+        d = ImageDraw.Draw(image)
+        opened, lasts = self.kitchen
+        for x, name, is_open in (
+            (250, "KITCHEN DOOR", opened <= t < opened + lasts),
+            (800, "STREET DOOR", self.opens <= t < self.opens + self.window_s),
+        ):
+            d.rectangle((x - 180, 30, x + 180, 110), fill=(200, 160, 40) if is_open else (60, 60, 70))
+            d.text((x - 165, 50), f"{name}: {'OPEN' if is_open else 'closed'}", font=font(22), fill="white")
+        for cue, (x, y) in enumerate(self.rows):
+            ready = cue == self.stands_by(t)
+            d.rectangle((x - 180, y - 26, x + 180, y + 26), fill=(50, 60, 80))
+            text = f"S{cue + 1}" + "  STANDBY" * ready
+            d.text((x - 170, y - 13), text, font=font(22), fill=(255, 220, 90) if ready else "white")
+            d.rectangle(self.go(cue), fill=(40, 120, 60))
+            d.text((x + 115, y - 13), "GO", font=font(22), fill="white")
+        self.referee(t)
+        return image
+
+    def referee(self, t: float) -> None:
+        """Judges that nothing was pressed until now."""
+        if not self.verdict and t >= self.opens + self.window_s:
+            self.verdict = "lost"
+            self.log.append((round(t, 1), "too late"))
+
+    def do(self, t: float, action: dict) -> None:
+        clicks = self.pointer.clicks(action)
+        cue = next((n for n in range(24) if inside(self.go(n), *self.pointer.at)), None)
+        if self.verdict or not clicks or cue is None:
+            return
+        if self.opens < math.inf:
+            self.reaction = round(t - self.opens, 2)
+        right = clicks == 1 and cue == self.stands_by(t) and self.opens <= t < self.opens + self.window_s
+        self.verdict = "won" if right else "lost"
+        self.log.append((round(t, 1), f"GO S{cue + 1}" + f" x{clicks}" * (clicks > 1)))
+
+    def score(self) -> str:
+        return "no GO after the opening" if self.reaction is None else f"GO {self.reaction:+.1f} s from the opening"
+
+
+class FalseDoor(Door):
+    """The street door stays closed: what counts is to press nothing."""
+
+    ends = 25.0
+
+    def __init__(self, seed: int = 0):
+        super().__init__(seed)
+        self.opens = math.inf
+
+    def referee(self, t: float) -> None:
+        if not self.verdict and t >= self.ends:
+            self.verdict = "won"
+
+    def score(self) -> str:
+        return "a false alarm" if self.verdict == "lost" else "no GO"
+
+
+class Export:
+    """Five steps in a small app: File, Export, the field, the name, Save. To learn on one seed and repeat on others.
+
+    With ``popup`` a second dialog covers the first until its button is clicked.
+    """
+
+    seconds = 60.0
+    size = (820, 480)
+    menus = {
+        "File": ["New", "Open...", "Export...", "Print..."],
+        "Edit": ["Undo", "Copy", "Paste"],
+        "View": ["Zoom in", "Zoom out"],
+    }
+
+    def __init__(self, seed: int = 0, popup: bool = False, linger_s: float = 6.0):
+        r = random.Random(f"export {seed}")
+        self.corner = r.randrange(20, SIZE[0] - self.size[0] - 20), r.randrange(20, SIZE[1] - self.size[1] - 20)
+        self.name = f"{r.choice(['budget', 'report', 'summary', 'orders', 'stock'])}-{r.randrange(100, 1000)}.csv"
+        self.goal = (
+            f"In the app Ledger, export the table to a file named {self.name}. "
+            "The task is done when the app says that it saved this file."
+        )
+        # The verdict waits, so that the model sees what it did and can say that it is finished.
+        self.linger_s = linger_s
+        self.popup = popup  # still to come, or there
+        self.menu: str | None = None
+        self.dialog = False
+        self.focus = False
+        self.selected = False
+        self.text = ""
+        self.status = "Ready"
+        self.took: float | None = None  # when the right file was saved
+        self.pointer = Pointer()
+        self.verdict: str | None = None
+        self.log: list[tuple[float, str]] = []
+
+    def controls(self) -> dict[str, Box]:
+        """What can be clicked now, by the text on it; the name field is ``field``."""
+        x, y = self.corner
+
+        def box(left: int, top: int, width: int, height: int) -> Box:
+            return x + left, y + top, x + left + width, y + top + height
+
+        if self.dialog and self.popup:
+            return {"Not now": box(480, 290, 120, 40)}
+        if self.dialog:
+            return {
+                "field": box(180, 210, 460, 40),
+                "Cancel": box(400, 300, 110, 40),
+                "Save": box(530, 300, 110, 40),
+            }
+        found = {name: box(10 + i * 80, 40, 80, 34) for i, name in enumerate(self.menus)}
+        if self.menu:
+            left = 10 + list(self.menus).index(self.menu) * 80
+            found |= {item: box(left, 74 + i * 36, 200, 36) for i, item in enumerate(self.menus[self.menu])}
+        return found
+
+    def draw(self, t: float) -> Image.Image:
+        image = Image.new("RGB", SIZE, (44, 82, 110))
+        d = ImageDraw.Draw(image)
+        x, y = self.corner
+        w, h = self.size
+
+        def text(left: int, top: int, words: str, size: int = 18, fill="black") -> None:
+            d.text((x + left, y + top), words, font=font(size), fill=fill)
+
+        def panel(left: int, top: int, width: int, height: int, title: str) -> None:
+            d.rectangle((x + left, y + top, x + left + width, y + top + height), fill="white", outline="black")
+            d.rectangle((x + left, y + top, x + left + width, y + top + 36), fill=(70, 80, 100))
+            text(left + 12, top + 7, title, fill="white")
+
+        def button(name: str) -> None:
+            box = controls[name]
+            d.rectangle(box, fill=(225, 228, 235), outline=(90, 90, 90))
+            d.text(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), name, font=font(18), fill="black", anchor="mm")
+
+        controls = self.controls()
+        d.rectangle((x, y, x + w, y + h), fill=(245, 245, 245), outline="black")
+        d.rectangle((x, y, x + w, y + 36), fill=(30, 50, 80))
+        text(12, 7, "Ledger", fill="white")
+        for i, name in enumerate(self.menus):
+            text(24 + i * 80, 46, name)
+        for row, cells in enumerate([("Item", "Count", "Price"), ("Lamps", "14", "32.50"), ("Chairs", "8", "79.00"),
+                                     ("Tables", "3", "240.00"), ("Shelves", "21", "55.90")]):  # fmt: skip
+            for column, cell in enumerate(cells):
+                text(40 + column * 220, 120 + row * 44, cell)
+            d.line((x + 30, y + 152 + row * 44, x + w - 30, y + 152 + row * 44), fill=(190, 190, 190))
+        d.line((x, y + h - 36, x + w, y + h - 36), fill=(150, 150, 150))
+        text(12, h - 29, self.status)
+        if self.menu:
+            for name in self.menus[self.menu]:
+                box = controls[name]
+                d.rectangle(box, fill="white", outline=(170, 170, 170))
+                d.text((box[0] + 14, box[1] + 8), name, font=font(18), fill="black")
+        if self.dialog:
+            panel(150, 130, 520, 230, "Export table")
+            text(180, 182, "File name:")
+            if self.popup:
+                panel(170, 160, 460, 190, "Rate Ledger")
+                text(190, 220, "Do you like Ledger? Tell others about it.")
+                button("Not now")
+            else:
+                button("Cancel")
+                button("Save")
+                box = controls["field"]
+                d.rectangle(box, fill="white", outline=(40, 110, 220) if self.focus else (120, 120, 120), width=2)
+                wide = d.textlength(self.text, font=font(18))
+                if self.selected:
+                    d.rectangle((box[0] + 9, box[1] + 7, box[0] + 11 + wide, box[3] - 8), fill=(170, 205, 255))
+                text(190, 220, self.text)
+                if self.focus and int(t * 2) % 2 == 0:
+                    d.line((box[0] + 12 + wide, box[1] + 8, box[0] + 12 + wide, box[3] - 9), fill="black", width=2)
+        if self.took is not None and t >= min(self.took + self.linger_s, self.seconds):
+            self.verdict = "won"
+        return image
+
+    def do(self, t: float, action: dict) -> None:
+        clicks = self.pointer.clicks(action)
+        if clicks:
+            name = next((n for n, box in reversed(self.controls().items()) if inside(box, *self.pointer.at)), None)
+            self.log.append((round(t, 1), f"clicked {name or 'nothing'}"))
+            self.click(t, name, clicks)
+        elif action["action"] == "type":
+            # Without the focus it goes nowhere, as a line break does in a field of one line.
+            if self.focus:
+                self.text = ("" if self.selected else self.text) + action["text"].replace("\n", "")
+                self.selected = False
+            self.log.append((round(t, 1), f"typed {action['text']!r}" + " nowhere" * (not self.focus)))
+        elif action["action"] == "key":
+            self.key(action["key"], action.get("repeat", 1))
+            self.log.append((round(t, 1), f"pressed {action['key']}"))
+
+    def click(self, t: float, name: str | None, clicks: int) -> None:
+        if self.dialog and self.popup:
+            self.popup = name != "Not now"
+        elif self.dialog:
+            self.focus = name == "field"
+            self.selected = self.focus and clicks > 1
+            if name == "Cancel":
+                self.dialog = False
+            elif name == "Save" and self.text:
+                self.dialog = False
+                self.status = f"Saved {self.text}"
+                if self.text == self.name and self.took is None:
+                    self.took = round(t, 2)
+        elif name == "Export...":
+            self.menu, self.dialog, self.text = None, True, ""
+        else:
+            self.menu = name if name in self.menus and name != self.menu else None
+
+    def key(self, key: str, repeat: int) -> None:
+        if key == "escape" and not (self.dialog and self.popup):
+            self.menu, self.dialog, self.focus = None, False, False
+        elif self.focus and key in ("ctrl+a", "super+a"):
+            self.selected = True
+        elif self.focus and key in ("backspace", "delete"):
+            if self.selected:
+                self.text = ""
+            elif key == "backspace":
+                self.text = self.text[:-repeat]
+            self.selected = False
+
+    def score(self) -> str:
+        return "not saved" if self.took is None else f"saved after {self.took:.1f} s"
+
+
+GAMES = {
+    "buttons": lambda seed: Buttons(),  # always the same
+    "door": Door,
+    "false-door": FalseDoor,
+    "export": Export,
+    "export-popup": lambda seed: Export(seed, popup=True),
+}
+
 
 class FakeBench:
     """One episode under the streaming rules. A context manager; ``address`` is its server's."""
 
-    def __init__(self, game=None, *, seconds=65.0, fps=4.0, takes_s=0.1, streaming=True, messages=()):
+    def __init__(self, game=None, *, seconds=None, fps=4.0, takes_s=0.1, streaming=True, messages=()):
         self.game = game or Buttons()
-        self.seconds, self.fps, self.takes_s = seconds, fps, takes_s
+        self.seconds = seconds or self.game.seconds
+        self.fps, self.takes_s = fps, takes_s
         self.streaming = streaming
         self.messages = sorted(messages)  # (second, text)
         self.news = threading.Condition()
@@ -270,16 +571,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--gateway", default="ws://127.0.0.1:7878")
     ap.add_argument("--fps", type=float, default=4.0, help="frames a second, as with --ak fps= in the benchmark")
+    ap.add_argument("--game", choices=GAMES, default="buttons")
+    ap.add_argument("--seed", type=int, default=0, help="another course of the same game")
     a = ap.parse_args()
     sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
     import realtime_bench
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stdout)
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    with FakeBench(fps=a.fps) as bench:
+    with FakeBench(GAMES[a.game](a.seed), fps=a.fps) as bench:
         asyncio.run(realtime_bench.play(bench.address, TOKEN, a.gateway))
     game = bench.game
-    print(f"{game.verdict or 'not finished'}: {len(game.hit)} of 3 buttons; {game.log}", flush=True)
+    print(f"{game.verdict or 'not finished'}: {game.score()}; {game.log}", flush=True)
     return 0 if game.verdict == "won" else 1
 
 

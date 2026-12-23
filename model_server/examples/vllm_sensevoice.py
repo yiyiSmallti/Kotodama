@@ -19,8 +19,17 @@ Loop per user turn (speech -> SenseVoice, or typed text):
 4. repeat on the frame that shows the effect until ``terminate``, a reply
    without calls, or a step limit.
 
+More for things that the model alone is too slow for, or would learn anew each time:
+
+* ``--reflex``: the model says what to do *once* something happens (``when``), and
+  this server does it as soon as a frame shows it, without asking again.
+* ``--guide-llm``/``--guide-model``: a large, slow model watches in the background.
+  Its advice goes into the next prompt; the model that acts never waits for it.
+* ``--memory DIR``: lessons from what went wrong, and skills: steps that worked,
+  done again without the model once the user approved them. See docs/memory.md.
+
 Coordinates are 0..1000 of the image, or its pixels for models known to answer
-in those (Claude, GLM-5, Qwen2.5-VL, UI-TARS-1.5, by name); ``--coords`` decides
+in those (Claude, GPT, GLM-5, Qwen2.5-VL, UI-TARS-1.5, by name); ``--coords`` decides
 for others. Barge-in, stop and physical takeover cancel the running turn.
 
 Only the protocol plumbing of this file is covered by tests (with fake
@@ -31,25 +40,37 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
+import re
 import sys
+import time
 from collections import deque
+from pathlib import Path
 from typing import Awaitable, Callable
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from kotodama_model import Audio, CropError, Frame, Session, run  # noqa: E402
 from kotodama_model.computer_use import (  # noqa: E402
+    REFLEX,
+    SKILLS,
     Call,
     Reply,
     coordinates,
+    nested,
     parse_reply,
     region,
+    then_call,
     to_action,
     uses_pixels,
 )
+from kotodama_model.guide import Guide, text_model  # noqa: E402
 from kotodama_model.llm import APIS, Model  # noqa: E402
+from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
+from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
+from kotodama_model.server import within  # noqa: E402
 
 log = logging.getLogger("vllm_sensevoice")
 
@@ -63,16 +84,123 @@ Call it several times in one reply for steps that do not depend on what the scre
 Keep any text to one short sentence: it is shown to the user. When the goal is reached, call terminate
 with status success. If you cannot go on without the user, say why and terminate with status failure."""
 
+REFLEX_HELP = """You take seconds to answer, too long for some moments. Prepare for those with `when`: `region` is where the
+event will show, tight around it, and `then` the one call to make; it is made at once when that region changes.
+Decide on `then` from what the screen shows now. What it relies on, e.g. the mark that says which button is the
+right one, goes into `cancel_if_changes`, a different place than `region`: if that changes first, the plan is
+dropped and you make a new one. You are also asked again when anything else on the screen changes, so do not leave
+`then` out only because it may turn out wrong later: without it you would need seconds at the very moment.
+Do everything that can be done before the moment first, but do not `wait` for it: the moment may come while you
+think, so make the plan in your first reply. Do not use `when` for what you can do right now."""
+
 ZOOM = """This is a full-resolution crop of the screen. Find: {target}
 Click on it with computer_use, in coordinates of THIS image. If it is not there, say so without a call."""
+
+
+class Overtaken(Exception):
+    """A plan ran while the model was looking at a crop, which is no longer what matters."""
+
+
+class Learned:
+    """What is kept between sessions: lessons and skills in a directory."""
+
+    def __init__(self, root: str, ask, shared: bool):
+        from kotodama_model.skills import SkillStore  # needs numpy
+
+        self.notes = NoteStore(Path(root))
+        self.skills = SkillStore(Path(root))
+        self.shared = shared  # ``ask`` is the model that acts: leave it alone during a turn
+        self._turns = 0
+        self._changed = asyncio.Condition()
+        self._tasks: set[asyncio.Task] = set()
+
+        self._ask = ask
+
+    async def turn(self, on: bool) -> None:
+        async with self._changed:
+            self._turns += 1 if on else -1
+            self._changed.notify_all()
+
+    async def _until(self, busy: bool) -> None:
+        async with self._changed:
+            await self._changed.wait_for(lambda: (self._turns > 0) == busy)
+
+    async def ask(self, images: list[bytes], prompt: str) -> str:
+        """The model's text. One that also acts is asked while no turn runs, and again if one began meanwhile."""
+        while self.shared:
+            await self._until(busy=False)
+            asking = asyncio.ensure_future(self._ask(images, prompt))
+            busy = asyncio.ensure_future(self._until(busy=True))
+            try:
+                await asyncio.wait({asking, busy}, return_when=asyncio.FIRST_COMPLETED)
+                if asking.done():
+                    return asking.result()
+            finally:
+                asking.cancel()
+                busy.cancel()
+        return await self._ask(images, prompt)
+
+    def later(self, make: Callable[[], Awaitable]) -> None:
+        """Runs ``make()`` once no turn is running. Nobody waits for it, so it may fail."""
+
+        async def run() -> None:
+            try:
+                await self._until(busy=False)
+                await make()
+            except Exception:
+                log.exception("could not learn from the last task")
+
+        self._tasks.add(task := asyncio.ensure_future(run()))
+        task.add_done_callback(self._tasks.discard)
+
+    async def note(self, goal: str, history: list[str], jpeg: bytes | None, trouble: str, platform: str, session: str):
+        text = await lesson(self.ask, goal, history, jpeg, trouble)
+        if text:
+            note = await asyncio.to_thread(self.notes.add, text, goal, platform, session)
+            log.info("noted %s: %s", note.id, note.text)
+
+    async def skill(self, goal: str, trace: list, platform: str, size: tuple[int, int]) -> None:
+        from kotodama_model.skills import christen, learn, resembles
+
+        if not (found := await asyncio.to_thread(learn, goal, trace, platform, size)):
+            return
+        skill, images = found
+
+        def known() -> bool:
+            return any(
+                s.platform == platform and len(s.steps) == len(skill.steps) == resembles(s, trace, self.skills)
+                for s in self.skills.all()
+            )
+
+        if await asyncio.to_thread(known):
+            return
+        await christen(skill, self.ask)
+        await asyncio.to_thread(self.skills.save, skill, images)
+        log.info("learned the skill %s; to allow it: python -m kotodama_model.memory approve %s", skill.name, skill.name)
+
+
+class Desk:
+    """The desktop as ``skills.replay`` needs it."""
+
+    def __init__(self, agent: VisionAgent):
+        self.agent = agent
+
+    async def frame(self, newer_than: int, timeout: float) -> Frame | None:
+        return await self.agent.newer_frame(newer_than, timeout)
+
+    async def act(self, action: dict, frame: Frame) -> dict:
+        return await self.agent.result_of(await self.agent.act(action, frame_seq=frame.seq))
 
 
 class VisionAgent(Session):
     brain: Brain
     asr: Asr | None = None
-    max_steps = 8
+    max_steps = 8  # per turn; 0: no limit
     pixel_coords = False
     preroll_ms = 300
+    reflex = False
+    make_guide: Callable[[], Guide] | None = None
+    learned: Learned | None = None
 
     def __init__(self, ws, start):
         super().__init__(ws, start)
@@ -81,6 +209,13 @@ class VisionAgent(Session):
         self._preroll: deque[bytes] = deque(maxlen=self.preroll_ms // 20)
         self._results: dict[str, asyncio.Future] = {}
         self._new_frame = asyncio.Event()
+        self._cursor: dict | None = None
+        self.reflexes = Reflexes(lambda: self.latest_frame, self.newer_frame)
+        self.guide = self.make_guide() if self.make_guide else None
+        self._typed: list[str] = []
+        self._cut_short: tuple[str, list[str]] | None = None  # goal and history of a turn that was interrupted
+        self._corrected = False  # by what the user said, not by a stop
+        self._working: asyncio.Task | None = None
 
     # ---------------------------------------------------------------- input
 
@@ -106,6 +241,13 @@ class VisionAgent(Session):
     async def on_text(self, text: str) -> None:
         self.start_turn(self.task(text))
 
+    async def on_end(self) -> None:
+        if self.guide:
+            self.guide.end()
+
+    async def on_interrupt(self, reason: str) -> None:
+        self._corrected = reason in ("barge_in", "new_user_text")
+
     async def on_action_result(self, result: dict) -> None:
         fut = self._results.pop(result["action_id"], None)
         if fut and not fut.done():
@@ -127,51 +269,365 @@ class VisionAgent(Session):
         return parse_reply(r) if isinstance(r, str) else r
 
     async def task(self, goal: str) -> None:
+        last, self._working = self._working, asyncio.current_task()
+        if last and last is not self._working and not last.done():
+            await asyncio.wait({last}, timeout=1)  # it was cancelled, and may still be cleaning up
         history: list[str] = []
-        self._cursor: dict | None = None
-        for _ in range(self.max_steps):
+        self._typed: list[str] = []
+        cut_short, self._cut_short = self._cut_short if self._corrected else None, None
+        if self.learned:
+            await self.learned.turn(True)
+        try:
+            await self.work(goal, history)
+        except asyncio.CancelledError:
+            if self._working is asyncio.current_task() or self._cut_short is None:
+                self._cut_short = self.masked(goal), [self.masked(h) for h in history]
+            raise
+        finally:
+            if self._working is asyncio.current_task():
+                self.reflexes.clear()
+                if self.guide:
+                    self.guide.end()
+            if self.learned:
+                await self.learned.turn(False)
+                if cut_short:  # only now is it known what must not be kept
+                    before, did = self.masked(cut_short[0]), cut_short[1]
+                    why, platform = f"the user stepped in and said: {self.masked(goal)}", self.stream.get("platform", "")
+                    self.learned.later(lambda: self.learned.note(before, did, None, why, platform, self.session_id))
+
+    def masked(self, text: str) -> str:
+        """Without what was typed: it may be a password, and what the task was is clear without it."""
+        parts = {p for typed in self._typed for p in (typed.strip(), *(q.strip() for q in re.split(r"[\t\r\n]+", typed)))}
+        for part in sorted(filter(None, parts), key=len, reverse=True):
+            for form in {part, json.dumps(part, ensure_ascii=False)[1:-1]}:  # as in the text of a call
+                whole = r"(?<!\w){}(?!\w)" if len(part) < 4 else "{}"
+                text = re.sub(whole.format(re.escape(form)), "...", text)
+        return text
+
+    async def work(self, goal: str, history: list[str]) -> None:
+        self._cursor = None
+        self._trace: list = []  # skills.Done of each action that worked, to learn from
+        self._teachable = True  # the steps of this turn make sense without the model
+        self._begun: dict[str, int] = {}  # skill -> how many of its steps were just done
+        self._asked_anew = False
+        self._planned = False  # the plans that are armed are from the reply that is being carried out
+        trouble = self._trouble = []
+        platform = self.stream.get("platform", "")
+        notes, skills = [], []
+        if self.learned:
+            notes, skills = await asyncio.to_thread(
+                lambda: (
+                    self.learned.notes.pick(goal, platform),
+                    self.learned.skills.pick(goal, platform, self.frame_size),
+                )
+            )
+        self.reflexes.clear()
+        if self.guide:
+            self.guide.begin(goal)
+        advised = False
+        success = False
+        steps = free = pressing = 0
+        look_again = True
+        while True:
+            if self.reflexes.armed and not look_again:
+                # Nothing to ask until something happens.
+                outcome = await self.reflexes.wait()
+                if outcome.kind not in ("expiring", "elsewhere"):
+                    await self.settle(outcome, history)
+                elif free < 100:  # only to look after the plan
+                    free += 1
+                    steps -= 1
+                look_again = True
+                continue
+            if self.max_steps and steps >= self.max_steps:
+                trouble.append("it was not finished within the allowed number of steps")
+                break
+            steps += 1
             frame = await self.wait_frame()
             if frame is None:
                 await self.say("I can't see the screen yet.")
                 break
-            prompt = f"{SYSTEM}\n\nUser goal: {goal}\n"
-            if self.instructions:
-                prompt += f"Standing instructions: {self.instructions}\n"
-            if history:
-                prompt += "So far (steps marked done have been carried out, do not repeat them):\n"
-                prompt += "\n".join(f"- {h}" for h in history[-6:]) + "\n"
-            reply = await self.ask("screen", frame, prompt)
+            if self.guide:
+                # A moment later, so that not even sending it gets in the way of the request below.
+                urgent = len(trouble) > max(pressing, 1) and not advised
+                pressing = len(trouble)
+                did = [self.masked(h) for h in history]
+                asyncio.get_running_loop().call_later(0.1, self.guide.poke, frame, did, urgent)
+            reply = await self.ask_unless_fired("screen", frame, self.prompt(goal, history, notes, skills), history)
+            if reply is None:
+                if self._asked_anew:
+                    steps -= 1
+                look_again = True
+                continue
+            log.debug("replied %r, calls: %s%s", reply.text, "; ".join(map(str, reply.calls)) or "none",
+                      f", then {reply.error}" if reply.error else "")
+            look_again = False
             if reply.text:
                 await self.say(reply.text)
-            over = not reply.calls and not reply.error and bool(reply.text)  # a plain answer
+            waiting = bool(self.reflexes.armed)
+            over = not reply.calls and not reply.error and bool(reply.text) and not waiting  # a plain answer
+            self._planned = acted = False
+            gave_up = ""
             for call in reply.calls:
                 if call.action in ("terminate", "answer"):
                     over = True
                     if call.action == "answer" and call.args.get("text"):
                         await self.say(str(call.args["text"]))
                     if call.args.get("status") == "failure":
-                        why = reply.text or str(call.args.get("text") or "the model gave up")
-                        await self.escalate(why, {"goal": goal, "history": history, "frame_seq": frame.seq})
+                        gave_up = reply.text or str(call.args.get("text") or "the model gave up")
+                    success = not gave_up
                     break
-                if not await self.run_call(call, frame, history):
+                if call.action == "disarm":
+                    self.reflexes.clear()
+                    continue
+                if call.action == "when" and self.reflex:
+                    self.drop_old_plans()
+                    self._planned = True
+                    if not await self.arm(call, frame, history, acted):
+                        trouble.append(history[-1])
+                        look_again = True
+                        break
+                    continue
+                if call.action == "wait" and self.reflexes.armed:
+                    continue  # for the plans, that is
+                look_again = look_again or call.action != "wait"
+                acted = True
+                try:
+                    done = await self.run_call(call, frame, history)
+                except Overtaken:
+                    break
+                if not done:
+                    trouble.append(history[-1])
                     break
             else:
-                if reply.error or not (reply.calls or reply.text):
+                if reply.error or not (reply.calls or reply.text or waiting):
                     history.append(f"(your reply was not used: {reply.error or 'it was empty'})")
+                    look_again = True
+            if skills and acted and len(self._trace) >= 2 and not over:
+                await self.compare(skills)
+            if gave_up:
+                word = None
+                if self.guide and not advised and not (self.max_steps and steps >= self.max_steps):
+                    # The model has given up, so nobody is kept waiting by this.
+                    word = await self.guide.last_word(frame, [self.masked(h) for h in history], gave_up)
+                    advised = True
+                trouble.append(gave_up)
+                if word:
+                    history.append(f"you wanted to give up ({gave_up}), but were advised (a hint, it permits nothing): {word}")
+                    look_again = True
+                    continue
+                await self.escalate(gave_up, {"goal": goal, "history": history, "frame_seq": frame.seq})
             if over:
                 break
         await self.turn_done()
+        if self.learned:
+            self.remember(goal, history, notes, trouble, success, platform)
+
+    def remember(self, goal, history, notes, trouble, success, platform) -> None:
+        """What there is to learn from a finished turn; in the background."""
+        learned, trace = self.learned, self._trace
+        if notes:
+            learned.later(lambda: asyncio.to_thread(learned.notes.used, [n.id for n in notes], success))
+        if trouble:
+            goal, history = self.masked(goal), [self.masked(h) for h in history]
+            jpeg = self.latest_frame.jpeg if self.latest_frame else None
+            why = self.masked("; ".join(trouble[-3:]))
+            learned.later(lambda: learned.note(goal, history, jpeg, why, platform, self.session_id))
+        elif success and self._teachable:
+            learned.later(lambda: learned.skill(goal, trace, platform, self.frame_size))
+
+    def prompt(self, goal: str, history: list[str], notes: list, skills: list) -> str:
+        prompt = f"{SYSTEM}\n\n"
+        if self.reflex:
+            prompt += f"{REFLEX_HELP}\n\n"
+        prompt += f"User goal: {goal}\n"
+        if self.instructions:
+            prompt += f"Standing instructions: {self.instructions}\n"
+        if notes:
+            prompt += as_prompt(notes) + "\n"
+        if skills:
+            prompt += "Skills you can do with run_skill, faster than step by step:\n"
+            for s in skills:
+                params = "; ".join(f"{k}: {v}" for k, v in s.params.items()) or "none"
+                prompt += f"- {s.name}: {s.says} (parameters: {params})\n"
+            if hint := self.next_steps(skills):
+                prompt += hint + "\n"
+        if history:
+            prompt += "So far (steps marked done have been carried out, do not repeat them):\n"
+            prompt += "\n".join(f"- {h}" for h in history[-6:]) + "\n"
+        if self.guide and (advice := self.guide.advice()):
+            prompt += advice + "\n"
+        if self.reflexes.armed:
+            plans = "; ".join(r.label for r in self.reflexes.armed)
+            prompt += (
+                f"Still armed: {plans}. If that is still right for what the screen shows now, send the same `when` "
+                "again; if not, a better one or `disarm`.\n"
+            )
+        return prompt
+
+    async def compare(self, skills: list) -> None:
+        """Whether the last actions are how a skill begins. Takes a tenth of a second, and is not waited for longer."""
+        from kotodama_model.skills import resembles
+
+        trace, store = list(self._trace), self.learned.skills
+        self._begun = {}
+        looking = asyncio.ensure_future(
+            asyncio.to_thread(lambda: {s.name: resembles(s, trace, store) for s in skills})
+        )
+        if (await asyncio.wait({looking}, timeout=0.3))[0]:
+            self._begun = looking.result()
+
+    def drop_old_plans(self) -> None:
+        """Before the model acts itself: a plan from an earlier reply would take that for its event."""
+        if not self._planned:
+            self.reflexes.clear()
+
+    def next_steps(self, skills: list) -> str:
+        """Whether the last actions are how a skill begins."""
+        for s in skills:
+            if 2 <= (n := self._begun.get(s.name, 0)) < len(s.steps):
+                return f"What you just did are the first {n} steps of {s.name}: run_skill with from_step {n + 1} does the rest."
+        return ""
+
+    async def ask_unless_fired(self, label: str, image: Frame, prompt: str, history: list[str]) -> Reply | None:
+        """The model's reply, or ``None`` if a plan ran while it was thinking, or the rest of the screen changed:
+        it had not seen that, and is asked again at once. Not twice in a row for the latter, or a film would
+        keep it from ever answering."""
+        began = time.monotonic()
+        if label == "screen":
+            self.reflexes.looked(image)
+        asking = asyncio.ensure_future(self.ask(label, image, prompt))
+        watching = None
+        try:
+            while self.reflexes.armed:
+                watching = asyncio.ensure_future(self.reflexes.wait())
+                await asyncio.wait({asking, watching}, return_when=asyncio.FIRST_COMPLETED)
+                if watching.done():
+                    outcome = watching.result()
+                    if outcome.kind == "fired":
+                        asking.cancel()
+                        await self.settle(outcome, history)
+                        return None
+                    if outcome.kind in ("void", "expired"):
+                        await self.settle(outcome, history)
+                    if outcome.kind in ("void", "elsewhere") and label == "screen" and not self._asked_anew:
+                        self._asked_anew = True
+                        return None
+                if asking.done():
+                    break
+            reply = await asking
+            log.info("asked for %.2f s", time.monotonic() - began)
+            if label == "screen":
+                self._asked_anew = False
+                self.reflexes.looked(image)  # what changed while it was thinking, it has not seen either
+            return reply
+        finally:
+            for t in (asking, watching):
+                if t and not t.done():
+                    t.cancel()
+
+    async def arm(self, call: Call, frame: Frame, history: list[str], acted: bool = False) -> bool:
+        def box(name: str) -> tuple[int, int, int, int]:
+            x1, y1, x2, y2 = region(call, name)
+            return (*self.to_px(x1, y1, *self.frame_size), *self.to_px(x2, y2, *self.frame_size))
+
+        try:
+            color = call.args.get("color")
+            if isinstance(color, str):
+                color = [int(n) for n in color.strip("[]() ").split(",")]
+            before = seen = await asyncio.to_thread(open_jpeg, frame.jpeg)
+            if not call.args.get("cancel_if_changes") and (inner := nested(call, "then").get("cancel_if_changes")):
+                call.args["cancel_if_changes"] = inner  # where some models put it
+            unless = box("cancel_if_changes") if call.args.get("cancel_if_changes") else None
+            if acted and self.latest_frame:
+                # What the calls before it did to the region is not the event.
+                before = await asyncio.to_thread(open_jpeg, self.latest_frame.jpeg)
+                if unless and Reflex(unless, "changes", None, "", seen).check(before) != "no":
+                    raise ValueError("cancel_if_changes has changed already; look again")
+            then = then_call(call)
+            what = str(then) if then else "ask again"
+            plan = Reflex(
+                region=box("region"),
+                event=str(call.args.get("event") or "changes"),
+                action=then and to_action(then, lambda x, y: self.to_px(x, y, *self.frame_size), self._cursor),
+                label=f"when {call.args.get('region')} {call.args.get('event') or 'changes'}: {what}",
+                before=before,
+                color=tuple(color) if color else None,
+                unless=unless,
+                expires_s=min(max(float(call.args.get("expires_s") or 20), 1), 120),
+            )
+            self.reflexes.arm(plan)
+            if plan.action and plan.action["type"] == "type_text":
+                self._typed.append(plan.action["text"])
+        except (ValueError, TypeError) as e:
+            history.append(f"{call}: not armed ({e})")
+            log.info("not armed: %s", e)
+            return False
+        log.info("armed: %s", plan.label)
+        return True
+
+    async def settle(self, outcome: Outcome, history: list[str]) -> None:
+        """Does what a plan was for, or says why it was dropped."""
+        label = outcome.reflex.label
+        if outcome.kind == "void":
+            history.append(f"{label}: dropped, because cancel_if_changes changed; look again and make a new plan")
+            return
+        if outcome.kind == "expired":
+            history.append(f"{label}: expired, it did not happen")
+            return
+        action, frame = outcome.reflex.action, outcome.frame
+        if action is None:
+            history.append(f"it happened just now: {label}")
+            return
+        what = f"it happened, so this was done at once: {label}"
+        self._teachable = False  # it was right at that moment, not as one step after another
+        if not await self.do(action, what, history, frame):
+            self._trouble.append(history[-1])
 
     async def run_call(self, call: Call, frame: Frame, history: list[str]) -> bool:
         try:
             if call.action == "zoom":
                 return await self.zoom_click(call, frame, history)
+            if call.action == "run_skill":
+                return await self.run_skill(call, history)
             action = to_action(call, lambda x, y: self.to_px(x, y, *self.frame_size), self._cursor)
+            self.drop_old_plans()
         except ValueError as e:
             history.append(f"{call}: not run ({e})")
             return False
         self._cursor = action.get("at") or action.get("to") or self._cursor
-        return await self.finish(await self.act(action, frame_seq=frame.seq), str(call), history)
+        return await self.do(action, str(call), history, frame)
+
+    async def run_skill(self, call: Call, history: list[str]) -> bool:
+        if not self.learned:
+            raise ValueError("there are no skills")
+        from kotodama_model.skills import replay
+
+        store = self.learned.skills
+        try:
+            skill = store.get(str(call.args.get("name") or ""))
+        except KeyError:
+            skill = None
+        if skill is None or skill.state != "trusted":
+            raise ValueError("there is no such skill")
+        params = {k: str(v) for k, v in nested(call, "params").items()}
+        try:
+            start = max(int(call.args.get("from_step") or 1), 1) - 1
+        except TypeError:
+            raise ValueError("from_step is not a number") from None
+        self._typed += params.values()
+        self._teachable = False
+        self.drop_old_plans()
+        ok, what = await replay(skill, store, params, Desk(self), start)
+        if not what.startswith("nothing was done"):  # else it is not the skill that was wrong
+            try:
+                await asyncio.to_thread(store.used, skill.name, ok)
+            except KeyError:
+                pass  # deleted meanwhile
+        log.info("run_skill %s: %s", skill.name, what)
+        history.append(f"run_skill {skill.name}: {what}")
+        self._cursor = None
+        return ok
 
     def to_px(self, x: float, y: float, w: int, h: int) -> tuple[int, int]:
         """The model's coordinates in an image of ``w`` x ``h`` -> its pixels."""
@@ -192,30 +648,53 @@ class VisionAgent(Session):
         except CropError as e:
             history.append(f"zoom failed: {e}")
             return False
-        reply = await self.ask("zoom", crop.frame, ZOOM.format(target=target))
+        reply = await self.ask_unless_fired("zoom", crop.frame, ZOOM.format(target=target), history)
+        if reply is None:
+            raise Overtaken
         click = reply.calls[0] if reply.calls else None
         if click is None or not click.action.endswith("_click"):
-            history.append(f"zoom: {target} not found")
+            history.append(f"zoom: {target} not found" + (f"; the model saw: {reply.text}" if reply.text else ""))
             return False
         # A bad coordinate ends up in the history like any other: see run_call.
         action = to_action(click, lambda x, y: self.to_px(x, y, crop.frame.width, crop.frame.height))
         self._cursor = None  # known in pixels of the crop only
         what = f"{call}: found it in the crop and did {click.action} on it"
-        return await self.finish(await self.act(action, frame_seq=frame.seq, crop=crop), what, history)
+        done = {**action, "at": dict(zip("xy", crop.to_stream(action["at"]["x"], action["at"]["y"])))}
+        self.drop_old_plans()
+        return await self.do(action, what, history, frame, crop, done)
 
-    async def finish(self, action_id: str, what: str, history: list[str]) -> bool:
-        """Waits for the action's result and the first frame showing its effect."""
+    async def result_of(self, action_id: str) -> dict:
         fut = asyncio.get_running_loop().create_future()
         self._results[action_id] = fut
         try:
-            r = await asyncio.wait_for(fut, 10)
+            return await within(fut, 10)
         except asyncio.TimeoutError:
-            history.append(f"{what}: no result")
-            return False
+            return {"status": "failed", "error": "no result"}
+        finally:
+            self._results.pop(action_id, None)
+
+    async def do(
+        self, action: dict, what: str, history: list[str], frame: Frame, crop=None, shown: dict | None = None
+    ) -> bool:
+        """Acts, and waits for the result and the first frame showing its effect. ``shown`` is the action in
+        pixels of the frame, if it is not itself."""
+        if action["type"] == "type_text":
+            self._typed.append(action["text"])
+        before = self.latest_frame or frame
+        r = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
         history.append(f"{what}: {r['status']}" + (f" ({r['error']})" if r.get("error") else ""))
         if r["status"] == "done" and r.get("after_frame_seq") is not None:
             await self.wait_frame(min_seq=r["after_frame_seq"])
+        if r["status"] == "done" and self.learned:
+            from kotodama_model.skills import Done
+
+            self._trace.append(Done(shown or action, before.jpeg, self.latest_frame.jpeg if self.latest_frame else None))
         return r["status"] == "done"
+
+    async def newer_frame(self, seq: int, timeout: float) -> Frame | None:
+        """The newest frame if it is newer than ``seq``, or the next that is."""
+        frame = await self.wait_frame(seq + 1, timeout)
+        return frame if frame and frame.seq > seq else None
 
     async def wait_frame(self, min_seq: int = 0, timeout: float = 2.0) -> Frame | None:
         loop = asyncio.get_running_loop()
@@ -223,7 +702,7 @@ class VisionAgent(Session):
         while self.latest_frame is None or self.latest_frame.seq < min_seq:
             self._new_frame.clear()
             try:
-                await asyncio.wait_for(self._new_frame.wait(), max(end - loop.time(), 0))
+                await within(self._new_frame.wait(), max(end - loop.time(), 0))
             except asyncio.TimeoutError:
                 break
         return self.latest_frame
@@ -270,17 +749,42 @@ if __name__ == "__main__":
                     help="what the model's coordinates are: 0..1000, or pixels of the image; auto: by its name")
     ap.add_argument("--max-tokens", type=int, default=4096, help="per reply, thinking included")
     ap.add_argument("--reasoning-effort", help="passed on to the server; less thinking acts sooner")
+    ap.add_argument("--max-steps", type=int, default=8, help="model calls per turn; 0: no limit")
+    ap.add_argument("--reflex", action="store_true",
+                    help="let the model prepare actions that run by themselves once something happens on the screen")
+    ap.add_argument("--guide-model", help="a large model that advises in the background; nothing waits for it")
+    ap.add_argument("--guide-llm", help="its base URL, if not that of --llm; its key: $KOTODAMA_GUIDE_KEY")
+    ap.add_argument("--guide-api", choices=["auto", *APIS], default="auto")
+    ap.add_argument("--guide-effort", help="as --reasoning-effort")
+    ap.add_argument("--memory", metavar="DIR", help="learn from what is done, and keep it in this directory")
+    ap.add_argument("--verbose", action="store_true", help="log the model's replies, what it types included")
     ap.add_argument("--asr", default="iic/SenseVoiceSmall", help="SenseVoice model id/path; 'none' to disable")
     ap.add_argument("--asr-device", default="cuda:0")
     a = ap.parse_args()
+    if a.verbose:
+        log.setLevel(logging.DEBUG)
 
     pixels = uses_pixels(a.model) if a.coords == "auto" else a.coords == "pixel"
 
+    guide_ask = a.guide_model and text_model(
+        a.guide_llm or a.llm, a.guide_model, api=a.guide_api if a.guide_llm else a.api,
+        api_key=os.environ.get("KOTODAMA_GUIDE_KEY"), reasoning_effort=a.guide_effort,
+    )  # fmt: skip
+    memory = None
+    if a.memory:
+        learner = guide_ask or text_model(a.llm, a.model, api=a.api, reasoning_effort=a.reasoning_effort)
+        memory = Learned(a.memory, learner, shared=not guide_ask)
+    extras = (*(REFLEX if a.reflex else ()), *(SKILLS if a.memory else ()))
+
     class Agent(VisionAgent):
         pixel_coords = pixels
+        max_steps = a.max_steps
+        reflex = a.reflex
+        make_guide = staticmethod(lambda: Guide(guide_ask)) if guide_ask else None
+        learned = memory
         brain = staticmethod(
             vllm_brain(a.llm, a.model, a.max_tokens, a.tools, api=a.api,
-                       reasoning_effort=a.reasoning_effort, pixel_coords=pixels)
+                       reasoning_effort=a.reasoning_effort, pixel_coords=pixels, extras=extras)
         )
         asr = staticmethod(sensevoice_asr(a.asr, a.asr_device)) if a.asr != "none" else None
 

@@ -98,11 +98,46 @@ Qwen3-VL 用 `hermes`。UI-TARS、豆包和 GLM-4.5V 桌面版直接加 `--tools
 
 **坐标**（`--coords`，默认 `auto`）
 
-Claude、GLM-5、Qwen2.5-VL、UI-TARS-1.5 按图片像素，其余按 0..1000，看模型名判断。给模型起了别的名字、
+Claude、GPT、GLM-5、Qwen2.5-VL、UI-TARS-1.5 按图片像素，其余按 0..1000，看模型名判断。给模型起了别的名字、
 点的位置整体偏移，或者记录里总出现 `is outside 0..1000` 时，自己指定 `--coords pixel` 或 `--coords 1000`。
 
 会思考的模型反应慢，可以用 `--reasoning-effort` 调低（取值看模型）。`--max-tokens` 包含思考的部分，
 回复被截断时，里面的动作一个都不执行。
+
+### 反应更快、越用越熟
+
+模型看一次画面再回答要几秒。下面几个开关让它跟得上、记得住，默认都关着，可以一起用。原理和取舍见
+[长期记忆和远程指导](../docs/memory.md)。
+
+| 开关 | 作用 |
+|---|---|
+| `--reflex` | 模型提前说好“这里一变就点那里”，画面变了立刻执行，不用再问模型 |
+| `--guide-model <大模型>` | 大模型在后台看画面、给建议，小模型下次提问时带上，从不等它 |
+| `--memory <目录>` | 记下出错的教训；把做成过的步骤存下来，你同意后可以直接重放 |
+| `--max-steps <次数>` | 一个任务最多问几次模型，默认 8，`0` 不限。要长时间盯着画面的任务需要调大 |
+
+```bash
+export KOTODAMA_GUIDE_KEY=<大模型的密钥>
+python examples/vllm_sensevoice.py --llm <小模型地址> --model <小模型> --max-steps 0 --reflex \
+  --guide-llm <大模型地址> --guide-model <大模型> --memory ~/.kotodama/memory
+```
+
+- 大模型和小模型在同一个地址时，可以不写 `--guide-llm`。大模型也会收到你的屏幕截图。
+- `--memory` 需要 numpy：`pip install -e ".[memory]"`。
+
+学到的步骤要你看过、同意了才会用，教训则直接用，都可以随时查看和删除：
+
+```bash
+python -m kotodama_model.memory --dir ~/.kotodama/memory list
+python -m kotodama_model.memory --dir ~/.kotodama/memory show <名字>      # 每一步做什么，截了哪些图
+python -m kotodama_model.memory --dir ~/.kotodama/memory approve <名字>
+python -m kotodama_model.memory --dir ~/.kotodama/memory forget <名字>    # 连截图一起删掉
+```
+
+目标里没有出现过的打字内容（例如密码）不会存，但截下的小图里可能有屏幕上的其他内容，同意前请看一眼。
+多人共用一个模型服务时，不要共用记忆目录。
+
+模型的表现不对时，加 `--verbose` 可以看到它每次的回复，里面包括它要打的字。
 
 > 测试只覆盖了 `vllm_sensevoice.py` 的协议流程，以及各种格式和接口的样例，模型是假的。funasr 和 vLLM 的调用方式
 > 需要按你实际用的模型和版本再核对一遍。
@@ -118,6 +153,8 @@ Claude、GLM-5、Qwen2.5-VL、UI-TARS-1.5 按图片像素，其余按 0..1000，
 pip install -e ".[llm]" pillow
 python examples/vllm_sensevoice.py --asr none --llm <模型接口地址> --model <模型名>
 ```
+
+音效台这类要等待时机的任务，再加上 `--reflex --max-steps 0`。
 
 ```bash
 kotodama-gateway --unsafe-allow-all --model ws://127.0.0.1:9000
@@ -142,6 +179,7 @@ uv run tide run -i <任务> -n 1 --job-name kotodama --agent-card $K/examples/re
 
 - `interaction_mode=streaming` 必须加，否则评测按回合进行，适配层会在计时开始前退出。
 - 评测默认每秒只给 1 帧，`fps=5` 改成 5 帧。帧率会记在成绩里，和别人比较时要用同样的设置。
+- 用了 `--reflex`、`--guide-model` 或 `--memory`，要在评测名片里写明；带着以前的记忆跑出的成绩要单独报告。
 - 模型提前说做完了，适配层会把目标再发一遍，直到评测宣布结束。
 - 每局的过程记在评测的 `agent.log` 里，末尾有动作数，以及模型做决定时画面有多旧。
 - 评测不给更清楚的局部画面，所以 `zoom` 只是裁剪，不会更清晰；声音也不会传给模型。
