@@ -106,3 +106,42 @@ Claude、GLM-5、Qwen2.5-VL、UI-TARS-1.5 按图片像素，其余按 0..1000，
 
 > 测试只覆盖了 `vllm_sensevoice.py` 的协议流程，以及各种格式和接口的样例，模型是假的。funasr 和 vLLM 的调用方式
 > 需要按你实际用的模型和版本再核对一遍。
+
+### 跑 Realtime-Bench
+
+`examples/realtime_bench.py` 让 Kotodama 参加 [Realtime-Bench](https://realtimeagents.org)。它代替桌面客户端：
+从评测的 MCP 接口取画面、发鼠标键盘动作，网关、桥接和模型都照常用。
+
+先在跑评测的 Linux 机器上开两个一直运行的程序，密钥放在桥接的环境变量里：
+
+```bash
+pip install -e ".[llm]" pillow
+python examples/vllm_sensevoice.py --asr none --llm <模型接口地址> --model <模型名>
+```
+
+```bash
+kotodama-gateway --unsafe-allow-all --model ws://127.0.0.1:9000
+```
+
+`--unsafe-allow-all` 会放行所有动作，只能用在评测这种沙盒里。
+
+再用自带的小游戏试一局，不需要评测环境，一分钟左右出结果：
+
+```bash
+python tests/fake_bench.py --gateway ws://127.0.0.1:7878
+```
+
+通了以后，把 `examples/realtime_bench.yaml` 里的模型名改成实际用的，在评测目录里运行：
+
+```bash
+K=<Kotodama 目录>/model_server
+uv run tide run -i <任务> -n 1 --job-name kotodama --agent-card $K/examples/realtime_bench.yaml \
+  --agent-command "<装了依赖的 python> $K/examples/realtime_bench.py --env {address} --token {token}" \
+  --ak interaction_mode=streaming --ak fps=5
+```
+
+- `interaction_mode=streaming` 必须加，否则评测按回合进行，适配层会在计时开始前退出。
+- 评测默认每秒只给 1 帧，`fps=5` 改成 5 帧。帧率会记在成绩里，和别人比较时要用同样的设置。
+- 模型提前说做完了，适配层会把目标再发一遍，直到评测宣布结束。
+- 每局的过程记在评测的 `agent.log` 里，末尾有动作数，以及模型做决定时画面有多旧。
+- 评测不给更清楚的局部画面，所以 `zoom` 只是裁剪，不会更清晰；声音也不会传给模型。
