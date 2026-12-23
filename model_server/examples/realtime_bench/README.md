@@ -16,7 +16,7 @@ tide（基准） ←HTTP→ play.py（桌面端） ←客户端协议→ kotodam
 3. 装 Python 依赖：在 `model_server` 里 `pip install -e ".[realtime-bench]"`。
 4. 准备 Claude API 密钥：`export ANTHROPIC_API_KEY=...`，费用记在你的账户上。
 
-Claude Code 的云端会话里不能给 `api.anthropic.com` 保存网络密钥，请在自己的 Linux 机器上跑 Claude。
+Claude Code 的云端会话里不能给 `api.anthropic.com` 保存网络密钥，请在自己的 Linux 机器上跑，或改用下面的 `--base-url`。
 
 ## 运行
 
@@ -32,7 +32,10 @@ uv run tide run -n 1 --job-name kotodama -i nibbles_level1_eat3 \
 ```
 
 - 去掉 `-i` 就跑全部 15 个任务。
-- `--agent-command` 里可以加 `--claude 型号` 和 `--effort 档位`，默认是 `claude-haiku-5-5` 和 `low`。改了要同步改 `kotodama.yaml`。
+- `--agent-command` 里可以加 `--llm 型号` 和 `--effort 档位`，默认是 `claude-haiku-5-5` 和 `low`。改了要同步改 `kotodama.yaml`。
+- 用别家的 Anthropic 格式接口，例如 OpenCode：`export LLM_API_KEY=...`，再加
+  `--base-url https://opencode.ai/inference/go/anthropic`（Go 订阅）或 `--base-url https://opencode.ai/inference/anthropic`（按量付费）。
+  Go 的文档要求发送“典型的编程代理流量”，跑分是否算在内请自己确认。
 - 加 `--record` 会录下会话，可以用 `kotodama-train` 导出。
 - 用你自己的模型服务：加 `--model ws://HOST:PORT`，这时不启动 `player.py`，也不等模型说话，第一眼立刻开始计时。
 - 每局的 `agent/` 目录里有 `player.log`（每次请求的耗时、token 和回复）和 `gateway.log`。

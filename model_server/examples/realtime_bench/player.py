@@ -13,7 +13,10 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import sys
+import time
+import uuid
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -186,12 +189,27 @@ class Player(Session):
         return self.latest_frame
 
 
-def claude_brain(model: str, effort: str) -> Brain:
-    import time
-
+def gateway_client(base_url: str, key: str):
+    """A client for another service that speaks Anthropic's Messages API, such as OpenCode."""
     import anthropic
 
-    client = anthropic.AsyncAnthropic(timeout=30, max_retries=1)
+    # What the SDK finds in the environment by itself is for Anthropic: none of it goes elsewhere.
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"):
+        os.environ.pop(name, None)
+    return anthropic.AsyncAnthropic(
+        base_url=base_url,
+        auth_token=key,
+        timeout=30,
+        max_retries=1,
+        # OpenCode asks clients for their own name and one id per conversation.
+        default_headers={"User-Agent": "kotodama-realtime-bench/0.1", "x-opencode-session": str(uuid.uuid4())},
+    )
+
+
+def claude_brain(model: str, effort: str, client=None) -> Brain:
+    import anthropic
+
+    client = client or anthropic.AsyncAnthropic(timeout=30, max_retries=1)
 
     async def brain(pictures: list[tuple[str, bytes]], prompt: str) -> dict | None:
         content: list[dict] = []
@@ -223,11 +241,17 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=9000)
-    ap.add_argument("--claude", default="claude-haiku-5-5", help="the Claude model")
+    ap.add_argument("--llm", default="claude-haiku-5-5", help="the model")
     ap.add_argument("--effort", default="low", help="how much it thinks: low, medium, high, ...")
+    ap.add_argument("--base-url", help="another service with Anthropic's Messages API; its key is $LLM_API_KEY")
     a = ap.parse_args()
+    other = None
+    if a.base_url:
+        if not os.environ.get("LLM_API_KEY"):
+            ap.error("--base-url needs its key in LLM_API_KEY")
+        other = gateway_client(a.base_url, os.environ["LLM_API_KEY"])
 
     class ClaudePlayer(Player):
-        brain = staticmethod(claude_brain(a.claude, a.effort))
+        brain = staticmethod(claude_brain(a.llm, a.effort, other))
 
     run(ClaudePlayer, a.host, a.port)

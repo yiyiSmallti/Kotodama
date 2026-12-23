@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 
 from kotodama_model import Kind, decode
 from realtime_bench.play import Unsupported, episode, to_tide
-from realtime_bench.player import Player, to_kotodama
+from realtime_bench.player import Player, claude_brain, gateway_client, to_kotodama
 from test_server import session
 
 SHEET = {
@@ -236,3 +236,29 @@ def test_player_looks_acts_and_remembers(run):
 def test_player_actions_are_kotodama_actions():
     assert to_kotodama({"type": "hold_key", "combo": "a", "ms": 300}) == {"type": "hold_key", "combo": "a", "duration_ms": 300}
     assert to_kotodama({"type": "move", "x": 1, "y": 2}) == {"type": "mouse_move", "to": {"x": 1, "y": 2}}
+
+
+def test_keys_for_anthropic_do_not_go_to_another_service(run, monkeypatch):
+    pytest.importorskip("anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ours")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ours")
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Ours: ours")
+    got = []
+
+    async def service(reader, writer):
+        got.append((await reader.readuntil(b"\r\n\r\n")).decode())
+        writer.write(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    async def go():
+        async with await asyncio.start_server(service, "127.0.0.1", 0) as s:
+            url = f"http://127.0.0.1:{s.sockets[0].getsockname()[1]}/x"
+            with pytest.raises(Exception, match="401"):
+                await claude_brain("m", "low", gateway_client(url, "theirs"))([], "p")
+
+    run(go())
+    head = got[0].lower()
+    assert head.startswith("post /x/v1/messages ") and "authorization: bearer theirs" in head
+    assert "x-opencode-session: " in head and "user-agent: kotodama" in head
+    assert "ours" not in head

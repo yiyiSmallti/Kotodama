@@ -1,4 +1,4 @@
-# What a run records as its agent. Keep the model and its effort in step with --claude and --effort.
+# What a run records as its agent. Keep the model and its effort in step with --llm and --effort.
 name: kotodama-gateway
 version: "0.1.2"
 models:
