@@ -89,6 +89,10 @@ offset size field
 `physical_takeover` 用户按了 Esc（或者动了和模型共用的鼠标）；`muted` 用户关了麦克风，如果当时话说到一半，
 前面会先有一条 `speech_end`，那半句话不用回答。模型发过 `turn_done` 之后也可能收到 `interrupt`：它的语音可能还在播。
 
+从用户说完（`speech_end` 或 `user_text`）到模型发出 `turn_done`，都算模型的这一轮，哪怕它还在想、什么都没输出。
+用户在这期间又开口或打字，模型就会收到 `interrupt`。所以每一轮结束都要发 `turn_done`，没什么可回答的也要发；
+不发的话，用户的下一句会多带来一条 `interrupt`。被 `interrupt` 打断的那一轮不用再发。
+
 `interrupt_id` 在一个会话里从 1 开始递增，用法见[动作和 interrupt 擦肩而过](#动作和-interrupt-擦肩而过)。
 
 `action_result.status` 取值：

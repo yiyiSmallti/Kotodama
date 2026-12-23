@@ -22,6 +22,7 @@ enum Seen {
     Result(ActionResult),
     Text(String),
     Interrupt(u64),
+    SpeechEnd,
     Crop(CropInfo),
     CropImage(u32, usize),
 }
@@ -64,6 +65,7 @@ async fn fake_model() -> (
                     ModelInput::UserText { text, .. } => Seen::Text(text),
                     ModelInput::Crop(info) => Seen::Crop(info),
                     ModelInput::Interrupt { interrupt_id, .. } => Seen::Interrupt(interrupt_id),
+                    ModelInput::SpeechEnd { .. } => Seen::SpeechEnd,
                     _ => continue,
                 },
                 Message::Binary(b) => match MediaPacket::decode(&b).unwrap() {
@@ -482,6 +484,159 @@ async fn an_action_that_crosses_an_interrupt_does_not_run() {
             _ => unreachable!(),
         }
     }
+}
+
+/// How the user tells the model something.
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    Typing,
+    Talking,
+}
+
+/// The user says something else while the model still thinks about the first thing: it has not
+/// put out anything, but what it is about to do is outdated all the same.
+async fn a_thinking_model_is_interrupted(by: By) {
+    let model = fake_model().await;
+    let (model_url, mut seen, say) = (model.0, model.1, model.2);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw = format!("ws://{}", l.local_addr().unwrap());
+    tokio::spawn(serve(
+        l,
+        SessionConfig::new(BackendConfig::Ws { url: model_url }),
+    ));
+    let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
+    let (mut ctx, mut crx) = ws.split();
+    let (client, mut client_rx) = mpsc::unbounded_channel::<Message>();
+    tokio::spawn(async move {
+        while let Some(m) = client_rx.recv().await {
+            ctx.send(m).await.unwrap();
+        }
+    });
+    let hello = ClientMsg::Hello {
+        protocol: PROTOCOL_VERSION,
+        stream: StreamConfig {
+            geometry: StreamGeometry::new(Size::new(100, 100), Size::new(100, 100)),
+            max_fps: 1.0,
+            idle_fps: 1.0,
+            audio: Some(AudioFormat::default()),
+            platform: "test".into(),
+        },
+        instructions: None,
+    };
+    client
+        .send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+        .unwrap();
+
+    let mut seq = 0u32;
+    let mut mic = async |amp: i16, n: usize| {
+        for _ in 0..n {
+            let c = AudioChunk {
+                seq,
+                ts_us: 0,
+                sample_rate: 16_000,
+                channels: 1,
+                samples: (0..320)
+                    .map(|i| if (i / 8) % 2 == 0 { amp } else { -amp })
+                    .collect(),
+            };
+            seq += 1;
+            client
+                .send(Message::Binary(MediaPacket::AudioIn(c).encode().into()))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    if by == By::Talking {
+        mic(30, 20).await; // learn the noise floor
+    }
+    // One whole turn of the user. Returns the ids of the interrupts it caused.
+    let mut turn = async |what: &str, seen: &mut mpsc::UnboundedReceiver<Seen>| {
+        match by {
+            By::Typing => {
+                let text = ClientMsg::UserText {
+                    text: what.into(),
+                    ts_us: 0,
+                };
+                client
+                    .send(Message::Text(serde_json::to_string(&text).unwrap().into()))
+                    .unwrap();
+            }
+            By::Talking => {
+                mic(3000, 20).await;
+                mic(30, 40).await;
+            }
+        }
+        let mut interrupts = Vec::new();
+        loop {
+            match next_seen(seen, |_| true).await {
+                Seen::Interrupt(id) => interrupts.push(id),
+                Seen::Text(_) | Seen::SpeechEnd => return interrupts,
+                Seen::Result(r) => panic!("{r:?}"),
+                _ => {}
+            }
+        }
+    };
+    let put_out = |o: ModelOutput| {
+        say.send(Message::Text(serde_json::to_string(&o).unwrap().into()))
+            .unwrap()
+    };
+    let act = |id: &str, after_interrupt| {
+        put_out(ModelOutput::Action {
+            action_id: id.into(),
+            action: Action::MouseMove {
+                to: Point::new(1, 1),
+            },
+            frame_seq: None,
+            crop: None,
+            after_interrupt: Some(after_interrupt),
+        })
+    };
+
+    assert!(turn("the middle", &mut seen).await.is_empty());
+    assert_eq!(turn("no, the corner", &mut seen).await, [1]);
+    act("old", 0);
+    act("new", 1);
+    loop {
+        if let Ok(GatewayMsg::Action { action_id, .. }) = next_client(&mut crx).await {
+            assert_eq!(action_id, "new");
+            break;
+        }
+    }
+    let done = ActionResult {
+        action_id: "new".into(),
+        status: ActionStatus::Done,
+        error: None,
+        ts_us: 1,
+        after_frame_seq: None,
+    };
+    let done = ClientMsg::ActionResult(done);
+    client
+        .send(Message::Text(serde_json::to_string(&done).unwrap().into()))
+        .unwrap();
+    for (id, status) in [
+        ("old", ActionStatus::Cancelled),
+        ("new", ActionStatus::Done),
+    ] {
+        match next_seen(&mut seen, |s| matches!(s, Seen::Result(_))).await {
+            Seen::Result(r) => assert_eq!((r.action_id.as_str(), r.status), (id, status)),
+            _ => unreachable!(),
+        }
+    }
+
+    // Once the model is done, the next turn cuts nothing short.
+    put_out(ModelOutput::TurnDone);
+    while !matches!(next_client(&mut crx).await, Ok(GatewayMsg::TurnDone)) {}
+    assert!(turn("thanks", &mut seen).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typing_interrupts_a_thinking_model() {
+    a_thinking_model_is_interrupted(By::Typing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn talking_interrupts_a_thinking_model() {
+    a_thinking_model_is_interrupted(By::Talking).await;
 }
 
 /// Collects everything the gateway sends the client during `d`.
