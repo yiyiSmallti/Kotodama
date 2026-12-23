@@ -111,6 +111,20 @@ def test_falls_back_to_the_prompt_and_remembers():
         ask(Model("http://x/v1", "m", tools="api", post=post))
 
 
+def test_without_tools_the_text_comes_back_as_it_is():
+    answers = {"chat": chat(WRITTEN), "responses": responses(), "anthropic": anthropic(), "gemini": gemini()}
+    for api, answer in answers.items():
+        post, asked = server(answer)
+        [reply] = ask(Model("http://x/v1", "m", api=api, tools="none", post=post))
+        assert reply.text == (WRITTEN if api == "chat" else "ok") and not reply.calls and not reply.error
+        assert "tools" not in asked[0][2] and "computer_use" not in str(asked[0][2])
+    # A refusal that mentions tools does not bring the tool prompt back.
+    post, asked = server((400, {"error": {"message": "no tool here"}}))
+    with pytest.raises(ApiError):
+        ask(Model("http://x/v1", "m", tools="none", post=post))
+    assert len(asked) == 1
+
+
 def test_leaves_out_what_a_server_does_not_take():
     post, asked = server(
         (400, {"error": {"message": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}}),
@@ -125,6 +139,22 @@ def test_leaves_out_what_a_server_does_not_take():
         assert "max_tokens" not in body and body["max_completion_tokens"] == 4096 and "temperature" not in body
     with pytest.raises(ApiError, match="401: bad key"):
         ask(model)
+
+
+def test_does_not_ask_with_a_temperature_that_is_known_to_be_refused():
+    for name, sent in (("kimi-k3.2-flash", False), ("openai/gpt-6-luna", False), ("qwen3.8-flash", True)):
+        post, asked = server(chat("hi"))
+        ask(Model("http://x/v1", name, post=post))
+        assert ("temperature" in asked[0][2]) == sent, name
+
+
+def test_thinking_with_tools_moves_to_the_responses_api():
+    refusal = 400, {"error": {"message": "Function tools conflict with the requested 'reasoning_effort' in Chat Completions."}}
+    post, asked = server(refusal, responses(), responses())
+    ask(Model("http://x/v1", "gpt-6-luna", reasoning_effort="low", post=post), 2)
+    assert [url for url, _, _ in asked] == ["http://x/v1/chat/completions"] + ["http://x/v1/responses"] * 2
+    for _, _, body in asked[1:]:
+        assert body["tools"] and body["reasoning"] == {"effort": "low"}
 
 
 def test_effort_and_coordinates():

@@ -11,9 +11,10 @@ dependencies = ["websockets>=13"]
 
 [project.optional-dependencies]
 image = ["pillow"]
-llm = ["httpx>=0.24"]
+llm = ["httpx>=0.24", "pillow"]
+memory = ["numpy", "pillow"]
 bridge = ["httpx>=0.24", "funasr", "numpy", "pillow"]
-dev = ["pytest", "pillow", "httpx>=0.24"]
+dev = ["pytest", "pillow", "httpx>=0.24", "numpy"]
 
 [tool.setuptools]
 packages = ["kotodama_model"]

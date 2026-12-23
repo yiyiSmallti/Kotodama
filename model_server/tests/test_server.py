@@ -6,6 +6,7 @@ import json
 import pytest
 from websockets.asyncio.client import connect
 
+from kotodama_model.server import within
 from kotodama_model import Frame, Kind, encode, server
 from echo_agent import EchoAgent
 from vllm_sensevoice import VisionAgent
@@ -273,3 +274,19 @@ def test_a_batch_runs_in_order_until_something_fails(run):
             await s.__aexit__(None, None, None)
 
     run(go())
+
+
+def test_a_cancellation_is_not_lost_when_the_result_arrives_with_it():
+    """As asyncio.wait_for does before Python 3.12."""
+
+    async def go():
+        fut = asyncio.get_running_loop().create_future()
+        waiting = asyncio.ensure_future(within(fut, 5))
+        await asyncio.sleep(0.01)
+        fut.set_result(1)
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+    asyncio.run(go())

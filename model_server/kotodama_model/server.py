@@ -40,6 +40,18 @@ log = logging.getLogger("kotodama_model")
 PROTOCOL_VERSION = 1
 
 
+async def within(awaitable: Awaitable[Any], timeout: float) -> Any:
+    """``asyncio.wait_for``, which before Python 3.12 may swallow a cancellation that arrives together with
+    the result: an interrupted turn would just go on."""
+    future = asyncio.ensure_future(awaitable)
+    try:
+        if not (await asyncio.wait({future}, timeout=timeout))[0]:
+            raise asyncio.TimeoutError
+        return future.result()
+    finally:
+        future.cancel()
+
+
 class CropError(RuntimeError):
     pass
 
@@ -196,7 +208,7 @@ class Session:
             msg["frame_seq"] = self.latest_frame.seq
         try:
             await self.send(msg)
-            return await asyncio.wait_for(fut, timeout)
+            return await within(fut, timeout)
         except asyncio.TimeoutError:
             raise CropError(f"crop {req_id} timed out") from None
         finally:

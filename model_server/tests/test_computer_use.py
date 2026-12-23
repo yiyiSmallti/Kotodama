@@ -211,9 +211,9 @@ def test_points():
 
 
 def test_which_models_answer_in_pixels():
-    for m in ("claude-haiku-5-5", "glm/glm-5.3-flash", "Qwen/Qwen2.5-VL-7B-Instruct", "UI-TARS-1.5-7B"):
+    for m in ("claude-haiku-5-5", "glm/glm-5.3-flash", "Qwen/Qwen2.5-VL-7B-Instruct", "UI-TARS-1.5-7B", "gpt-6-luna"):
         assert uses_pixels(m), m
-    for m in ("Qwen/Qwen3-VL-8B-Instruct", "qwen4", "gemini-4-hydrogen", "gpt-6-luna", "glm-4.5v", "ui-tars-72b"):
+    for m in ("Qwen/Qwen3-VL-8B-Instruct", "qwen4", "gemini-4-hydrogen", "gpt-oss-120b", "glm-4.5v", "ui-tars-72b"):
         assert not uses_pixels(m), m
 
 

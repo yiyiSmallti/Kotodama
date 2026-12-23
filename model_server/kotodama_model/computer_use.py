@@ -40,10 +40,63 @@ ACTIONS = [
     "wait",
     "terminate",
 ]
+# What only some servers can do: see ``extras`` of :func:`tool`.
+REFLEX, SKILLS = ("when", "disarm"), ("run_skill",)
 
 
-def tool(pixel_coords: bool = False) -> dict:
-    """The definition for the ``tools`` of a chat completion."""
+def tool(pixel_coords: bool = False, extras: Iterable[str] = ()) -> dict:
+    """The definition for the ``tools`` of a chat completion.
+
+    ``extras``: ``REFLEX`` for plans that run by themselves once something
+    happens on the screen, ``SKILLS`` for steps learned earlier.
+    """
+    definition = _tool(pixel_coords)
+    properties = definition["function"]["parameters"]["properties"]
+    unit = properties["region"]["description"].partition("In ")[2]
+    properties["action"]["enum"] = [*ACTIONS, *extras]
+    if "when" in extras:
+        properties["action"]["description"] += (
+            " `when`: do `then` by itself, within a fraction of a second, once `region` changes; for moments that "
+            "you would be too slow for. Without `then` you are only asked again at that moment. "
+            "`disarm`: drop such plans."
+        )
+        properties["region"]["description"] = f"[x1, y1, x2, y2] for `zoom`, and what `when` watches. In {unit}"
+        properties |= {
+            "event": {
+                "type": "string",
+                "enum": ["changes", "becomes_color"],
+                "description": "What `when` waits for in `region`. `changes`: it looks different from now.",
+            },
+            "color": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "[red, green, blue], 0..255 each, for `becomes_color`.",
+            },
+            "then": {
+                "type": "object",
+                "description": 'One call for `when` to make, e.g. {"action": "left_click", "coordinate": [x, y]}.',
+            },
+            "cancel_if_changes": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": (
+                    "[x1, y1, x2, y2]: another place than `region`, which `then` relies on, e.g. the mark that says "
+                    f"which button is right. If it changes first, `when` is dropped and you are asked again. In {unit}"
+                ),
+            },
+            "expires_s": {"type": "number", "description": "How long `when` waits; 20 by default."},
+        }
+    if "run_skill" in extras:
+        properties["action"]["description"] += " `run_skill`: do the steps of a skill that you are told of."
+        properties |= {
+            "name": {"type": "string", "description": "The skill for `run_skill`."},
+            "params": {"type": "object", "description": "Its parameters by name, all of them strings."},
+            "from_step": {"type": "integer", "description": "Where `run_skill` begins; 1 by default."},
+        }
+    return definition
+
+
+def _tool(pixel_coords: bool) -> dict:
     unit = "pixels of the image" if pixel_coords else "thousandths of the image's width and height (0..1000), not pixels"
     return {
         "type": "function",
@@ -101,9 +154,9 @@ def tool(pixel_coords: bool = False) -> dict:
     }
 
 
-# These answer in pixels of the image, even when told not to: Claude and GLM-5
-# as measured, the others by their documentation.
-_PIXELS = re.compile(r"claude|glm-?5|qwen-?2[._]?5-?vl|ui-?tars-?1[._]5", re.I)
+# These answer in pixels of the image, even when told not to (GPT only at times):
+# Claude, GPT and GLM-5 as measured, the others by their documentation.
+_PIXELS = re.compile(r"claude|gpt-?[5-9]|glm-?5|qwen-?2[._]?5-?vl|ui-?tars-?1[._]5", re.I)
 
 
 def uses_pixels(model: str) -> bool:
@@ -158,7 +211,7 @@ _ALIASES = {
     "done": "terminate",
     "fail": "terminate",
 }
-_ACTIONS = {*ACTIONS, "answer"}
+_ACTIONS = {*ACTIONS, *REFLEX, *SKILLS, "answer"}
 _CLICKS = {
     "left_click": ("left", 1),
     "double_click": ("left", 2),
@@ -368,7 +421,7 @@ def _gemma(text: str) -> Iterator[Call]:
 
 _WRITTEN = re.compile(
     r"(?<![\w.])("
-    + "|".join(sorted({TOOL_NAME} | _ACTIONS | set(_ALIASES), key=len, reverse=True))
+    + "|".join(sorted({TOOL_NAME} | {*ACTIONS, "answer"} | set(_ALIASES), key=len, reverse=True))
     + r")\(",
     re.I,
 )
@@ -510,12 +563,40 @@ def _point(args: dict, *names: str) -> tuple[float, float] | None:
 _AT = ("coordinate", "point", "start_box", "bbox_2d", "box_2d")
 
 
-def region(call: Call) -> tuple[float, float, float, float]:
-    """The box to zoom into: left, top, right, bottom."""
-    n = _numbers(call.args.get("region") or call.args.get("coordinate") or [])
+def region(call: Call, name: str = "region") -> tuple[float, float, float, float]:
+    """A box: left, top, right, bottom."""
+    n = _numbers(call.args.get(name) or (call.args.get("coordinate") if name == "region" else None) or [])
     if len(n) != 4:
-        raise ValueError("zoom needs region [x1, y1, x2, y2]")
+        raise ValueError(f"{call.action} needs {name} [x1, y1, x2, y2]")
     return min(n[0], n[2]), min(n[1], n[3]), max(n[0], n[2]), max(n[1], n[3])
+
+
+def nested(call: Call, name: str) -> dict:
+    """An argument that is an object, also from formats that only know text."""
+    v = call.args.get(name)
+    if isinstance(v, str) and v.strip():
+        try:
+            v = json.loads(v)
+        except ValueError:
+            raise ValueError(f"{name} is not an object") from None
+    if v is None or v == "":
+        return {}
+    if not isinstance(v, dict):
+        raise ValueError(f"{name} is not an object")
+    return v
+
+
+def then_call(call: Call) -> Call | None:
+    """What ``when`` is to do; ``None`` if the model only wants to be asked then."""
+    then = nested(call, "then")
+    if not then:
+        return None
+    planned = _json_call(then)
+    if planned.action in ("wait", "zoom"):  # to look, that is: which it does when it is asked
+        return None
+    if planned.action in (*REFLEX, *SKILLS, "terminate", "answer"):
+        raise ValueError(f"`then` cannot be {planned.action}")
+    return planned
 
 
 def _combo(v: Any) -> str:

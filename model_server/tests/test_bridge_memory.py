@@ -1,0 +1,530 @@
+"""The bridge with plans, a guide and a memory, driven by scripted models on real pictures."""
+
+import asyncio
+import io
+import json
+
+import pytest
+from PIL import Image, ImageDraw
+
+import vllm_sensevoice as bridge
+from kotodama_model import Frame, Kind, encode
+from kotodama_model.computer_use import REFLEX, SKILLS, Call, Reply, parse_reply, tool
+from kotodama_model.guide import Guide
+from test_server import session
+
+DOOR, LIST, GO = (500, 30, 700, 110), (100, 200, 900, 600), {"x": 640, "y": 400}
+
+
+def screen(door="gray", cue="gray", extra=None):
+    image = Image.new("RGB", (1280, 720), (30, 34, 42))
+    d = ImageDraw.Draw(image)
+    d.rectangle(DOOR, fill=door)
+    d.rectangle((150, 250, 400, 300), fill=cue)
+    if extra:
+        d.rectangle(extra, fill="white")
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+def when(**more):
+    then = {"action": "left_click", "coordinate": [500, 556]}
+    region = [390, 41, 547, 153]
+    return Call("when", {"region": region, "event": "changes", "then": then, **more})
+
+
+UNLESS = {"cancel_if_changes": [78, 277, 703, 833]}
+
+
+class Script:
+    """A model that answers from a list; a number is how long it thinks first."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.prompts = []
+
+    async def __call__(self, images, prompt):
+        self.prompts.append(prompt)
+        r = self.replies.pop(0) if self.replies else Reply(calls=[Call("terminate", {"status": "success"})])
+        if isinstance(r, tuple):
+            await asyncio.sleep(r[0])
+            r = r[1]
+        return r
+
+
+DONE = Reply(calls=[Call("terminate", {"status": "success"})])
+
+
+def play(brain, script, **attrs):
+    """Runs ``script(show, gw, agent)`` against the bridge."""
+
+    async def go():
+        agents = []
+
+        class Agent(bridge.VisionAgent):
+            def __init__(self, *a):
+                super().__init__(*a)
+                agents.append(self)
+
+        Agent.brain = staticmethod(brain)
+        for k, v in attrs.items():
+            setattr(Agent, k, v() if k == "learned" else v)
+        s, ws, gw = await session(Agent)
+
+        async def show(jpeg):
+            gw.seq += 1
+            await ws.send(encode(Kind.VIDEO, Frame(gw.seq, gw.seq * 1000, 1280, 720, jpeg)))
+
+        gw.done = lambda a: gw.send(
+            type="action_result", action_id=a["action_id"], status="done", ts_us=1, after_frame_seq=gw.seq + 1
+        )
+        try:
+            await script(show, gw, agents)
+        finally:
+            await ws.close()
+            await s.__aexit__(None, None, None)
+
+    asyncio.run(asyncio.wait_for(go(), 15))
+
+
+def test_a_plan_runs_without_the_model():
+    brain = Script(Reply(calls=[when(**UNLESS)]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="when the door opens, press GO", ts_us=1)
+        await asyncio.sleep(0.3)
+        assert len(brain.prompts) == 1  # it is not asked while nothing happens
+        await show(screen())
+        began = asyncio.get_running_loop().time()
+        await show(screen(door="yellow"))
+        a = await gw.recv("action")
+        assert asyncio.get_running_loop().time() - began < 0.5
+        assert a["action"]["at"] == {"x": 640, "y": 400} and a["frame_seq"] == gw.seq
+        await gw.done(a)
+        await show(screen(door="yellow"))
+        await gw.recv("turn_done")
+        assert "it happened, so this was done at once" in brain.prompts[-1]
+
+    play(brain, script, reflex=True)
+
+
+def test_a_plan_is_dropped_when_what_it_relies_on_changes():
+    brain = Script(Reply(calls=[when(**UNLESS)]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.2)
+        await show(screen(cue="red"))
+        await show(screen(cue="red", door="yellow"))
+        with pytest.raises(asyncio.TimeoutError):
+            await gw.recv("action", 0.6)
+        assert "cancel_if_changes changed" in brain.prompts[1]
+
+    play(brain, script, reflex=True)
+
+
+def test_a_plan_that_runs_out_is_renewed_without_a_gap_and_beats_a_slow_answer():
+    renewed = Reply(calls=[when(expires_s=1)])
+    brain = Script(renewed, (5, Reply(calls=[Call("left_click", {"coordinate": [1, 1]})])), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.65)
+        assert len(brain.prompts) == 2 and "Still armed" in brain.prompts[1]
+        await show(screen(door="yellow"))
+        a = await gw.recv("action")
+        assert a["action"]["at"] == {"x": 640, "y": 400}
+        await gw.done(a)
+        await show(screen(door="yellow"))
+        await gw.recv("turn_done")  # the slow answer was thrown away, not run on top
+
+    play(brain, script, reflex=True)
+
+
+def test_a_plan_that_expires_goes_back_to_the_model():
+    brain = Script(Reply(calls=[when(expires_s=1)]), Reply("waiting"), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await gw.recv("turn_done", 4)
+        assert "expired, it did not happen" in brain.prompts[-1]
+
+    play(brain, script, reflex=True)
+
+
+def test_an_interrupt_disarms():
+    brain = Script(Reply(calls=[when()]))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.2)
+        assert agents[0].reflexes.armed
+        await gw.send(type="interrupt", ts_us=2, reason="user_stop", interrupt_id=1)
+        await show(screen(door="yellow"))
+        with pytest.raises(asyncio.TimeoutError):
+            await gw.recv("action", 0.6)
+        assert not agents[0].reflexes.armed
+
+    play(brain, script, reflex=True)
+
+
+def test_plans_have_to_make_sense():
+    bad = Reply(calls=[Call("when", {"region": [1, 1, 50, 50], "then": {"action": "terminate"}})])
+    brain = Script(bad, Reply(calls=[when()]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.2)
+        assert "not armed (`then` cannot be terminate)" in brain.prompts[1]
+
+    play(brain, script, reflex=True)
+
+
+def test_the_model_looks_again_when_what_it_did_not_name_changes_and_the_plan_stays():
+    brain = Script(Reply(calls=[when()]), Reply(calls=[Call("wait", {"time": 5})]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.2)
+        await show(screen(cue="red"))
+        await asyncio.sleep(1.2)
+        assert len(brain.prompts) == 2 and "Still armed" in brain.prompts[1]
+        await show(screen(cue="red", door="yellow"))
+        a = await gw.recv("action", 1)  # the `wait` does not get in the way
+        assert a["action"]["type"] == "click"
+
+    play(brain, script, reflex=True)
+
+
+def test_a_plan_overtakes_a_zoom():
+    async def brain(images, prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return Reply(calls=[when(), Call("zoom", {"region": [0, 0, 1000, 1000]})])
+        if images[0][0] == "zoom":
+            await asyncio.sleep(10)
+        return DONE
+
+    prompts = []
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await gw.answer_crop(await gw.recv("request_crop"))
+        await asyncio.sleep(0.2)
+        await show(screen(door="yellow"))
+        a = await gw.recv("action", 1)
+        assert a["action"]["type"] == "click"
+
+    play(brain, script, reflex=True)
+
+
+def test_a_plan_without_a_call_only_wakes_the_model():
+    wake = Call("when", {"region": [390, 41, 547, 153], "then": {"action": "wait", "time": 0.1}})
+    brain = Script(Reply(calls=[wake]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.3)
+        assert len(brain.prompts) == 1
+        await show(screen(door="yellow"))
+        await gw.recv("turn_done")
+        assert "it happened just now" in brain.prompts[1]
+
+    play(brain, script, reflex=True)
+
+
+def test_the_guide_never_holds_up_the_model():
+    asked = []
+
+    async def slow(images, prompt):
+        asked.append(prompt)
+        if len(asked) == 1:
+            await asyncio.sleep(0.4)
+            return "Watch the left door, the right one is a decoy."
+        await asyncio.sleep(60)
+
+    click = Reply(calls=[Call("left_click", {"coordinate": [500, 500]})])
+    brain = Script(*[click] * 5, DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        began = asyncio.get_running_loop().time()
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for i in range(5):
+            a = await gw.recv("action")
+            if i == 1:
+                assert asyncio.get_running_loop().time() - began < 0.35  # two steps, and no advice yet
+                await asyncio.sleep(0.5)
+            await gw.done(a)
+            await show(screen())
+        await gw.recv("turn_done")
+        assert "decoy" not in brain.prompts[1] and "decoy" in brain.prompts[3]
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(slow, every_s=0.1)))
+
+
+def test_the_guide_has_the_last_word_before_giving_up():
+    async def ask(images, prompt):
+        return "Try the menu at the top."
+
+    brain = Script(Reply("no idea", [Call("terminate", {"status": "failure"})]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await gw.recv("turn_done")
+        assert "Try the menu at the top." in brain.prompts[1]
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask)))
+
+
+def test_learns_a_skill_and_uses_it_once_approved(tmp_path):
+    async def ask(images, prompt):
+        return "NONE"
+
+    learned = []
+
+    def memory():
+        learned.append(bridge.Learned(str(tmp_path), ask, shared=True))
+        return learned[-1]
+
+    menu, field = (100, 100, 220, 140), (600, 300, 900, 340)
+    steps = [
+        Reply(calls=[Call("left_click", {"coordinate": [125, 167]})]),
+        Reply(calls=[Call("left_click", {"coordinate": [586, 444]})]),
+        Reply(calls=[Call("type", {"text": "report.pdf"})]),
+    ]
+
+    def look(open_=False, text=""):
+        image = Image.new("RGB", (1280, 720), (30, 34, 42))
+        d = ImageDraw.Draw(image)
+        d.rectangle(menu, fill="navy")
+        d.text((120, 112), "File menu", fill="white")
+        if open_:
+            d.rectangle(field, fill="white")
+            d.text((610, 280), "File name", fill="white")
+            d.text((610, 312), text, fill="black")
+        out = io.BytesIO()
+        image.save(out, "JPEG", quality=85)
+        return out.getvalue()
+
+    async def desktop(show, gw, n):
+        looks = [look(True), look(True), look(True, "report.pdf")]
+        for i in range(n):
+            a = await gw.recv("action", 5)
+            await gw.done(a)
+            await show(looks[i])
+            yield a["action"]
+
+    async def first(show, gw, _):
+        await show(look())
+        await gw.send(type="user_text", text="export as report.pdf", ts_us=1)
+        async for _ in desktop(show, gw, 3):
+            pass
+        await gw.recv("turn_done")
+        for _ in range(300):
+            if learned[-1].skills.all():
+                break
+            await asyncio.sleep(0.01)
+
+    play(Script(*steps, DONE), first, learned=memory)
+    [skill] = learned[-1].skills.all()
+    assert skill.state == "candidate" and len(skill.steps) == 3
+    [param] = skill.params
+    learned[-1].skills.approve(skill.name)
+
+    brain = Script(Reply(calls=[Call("run_skill", {"name": skill.name, "params": json.dumps({param: "other.pdf"})})]))
+
+    async def second(show, gw, _):
+        await show(look())
+        await gw.send(type="user_text", text="export as other.pdf", ts_us=1)
+        did = [a async for a in desktop(show, gw, 3)]
+        await gw.recv("turn_done")
+        assert did[-1] == {"type": "type_text", "text": "other.pdf"}
+        assert len(brain.prompts) == 2 and skill.name in brain.prompts[0]
+
+    play(brain, second, learned=memory)
+    # The same steps once more are nothing new.
+    play(Script(*steps, DONE), first, learned=memory)
+    assert [s.name for s in learned[-1].skills.all()] == [skill.name]
+
+
+def test_the_tool_only_offers_what_is_on():
+    def actions(*extras):
+        return tool(extras=extras)["function"]["parameters"]["properties"]["action"]["enum"]
+
+    assert "when" not in actions() and "run_skill" not in actions()
+    assert "when" in actions(*REFLEX) and "run_skill" in actions(*SKILLS)
+    # Prose is not taken for one of these calls.
+    assert parse_reply("I will act when (and only when) the door opens.").calls == []
+
+
+def test_a_plan_does_not_take_what_the_model_does_itself_for_its_event():
+    go = Call("left_click", {"coordinate": [500, 556]})
+    # The first plan is about to expire at once; the model then clicks itself.
+    brain = Script(Reply(calls=[when(expires_s=2)]), Reply(calls=[go]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await gw.done(await gw.recv("action", 3))
+        await show(screen(door="yellow"))
+        with pytest.raises(asyncio.TimeoutError):
+            await gw.recv("action", 0.6)
+
+    play(brain, script, reflex=True)
+
+
+def test_a_plan_is_not_made_on_a_mark_the_model_has_not_seen():
+    click = Call("left_click", {"coordinate": [10, 10]})
+    brain = Script((0.3, Reply(calls=[click, when(**UNLESS)])), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.1)
+        await show(screen(cue="red"))
+        await gw.done(await gw.recv("action"))
+        await show(screen(cue="red"))
+        await gw.recv("turn_done")
+        assert "has changed already" in brain.prompts[1]
+
+    play(brain, script, reflex=True)
+
+
+def test_short_plans_do_not_ask_without_limit():
+    async def brain(images, prompt):
+        prompts.append(prompt)
+        return Reply(calls=[when(expires_s=1)])
+
+    prompts = []
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(1.6)
+        assert len(prompts) <= 4
+
+    play(brain, script, reflex=True, max_steps=3)
+
+
+def memory_of(tmp_path, ask):
+    return lambda: bridge.Learned(str(tmp_path), ask, shared=False)
+
+
+def everything(tmp_path):
+    return "".join(p.read_text("utf-8", "replace") for p in tmp_path.rglob("*") if p.suffix in (".json", ".jsonl"))
+
+
+@pytest.mark.parametrize("typed", ["hunter2", "hunter2\n", "bob\thunter2\n"])
+def test_what_was_typed_reaches_neither_the_guide_nor_the_disk(tmp_path, typed):
+    seen = []
+
+    async def ask(images, prompt):
+        seen.append(prompt)
+        return "Wait for the page to load before typing."
+
+    fail = Reply(calls=[Call("left_click", {"coordinate": [1, 1]})])
+    brain = Script(Reply(calls=[Call("type", {"text": typed})]), fail, DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="log in as bob with password hunter2", ts_us=1)
+        await gw.done(await gw.recv("action"))
+        await show(screen())
+        a = await gw.recv("action")
+        await gw.send(type="action_result", action_id=a["action_id"], status="failed", ts_us=1, error="no")
+        await gw.recv("turn_done")
+        for _ in range(200):
+            if (tmp_path / "notes.jsonl").exists():
+                break
+            await asyncio.sleep(0.01)
+
+    play(brain, script, learned=memory_of(tmp_path, ask))
+    assert seen and all("hunter2" not in p for p in seen)
+    assert "Wait for the page" in everything(tmp_path) and "hunter2" not in everything(tmp_path)
+
+
+def test_a_turn_with_a_plan_is_not_learned_as_plain_steps(tmp_path):
+    async def ask(images, prompt):
+        return "NONE"
+
+    click = Reply(calls=[Call("left_click", {"coordinate": [195, 382]})])
+    brain = Script(click, Reply(calls=[when()]), DONE)
+    made = []
+
+    def memory():
+        made.append(memory_of(tmp_path, ask)())
+        return made[-1]
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="when the door opens, press GO", ts_us=1)
+        await gw.done(await gw.recv("action"))
+        await show(screen(cue="red"))
+        await asyncio.sleep(0.3)
+        await show(screen(cue="red", door="yellow"))
+        await gw.done(await gw.recv("action"))
+        await show(screen(cue="red", door="yellow", extra=(900, 600, 1000, 700)))
+        await gw.recv("turn_done")
+        await asyncio.sleep(0.5)
+        assert len(agents[0]._trace) == 2 and not agents[0]._teachable
+
+    play(brain, script, reflex=True, learned=memory)
+    assert made[-1].skills.all() == []
+
+
+def test_a_made_up_skill_is_only_a_failed_step(tmp_path):
+    async def ask(images, prompt):
+        return "NONE"
+
+    brain = Script(Reply(calls=[Call("run_skill", {"name": "made-up"})]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await gw.recv("turn_done")
+        assert "there is no such skill" in brain.prompts[1]
+
+    play(brain, script, learned=memory_of(tmp_path, ask))
+
+
+def test_giving_up_on_the_last_step_still_escalates():
+    async def ask(images, prompt):
+        return "Try the other door."
+
+    up = Reply(text="I am stuck", calls=[Call("terminate", {"status": "failure"})])
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await gw.recv("escalate")
+
+    play(Script(up), script, make_guide=staticmethod(lambda: Guide(ask)), max_steps=1)
+
+
+def test_the_model_starts_anew_when_the_screen_changes_while_it_thinks():
+    old = (3, Reply(calls=[Call("left_click", {"coordinate": [1, 1]})]))
+    brain = Script(Reply(calls=[when()]), old, DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.2)
+        await show(screen(cue="red"))
+        await asyncio.sleep(1.1)
+        assert len(brain.prompts) == 2
+        await show(screen(cue="blue"))
+        await gw.recv("turn_done", 1.5)  # long before the old answer
+
+    play(brain, script, reflex=True)

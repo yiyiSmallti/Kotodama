@@ -17,7 +17,8 @@ import asyncio
 import base64
 import logging
 import os
-from typing import Any, Awaitable, Callable
+import re
+from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import urlsplit
 
 from .computer_use import Reply, parse_reply, tool, tool_prompt, uses_pixels
@@ -31,6 +32,8 @@ _KEYS = {
     "anthropic": ("ANTHROPIC_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
 }
+# They refuse any temperature but their own.
+_OWN_TEMPERATURE = re.compile(r"kimi-?k(?:2\.[5-9]|[3-9])|gpt-?[5-9]|(?:^|/)o\d", re.I)
 _RETRIED = {408, 429, 500, 502, 503, 504, 529}
 
 
@@ -83,8 +86,10 @@ class Model:
 
     ``tools``: ``api`` passes the tool to the server, which knows the model's
     own format; ``prompt`` describes it in the prompt; ``auto`` tries the first
-    and falls back to the second. ``pixel_coords``: what the model's coordinates
-    are; by default what is known to suit the model of that name.
+    and falls back to the second; ``none`` asks for plain text, which comes back
+    as it is in ``Reply.text``. ``pixel_coords``: what the model's coordinates
+    are; by default what is known to suit the model of that name. ``extras``: more
+    actions for the tool, see :func:`computer_use.tool`.
     """
 
     def __init__(
@@ -98,6 +103,7 @@ class Model:
         tools: str = "auto",
         reasoning_effort: str | None = None,
         pixel_coords: bool | None = None,
+        extras: Iterable[str] = (),
         timeout: float = 120,
         post: Post | None = None,
     ):
@@ -112,36 +118,42 @@ class Model:
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
         self._tools = tools
-        self._by_api = tools != "prompt"
-        self._tool = tool(self.pixel_coords)
+        self._by_api = tools not in ("prompt", "none")
+        self._tool = tool(self.pixel_coords, extras)
         # Parameters that a server turned out not to take: see _adapt.
-        self._temperature = True
+        self._temperature = not _OWN_TEMPERATURE.search(model)
         self._max_tokens_name = "max_tokens"
         self._post = post or _httpx_post(timeout)
 
-        path = {
-            "chat": "/chat/completions",
-            "responses": "/responses",
-            "anthropic": "/messages",
-            "gemini": f"/models/{model.removeprefix('models/')}:generateContent",
-        }[self.api]
-        self.url = base + path
+        self._base = base
         key = api_key or next((os.environ[k] for k in _KEYS[self.api] if os.environ.get(k)), "EMPTY")
         self._headers = {
             "anthropic": {"x-api-key": key, "anthropic-version": "2023-06-01"},
             "gemini": {"x-goog-api-key": key},
         }.get(self.api, {"authorization": f"Bearer {key}"})
 
+    @property
+    def url(self) -> str:
+        path = {
+            "chat": "/chat/completions",
+            "responses": "/responses",
+            "anthropic": "/messages",
+            "gemini": f"/models/{self.model.removeprefix('models/')}:generateContent",
+        }[self.api]
+        return self._base + path
+
     async def __call__(self, images: list[bytes], prompt: str) -> Reply:
         while True:
             by_api = self._by_api
-            text = prompt if by_api else f"{tool_prompt(self._tool)}\n\n{prompt}"
+            text = prompt if by_api or self._tools == "none" else f"{tool_prompt(self._tool)}\n\n{prompt}"
             body = getattr(self, f"_{self.api}_body")([base64.b64encode(i).decode() for i in images], text)
             if by_api:
                 body["tools"] = self._tool_param()
             status, answer = await self._post(self.url, self._headers, body)
             if status < 300 and isinstance(answer, dict) and not answer.get("error"):
                 text, calls, complete = getattr(self, f"_read_{self.api}")(answer)
+                if self._tools == "none":
+                    return Reply(text)
                 return parse_reply(text, calls, complete=complete)
             error = answer.get("error", answer) if isinstance(answer, dict) else answer
             message = str(error.get("message", error) if isinstance(error, dict) else error)[:500]
@@ -154,6 +166,10 @@ class Model:
             self._max_tokens_name = "max_completion_tokens"
         elif "temperature" in message and self._temperature:
             self._temperature = False
+        elif "tool" in message and "reasoning_effort" in message and self.api == "chat" and self._by_api:
+            # OpenAI's newer models do not think and take tools at once in this API.
+            log.warning("no tools with reasoning_effort in chat completions; using the responses API")
+            self.api = "responses"
         elif "tool" in message and self._by_api and self._tools == "auto":
             # vLLM without --enable-auto-tool-choice, or a server that knows no tools.
             log.warning("the server takes no tools (%s); describing them in the prompt", message)
