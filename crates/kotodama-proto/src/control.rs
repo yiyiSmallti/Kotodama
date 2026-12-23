@@ -262,7 +262,7 @@ pub enum ModelInput {
         ts_us: u64,
         reason: String,
         /// Counts up from 1 within the session. Echo the latest one in
-        /// `after_interrupt` of every action. 0: the gateway predates it.
+        /// `after_interrupt` of every action and `turn_done`. 0: the gateway predates it.
         #[serde(default)]
         interrupt_id: u64,
     },
@@ -330,7 +330,14 @@ pub enum ModelOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<serde_json::Value>,
     },
-    TurnDone,
+    /// The model has said and done everything the user's last turn asks for.
+    TurnDone {
+        /// As in `action`. If the gateway has interrupted the model since, this
+        /// ends the turn before that, not the one the model is at now, and is
+        /// ignored. `None` (older models): always ends the current turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_interrupt: Option<u64>,
+    },
     Error {
         message: String,
     },
@@ -407,6 +414,14 @@ mod tests {
                 after_interrupt: None,
             }
         );
+        for (s, after_interrupt) in [
+            (r#"{"type":"turn_done"}"#, None),
+            (r#"{"type":"turn_done","after_interrupt":2}"#, Some(2)),
+        ] {
+            let o = ModelOutput::TurnDone { after_interrupt };
+            assert_eq!(serde_json::from_str::<ModelOutput>(s).unwrap(), o);
+            assert_eq!(serde_json::to_string(&o).unwrap(), s);
+        }
         let s = r#"{"type":"request_crop","req_id":"c1","rect":{"x":1,"y":2,"w":30,"h":40},"frame_seq":41}"#;
         assert_eq!(
             serde_json::from_str::<ModelOutput>(s).unwrap(),

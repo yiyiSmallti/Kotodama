@@ -64,7 +64,9 @@ impl ModelState {
                 });
             }
         }
-        out.push(ModelOutput::TurnDone);
+        out.push(ModelOutput::TurnDone {
+            after_interrupt: Some(self.last_interrupt),
+        });
         out
     }
 }

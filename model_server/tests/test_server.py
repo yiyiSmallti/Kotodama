@@ -161,7 +161,7 @@ def test_interrupt_cancels_the_turn(run):
     run(go())
 
 
-def test_actions_name_the_last_interrupt(run):
+def test_actions_and_turn_done_name_the_last_interrupt(run):
     async def go():
         s, ws, gw = await session(EchoAgent)
         try:
@@ -170,7 +170,9 @@ def test_actions_name_the_last_interrupt(run):
                     await gw.send(type="interrupt", ts_us=1, reason="user_stop", **interrupt)
                 await gw.send(type="user_text", text="click 10 20", ts_us=1)
                 a = await gw.recv("action")
+                done = await gw.recv("turn_done")
                 assert a["after_interrupt"] == interrupt.get("interrupt_id", 0)
+                assert done["after_interrupt"] == interrupt.get("interrupt_id", 0)
             # A gateway that does not number its interrupts.
             await gw.send(type="interrupt", ts_us=1, reason="user_stop")
             await gw.send(type="user_text", text="click 10 20", ts_us=1)

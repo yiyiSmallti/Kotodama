@@ -340,7 +340,7 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
                     None
                 } else if plan.is_empty() {
                     // End of the plan: the turn is over.
-                    if !send(ModelOutput::TurnDone).await { return; }
+                    if !send(ModelOutput::TurnDone { after_interrupt: Some(last_interrupt) }).await { return; }
                     None
                 } else {
                     Some(Instant::now() + cfg.step_delay)

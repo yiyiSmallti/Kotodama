@@ -788,8 +788,11 @@ async fn on_model(
 ) {
     let now = st.clock.now_us();
     // Sent before the model heard of the last interrupt.
-    let outdated =
-        matches!(&o, ModelOutput::Action { after_interrupt: Some(n), .. } if *n < st.interrupt_id);
+    let outdated = matches!(
+        &o,
+        ModelOutput::Action { after_interrupt: Some(n), .. }
+        | ModelOutput::TurnDone { after_interrupt: Some(n) } if *n < st.interrupt_id
+    );
     if !outdated {
         mark_first_output(st);
     }
@@ -948,7 +951,11 @@ async fn on_model(
                 .send(Out::Json(GatewayMsg::Escalate { reason, context }))
                 .await;
         }
-        ModelOutput::TurnDone => {
+        // The interrupt has ended that turn already, and the model may be at the next one.
+        ModelOutput::TurnDone { .. } if outdated => {
+            debug!(session = %st.session_id, "turn_done sent before the interrupt; ignored");
+        }
+        ModelOutput::TurnDone { .. } => {
             st.model_active = false;
             if let Some(r) = &st.rec {
                 r.event(RecordEvent::TurnDone { gw_us: now });

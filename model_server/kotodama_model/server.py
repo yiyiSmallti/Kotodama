@@ -223,7 +223,12 @@ class Session:
         await self.send(msg)
 
     async def turn_done(self) -> None:
-        await self.send({"type": "turn_done"})
+        """Everything is said and done. Every turn has to end with this.
+
+        Names the last interrupt received, like :meth:`act`, so that the
+        gateway does not take it for the end of a newer turn.
+        """
+        await self.send({"type": "turn_done", "after_interrupt": self._last_interrupt})
 
     async def error(self, message: str) -> None:
         await self.send({"type": "error", "message": message})
