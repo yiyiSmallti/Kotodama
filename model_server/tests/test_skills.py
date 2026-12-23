@@ -184,6 +184,7 @@ def test_learns_the_steps_with_a_gap_for_the_name(learned):
         {"type": "click", "at": {"x": 9999, "y": 1}, "button": "left", "count": 1},
         {"type": "key", "combo": "h"},  # typed text, one key at a time
         {"type": "key", "combo": "shift+h"},
+        {"type": "hold_key", "combo": "right", "duration_ms": 500},  # how far that went is not known
         {"type": "key", "combo": "h+u+n+t"},
         {"type": "key", "combo": "hunter2"},
         {"type": "launch", "what": "x"},
