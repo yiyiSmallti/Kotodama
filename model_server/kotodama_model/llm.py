@@ -1,0 +1,255 @@
+"""Vision-language models over HTTP, whichever API their server speaks.
+
+    model = Model("http://127.0.0.1:8000/v1", "my-model")
+    reply = await model([jpeg], "Click on Save.")     # -> computer_use.Reply
+
+``chat`` is OpenAI's Chat Completions, which vLLM, SGLang, Ollama and most
+hosted services offer; ``responses`` its successor; ``anthropic`` the Messages
+API of Claude; ``gemini`` Google's ``generateContent``.
+
+Needs httpx (``pip install "kotodama-model[llm]"``). Cancelling a call closes
+its connection, so that an interrupted model stops costing time.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import os
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
+
+from .computer_use import Reply, parse_reply, tool, tool_prompt, uses_pixels
+
+log = logging.getLogger(__name__)
+
+APIS = ("chat", "responses", "anthropic", "gemini")
+_KEYS = {
+    "chat": ("OPENAI_API_KEY",),
+    "responses": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+}
+_RETRIED = {408, 429, 500, 502, 503, 504, 529}
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+
+
+# (url, headers, body) -> (HTTP status, decoded body)
+Post = Callable[[str, dict, dict], Awaitable["tuple[int, Any]"]]
+
+
+def api_of(base_url: str) -> str:
+    """The API behind an address: ``chat`` unless it is a vendor's own."""
+    url = urlsplit(base_url)
+    if url.hostname == "api.anthropic.com":
+        return "anthropic"
+    if url.hostname == "generativelanguage.googleapis.com" and "/openai" not in url.path:
+        return "gemini"
+    return "chat"
+
+
+def _httpx_post(timeout: float) -> Post:
+    import httpx
+
+    client = httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10))
+
+    async def post(url: str, headers: dict, body: dict) -> tuple[int, Any]:
+        for wait in (0.5, 1.5, None):
+            try:
+                r = await client.post(url, headers=headers, json=body)
+            except httpx.ConnectError:
+                if wait is None:
+                    raise
+            else:
+                if wait is None or r.status_code not in _RETRIED:
+                    try:
+                        return r.status_code, r.json()
+                    except ValueError:
+                        return r.status_code, r.text
+            await asyncio.sleep(wait)
+        raise AssertionError("unreachable")
+
+    return post
+
+
+class Model:
+    """``await model(jpegs, prompt)`` asks for the next calls of ``computer_use``.
+
+    ``tools``: ``api`` passes the tool to the server, which knows the model's
+    own format; ``prompt`` describes it in the prompt; ``auto`` tries the first
+    and falls back to the second. ``pixel_coords``: what the model's coordinates
+    are; by default what is known to suit the model of that name.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        *,
+        api: str = "auto",
+        api_key: str | None = None,
+        max_tokens: int = 4096,
+        tools: str = "auto",
+        reasoning_effort: str | None = None,
+        pixel_coords: bool | None = None,
+        timeout: float = 120,
+        post: Post | None = None,
+    ):
+        self.api = api_of(base_url) if api == "auto" else api
+        if self.api not in APIS:
+            raise ValueError(f"unknown api {api!r}")
+        base = base_url.rstrip("/")
+        if not urlsplit(base).path:
+            base += "/v1beta" if self.api == "gemini" else "/v1"
+        self.model = model
+        self.pixel_coords = uses_pixels(model) if pixel_coords is None else pixel_coords
+        self.max_tokens = max_tokens
+        self.reasoning_effort = reasoning_effort
+        self._tools = tools
+        self._by_api = tools != "prompt"
+        self._tool = tool(self.pixel_coords)
+        # Parameters that a server turned out not to take: see _adapt.
+        self._temperature = True
+        self._max_tokens_name = "max_tokens"
+        self._post = post or _httpx_post(timeout)
+
+        path = {
+            "chat": "/chat/completions",
+            "responses": "/responses",
+            "anthropic": "/messages",
+            "gemini": f"/models/{model.removeprefix('models/')}:generateContent",
+        }[self.api]
+        self.url = base + path
+        key = api_key or next((os.environ[k] for k in _KEYS[self.api] if os.environ.get(k)), "EMPTY")
+        self._headers = {
+            "anthropic": {"x-api-key": key, "anthropic-version": "2023-06-01"},
+            "gemini": {"x-goog-api-key": key},
+        }.get(self.api, {"authorization": f"Bearer {key}"})
+
+    async def __call__(self, images: list[bytes], prompt: str) -> Reply:
+        while True:
+            by_api = self._by_api
+            text = prompt if by_api else f"{tool_prompt(self._tool)}\n\n{prompt}"
+            body = getattr(self, f"_{self.api}_body")([base64.b64encode(i).decode() for i in images], text)
+            if by_api:
+                body["tools"] = self._tool_param()
+            status, answer = await self._post(self.url, self._headers, body)
+            if status < 300 and isinstance(answer, dict) and not answer.get("error"):
+                text, calls, complete = getattr(self, f"_read_{self.api}")(answer)
+                return parse_reply(text, calls, complete=complete)
+            error = answer.get("error", answer) if isinstance(answer, dict) else answer
+            message = str(error.get("message", error) if isinstance(error, dict) else error)[:500]
+            if status not in (400, 422) or not self._adapt(message.lower(), body):
+                raise ApiError(status, message)
+
+    def _adapt(self, message: str, body: dict) -> bool:
+        """Leaves out what the server refused; false if there is nothing to change."""
+        if "max_completion_tokens" in message and "max_tokens" in body:
+            self._max_tokens_name = "max_completion_tokens"
+        elif "temperature" in message and self._temperature:
+            self._temperature = False
+        elif "tool" in message and self._by_api and self._tools == "auto":
+            # vLLM without --enable-auto-tool-choice, or a server that knows no tools.
+            log.warning("the server takes no tools (%s); describing them in the prompt", message)
+            self._by_api = False
+        else:
+            return False
+        return True
+
+    def _tool_param(self) -> list:
+        f = self._tool["function"]
+        if self.api == "responses":
+            return [{"type": "function", **f, "strict": False}]
+        if self.api == "anthropic":
+            return [{"name": f["name"], "description": f["description"], "input_schema": f["parameters"]}]
+        if self.api == "gemini":
+            return [{"functionDeclarations": [f]}]
+        return [self._tool]
+
+    # What each API is sent, and what (text, calls, complete) it answered.
+
+    def _chat_body(self, images: list[str], text: str) -> dict:
+        content: list = [
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{i}"}} for i in images
+        ]
+        body = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": [*content, {"type": "text", "text": text}]}],
+            self._max_tokens_name: self.max_tokens,
+        }
+        if self._temperature:
+            body["temperature"] = 0
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
+        return body
+
+    @staticmethod
+    def _read_chat(answer: dict) -> tuple[str, list, bool]:
+        choice = answer["choices"][0]
+        message = choice["message"]
+        calls = [(c["function"]["name"], c["function"].get("arguments")) for c in message.get("tool_calls") or ()]
+        return message.get("content") or "", calls, choice.get("finish_reason") != "length"
+
+    def _responses_body(self, images: list[str], text: str) -> dict:
+        content: list = [{"type": "input_image", "image_url": f"data:image/jpeg;base64,{i}"} for i in images]
+        body = {
+            "model": self.model,
+            "input": [{"role": "user", "content": [*content, {"type": "input_text", "text": text}]}],
+            "max_output_tokens": self.max_tokens,
+            "store": False,
+        }
+        if self.reasoning_effort:
+            body["reasoning"] = {"effort": self.reasoning_effort}
+        return body
+
+    @staticmethod
+    def _read_responses(answer: dict) -> tuple[str, list, bool]:
+        text, calls = [], []
+        for item in answer.get("output") or ():
+            if item.get("type") == "message":
+                text += [p.get("text") or p.get("refusal") or "" for p in item.get("content") or ()]
+            elif item.get("type") == "function_call":
+                calls.append((item["name"], item.get("arguments")))
+        return "\n".join(text), calls, answer.get("status") in (None, "completed")
+
+    def _anthropic_body(self, images: list[str], text: str) -> dict:
+        content: list = [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": i}} for i in images
+        ]
+        body = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": [*content, {"type": "text", "text": text}]}],
+            "max_tokens": self.max_tokens,
+        }
+        if self.reasoning_effort:
+            body["output_config"] = {"effort": self.reasoning_effort}
+        return body
+
+    @staticmethod
+    def _read_anthropic(answer: dict) -> tuple[str, list, bool]:
+        parts = answer.get("content") or ()
+        text = "\n".join(p["text"] for p in parts if p.get("type") == "text")
+        calls = [(p["name"], p.get("input")) for p in parts if p.get("type") == "tool_use"]
+        return text, calls, answer.get("stop_reason") not in ("max_tokens", "model_context_window_exceeded")
+
+    def _gemini_body(self, images: list[str], text: str) -> dict:
+        parts: list = [{"inlineData": {"mimeType": "image/jpeg", "data": i}} for i in images]
+        config: dict = {"maxOutputTokens": self.max_tokens}
+        if self.reasoning_effort:
+            config["thinkingConfig"] = {"thinkingLevel": self.reasoning_effort}
+        return {"contents": [{"role": "user", "parts": [*parts, {"text": text}]}], "generationConfig": config}
+
+    @staticmethod
+    def _read_gemini(answer: dict) -> tuple[str, list, bool]:
+        candidate = (answer.get("candidates") or [{}])[0]
+        parts = [p for p in (candidate.get("content") or {}).get("parts") or () if not p.get("thought")]
+        text = "".join(p.get("text", "") for p in parts)
+        calls = [(p["functionCall"]["name"], p["functionCall"].get("args")) for p in parts if "functionCall" in p]
+        # Also MALFORMED_FUNCTION_CALL and the like: what there is cannot be relied on.
+        return text, calls, candidate.get("finishReason") in (None, "STOP")
