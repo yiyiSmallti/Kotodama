@@ -243,6 +243,29 @@ def test_vision_agent_with_fake_brain(run):
     run(go())
 
 
+def test_a_call_without_a_tag_after_some_text_is_run_and_does_not_end_the_task(run):
+    prompts = []
+    bare = json.dumps({"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}})
+    agent = vision_agent([f"The advice is right.\n{bare}", call(action="terminate", status="success")], prompts)
+
+    async def go():
+        s, ws, gw = await session(agent)
+        try:
+            await gw.frame()
+            await gw.send(type="user_text", text="go", ts_us=1)
+            assert (await gw.recv("text"))["text"] == "The advice is right."
+            a = await gw.recv("action")
+            assert a["action"]["at"] == {"x": 640, "y": 360}
+            await gw.send(type="action_result", action_id=a["action_id"], status="done", ts_us=2)
+            await gw.recv("turn_done")
+            assert len(prompts) == 2
+        finally:
+            await ws.close()
+            await s.__aexit__(None, None, None)
+
+    run(go())
+
+
 def test_a_batch_runs_in_order_until_something_fails(run):
     prompts = []
     agent = vision_agent(
