@@ -8,7 +8,7 @@ from websockets.asyncio.client import connect
 
 from kotodama_model import Frame, Kind, encode, server
 from echo_agent import EchoAgent
-from vllm_sensevoice import VisionAgent, parse_json
+from vllm_sensevoice import VisionAgent
 
 START = {
     "type": "session_start",
@@ -184,32 +184,35 @@ def test_actions_and_turn_done_name_the_last_interrupt(run):
     run(go())
 
 
-def test_parse_json_tolerates_fences():
-    assert parse_json('```json\n{"done": true}\n```') == {"done": True}
-    assert parse_json("no json here") == {}
+def call(**args):
+    return f'<tool_call>{json.dumps({"name": "computer_use", "arguments": args})}</tool_call>'
 
 
-def test_vision_agent_with_fake_brain(run):
-    replies = [
-        # step 1: normalised click + zoom to a small icon
-        '{"say":"ok","actions":[{"type":"click","x":500,"y":500}],"done":false}',
-        '{"zoom":{"x":100,"y":100,"w":50,"h":50,"target":"gear"},"done":false}',
-        '{"x":500,"y":250}',
-        '{"escalate":"login wall"}',
-    ]
-    prompts = []
-
-    async def brain(images, prompt):
+def vision_agent(replies, prompts):
+    async def fake(images, prompt):
         prompts.append((images[0][0], prompt))
         return replies.pop(0)
 
     class Agent(VisionAgent):
-        pass
+        brain = staticmethod(fake)
 
-    Agent.brain = staticmethod(brain)
+    return Agent
+
+
+def test_vision_agent_with_fake_brain(run):
+    prompts = []
+    agent = vision_agent(
+        [
+            "ok" + call(action="left_click", coordinate=[500, 500]),
+            call(action="zoom", region=[100, 100, 150, 150], text="gear"),
+            call(action="left_click", coordinate=[500, 250]),
+            "login wall" + call(action="terminate", status="failure"),
+        ],
+        prompts,
+    )
 
     async def go():
-        s, ws, gw = await session(Agent)
+        s, ws, gw = await session(agent)
         try:
             await gw.frame()
             await gw.send(type="user_text", text="open settings", ts_us=1)
@@ -230,7 +233,41 @@ def test_vision_agent_with_fake_brain(run):
             assert e["reason"] == "login wall" and e["context"]["goal"] == "open settings"
             await gw.recv("turn_done")
             assert [p[0] for p in prompts] == ["screen", "screen", "zoom", "screen"]
-            assert "zoom-click gear: done" in prompts[-1][1]
+            assert "found it in the crop and did left_click on it: done" in prompts[-1][1]
+            assert all("0..1000" in p[1] for p in prompts)
+        finally:
+            await ws.close()
+            await s.__aexit__(None, None, None)
+
+    run(go())
+
+
+def test_a_batch_runs_in_order_until_something_fails(run):
+    prompts = []
+    agent = vision_agent(
+        [
+            call(action="left_click", coordinate=[100, 100])
+            + call(action="type", text="hi")
+            + call(action="key", keys=["enter"]),
+            call(action="left_click", coordinate=[500, 1200]) + call(action="wait"),
+            call(action="wait", time=0) + call(action="terminate", status="success"),
+        ],
+        prompts,
+    )
+
+    async def go():
+        s, ws, gw = await session(agent)
+        try:
+            await gw.frame()
+            await gw.send(type="user_text", text="say hi", ts_us=1)
+            for want, status in (("click", "done"), ("type_text", "blocked"), ("wait", "done")):
+                a = await gw.recv("action")
+                assert a["action"]["type"] == want
+                await gw.send(type="action_result", action_id=a["action_id"], status=status, ts_us=2)
+            await gw.recv("turn_done")
+            assert len(prompts) == 3
+            assert "blocked" in prompts[1][1] and "enter" not in prompts[1][1]
+            assert "not run ((500, 1200) is outside 0..1000, 0..1000)" in prompts[2][1]
         finally:
             await ws.close()
             await s.__aexit__(None, None, None)

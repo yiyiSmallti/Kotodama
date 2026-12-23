@@ -11,7 +11,8 @@ dependencies = ["websockets>=13"]
 
 [project.optional-dependencies]
 image = ["pillow"]
-bridge = ["openai>=1.0", "funasr", "numpy", "pillow"]
+llm = ["httpx>=0.24"]
+bridge = ["httpx>=0.24", "funasr", "numpy", "pillow"]
 dev = ["pytest", "pillow"]
 
 [tool.setuptools]

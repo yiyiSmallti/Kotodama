@@ -1,35 +1,38 @@
-"""Bridge: a vLLM-served vision-language model + SenseVoice ASR behind the
-Kotodama protocol.
+"""Bridge: a vision-language model (vLLM, SGLang, or a hosted OpenAI, Anthropic or
+Gemini API) + SenseVoice ASR behind the Kotodama protocol.
 
-    pip install -e ".[bridge]"           # openai, funasr, numpy, pillow
-    vllm serve <your-vl-model> --port 8000 ...
+    pip install -e ".[bridge]"           # httpx, funasr, numpy, pillow
+    vllm serve <your-vl-model> --port 8000 --enable-auto-tool-choice --tool-call-parser <parser>
     python examples/vllm_sensevoice.py --llm http://127.0.0.1:8000/v1 --model <served-model-name>
     cargo run --release -p kotodama-gateway -- --model ws://127.0.0.1:9000 --record sessions
 
+``<parser>`` depends on the model: ``hermes`` for Qwen3-VL, ``qwen4`` for Qwen4,
+see vLLM's "Tool Calling" page. Without one the bridge describes the tool in
+the prompt and reads the calls from the text itself.
+
 Loop per user turn (speech -> SenseVoice, or typed text):
 
-1. look at the newest frame, ask the model for the next step as JSON;
-2. if it asks to ``zoom``, fetch a 1:1 crop of that region from the client and
-   ask again on the crop, then click in crop pixels (exact on 4K screens);
-3. run the actions, wait for their results and the frame that shows the
-   effect, repeat until ``done`` / ``escalate`` / a step limit.
+1. look at the newest frame, ask the model for its next ``computer_use`` calls;
+2. run them in order, waiting for each result; the first that fails ends the batch;
+3. for ``zoom``, fetch a 1:1 crop of that region from the client and ask again on
+   the crop, then click in crop pixels (exact on 4K screens);
+4. repeat on the frame that shows the effect until ``terminate``, a reply
+   without calls, or a step limit.
 
-The model is prompted for 0..1000 normalised coordinates (Qwen-VL / UI-TARS
-convention). Barge-in, stop and physical takeover cancel the running turn.
+Coordinates are 0..1000 of the image, or its pixels for models known to answer
+in those (Claude, GLM-5, Qwen2.5-VL, UI-TARS-1.5, by name); ``--coords`` decides
+for others. Barge-in, stop and physical takeover cancel the running turn.
 
 Only the protocol plumbing of this file is covered by tests (with fake
-models); prompts and the funasr / vLLM calls need checking against your
-models and versions.
+models); the funasr / vLLM calls need checking against your models and versions.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
-import json
+import logging
 import os
-import re
 import sys
 from collections import deque
 from typing import Awaitable, Callable
@@ -37,46 +40,38 @@ from typing import Awaitable, Callable
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from kotodama_model import Audio, CropError, Frame, Session, run  # noqa: E402
+from kotodama_model.computer_use import (  # noqa: E402
+    Call,
+    Reply,
+    coordinates,
+    parse_reply,
+    region,
+    to_action,
+    uses_pixels,
+)
+from kotodama_model.llm import APIS, Model  # noqa: E402
 
-# (label, jpeg) images + prompt -> model text
-Brain = Callable[[list[tuple[str, bytes]], str], Awaitable[str]]
+log = logging.getLogger("vllm_sensevoice")
+
+# (label, jpeg) images + prompt -> the model's reply, parsed or as text
+Brain = Callable[[list[tuple[str, bytes]], str], Awaitable["Reply | str"]]
 # 16 kHz mono s16le -> transcript
 Asr = Callable[[bytes], str]
 
-SYSTEM = """You operate a computer for the user by looking at screenshots.
-Coordinates are integers 0..1000 relative to the image you are given (x right, y down).
-Reply with ONE JSON object and nothing else:
-{"say": "<short spoken reply or empty>",
- "zoom": {"x":..,"y":..,"w":..,"h":..,"target":"<what to find>"} or null,
- "actions": [ {"type":"click","x":..,"y":..,"button":"left","count":1}
-            | {"type":"type","text":"..."} | {"type":"key","combo":"ctrl+s"}
-            | {"type":"scroll","x":..,"y":..,"direction":"down","amount":3}
-            | {"type":"drag","x1":..,"y1":..,"x2":..,"y2":..} | {"type":"wait","ms":500} ],
- "done": true|false,
- "escalate": "<why a stronger planner or the human must take over>" or null}
-Use "zoom" instead of guessing when the target is small (icons, small text): you will get the
-region at full resolution and answer {"x":..,"y":..} inside it. Keep each step short."""
+SYSTEM = """You operate a computer for the user by looking at screenshots and calling computer_use.
+Call it several times in one reply for steps that do not depend on what the screen shows in between.
+Keep any text to one short sentence: it is shown to the user. When the goal is reached, call terminate
+with status success. If you cannot go on without the user, say why and terminate with status failure."""
 
-ZOOM = """This is a full-resolution crop. Find: {target}
-Reply with ONE JSON object: {{"x":..,"y":..}} (0..1000 within THIS image) or {{"x":null,"y":null}} if absent."""
-
-
-def parse_json(text: str) -> dict:
-    """First JSON object in a model reply (tolerates code fences and chatter)."""
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        return {}
-    try:
-        v = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return {}
-    return v if isinstance(v, dict) else {}
+ZOOM = """This is a full-resolution crop of the screen. Find: {target}
+Click on it with computer_use, in coordinates of THIS image. If it is not there, say so without a call."""
 
 
 class VisionAgent(Session):
     brain: Brain
     asr: Asr | None = None
     max_steps = 8
+    pixel_coords = False
     preroll_ms = 300
 
     def __init__(self, ws, start):
@@ -126,8 +121,14 @@ class VisionAgent(Session):
         await self.transcript(text)
         await self.task(text)
 
+    async def ask(self, label: str, image: Frame, prompt: str) -> Reply:
+        units = coordinates(image.width, image.height, self.pixel_coords)
+        r = await self.brain([(label, image.jpeg)], f"{prompt}\n{units}")
+        return parse_reply(r) if isinstance(r, str) else r
+
     async def task(self, goal: str) -> None:
         history: list[str] = []
+        self._cursor: dict | None = None
         for _ in range(self.max_steps):
             frame = await self.wait_frame()
             if frame is None:
@@ -137,64 +138,70 @@ class VisionAgent(Session):
             if self.instructions:
                 prompt += f"Standing instructions: {self.instructions}\n"
             if history:
-                prompt += "So far:\n" + "\n".join(f"- {h}" for h in history[-6:]) + "\n"
-            step = parse_json(await self.brain([("screen", frame.jpeg)], prompt))
-            if not step:
-                history.append("(unparseable reply)")
-                continue
-            if step.get("say"):
-                await self.say(step["say"])
-            if step.get("escalate"):
-                await self.escalate(step["escalate"], {"goal": goal, "history": history, "frame_seq": frame.seq})
-                break
-            ok = True
-            if step.get("zoom"):
-                ok = await self.zoom_click(step["zoom"], frame, history)
-            for a in step.get("actions") or []:
-                if not ok:
+                prompt += "So far (steps marked done have been carried out, do not repeat them):\n"
+                prompt += "\n".join(f"- {h}" for h in history[-6:]) + "\n"
+            reply = await self.ask("screen", frame, prompt)
+            if reply.text:
+                await self.say(reply.text)
+            over = not reply.calls and not reply.error and bool(reply.text)  # a plain answer
+            for call in reply.calls:
+                if call.action in ("terminate", "answer"):
+                    over = True
+                    if call.action == "answer" and call.args.get("text"):
+                        await self.say(str(call.args["text"]))
+                    if call.args.get("status") == "failure":
+                        why = reply.text or str(call.args.get("text") or "the model gave up")
+                        await self.escalate(why, {"goal": goal, "history": history, "frame_seq": frame.seq})
                     break
-                ok = await self.run_action(a, frame, history)
-            if step.get("done"):
+                if not await self.run_call(call, frame, history):
+                    break
+            else:
+                if reply.error or not (reply.calls or reply.text):
+                    history.append(f"(your reply was not used: {reply.error or 'it was empty'})")
+            if over:
                 break
         await self.turn_done()
 
-    async def zoom_click(self, z: dict, frame: Frame, history: list[str]) -> bool:
-        w, h = self.frame_size
-        x, y = self.norm_to_stream(z.get("x", 0), z.get("y", 0))
-        cw, ch = max(int(z.get("w", 100) * w / 1000), 8), max(int(z.get("h", 100) * h / 1000), 8)
+    async def run_call(self, call: Call, frame: Frame, history: list[str]) -> bool:
         try:
-            crop = await self.request_crop(x, y, cw, ch)
+            if call.action == "zoom":
+                return await self.zoom_click(call, frame, history)
+            action = to_action(call, lambda x, y: self.to_px(x, y, *self.frame_size), self._cursor)
+        except ValueError as e:
+            history.append(f"{call}: not run ({e})")
+            return False
+        self._cursor = action.get("at") or action.get("to") or self._cursor
+        return await self.finish(await self.act(action, frame_seq=frame.seq), str(call), history)
+
+    def to_px(self, x: float, y: float, w: int, h: int) -> tuple[int, int]:
+        """The model's coordinates in an image of ``w`` x ``h`` -> its pixels."""
+        right, bottom = (w, h) if self.pixel_coords else (1000, 1000)
+        if not (0 <= x <= right and 0 <= y <= bottom):
+            # Clicking on the nearest edge instead would hit something nobody meant.
+            raise ValueError(f"({x:g}, {y:g}) is outside 0..{right}, 0..{bottom}")
+        x, y = x * w / right, y * h / bottom
+        return min(max(int(x), 0), w - 1), min(max(int(y), 0), h - 1)
+
+    async def zoom_click(self, call: Call, frame: Frame, history: list[str]) -> bool:
+        x1, y1, x2, y2 = region(call)
+        x, y = self.to_px(x1, y1, *self.frame_size)
+        right, bottom = self.to_px(x2, y2, *self.frame_size)
+        target = str(call.args.get("text") or "the target")
+        try:
+            crop = await self.request_crop(x, y, max(right - x, 8), max(bottom - y, 8))
         except CropError as e:
             history.append(f"zoom failed: {e}")
             return False
-        reply = parse_json(await self.brain([("zoom", crop.frame.jpeg)], ZOOM.format(target=z.get("target", "the target"))))
-        if reply.get("x") is None or reply.get("y") is None:
-            history.append(f"zoom: {z.get('target')} not found")
+        reply = await self.ask("zoom", crop.frame, ZOOM.format(target=target))
+        click = reply.calls[0] if reply.calls else None
+        if click is None or not click.action.endswith("_click"):
+            history.append(f"zoom: {target} not found")
             return False
-        px = min(max(int(reply["x"] * crop.frame.width / 1000), 0), crop.frame.width - 1)
-        py = min(max(int(reply["y"] * crop.frame.height / 1000), 0), crop.frame.height - 1)
-        action = {"type": "click", "at": {"x": px, "y": py}}
-        return await self.finish(await self.act(action, frame_seq=frame.seq, crop=crop), f"zoom-click {z.get('target')}", history)
-
-    async def run_action(self, a: dict, frame: Frame, history: list[str]) -> bool:
-        pt = lambda kx, ky: dict(zip("xy", self.norm_to_stream(a.get(kx, 0), a.get(ky, 0))))  # noqa: E731
-        t = a.get("type")
-        if t == "click":
-            action = {"type": "click", "at": pt("x", "y"), "button": a.get("button", "left"), "count": int(a.get("count", 1))}
-        elif t == "type":
-            action = {"type": "type_text", "text": str(a.get("text", ""))}
-        elif t == "key":
-            action = {"type": "key", "combo": str(a.get("combo", ""))}
-        elif t == "scroll":
-            action = {"type": "scroll", "at": pt("x", "y"), "direction": a.get("direction", "down"), "amount": int(a.get("amount", 3))}
-        elif t == "drag":
-            action = {"type": "drag", "from": pt("x1", "y1"), "to": pt("x2", "y2")}
-        elif t == "wait":
-            action = {"type": "wait", "duration_ms": int(a.get("ms", 500))}
-        else:
-            history.append(f"unknown action {t!r}")
-            return False
-        return await self.finish(await self.act(action, frame_seq=frame.seq), json.dumps(action), history)
+        # A bad coordinate ends up in the history like any other: see run_call.
+        action = to_action(click, lambda x, y: self.to_px(x, y, crop.frame.width, crop.frame.height))
+        self._cursor = None  # known in pixels of the crop only
+        what = f"{call}: found it in the crop and did {click.action} on it"
+        return await self.finish(await self.act(action, frame_seq=frame.seq, crop=crop), what, history)
 
     async def finish(self, action_id: str, what: str, history: list[str]) -> bool:
         """Waits for the action's result and the first frame showing its effect."""
@@ -222,24 +229,12 @@ class VisionAgent(Session):
         return self.latest_frame
 
 
-def vllm_brain(base_url: str, model: str, max_tokens: int = 512) -> Brain:
-    from openai import AsyncOpenAI
+def vllm_brain(base_url: str, model: str, max_tokens: int = 4096, tools: str = "auto", **options) -> Brain:
+    """A brain from :class:`kotodama_model.llm.Model`, which has the other options."""
+    llm = Model(base_url, model, max_tokens=max_tokens, tools=tools, **options)
 
-    client = AsyncOpenAI(base_url=base_url, api_key=os.environ.get("OPENAI_API_KEY", "EMPTY"))
-
-    async def brain(images: list[tuple[str, bytes]], prompt: str) -> str:
-        content = [
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpg).decode()}}
-            for _, jpg in images
-        ]
-        content.append({"type": "text", "text": prompt})
-        r = await client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": content}],
-            max_tokens=max_tokens,
-            temperature=0,
-        )
-        return r.choices[0].message.content or ""
+    async def brain(images: list[tuple[str, bytes]], prompt: str) -> Reply:
+        return await llm([jpeg for _, jpeg in images], prompt)
 
     return brain
 
@@ -265,14 +260,28 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=9000)
-    ap.add_argument("--llm", default="http://127.0.0.1:8000/v1", help="vLLM OpenAI-compatible base URL")
+    ap.add_argument("--llm", default="http://127.0.0.1:8000/v1", help="base URL of the model's API")
+    ap.add_argument("--api", choices=["auto", *APIS], default="auto",
+                    help="what the server speaks; auto: by the address, else OpenAI's chat completions")
     ap.add_argument("--model", required=True, help="served model name")
+    ap.add_argument("--tools", choices=["auto", "api", "prompt"], default="auto",
+                    help="how the model learns of computer_use: from the server, or in the prompt")
+    ap.add_argument("--coords", choices=["auto", "1000", "pixel"], default="auto",
+                    help="what the model's coordinates are: 0..1000, or pixels of the image; auto: by its name")
+    ap.add_argument("--max-tokens", type=int, default=4096, help="per reply, thinking included")
+    ap.add_argument("--reasoning-effort", help="passed on to the server; less thinking acts sooner")
     ap.add_argument("--asr", default="iic/SenseVoiceSmall", help="SenseVoice model id/path; 'none' to disable")
     ap.add_argument("--asr-device", default="cuda:0")
     a = ap.parse_args()
 
+    pixels = uses_pixels(a.model) if a.coords == "auto" else a.coords == "pixel"
+
     class Agent(VisionAgent):
-        brain = staticmethod(vllm_brain(a.llm, a.model))
+        pixel_coords = pixels
+        brain = staticmethod(
+            vllm_brain(a.llm, a.model, a.max_tokens, a.tools, api=a.api,
+                       reasoning_effort=a.reasoning_effort, pixel_coords=pixels)
+        )
         asr = staticmethod(sensevoice_asr(a.asr, a.asr_device)) if a.asr != "none" else None
 
     run(Agent, a.host, a.port)

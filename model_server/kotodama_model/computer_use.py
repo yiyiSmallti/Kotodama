@@ -1,0 +1,595 @@
+"""The ``computer_use`` tool: what vision-language models call, as Kotodama actions.
+
+The tool is the one Qwen's models are shown (``{"action": "left_click",
+"coordinate": [x, y]}``), plus ``zoom`` and a start point for drags. Models
+spell their calls differently, so :func:`parse_reply` takes calls that a server
+has read already, and otherwise reads them from the text, whichever of these
+formats (:data:`_FORMATS`) the model writes:
+
+* JSON: Qwen2.5-VL and Qwen3-VL, InternVL, Llama, Mistral, Kimi K2, Cohere, Hunyuan;
+* XML: Qwen3.5 and later, MiMo, Step, Seed, DeepSeek, MiniMax, GLM, Hunyuan 3 and 4, Kimi K3;
+* Python-like: UI-TARS, Doubao, GLM-4.5V on the desktop, Llama 4, Gemma 4.
+
+A reply is only trusted as far as it can be read: after a call that makes no
+sense, nothing that was planned on top of it is returned.
+"""
+
+from __future__ import annotations
+
+import ast
+import html
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Iterator
+
+TOOL_NAME = "computer_use"
+
+ACTIONS = [
+    "left_click",
+    "double_click",
+    "triple_click",
+    "right_click",
+    "middle_click",
+    "mouse_move",
+    "left_click_drag",
+    "type",
+    "key",
+    "scroll",
+    "zoom",
+    "wait",
+    "terminate",
+]
+
+
+def tool(pixel_coords: bool = False) -> dict:
+    """The definition for the ``tools`` of a chat completion."""
+    unit = "pixels of the image" if pixel_coords else "thousandths of the image's width and height (0..1000), not pixels"
+    return {
+        "type": "function",
+        "function": {
+            "name": TOOL_NAME,
+            "description": f"Use the mouse and keyboard of the user's computer. Coordinates are {unit}.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ACTIONS,
+                        "description": (
+                            "`zoom`: look at `region` in full resolution, then click in that image; use it "
+                            "instead of guessing when the target is small. `terminate`: the task is over."
+                        ),
+                    },
+                    "coordinate": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": (
+                            f"[x, y] for clicks, `mouse_move` and `scroll`; where `left_click_drag` ends. In {unit}."
+                        ),
+                    },
+                    "start_coordinate": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": f"[x, y] where `left_click_drag` starts. In {unit}.",
+                    },
+                    "region": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": f"[x1, y1, x2, y2] for `zoom`. In {unit}.",
+                    },
+                    "text": {"type": "string", "description": "What to `type`, or what to look for in a `zoom`."},
+                    "keys": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": 'Keys to press together for `key`, e.g. ["ctrl", "s"].',
+                    },
+                    "pixels": {
+                        "type": "integer",
+                        "description": "How far to `scroll`: positive is up, negative is down. 100 is one notch.",
+                    },
+                    "time": {"type": "number", "description": "Seconds to `wait`."},
+                    "status": {
+                        "type": "string",
+                        "enum": ["success", "failure"],
+                        "description": "For `terminate`. `failure`: the user or a stronger planner has to take over.",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    }
+
+
+# These answer in pixels of the image, even when told not to: Claude and GLM-5
+# as measured, the others by their documentation.
+_PIXELS = re.compile(r"claude|glm-?5|qwen-?2[._]?5-?vl|ui-?tars-?1[._]5", re.I)
+
+
+def uses_pixels(model: str) -> bool:
+    """Whether the coordinates of this model are best asked for in pixels."""
+    return bool(_PIXELS.search(model))
+
+
+def coordinates(width: int, height: int, pixel_coords: bool = False) -> str:
+    """What to tell the model next to an image. Many models answer in pixels
+    if only the definition of the tool says otherwise."""
+    if pixel_coords:
+        return f"The image is {width}x{height}. Coordinates are its pixels: x to the right, y down."
+    return (
+        "Coordinates are integers 0..1000 relative to the image, x to the right, y down, whatever its "
+        "size in pixels: [0, 0] is the top left corner, [500, 500] the centre, [1000, 1000] the bottom right."
+    )
+
+
+def tool_prompt(tool: dict) -> str:
+    """For servers that cannot take ``tools``: the prompt Qwen's own template writes."""
+    return f"""# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{json.dumps(tool)}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{{"name": <function-name>, "arguments": <args-json-object>}}
+</tool_call>"""
+
+
+# Other names for the same things.
+_ALIASES = {
+    "click": "left_click",
+    "left_single": "left_click",
+    "left_double": "double_click",
+    "left_double_click": "double_click",
+    "right_single": "right_click",
+    "hover": "mouse_move",
+    "move": "mouse_move",
+    "drag": "left_click_drag",
+    "left_drag": "left_click_drag",
+    "hotkey": "key",
+    "press": "key",
+    "input_text": "type",
+    "hscroll": "scroll",
+    "finished": "terminate",
+    "done": "terminate",
+    "fail": "terminate",
+}
+_ACTIONS = {*ACTIONS, "answer"}
+_CLICKS = {
+    "left_click": ("left", 1),
+    "double_click": ("left", 2),
+    "triple_click": ("left", 3),
+    "right_click": ("right", 1),
+    "middle_click": ("middle", 1),
+}
+# Longer waits outlast the bridge's patience for a result; the model can wait again.
+MAX_WAIT_S = 8.0
+
+
+@dataclass
+class Call:
+    """One step of the model: an action of the tool and its arguments."""
+
+    action: str
+    args: dict = field(default_factory=dict)
+
+    def __str__(self) -> str:
+        return f"{self.action} {json.dumps(self.args, ensure_ascii=False)}"
+
+
+@dataclass
+class Reply:
+    """What the model said, and what it wants done, in order."""
+
+    text: str = ""
+    calls: list[Call] = field(default_factory=list)
+    #: Why the rest of the reply was thrown away.
+    error: str | None = None
+
+
+# ---------------------------------------------------------------- reading replies
+
+def _call(name: str, args: Any) -> Call:
+    """A call by the name of the tool, or directly by that of an action."""
+    if not isinstance(args, dict):
+        raise ValueError(f"arguments of {name} are not an object")
+    args = dict(args)
+    raw = str(args.pop("action", None) or name).strip().lower()
+    action = _ALIASES.get(raw, raw)
+    if action not in _ACTIONS:
+        raise ValueError(f"unknown action {raw!r}")
+    if raw == "fail":
+        args.setdefault("status", "failure")
+    if raw == "hscroll":
+        args["horizontal"] = True
+    return Call(action, args)
+
+
+def _json_call(v: Any) -> Call:
+    if not isinstance(v, dict):
+        raise ValueError("not an object")
+    if isinstance(v.get("function"), dict):
+        v = v["function"]
+    args = v.get("arguments", v.get("parameters", v if "action" in v else {}))
+    name = v.get("name") or v.get("tool_name") or ""
+    return _call(str(name), json.loads(args) if isinstance(args, str) else args)
+
+
+def _json_calls(text: str) -> Iterator[Call]:
+    """Objects or lists of them, one after the other; ends at anything else."""
+    decoder, found = json.JSONDecoder(), False
+    while (text := text.lstrip(" \t\r\n;,")).startswith(("{", "[")):
+        v, end = decoder.raw_decode(text)
+        for one in v if isinstance(v, list) else [v]:
+            found = True
+            yield _json_call(one)
+        text = text[end:]
+    if not found:
+        raise ValueError("no call where one was announced")
+
+
+def _arguments(body: str, pattern: re.Pattern, value: Callable[[str], Any] = lambda v: v) -> dict:
+    """The pairs that ``pattern`` finds in ``body``, which has to consist of them."""
+    if rest := pattern.sub("", body).strip():
+        raise ValueError(f"unexpected {rest[:40]!r}")
+    return {m.group(1).strip(): value(m.group(2)) for m in pattern.finditer(body)}
+
+
+def _blocks(text: str, tag: str) -> Iterator[tuple[str, bool]]:
+    """What is inside each ``<tag>``, and whether it has an end: servers may drop the last one."""
+    for m in re.finditer(rf"<{tag}>(.*?)(?:</{tag}>|(?=<{tag}>)|\Z)", text, re.S):
+        yield m.group(1), m.group(0).endswith(">") and "</" in m.group(0)[m.end(1) - m.start() :]
+
+
+_FUNCTION = re.compile(r"\s*<function=([^>\n]+)>(.*)</function>\s*\Z", re.S)
+_PARAMETER = re.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>", re.S)
+_ARG = re.compile(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.S)
+
+
+def _own_lines(v: str) -> str:
+    # Qwen puts values on lines of their own; other line breaks belong to the value.
+    return v[1:-1] if len(v) > 1 and v[0] == v[-1] == "\n" else v
+
+
+def _tool_call(text: str) -> Iterator[Call]:
+    """``<tool_call>`` around JSON, ``<function=..>``, or ``name<arg_key>..``."""
+    # Hunyuan numbers its tags (<arg_key:6124c78e>); Seed has a prefix.
+    text = re.sub(r"<(/?)seed:tool_call>", r"<\1tool_call>", text)
+    if suffix := re.match(r"<tool_calls?(:[^\s>]+)>", text):
+        text = text.replace(suffix.group(1) + ">", ">")
+    text = re.sub(r"\A<tool_calls>\s*(?=<tool_call>)", "", text)
+    for block, closed in _blocks(text, "tool_calls?"):
+        if m := _FUNCTION.match(block):
+            yield _call(m.group(1).strip(), _arguments(m.group(2), _PARAMETER, _own_lines))
+        elif block.lstrip().startswith(("{", "[")):
+            yield from _json_calls(block)
+        elif m := re.match(r"\s*([\w.-]+)\s*(?:=\s*|(\()\s*)?(?=\{)", block):  # Hunyuan, when only prompted
+            args = block[m.end() :].rstrip()
+            yield _call(m.group(1), json.loads(args.removesuffix(")") if m.group(2) else args))
+        elif not closed:  # there may have been more arguments
+            raise ValueError("a call is not complete")
+        else:
+            name, _, args = block.replace("<tool_sep>", "", 1).partition("<arg_key>")
+            yield _call(name.strip(), _arguments("<arg_key>" * bool(args) + args, _ARG))
+
+
+_INVOKE = re.compile(r"<invoke\b(.*?)(?:</invoke>|(?=<invoke\b)|\Z)", re.S)
+_NAMED = re.compile(r"""\s+name\s*=\s*["']?([^"'>\s]+)["']?[^>]*>(.*)\Z""", re.S)
+_NAMED_PARAMETER = re.compile(
+    r"""<parameter\s+name\s*=\s*["']?([^"'>\s]+)["']?[^>]*>(.*?)</parameter>""", re.S
+)
+_ELEMENT = re.compile(r"<(\w+)>(.*?)</\1>", re.S)
+
+
+def _invoke(text: str) -> Iterator[Call]:
+    """``<invoke name=..><parameter name=..>``, whatever is put before the names of the tags."""
+    m3 = "]<]minimax[>["
+    minimax_m3 = m3 in text
+    text = text.replace(m3, "")
+    text = re.sub(r"<(/?)(?:[|｜]\s*DSML\s*[|｜]\s*|steptml:|atem:)", r"<\1", text)
+    entities = text.startswith("<function")  # MiniCPM
+    if entities:
+        text = re.sub(r"<(/?)function\b", r"<\1invoke", text)
+        text = re.sub(r"<(/?)param\b", r"<\1parameter", text)
+
+    def items(v: str) -> Any:
+        return re.findall(r"<item>(.*?)</item>", v, re.S) if v.lstrip().startswith("<item>") else v
+
+    found = False
+    for m in _INVOKE.finditer(text):
+        found = True
+        named = _NAMED.match(m.group(1))
+        if not named or not m.group(0).endswith("</invoke>"):
+            raise ValueError("a call is not complete")
+        name, body = named.groups()
+        if minimax_m3:
+            yield _call(name, _arguments(body, _ELEMENT, items))
+        else:
+            yield _call(name, _arguments(body, _NAMED_PARAMETER, html.unescape if entities else str))
+    if not found:
+        raise ValueError("no call where one was announced")
+
+
+def _marked(text: str, pattern: str) -> Iterator[Call]:
+    """``pattern`` finds the name and the JSON arguments of each call."""
+    pos = 0
+    for m in re.finditer(pattern, text, re.S):
+        args, end = json.JSONDecoder().raw_decode(text, m.end())
+        if m.start() < pos:  # inside the arguments of the call before
+            continue
+        yield _call(re.sub(r"\Afunctions\.|:\d+\Z", "", m.group(1).strip()), args)
+        pos = end
+    if not pos:
+        raise ValueError("no call where one was announced")
+
+
+def _kimi_k2(text: str) -> Iterator[Call]:
+    return _marked(text, r"<\|tool_call_begin\|>(.*?)<\|tool_call_argument_begin\|>\s*")
+
+
+def _deepseek_v3(text: str) -> Iterator[Call]:
+    text = re.sub(r"(<｜tool▁call▁begin｜>)function<｜tool▁sep｜>([^\n<]+)\n```json\n", r"\1\2<｜tool▁sep｜>", text)
+    return _marked(text, r"<｜tool▁call▁begin｜>(.*?)<｜tool▁sep｜>\s*")
+
+
+def _mistral(text: str) -> Iterator[Call]:
+    after = text.removeprefix("[TOOL_CALLS]").lstrip()
+    if after.startswith("["):
+        return _json_calls(after)
+    return _marked(text, r"\[TOOL_CALLS\]\s*([\w.-]+)(?:\[CALL_ID\]\w+)?(?:\[ARGS\])?\s*(?=\{)")
+
+
+def _kimi_k3(text: str) -> Iterator[Call]:
+    """``<|open|>call tool=".."<|sep|><|open|>argument key=".."<|sep|>..``"""
+
+    def tag(m: re.Match) -> str:
+        name = re.sub(r"\Acall\b(\s+tool=)?", lambda c: "invoke" + " name=" * bool(c[1]), m[2])
+        name = re.sub(r"\Aargument\b(\s+key=)?", lambda c: "parameter" + " name=" * bool(c[1]), name)
+        return f"<{'/' * (m[1] == 'close')}{name}>"
+
+    return _invoke(re.sub(r"<\|(open|close)\|>\s*(.*?)\s*<\|sep\|>", tag, text))
+
+
+def _gemma(text: str) -> Iterator[Call]:
+    """``<|tool_call>call:name{key:<|"|>text<|"|>,other:[1,2]}<tool_call|>``"""
+    for m in re.finditer(r"<\|tool_call>(.*?)(?:<tool_call\|>|\Z)", text, re.S):
+        head = re.match(r"\s*(?:call)?:?\s*([\w.-]+)\s*(?=\{)", m.group(1))
+        if not head:
+            raise ValueError("a call without a name")
+        parts = m.group(1)[head.end() :].split('<|"|>')
+        for i, part in enumerate(parts):
+            parts[i] = json.dumps(part) if i % 2 else re.sub(r"([{,]\s*)([A-Za-z_]\w*)\s*:", r'\1"\2":', part)
+        yield _call(head.group(1), json.loads("".join(parts)))
+
+
+_WRITTEN = re.compile(
+    r"(?<![\w.])("
+    + "|".join(sorted({TOOL_NAME} | _ACTIONS | set(_ALIASES), key=len, reverse=True))
+    + r")\(",
+    re.I,
+)
+
+
+def _written(text: str) -> Iterator[Call]:
+    """Calls written like Python: ``click(start_box='(10,20)')``."""
+    pos = 0
+    while m := _WRITTEN.search(text, pos):
+        end = text.find(")", m.end())
+        while end >= 0:
+            try:
+                node = ast.parse(text[m.start() : end + 1], mode="eval").body
+                break
+            except (SyntaxError, ValueError):
+                end = text.find(")", end + 1)
+        if end < 0:
+            raise ValueError(f"{m.group(1)}(...) is not complete")
+        if not isinstance(node, ast.Call) or node.args:
+            raise ValueError(f"{m.group(1)}: arguments without names")
+        yield _call(m.group(1), {k.arg: ast.literal_eval(k.value) for k in node.keywords if k.arg})
+        pos = end + 1
+
+
+def _after(marker: str) -> Callable[[str], Iterator[Call]]:
+    return lambda text: _json_calls(re.sub(rf"\A(?:{marker})", "", text))
+
+
+def _unknown(text: str) -> Iterator[Call]:
+    raise ValueError("it is in a format of the model's own; let the server read it")
+
+
+_JSON_MARKER = r"(?:<\|python_tag\|>|<\|START_ACTION\|>|<\|action_start\|>\s*<\|plugin\|>|functools(?=\[))\s*"
+
+# How a call begins -> what reads the reply from there on. The first in the
+# reply decides, so that text to type may contain any of the others.
+_FORMATS: list[tuple[re.Pattern, Callable[[str], Iterable[Call]]]] = [
+    (re.compile(r"<(?:seed:)?tool_calls?(?::[^\s>]+)?>(?!\s*<invoke\b)"), _tool_call),
+    (re.compile(r"(?:\]<\]minimax\[>\[)?<(?:minimax:)?tool_calls?>\s*(?:\]<\]minimax\[>\[)?<invoke\b"), _invoke),
+    (re.compile(r"<[|｜]\s*DSML|<(?:steptml:|atem:)?invoke\b|<(?:atem:)?function_calls>|<dots_function_call>"), _invoke),
+    (re.compile(r"<function\s*name\s*="), _invoke),
+    (re.compile(r"<\|open\|>\s*(?:tools|call)\b"), _kimi_k3),
+    (re.compile(r"<\|tool_calls?_(?:section_)?begin\|>"), _kimi_k2),
+    (re.compile(r"<｜tool▁calls?▁begin｜>"), _deepseek_v3),
+    (re.compile(r"<\|tool_call_start\|>"), _written),  # LFM2
+    (re.compile(r"\[TOOL_CALLS\]"), _mistral),
+    (re.compile(r"<\|tool_call>"), _gemma),
+    (re.compile(_JSON_MARKER + r"(?=[\[{]\s*[\"{])"), _after(_JSON_MARKER)),
+    (re.compile(r"\A\s*(?:```(?:json)?\s*)?(?=[\[{]\s*[\"{])"), _after(r"\s*(?:```(?:json)?\s*)?")),
+    (_WRITTEN, _written),
+    (re.compile(r"<[|｜][^<>]*(?:tool|call)|<function\b"), _unknown),
+]
+
+# Thinking may mention calls that the model then decides against.
+_THINK = [
+    (
+        r"<(?:\w+:)?(?:think|thought)(?::[^\s>]+)?>|\[THINK\]|<\|START_THINKING\|>"
+        r"|<\|channel>thought|<\|open\|>\s*think\s*<\|sep\|>",
+        "<think>",
+    ),
+    (
+        r"</(?:\w+:)?(?:think|thought)(?::[^\s>]+)?>|\[/THINK\]|<\|END_THINKING\|>"
+        r"|<channel\|>|<\|close\|>\s*think\s*<\|sep\|>",
+        "</think>",
+    ),
+]
+
+
+def _without_thinking(text: str) -> str:
+    for pattern, tag in _THINK:
+        text = re.sub(pattern, tag, text)
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    return text.rpartition("</think>")[2].partition("<think>")[0].strip()
+
+
+def parse_reply(text: str | None, calls: Iterable[tuple[str, Any]] | None = None, *, complete: bool = True) -> Reply:
+    """Reads a model's reply.
+
+    ``calls`` are those that the server read already, if any: names of functions
+    and their arguments, as an object or as JSON.
+    ``complete`` is false if the reply was cut off: none of it is acted on then.
+    """
+    r = Reply()
+    if not complete:
+        r.error = "the reply was cut off"
+        return r
+    text = _without_thinking(text or "")
+    calls = list(calls or ())
+    try:
+        if calls:
+            r.text = text
+            for name, args in calls:
+                r.calls.append(_call(name, json.loads(args or "{}") if isinstance(args, str) else args))
+            return r
+        found = [(m.start(), i) for i, (p, _) in enumerate(_FORMATS) if (m := p.search(text))]
+        if not found:
+            r.text = text
+            return r
+        start, i = min(found)
+        read = _FORMATS[i][1]
+        if read not in (_written, _unknown):  # there it is a "Thought: .. Action:"
+            said = text[:start]
+            if read is _tool_call:  # some explain themselves afterwards
+                said += text[start:].rpartition("</tool_call>")[2] if "</tool_call>" in text else ""
+            said = re.sub(r"<\|(?:open|close)\|>\s*\w+\s*<\|sep\|>|<\|?[^<>|]*\|>|</?tool_calls>", "", said)
+            r.text = said.strip()
+        for c in read(text[start:]):
+            r.calls.append(c)
+    except (ValueError, SyntaxError) as e:
+        r.error = f"cannot read a call: {e}"
+    return r
+
+
+# ---------------------------------------------------------------- actions
+
+
+def _numbers(v: Any) -> list[float]:
+    """All numbers of ``[1, 2]``, ``"(1,2)"``, ``"<point>1 2</point>"`` ..."""
+    return [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", v if isinstance(v, str) else json.dumps(v))]
+
+
+def _point(args: dict, *names: str) -> tuple[float, float] | None:
+    for name in names:
+        if args.get(name) in (None, "", []):
+            continue
+        n = _numbers(args[name])
+        if name == "box_2d":  # Gemini's: y before x
+            n = [v for pair in zip(n[1::2], n[::2]) for v in pair]
+        if len(n) == 2:
+            return n[0], n[1]
+        if len(n) == 4:  # a box: its centre
+            return (n[0] + n[2]) / 2, (n[1] + n[3]) / 2
+        raise ValueError(f"{name} is not a point: {args[name]!r}")
+    if "coordinate" in names and args.get("x") is not None and args.get("y") is not None:
+        return float(args["x"]), float(args["y"])
+    return None
+
+
+_AT = ("coordinate", "point", "start_box", "bbox_2d", "box_2d")
+
+
+def region(call: Call) -> tuple[float, float, float, float]:
+    """The box to zoom into: left, top, right, bottom."""
+    n = _numbers(call.args.get("region") or call.args.get("coordinate") or [])
+    if len(n) != 4:
+        raise ValueError("zoom needs region [x1, y1, x2, y2]")
+    return min(n[0], n[2]), min(n[1], n[3]), max(n[0], n[2]), max(n[1], n[3])
+
+
+def _combo(v: Any) -> str:
+    if isinstance(v, str) and v.strip().startswith("[") and v.strip().endswith("]"):
+        try:
+            v = ast.literal_eval(v.strip())
+        except (ValueError, SyntaxError):
+            raise ValueError(f"cannot read the keys {v!r}") from None
+    keys = v if isinstance(v, list) else str(v or "").split()
+    keys = [str(k).strip() for k in keys if str(k).strip()]
+    if not keys:
+        raise ValueError("key needs keys")
+    return "+".join(keys)
+
+
+def _scroll(args: dict) -> tuple[str, int]:
+    direction = str(args.get("direction") or args.get("scroll_direction") or "").lower()
+    amount = _numbers(args.get("pixels", args.get("step", args.get("scroll_amount", args.get("amount", 5)))))
+    n = amount[0] if amount else 5
+    if direction not in ("up", "down", "left", "right"):
+        if "pixels" not in args or n == 0:
+            raise ValueError("scroll needs pixels other than 0, or a direction")
+        if args.get("horizontal"):
+            direction = "left" if n > 0 else "right"
+        else:
+            direction = "up" if n > 0 else "down"
+    # Small numbers are notches of the wheel already, whatever the model was told.
+    n = abs(n)
+    return direction, min(max(round(n / 100 if n > 20 else n), 1), 30)
+
+
+def to_action(call: Call, to_px: Callable[[float, float], tuple[int, int]], cursor: dict | None = None) -> dict:
+    """The Kotodama action for a call; ``to_px`` maps the model's coordinates to pixels.
+
+    ``cursor`` is where the last action left the pointer, for drags that only
+    name their end. Raises ``ValueError`` if the call makes no sense.
+    ``zoom``, ``terminate`` and ``answer`` are not actions on the desktop.
+    """
+    a, args = call.action, call.args
+
+    def at(*names: str) -> dict | None:
+        p = _point(args, *names)
+        return None if p is None else dict(zip("xy", to_px(*p)))
+
+    if a in _CLICKS:
+        button, count = _CLICKS[a]
+        p = at(*_AT)
+        if p is None:
+            raise ValueError(f"{a} needs a coordinate")
+        return {"type": "click", "at": p, "button": button, "count": count}
+    if a == "mouse_move":
+        p = at(*_AT)
+        if p is None:
+            raise ValueError("mouse_move needs a coordinate")
+        return {"type": "mouse_move", "to": p}
+    if a == "left_click_drag":
+        end = at("end_box", "end_point", "end_coordinate", "coordinate")
+        start = at("start_coordinate", "start_box", "start_point") or cursor
+        if start is None or end is None:
+            raise ValueError("left_click_drag needs start_coordinate and coordinate")
+        return {"type": "drag", "from": start, "to": end}
+    if a == "type":
+        text = args.get("text", args.get("content"))
+        if text is None or text == "":
+            raise ValueError("type needs text")
+        return {"type": "type_text", "text": str(text)}
+    if a == "key":
+        return {"type": "key", "combo": _combo(args.get("keys", args.get("key", args.get("text"))))}
+    if a == "scroll":
+        direction, amount = _scroll(args)
+        action = {"type": "scroll", "direction": direction, "amount": amount}
+        p = at(*_AT)
+        return action if p is None else {**action, "at": p}
+    if a == "wait":
+        n = _numbers(args.get("time", args.get("duration", 1)))
+        return {"type": "wait", "duration_ms": round(min(max(n[0] if n else 1, 0), MAX_WAIT_S) * 1000)}
+    raise ValueError(f"{a} is not an action on the desktop")

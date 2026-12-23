@@ -49,15 +49,60 @@ run(MyAgent, port=9000)
 ## 例子
 
 - `examples/echo_agent.py`：不需要模型，只认几条打字命令（`click X Y`、`zoom X Y W H CX CY`、`escalate 原因`），用来联调。
-- `examples/vllm_sensevoice.py`：用 vLLM（OpenAI 兼容接口）跑视觉语言模型，用 SenseVoice 做语音识别。
-  模型输出 0..1000 坐标的 JSON；目标太小时先 `zoom` 要高清裁剪，再在裁剪图里点。
+- `examples/vllm_sensevoice.py`：用 vLLM 或在线接口跑视觉语言模型，用 SenseVoice 做语音识别。
+  模型调用 Qwen 式的 `computer_use` 工具，一次可以给出好几步，按顺序执行，有一步没成功就停下来重新看屏幕；
+  目标太小时先 `zoom` 要高清裁剪，再在裁剪图里点。
 
 ```bash
 pip install -e ".[bridge]"
-vllm serve <你的 VL 模型> --port 8000
+vllm serve <你的 VL 模型> --port 8000 --enable-auto-tool-choice --tool-call-parser <解析器>
 python examples/vllm_sensevoice.py --llm http://127.0.0.1:8000/v1 --model <served-model-name>
 cargo run --release -p kotodama-gateway -- --model ws://127.0.0.1:9000 --record sessions
 ```
 
-> 测试只覆盖了 `vllm_sensevoice.py` 的协议流程，模型部分用的是假的。提示词、funasr 和 vLLM 的调用方式
+### 接不同的模型
+
+一般只要给地址和模型名。接口、调用格式和坐标单位由 `kotodama_model/llm.py` 和 `computer_use.py` 处理，
+最后都变成同样的 Kotodama 动作。
+
+**接口**（`--api`，默认 `auto`）
+
+| 接口 | 用在哪 | 什么时候要自己写 |
+|---|---|---|
+| `chat` | vLLM、SGLang、Ollama 和大多数在线服务 | 不用，默认就是它 |
+| `responses` | OpenAI 的新接口 | 想用时加 `--api responses` |
+| `anthropic` | Claude 的 Messages 接口 | 官方地址自动识别，中转地址要写 |
+| `gemini` | Gemini 的 `generateContent` | 官方地址自动识别，中转地址要写 |
+
+密钥从环境变量读：`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`。
+
+```bash
+python examples/vllm_sensevoice.py --llm https://api.anthropic.com --model <Claude 模型名>
+```
+
+**调用格式**（`--tools`，默认 `auto`）
+
+先用标准的工具参数，由服务端按模型自己的格式转换。服务端不支持、返回 400 时，自动改成把工具写进提示词，
+再从文字里读出动作。能读的格式：
+
+| 写法 | 模型 |
+|---|---|
+| JSON | Qwen2.5-VL、Qwen3-VL、InternVL、Llama、Mistral、Kimi K2、Cohere、混元 A13B、DeepSeek V3 |
+| XML | Qwen3.5 以后（含 Qwen4）、MiMo、Step、Seed、DeepSeek V3.2 以后、MiniMax、GLM、混元 3 和 4、Kimi K3、MiniCPM、Muse |
+| 函数 | UI-TARS、豆包、GLM-4.5V 桌面版、Llama 4、LFM2、Gemma 4 |
+
+自己用 vLLM 跑时最好打开它的工具解析，例如 Qwen4 用 `--tool-call-parser qwen4 --reasoning-parser qwen4`，
+Qwen3-VL 用 `hermes`。UI-TARS、豆包和 GLM-4.5V 桌面版直接加 `--tools prompt`。
+
+读不懂或者没写完的调用不会执行，它后面的也不会。
+
+**坐标**（`--coords`，默认 `auto`）
+
+Claude、GLM-5、Qwen2.5-VL、UI-TARS-1.5 按图片像素，其余按 0..1000，看模型名判断。给模型起了别的名字、
+点的位置整体偏移，或者记录里总出现 `is outside 0..1000` 时，自己指定 `--coords pixel` 或 `--coords 1000`。
+
+会思考的模型反应慢，可以用 `--reasoning-effort` 调低（取值看模型）。`--max-tokens` 包含思考的部分，
+回复被截断时，里面的动作一个都不执行。
+
+> 测试只覆盖了 `vllm_sensevoice.py` 的协议流程，以及各种格式和接口的样例，模型是假的。funasr 和 vLLM 的调用方式
 > 需要按你实际用的模型和版本再核对一遍。
