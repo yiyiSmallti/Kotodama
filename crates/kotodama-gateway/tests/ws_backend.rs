@@ -21,6 +21,7 @@ enum Seen {
     Audio(usize),
     Result(ActionResult),
     Text(String),
+    Interrupt(u64),
     Crop(CropInfo),
     CropImage(u32, usize),
 }
@@ -62,6 +63,7 @@ async fn fake_model() -> (
                     ModelInput::ActionResult(r) => Seen::Result(r),
                     ModelInput::UserText { text, .. } => Seen::Text(text),
                     ModelInput::Crop(info) => Seen::Crop(info),
+                    ModelInput::Interrupt { interrupt_id, .. } => Seen::Interrupt(interrupt_id),
                     _ => continue,
                 },
                 Message::Binary(b) => match MediaPacket::decode(&b).unwrap() {
@@ -235,6 +237,7 @@ async fn external_model_roundtrip() {
         },
         frame_seq: Some(29),
         crop: None,
+        after_interrupt: None,
     };
     say.send(Message::Text(
         serde_json::to_string(&act("ok", 10, 10)).unwrap().into(),
@@ -367,6 +370,7 @@ async fn external_model_roundtrip() {
         },
         frame_seq: Some(29),
         crop: Some("c1".into()),
+        after_interrupt: None,
     };
     say.send(Message::Text(
         serde_json::to_string(&in_crop("c-ok", 199, 99))
@@ -400,6 +404,83 @@ async fn external_model_roundtrip() {
             assert!(r.error.unwrap().contains("outside crop"));
         }
         _ => unreachable!(),
+    }
+}
+
+/// The model sends an action, and the user interrupts before it gets here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_action_that_crosses_an_interrupt_does_not_run() {
+    let model = fake_model().await;
+    let (model_url, mut seen, say) = (model.0, model.1, model.2);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw = format!("ws://{}", l.local_addr().unwrap());
+    tokio::spawn(serve(
+        l,
+        SessionConfig::new(BackendConfig::Ws { url: model_url }),
+    ));
+    let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
+    let (mut ctx, mut crx) = ws.split();
+    let hello = ClientMsg::Hello {
+        protocol: PROTOCOL_VERSION,
+        stream: StreamConfig {
+            geometry: StreamGeometry::new(Size::new(100, 100), Size::new(100, 100)),
+            max_fps: 1.0,
+            idle_fps: 1.0,
+            audio: None,
+            platform: "test".into(),
+        },
+        instructions: None,
+    };
+    ctx.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+        .await
+        .unwrap();
+    let act = |id: &str, after_interrupt| {
+        let o = ModelOutput::Action {
+            action_id: id.into(),
+            action: Action::MouseMove {
+                to: Point::new(1, 1),
+            },
+            frame_seq: None,
+            crop: None,
+            after_interrupt,
+        };
+        say.send(Message::Text(serde_json::to_string(&o).unwrap().into()))
+            .unwrap();
+    };
+
+    for n in 1..=2u64 {
+        let stop = ClientMsg::Stop {
+            ts_us: 0,
+            reason: None,
+        };
+        ctx.send(Message::Text(serde_json::to_string(&stop).unwrap().into()))
+            .await
+            .unwrap();
+        // The gateway has sent the interrupt, so what comes now is late for sure.
+        match next_seen(&mut seen, |s| matches!(s, Seen::Interrupt(_))).await {
+            Seen::Interrupt(id) => assert_eq!(id, n),
+            _ => unreachable!(),
+        }
+        let old = format!("old-{n}");
+        act(&old, Some(n - 1));
+        // The model hears that it did not run, once.
+        act(&old, Some(n - 1));
+        act(&format!("new-{n}"), Some(n));
+        // A model that knows nothing of interrupt ids can still act.
+        act(&format!("plain-{n}"), None);
+        let mut ran = Vec::new();
+        while ran.len() < 2 {
+            if let Ok(GatewayMsg::Action { action_id, .. }) = next_client(&mut crx).await {
+                ran.push(action_id);
+            }
+        }
+        assert_eq!(ran, [format!("new-{n}"), format!("plain-{n}")]);
+        match next_seen(&mut seen, |s| matches!(s, Seen::Result(_))).await {
+            Seen::Result(r) => {
+                assert_eq!((r.action_id, r.status), (old, ActionStatus::Cancelled))
+            }
+            _ => unreachable!(),
+        }
     }
 }
 

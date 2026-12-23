@@ -21,6 +21,7 @@ struct ModelState {
     audio_ms: u64,
     last_frame: Option<u32>,
     next_id: u64,
+    last_interrupt: u64,
 }
 
 impl ModelState {
@@ -59,6 +60,7 @@ impl ModelState {
                     },
                     frame_seq: self.last_frame,
                     crop: None,
+                    after_interrupt: Some(self.last_interrupt),
                 });
             }
         }
@@ -100,7 +102,12 @@ async fn main() -> anyhow::Result<()> {
                             Vec::new()
                         }
                         Ok(ModelInput::UserText { text, .. }) => st.on_text(&text),
-                        Ok(ModelInput::Interrupt { reason, .. }) => {
+                        Ok(ModelInput::Interrupt {
+                            reason,
+                            interrupt_id,
+                            ..
+                        }) => {
+                            st.last_interrupt = interrupt_id;
                             eprintln!("interrupted: {reason}");
                             Vec::new()
                         }
