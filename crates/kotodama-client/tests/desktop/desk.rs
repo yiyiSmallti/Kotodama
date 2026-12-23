@@ -583,7 +583,9 @@ impl Window {
     pub fn clear(&mut self) {
         let to = self.program.stdin.as_mut().unwrap();
         writeln!(to, "clear").unwrap();
-        self.wait_for("clear").expect("the window hangs");
+        // An input method that has only just begun can keep it busy for quite a while.
+        let most = Duration::from_secs(30);
+        self.hears(most, "clear").expect("the window hangs");
         self.heard.lock().unwrap().clear();
     }
 
@@ -600,8 +602,12 @@ impl Window {
     }
 
     fn wait_for(&self, start: &str) -> Option<String> {
+        self.hears(Duration::from_secs(5), start)
+    }
+
+    fn hears(&self, most: Duration, start: &str) -> Option<String> {
         let begun = Instant::now();
-        while begun.elapsed() < Duration::from_secs(5) {
+        while begun.elapsed() < most {
             if let Some(l) = self.heard().into_iter().find(|l| l.starts_with(start)) {
                 return Some(l);
             }

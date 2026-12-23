@@ -48,7 +48,6 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           KOTODAMA_DESKTOP: 1
-          ROUNDS: 3
           RUST_LOG: warn,kotodama_client::hand=debug,kotodama_overlay=debug
 
   python:
