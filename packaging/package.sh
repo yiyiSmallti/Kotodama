@@ -49,6 +49,7 @@ fi
 cp config/kotodama.example.toml "$stage/kotodama.toml"
 cp config/policy.example.toml README.md LICENSE THIRD-PARTY.md "$stage/"
 cp packaging/INSTALL.md "$stage/"
+cp -r licenses "$stage/"
 cp docs/realtime-model-protocol.md docs/virtual-mouse.md "$stage/"
 
 cd dist

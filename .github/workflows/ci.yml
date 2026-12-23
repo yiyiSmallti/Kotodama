@@ -22,14 +22,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p kotodama-client --features native,mic,speaker,overlay,kill-switch --all-targets -- -D warnings
-      - name: Clippy for macOS and Windows (type-check only; release.yml builds them for real)
-        run: |
-          for t in aarch64-apple-darwin x86_64-pc-windows-msvc; do
-            rustup target add "$t"
-            cargo clippy --target "$t" -p kotodama-client -p kotodama-overlay -p kotodama-gateway -p kotodama-train \
-              --features kotodama-client/native,kotodama-client/mic,kotodama-client/speaker,kotodama-client/overlay,kotodama-client/kill-switch \
-              --all-targets -- -D warnings
-          done
       - run: cargo test --workspace
 
   # The model and a user work at the same time, on the real thing.
@@ -43,7 +35,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # Not from Linux: the cryptography behind wss:// is C, which needs the headers of the system.
+      - name: Clippy
+        if: matrix.os != 'macos-15'
+        shell: bash
+        run: |
+          cargo clippy -p kotodama-client -p kotodama-overlay -p kotodama-gateway -p kotodama-train \
+            --features kotodama-client/native,kotodama-client/mic,kotodama-client/speaker,kotodama-client/overlay,kotodama-client/kill-switch \
+            --all-targets -- -D warnings
+      - run: cargo test -p kotodama-client -p kotodama-gateway --test wss --test closing
+        if: ${{ !cancelled() }}
       - run: cargo test -p kotodama-client -p kotodama-overlay --features kotodama-client/native,kotodama-client/overlay --lib
+        if: ${{ !cancelled() }}
       - run: cargo test -p kotodama-client --features native,overlay --test desktop
         if: ${{ !cancelled() }}
         env:

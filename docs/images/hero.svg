@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+  <title id="t">Kotodama 示意图</title>
+  <desc id="d">同一个桌面上，左边的窗口里用户在写周报，右边的窗口里模型用自己的橙色指针填报销单，屏幕顶部的灵动岛显示模型正在说的话。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b2436"/><stop offset="1" stop-color="#2d2836"/></linearGradient>
+    <clipPath id="screen"><rect width="1200" height="640" rx="20"/></clipPath>
+    <filter id="blur" x="-10%" y="-10%" width="120%" height="120%"><feGaussianBlur stdDeviation="9"/></filter>
+  </defs>
+  <g clip-path="url(#screen)">
+    <rect width="1200" height="640" fill="url(#bg)"/>
+    <rect width="1200" height="640" rx="20" fill="none" stroke="#ffcb99" stroke-width="14" opacity=".55" filter="url(#blur)"/>
+    <rect x="1" y="1" width="1198" height="638" rx="19" fill="none" stroke="#ffcb99" stroke-width="2" opacity=".8"/>
+
+    <!-- island -->
+    <rect x="410" y="20" width="380" height="50" rx="25" fill="#0b0c0f" stroke="#fff" stroke-opacity=".14"/>
+    <g fill="#ffcb99"><circle cx="440" cy="37" r="2"/><circle cx="448" cy="41" r="2"/><circle cx="432" cy="41" r="2"/><circle cx="452" cy="49" r="1.7"/><circle cx="428" cy="49" r="1.7"/><circle cx="440" cy="46" r="2.4"/><circle cx="446" cy="55" r="1.7"/><circle cx="434" cy="55" r="1.7"/></g>
+    <text x="616" y="51" fill="#f4f5f7" font-size="18" text-anchor="middle">日期填好了，接着填金额。</text>
+
+    <!-- the user's window -->
+    <text x="70" y="124" fill="#9ccbff" font-size="19" font-weight="600">你：继续写周报</text>
+    <rect x="70" y="152" width="500" height="420" rx="12" fill="#05070c" opacity=".45" filter="url(#blur)"/>
+    <rect x="70" y="142" width="500" height="420" rx="12" fill="#f8f9fb"/>
+    <path d="M70 180v-26a12 12 0 0 1 12-12h476a12 12 0 0 1 12 12v26z" fill="#e6e9ef"/>
+    <g fill="#b9c0cc"><circle cx="92" cy="161" r="5.5"/><circle cx="110" cy="161" r="5.5"/><circle cx="128" cy="161" r="5.5"/></g>
+    <text x="320" y="167" fill="#5a6372" font-size="15" text-anchor="middle">周报</text>
+    <text x="104" y="232" fill="#1c222c" font-size="25" font-weight="700">本周进展</text>
+    <g fill="#3a4250" font-size="18"><text x="104" y="278">1. 首页改版已经上线</text><text x="104" y="314">2. 登录慢的问题查清了，周四修复</text><text x="104" y="350">3. 下周开始做</text></g>
+    <rect x="220" y="333" width="2.5" height="22" fill="#2f7fd6"/>
+    <path transform="translate(420 440) scale(1.6)" d="M0 0V17L4 13.2 6.8 19.4 9.6 18.2 6.9 12.2H12.4Z" fill="#111" stroke="#fff" stroke-width="1.3"/>
+
+    <!-- the model's window -->
+    <text x="630" y="124" fill="#ffcb99" font-size="19" font-weight="600">模型：同时帮你填报销单</text>
+    <rect x="630" y="152" width="500" height="420" rx="12" fill="#05070c" opacity=".45" filter="url(#blur)"/>
+    <rect x="630" y="142" width="500" height="420" rx="12" fill="#f8f9fb"/>
+    <path d="M630 180v-26a12 12 0 0 1 12-12h476a12 12 0 0 1 12 12v26z" fill="#e6e9ef"/>
+    <g fill="#b9c0cc"><circle cx="652" cy="161" r="5.5"/><circle cx="670" cy="161" r="5.5"/><circle cx="688" cy="161" r="5.5"/></g>
+    <text x="880" y="167" fill="#5a6372" font-size="15" text-anchor="middle">报销单</text>
+    <g fill="#5a6372" font-size="16"><text x="664" y="228">开票日期</text><text x="664" y="316">金额</text><text x="664" y="404">类别</text></g>
+    <g fill="#fff" stroke="#ccd2dc"><rect x="664" y="240" width="432" height="44" rx="7"/><rect x="664" y="328" width="432" height="44" rx="7" stroke="#e79a4e" stroke-width="2"/><rect x="664" y="416" width="432" height="44" rx="7"/></g>
+    <g fill="#1c222c" font-size="18"><text x="680" y="268">2026-12-18</text><text x="680" y="356">1,286.00</text></g>
+    <text x="680" y="444" fill="#8d95a3" font-size="18">请选择</text>
+    <rect x="996" y="492" width="100" height="42" rx="8" fill="#dfe3ea"/><text x="1046" y="519" fill="#5a6372" font-size="17" text-anchor="middle">提交</text>
+    <circle cx="840" cy="350" r="20" fill="none" stroke="#e79a4e" stroke-width="2" opacity=".6"/>
+    <path transform="translate(840 350) scale(2.3)" d="M14.2 5.9C14.9 6.2 14.8 7.2 14.1 7.4L8.6 8.9C8.3 9 8 9.2 7.9 9.6L6.3 15C6.1 15.7 5.1 15.8 4.8 15.1L-.2 .6C-.5 0 .1-.5 .6-.2Z" fill="#f0964a" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>
+    <text x="600" y="608" fill="#c5ccd8" font-size="17" text-anchor="middle">同一台电脑，两只鼠标。随时开口打断，或按 Esc 让它停手。</text>
+  </g>
+</svg>

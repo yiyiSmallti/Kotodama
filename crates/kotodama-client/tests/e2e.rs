@@ -440,8 +440,12 @@ async fn physical_takeover_stops_the_model_locally() {
     h.say("click 100 50; drag 10 10 300 200").await;
     h.wait_for(|m| matches!(m, GatewayMsg::TurnDone)).await;
     let log = h.log.clone();
-    wait_until(|| log.lock().unwrap().log.len() >= 4).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let dropped = |l: &String| l == "button left release";
+    wait_until(|| log.lock().unwrap().log.last().is_some_and(dropped)).await;
+    // For `grace_ms` after the drag a single jump of the cursor is not the user's.
+    let grace = TakeoverConfig::default().grace_ms;
+    tokio::time::sleep(Duration::from_millis(grace + 50)).await;
+    h.silent(|m| matches!(m, GatewayMsg::Cancel { .. }));
 
     h.say("wait 5000; type should-not-run").await;
     h.wait_for(|m| matches!(m, GatewayMsg::Action { .. })).await;
@@ -601,6 +605,9 @@ async fn other_words_settle_a_question() {
     let mut h = Harness::start().await;
     h.say("type sudo ls; type second").await;
     let id = h.asked().await;
+    // The rest of the plan has to be there too: an action that crosses the
+    // interrupt on its way from the model counts as a new one.
+    h.wait_for(|m| matches!(m, GatewayMsg::TurnDone)).await;
     h.say("type instead").await;
     h.wait_for(is_cancel("new_user_text")).await;
     // A late yes changes nothing.

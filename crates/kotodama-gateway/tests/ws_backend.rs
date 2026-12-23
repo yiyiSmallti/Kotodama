@@ -1,13 +1,14 @@
 //! Gateway <-> external model over the WebSocket model protocol, with a raw
 //! protocol-level client (no kotodama-client), to pin the wire behaviour.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use kotodama_gateway::{serve, BackendConfig, SessionConfig};
 use kotodama_proto::*;
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -25,13 +26,20 @@ enum Seen {
 }
 
 /// Fake model: reports inputs on `seen`, sends whatever arrives on `say`.
-/// Reads video slowly to force the gateway's latest-only dropping.
+/// It reads nothing while somebody holds the lock.
 async fn fake_model() -> (
     String,
     mpsc::UnboundedReceiver<Seen>,
     mpsc::UnboundedSender<Message>,
+    Arc<Mutex<()>>,
 ) {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reading = Arc::new(Mutex::new(()));
+    let may_read = reading.clone();
+    // Without a fixed size the system lets the buffer grow, on Linux to many MB.
+    let l = TcpSocket::new_v4().unwrap();
+    l.set_recv_buffer_size(64 << 10).unwrap();
+    l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let l = l.listen(1).unwrap();
     let url = format!("ws://{}", l.local_addr().unwrap());
     let (seen_tx, seen) = mpsc::unbounded_channel();
     let (say, mut say_rx) = mpsc::unbounded_channel::<Message>();
@@ -57,10 +65,7 @@ async fn fake_model() -> (
                     _ => continue,
                 },
                 Message::Binary(b) => match MediaPacket::decode(&b).unwrap() {
-                    MediaPacket::Video(f) => {
-                        tokio::time::sleep(Duration::from_millis(40)).await; // slow consumer
-                        Seen::Frame(f.seq)
-                    }
+                    MediaPacket::Video(f) => Seen::Frame(f.seq),
                     MediaPacket::AudioIn(a) => Seen::Audio(a.samples.len()),
                     MediaPacket::Crop(f) => Seen::CropImage(f.seq, f.jpeg.len()),
                     _ => continue,
@@ -68,9 +73,10 @@ async fn fake_model() -> (
                 _ => continue,
             };
             let _ = seen_tx.send(s);
+            drop(may_read.lock().await);
         }
     });
-    (url, seen, say)
+    (url, seen, say, reading)
 }
 
 async fn next_seen(rx: &mut mpsc::UnboundedReceiver<Seen>, f: impl Fn(&Seen) -> bool) -> Seen {
@@ -106,7 +112,7 @@ where
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_model_roundtrip() {
-    let (model_url, mut seen, say) = fake_model().await;
+    let (model_url, mut seen, say, reading) = fake_model().await;
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw = format!("ws://{}", l.local_addr().unwrap());
     tokio::spawn(serve(
@@ -140,14 +146,18 @@ async fn external_model_roundtrip() {
         matches!(next_seen(&mut seen, |s| matches!(s, Seen::Start(_))).await, Seen::Start(s) if s.geometry == geometry)
     );
 
-    // Burst 30 frames: the slow model must see the last one, with drops reported.
+    // Burst 30 frames at a model that has stopped reading: it must see the last one, with
+    // drops reported. Each is more than the sockets buffer (4 MB to send by default), so that
+    // the gateway gets stuck on the first one it passes on, however many it drops.
+    let stalled = reading.lock().await;
+    let jpeg = vec![0xff; 8 << 20];
     for seq in 0..30u32 {
         let f = VideoFrame {
             seq,
             ts_us: seq as u64 * 1000,
             width: 500,
             height: 500,
-            jpeg: vec![0xff, 0xd8],
+            jpeg: jpeg.clone(),
         };
         ctx.send(Message::Binary(MediaPacket::Video(f).encode().into()))
             .await
@@ -163,6 +173,19 @@ async fn external_model_roundtrip() {
     ctx.send(Message::Binary(MediaPacket::AudioIn(audio).encode().into()))
         .await
         .unwrap();
+    // The gateway takes messages in order: once it answers this one, it has got the audio.
+    ctx.send(Message::Text(
+        serde_json::to_string(&ClientMsg::Ping { ts_us: 7 })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        next_client(&mut crx).await,
+        Ok(GatewayMsg::Pong { ts_us: 7 })
+    ));
+    drop(stalled);
     // Every frame is either delivered or reported as dropped, and the newest always arrives.
     let (mut frames, mut dropped, mut audio_samples) = (0u32, 0u32, 0usize);
     timeout(Duration::from_secs(5), async {
@@ -183,7 +206,7 @@ async fn external_model_roundtrip() {
     .await
     .expect("frame 29 not delivered");
     assert_eq!(frames + dropped, 30, "frames {frames} + dropped {dropped}");
-    assert!(frames < 30, "a slow model should not receive a backlog");
+    assert!(frames < 30, "a stalled model should not receive a backlog");
     assert_eq!(
         audio_samples, 320,
         "audio is never dropped and overtakes the video backlog"
@@ -399,7 +422,7 @@ where
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn echo_of_model_speech_does_not_barge_in() {
-    let (model_url, mut seen, say) = fake_model().await;
+    let (model_url, mut seen, say, _) = fake_model().await;
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw = format!("ws://{}", l.local_addr().unwrap());
     tokio::spawn(serve(

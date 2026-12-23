@@ -12,11 +12,10 @@ use tracing::{debug, warn};
 use super::{BackendEnd, ModelEvent, ModelIn};
 
 pub async fn spawn(url: &str, start: ModelInput, end: BackendEnd) -> anyhow::Result<()> {
-    let (ws, _) = tokio_tungstenite::connect_async(url).await?;
-    // Frames are small and latency matters more than throughput.
-    if let tokio_tungstenite::MaybeTlsStream::Plain(s) = ws.get_ref() {
-        let _ = s.set_nodelay(true);
-    }
+    // For wss://. Fails if there is a provider already, which is as good.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // No Nagle, with or without TLS: frames are small and latency matters more than throughput.
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true).await?;
     let (mut sink, mut stream) = ws.split();
     sink.send(Message::Text(serde_json::to_string(&start)?.into()))
         .await?;

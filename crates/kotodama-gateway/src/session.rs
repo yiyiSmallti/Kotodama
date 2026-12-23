@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use kotodama_media::{SessionClock, Vad, VadConfig, VadEvent};
@@ -173,7 +173,7 @@ where
             Some(Ok(Message::Text(t))) => match serde_json::from_str::<ClientMsg>(&t)? {
                 ClientMsg::Hello {
                     protocol,
-                    stream,
+                    stream: offered,
                     instructions,
                 } => {
                     if protocol != PROTOCOL_VERSION {
@@ -184,9 +184,11 @@ where
                         };
                         sink.send(Message::Text(serde_json::to_string(&msg)?.into()))
                             .await?;
+                        let _ = sink.send(Message::Close(None)).await;
+                        hear_out(&mut stream).await;
                         anyhow::bail!("client protocol mismatch");
                     }
-                    break (stream, instructions);
+                    break (offered, instructions);
                 }
                 other => anyhow::bail!("expected hello, got {other:?}"),
             },
@@ -213,6 +215,8 @@ where
             let _ = sink
                 .send(Message::Text(serde_json::to_string(&msg)?.into()))
                 .await;
+            let _ = sink.send(Message::Close(None)).await;
+            hear_out(&mut stream).await;
             return Err(e);
         }
     };
@@ -314,12 +318,27 @@ where
     model_video.close();
     drop(out_tx);
     let _ = writer.await;
+    if result.is_err() {
+        hear_out(&mut stream).await;
+    }
     let summary = st.lat.summary();
     if let Some(r) = st.rec.take() {
         r.finish(st.clock.now_us(), summary.clone());
     }
     info!(session = %session_id, ?summary, "session closed");
     result.map(|_| summary)
+}
+
+/// Reads on after our Close until the client has closed, too, so that it gets to read why.
+///
+/// Dropping a socket that still holds unread data resets the connection, and a reset throws away
+/// what the client has not read yet: on Windows it then never saw the error message.
+async fn hear_out<S>(stream: &mut futures_util::stream::SplitStream<WebSocketStream<S>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let rest = async { while let Some(Ok(_)) = stream.next().await {} };
+    let _ = tokio::time::timeout(Duration::from_secs(2), rest).await;
 }
 
 async fn event_loop<S>(

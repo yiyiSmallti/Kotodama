@@ -1,6 +1,7 @@
 # Kotodama 实时模型协议 (v1)
 
 网关 `kotodama-gateway --model ws://HOST:PORT` 会为**每个客户端会话**向你的模型服务发起一条 WebSocket 连接。
+模型服务支持 TLS 时用 `wss://HOST`，证书要求见 [`packaging/INSTALL.md`](../packaging/INSTALL.md#加密连接wss)。
 这条连接上同时有两种帧：
 
 | WebSocket 帧 | 内容 | 方向 |
