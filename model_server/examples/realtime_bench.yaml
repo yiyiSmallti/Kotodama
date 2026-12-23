@@ -1,7 +1,7 @@
 # The agent card of realtime_bench.py: what a run of Realtime-Bench records as its agent.
 # Write the model that the bridge runs, and its --reasoning-effort if it has one.
 name: kotodama
-version: "0.1.2"
+version: "0.1.4"
 models:
   - model: provider/model-name
     # reasoning_effort: low
