@@ -161,6 +161,27 @@ def test_interrupt_cancels_the_turn(run):
     run(go())
 
 
+def test_actions_name_the_last_interrupt(run):
+    async def go():
+        s, ws, gw = await session(EchoAgent)
+        try:
+            for interrupt in ({}, {"interrupt_id": 1}, {"interrupt_id": 2}):
+                if interrupt:
+                    await gw.send(type="interrupt", ts_us=1, reason="user_stop", **interrupt)
+                await gw.send(type="user_text", text="click 10 20", ts_us=1)
+                a = await gw.recv("action")
+                assert a["after_interrupt"] == interrupt.get("interrupt_id", 0)
+            # A gateway that does not number its interrupts.
+            await gw.send(type="interrupt", ts_us=1, reason="user_stop")
+            await gw.send(type="user_text", text="click 10 20", ts_us=1)
+            await gw.recv("action")
+        finally:
+            await ws.close()
+            await s.__aexit__(None, None, None)
+
+    run(go())
+
+
 def test_parse_json_tolerates_fences():
     assert parse_json('```json\n{"done": true}\n```') == {"done": True}
     assert parse_json("no json here") == {}

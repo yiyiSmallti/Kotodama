@@ -81,6 +81,7 @@ class Session:
         self._crop_waiters: dict[str, asyncio.Future] = {}
         self._crop_meta: dict[int, dict] = {}
         self._send_lock = asyncio.Lock()
+        self._last_interrupt = 0
 
     # ------------------------------------------------------------ hooks
 
@@ -159,9 +160,17 @@ class Session:
         given. ``frame_seq`` defaults to the newest frame, which enables the
         client's stale-frame guard: if the screen changes a lot before the
         action runs, it comes back as ``stale`` instead of clicking blindly.
+
+        The action also names the last interrupt received, so that the gateway
+        cancels it if it crosses a newer one on the way.
         """
         action_id = action_id or f"{self.session_id}-a{next(self._ids)}"
-        msg: dict = {"type": "action", "action_id": action_id, "action": action}
+        msg: dict = {
+            "type": "action",
+            "action_id": action_id,
+            "action": action,
+            "after_interrupt": self._last_interrupt,
+        }
         if frame_seq is None and self.latest_frame is not None:
             frame_seq = self.latest_frame.seq
         if frame_seq is not None:
@@ -242,6 +251,8 @@ class Session:
         elif t == "action_result":
             await self.on_action_result(m)
         elif t == "interrupt":
+            # Gateways older than this field ignore what we echo.
+            self._last_interrupt = m.get("interrupt_id", 0)
             self.cancel_turn()
             await self.on_interrupt(m.get("reason", ""))
         elif t == "frames_dropped":

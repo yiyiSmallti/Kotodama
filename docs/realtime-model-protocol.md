@@ -75,7 +75,7 @@ offset size field
 {"type":"speech_start","ts_us":123}
 {"type":"speech_end","ts_us":456}
 {"type":"action_result","action_id":"a1","status":"done","ts_us":789,"after_frame_seq":42}
-{"type":"interrupt","ts_us":800,"reason":"barge_in"}      // 或 "user_stop" / "new_user_text" / "physical_takeover" / "muted"
+{"type":"interrupt","ts_us":800,"reason":"barge_in","interrupt_id":1}      // 或 "user_stop" / "new_user_text" / "physical_takeover" / "muted"
 {"type":"frames_dropped","count":3}
 {"type":"crop","req_id":"c1","crop_seq":0,"rect":{"x":100,"y":50,"w":320,"h":320},
  "screen_rect":{"x":300,"y":150,"w":960,"h":960},"width":960,"height":960,"scale":1.0,
@@ -88,13 +88,15 @@ offset size field
 `physical_takeover` 用户按了 Esc（或者动了和模型共用的鼠标）；`muted` 用户关了麦克风，如果当时话说到一半，
 前面会先有一条 `speech_end`，那半句话不用回答。模型发过 `turn_done` 之后也可能收到 `interrupt`：它的语音可能还在播。
 
+`interrupt_id` 在一个会话里从 1 开始递增，用法见[动作和 interrupt 擦肩而过](#动作和-interrupt-擦肩而过)。
+
 `action_result.status` 取值：
 
 | status | 含义 |
 |---|---|
 | `done` | 已在桌面上执行。`after_frame_seq` 是执行后第一帧的序号，看到这一帧就能看到效果 |
 | `failed` | 没做成，`error` 里写了原因：未知按键，或者用户正占着鼠标键盘（见下） |
-| `cancelled` | 还没执行就被取消了（用户插话、按了停止，或者前面一个动作被用户拒绝了） |
+| `cancelled` | 还没执行就被取消了（用户插话、按了停止，动作在 `interrupt` 之前发出、之后才到网关，或者前面一个动作被用户拒绝了） |
 | `blocked` | 被安全策略拦截，或用户在确认框里点了"否" |
 | `stale` | 没执行：动作依据的那一帧（`frame_seq`）之后，屏幕发生了大面积突变（弹窗、页面跳转），目标可能已经不在原处。客户端会马上补发一帧，看完新画面再重新决定 |
 
@@ -118,6 +120,7 @@ offset size field
 ```jsonc
 {"type":"action","action_id":"a1","action":{…},"frame_seq":41}   // frame_seq 可选：做决定时看的是哪一帧
 {"type":"action","action_id":"a2","action":{…},"frame_seq":41,"crop":"c1"}   // 坐标用裁剪图 c1 的像素
+{"type":"action","action_id":"a3","action":{…},"after_interrupt":1}   // 发出时收到的最后一条 interrupt 的 id，还没收到过就填 0
 {"type":"request_crop","req_id":"c1","rect":{"x":100,"y":50,"w":320,"h":320},"frame_seq":41}
 {"type":"escalate","reason":"登录需要二次验证","context":{"goal":"…","frame_seq":41}}   // context 可选，任意 JSON
 {"type":"text","text":"好的，正在保存","is_final":true}
@@ -130,6 +133,18 @@ offset size field
 
 `text` 和 `user_transcript` 可以边生成边发：没说完时 `is_final` 为 `false`，每条都带**到目前为止的全文**（不是增量），
 说完再发一条 `is_final: true` 的。没说完的只用来在屏幕上显示。
+
+### 动作和 interrupt 擦肩而过
+
+网关发出 `interrupt` 时，模型之前发的动作可能还在路上。它到网关时已经过时了，但光看动作本身分不出来。
+所以请给**每个** action 带上 `after_interrupt`：发出这个动作时，已经收到的最后一条 `interrupt` 的 `interrupt_id`，
+还没收到过就填 `0`。如果网关在那之后又发过 `interrupt`，这个动作不会执行，回 `cancelled`
+（`error` 是 `sent before the interrupt`）。
+
+- 要填**做出这个动作的那一轮**所知道的 id。已经排队等着发的旧动作，不要在发送前改成新的 id。
+- 这个字段可选，协议版本不变。不带它的动作照常执行，也就是说，旧的模型服务照样能用，
+  但和 `interrupt` 擦肩而过的动作仍然会在用户的桌面上执行。
+- 旧网关的 `interrupt` 没有 `interrupt_id`，也会忽略 `after_interrupt`；这时一直填 `0` 即可。
 
 ### 升级（escalate）
 
@@ -194,4 +209,4 @@ offset size field
 
 - 一 decode 出 action 就立刻发，不要攒到一轮结束。网关会统计 `speech_end → 第一个 action` 的延迟（会话结束时写进日志和录制的 `meta.json`）。
 - 帧来得比你处理得快时直接用最新帧，不要排队。
-- 收到 `interrupt` 后立刻停止生成，之后的 action 会被视为新一轮。
+- 收到 `interrupt` 后立刻停止生成，之后的 action 会被视为新一轮，`after_interrupt` 要换成新的 id。

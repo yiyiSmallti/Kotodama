@@ -6,7 +6,8 @@
 //!                         └─ barge-in ─▶ interrupt model + cancel client queue
 //!  model ──action──▶ safety ─┬ allow ──────────────▶ client
 //!                            ├ confirm ─▶ client asks the human ─▶ client
-//!                            └ block ──▶ result(blocked) ─▶ model
+//!                            ├ block ──▶ result(blocked) ─▶ model
+//!                            └ sent before an interrupt ─▶ result(cancelled) ─▶ model
 //!  client ──action_result──────────────────────────▶ model
 //!  model ──request_crop──▶ client ──crop (1:1 JPEG)──▶ model
 //! ```
@@ -121,6 +122,8 @@ struct State {
     held: VecDeque<Held>,
     /// Ids already answered or cancelled, to ignore late duplicates.
     closed_ids: HashSet<String>,
+    /// Id of the last interrupt on its way to the model, 0 before the first.
+    interrupt_id: u64,
     /// The model has produced output since the user last finished speaking.
     model_active: bool,
     /// Gateway time of the last speech end still waiting for a first output / action.
@@ -282,6 +285,7 @@ where
         in_flight: HashMap::new(),
         held: VecDeque::new(),
         closed_ids: HashSet::new(),
+        interrupt_id: 0,
         model_active: false,
         pending_speech_end: None,
         pending_speech_end_action: None,
@@ -381,11 +385,14 @@ fn mark_first_output(st: &mut State) {
     }
 }
 
-async fn to_model(st: &State, model_in: &mpsc::Sender<ModelIn>, m: ModelIn) {
+/// Returns whether the message is on its way.
+async fn to_model(st: &State, model_in: &mpsc::Sender<ModelIn>, m: ModelIn) -> bool {
     // Never block the loop on a slow model: audio is dropped if the queue is full.
     if let Err(e) = model_in.try_send(m) {
         warn!(session = %st.session_id, "model input queue full, dropping: {e}");
+        return false;
     }
+    true
 }
 
 async fn on_media(
@@ -577,15 +584,21 @@ async fn interrupt(
             reason: reason.into(),
         });
     }
-    to_model(
+    let interrupt_id = st.interrupt_id + 1;
+    let sent = to_model(
         st,
         model_in,
         ModelIn::Control(ModelInput::Interrupt {
             ts_us: now,
             reason: reason.into(),
+            interrupt_id,
         }),
     )
     .await;
+    // The model can never echo an id that it did not get.
+    if sent {
+        st.interrupt_id = interrupt_id;
+    }
     // Empty list = cancel all queued on the client, including ids we haven't seen ack'd.
     let _ = out
         .send(Out::Json(GatewayMsg::Cancel {
@@ -754,13 +767,19 @@ async fn on_model(
     out: &mpsc::Sender<Out>,
 ) {
     let now = st.clock.now_us();
-    mark_first_output(st);
+    // Sent before the model heard of the last interrupt.
+    let outdated =
+        matches!(&o, ModelOutput::Action { after_interrupt: Some(n), .. } if *n < st.interrupt_id);
+    if !outdated {
+        mark_first_output(st);
+    }
     match o {
         ModelOutput::Action {
             action_id,
             action,
             frame_seq,
             crop,
+            after_interrupt: _,
         } => {
             // Actions in crop pixels are checked (and recorded) in stream pixels.
             let mapped = crop.as_deref().map(|c| crop_to_stream(st, c, &action));
@@ -780,6 +799,11 @@ async fn on_model(
                 || st.closed_ids.contains(&action_id)
             {
                 warn!(session = %st.session_id, "model reused action id {action_id}; ignored");
+                return;
+            }
+            if outdated {
+                let why = "sent before the interrupt";
+                refuse(st, action_id, ActionStatus::Cancelled, why, model_in).await;
                 return;
             }
             let checked = match mapped {

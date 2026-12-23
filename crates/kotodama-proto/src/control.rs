@@ -261,6 +261,10 @@ pub enum ModelInput {
     Interrupt {
         ts_us: u64,
         reason: String,
+        /// Counts up from 1 within the session. Echo the latest one in
+        /// `after_interrupt` of every action. 0: the gateway predates it.
+        #[serde(default)]
+        interrupt_id: u64,
     },
     /// Frames were dropped between the last frame sent and the next one.
     FramesDropped {
@@ -291,6 +295,12 @@ pub enum ModelOutput {
         /// pixels; the client maps them to the screen exactly.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         crop: Option<String>,
+        /// `interrupt_id` of the last interrupt the model had received when it
+        /// sent this, 0 before the first. The gateway cancels the action if it
+        /// has interrupted the model since. `None` (older models): never
+        /// cancelled for that, so an action that crosses an interrupt still runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_interrupt: Option<u64>,
     },
     /// Ask for a full-resolution (1:1) crop of `rect` (stream pixels). Answered
     /// with a `crop` message plus a binary `crop` packet, or `crop_failed`.
@@ -394,6 +404,7 @@ mod tests {
                 },
                 frame_seq: None,
                 crop: None,
+                after_interrupt: None,
             }
         );
         let s = r#"{"type":"request_crop","req_id":"c1","rect":{"x":1,"y":2,"w":30,"h":40},"frame_seq":41}"#;

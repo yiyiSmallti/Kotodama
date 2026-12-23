@@ -233,6 +233,7 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
     let mut due: Option<Instant> = None;
     let mut last_frame: Option<u32> = None;
     let mut next_id = 0u64;
+    let mut last_interrupt = 0u64;
     let mut next_audio = 0u32;
     let mut speech_started_us = 0u64;
     // A requested crop the plan waits for, and the last crop received.
@@ -278,7 +279,8 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
                         if !send(ModelOutput::Text { text: format!("crop failed: {error}"), is_final: true }).await { return; }
                         due = (!plan.is_empty()).then(|| Instant::now() + cfg.step_delay);
                     }
-                    ModelInput::Interrupt { .. } => {
+                    ModelInput::Interrupt { interrupt_id, .. } => {
+                        last_interrupt = interrupt_id;
                         plan.clear();
                         due = None;
                         waiting_crop = None;
@@ -302,7 +304,7 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
                             Step::ActInCrop(a) => (a, last_crop.clone()),
                             _ => unreachable!(),
                         };
-                        Some(ModelOutput::Action { action_id: format!("{session}-m{next_id}"), action, frame_seq: last_frame, crop })
+                        Some(ModelOutput::Action { action_id: format!("{session}-m{next_id}"), action, frame_seq: last_frame, crop, after_interrupt: Some(last_interrupt) })
                     }
                     Some(Step::Say(text)) => Some(ModelOutput::Text { text, is_final: true }),
                     Some(Step::Speak(ms, text)) => {
