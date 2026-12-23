@@ -605,8 +605,8 @@ async fn other_words_settle_a_question() {
     let mut h = Harness::start().await;
     h.say("type sudo ls; type second").await;
     let id = h.asked().await;
-    // The rest of the plan has to be there too: an action that crosses the
-    // interrupt on its way from the model counts as a new one.
+    // The rest of the plan has to be there too, or it is not waiting for the answer: an action
+    // that crosses the interrupt on its way from the model is cancelled for that instead.
     h.wait_for(|m| matches!(m, GatewayMsg::TurnDone)).await;
     h.say("type instead").await;
     h.wait_for(is_cancel("new_user_text")).await;
