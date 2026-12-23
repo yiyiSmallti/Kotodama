@@ -51,7 +51,7 @@ run(MyAgent, port=9000)
 - `examples/echo_agent.py`：不需要模型，只认几条打字命令（`click X Y`、`zoom X Y W H CX CY`、`escalate 原因`），用来联调。
 - `examples/vllm_sensevoice.py`：用 vLLM 或在线接口跑视觉语言模型，用 SenseVoice 做语音识别。
   模型调用 Qwen 式的 `computer_use` 工具，一次可以给出好几步，按顺序执行，有一步没成功就停下来重新看屏幕；
-  目标太小时先 `zoom` 要高清裁剪，再在裁剪图里点。
+  看不清时用 `zoom` 要高清裁剪，默认只看不点；目标太小、要在裁剪图里点时，模型在 `click` 里写明点什么。
 
 ```bash
 pip install -e ".[bridge]"

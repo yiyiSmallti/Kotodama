@@ -119,8 +119,10 @@ def _tool(pixel_coords: bool) -> dict:
                         "type": "string",
                         "enum": ACTIONS,
                         "description": (
-                            "`zoom`: look at `region` in full resolution, then click in that image; use it "
-                            "instead of guessing when the target is small. `hold_key`: keep `keys` down for `time`, where one "
+                            "`zoom`: look at `region` in full resolution; you are told in words what it shows, and "
+                            "nothing is clicked. To hit a small target, do not guess and do not look first: call "
+                            "`zoom` with `click`, which finds it there and clicks on it. "
+                            "`hold_key`: keep `keys` down for `time`, where one "
                             "press is not enough. `terminate`: the task is over."
                         ),
                     },
@@ -142,6 +144,13 @@ def _tool(pixel_coords: bool) -> dict:
                         "description": f"[x1, y1, x2, y2] for `zoom`. In {unit}.",
                     },
                     "text": {"type": "string", "description": "What to `type`, or what to look for in a `zoom`."},
+                    "click": {
+                        "type": "string",
+                        "description": (
+                            "For `zoom`: the thing in `region` to click on at once, in words, e.g. \"the gear icon\". "
+                            "Leave it out if you only want to see."
+                        ),
+                    },
                     "keys": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -623,6 +632,17 @@ def nested(call: Call, name: str) -> dict:
     if not isinstance(v, dict):
         raise ValueError(f"{name} is not an object")
     return v
+
+
+def clicks_in(call: Call) -> str:
+    """What a ``zoom`` is to click on; empty if it is only to look."""
+    v = call.args.get("click")
+    if v is True or str(v).strip().lower() == "true":  # what is meant is in the other field then
+        return str(call.args.get("text") or "").strip()
+    v = v.strip() if isinstance(v, str) else ""
+    if v.lower() in _ACTIONS or v.lower() in _ALIASES:  # how to click, not on what
+        return str(call.args.get("text") or "").strip()
+    return "" if v.lower() in ("false", "no", "none", "null") else v
 
 
 def then_call(call: Call) -> Call | None:

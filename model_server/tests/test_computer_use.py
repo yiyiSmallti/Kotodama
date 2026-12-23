@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from kotodama_model.computer_use import Call, parse_reply, region, to_action, uses_pixels
+from kotodama_model.computer_use import Call, clicks_in, parse_reply, region, to_action, uses_pixels
 
 
 def px(x, y):
@@ -346,3 +346,13 @@ def test_json_that_is_only_talked_about_is_not_run():
     assert r.calls == [] and "line of its own" in r.error
     r = parse_reply("I press it.\n" + BARE[:-9])
     assert r.calls == [] and r.error
+
+
+def test_what_a_zoom_is_to_click_on():
+    for args, target in (
+        ({}, ""), ({"text": "the state"}, ""), ({"click": "gear"}, "gear"), ({"click": " gear ", "text": "x"}, "gear"),
+        ({"click": True, "text": "gear"}, "gear"), ({"click": True}, ""), ({"click": False, "text": "gear"}, ""),
+        ({"click": "false", "text": "gear"}, ""), ({"click": None}, ""), ({"click": [1, 2]}, ""),
+        ({"click": "left_click"}, ""), ({"click": "left_click", "text": "gear"}, "gear"),
+    ):  # fmt: skip
+        assert clicks_in(Call("zoom", args)) == target, args
