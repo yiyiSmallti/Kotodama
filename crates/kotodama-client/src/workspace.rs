@@ -144,13 +144,14 @@ impl Workspace {
                     let text = read_text(&path)?;
                     let old = arg(args, "old")?;
                     ensure!(
-                        !old.is_empty() && text.matches(old).count() == 1,
+                        !old.is_empty() && text.contains(old) && text.find(old) == text.rfind(old),
                         "old text must match exactly once"
                     );
                     text.replacen(old, arg(args, "new")?, 1)
                 } else {
                     arg(args, "content")?.to_owned()
                 };
+                ensure!(!content.contains('\0'), "binary output");
                 ensure!(content.len() as u64 <= MAX_FILE, "output too large");
                 let mut temp =
                     tempfile::NamedTempFile::new_in(path.parent().context("no parent")?)?;
@@ -477,6 +478,9 @@ mod tests {
                 &json!({"path":"a.txt","old":"two","new":"x"}),
                 &stop
             )
+            .is_err());
+        assert!(ws
+            .run("write", &json!({"path":"a.txt","content":"a\0b"}), &stop)
             .is_err());
         run("edit", json!({"path":"a.txt","old":"one","new":"三个"}));
         assert_eq!(run("read", json!({"path":"a.txt"}))["text"], "三个 two two");

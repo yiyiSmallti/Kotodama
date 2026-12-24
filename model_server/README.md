@@ -205,7 +205,7 @@ uv run tide run -i <任务> -n 1 --job-name kotodama --agent-card $K/examples/re
 在模型服务上配置 `--guide-model <模型> --guide-mode director`。工作目录由客户端选择。例如在启动客户端时使用以下参数。
 
 ```sh
-kotodama --live --workspace /path/to/project
+kotodama --screen native --live --workspace /path/to/project
 ```
 
 默认只开放 `read`、`ls`、`find`、`grep`。需要更改文件时加 `--workspace-write` 开放 `write` 和 `edit`。需要执行命令时单独加 `--workspace-shell` 开放 `bash` 和 `powershell`，依赖目标机安装相应解释器（Windows PowerShell 或非 Windows 下的 pwsh）。命令在工作目录启动，拥有客户端用户的完整权限。每次写入、编辑和命令执行都要在客户端终端检查参数，30 秒内输入 `/allow-tool 序号` 批准，或 `/deny-tool 序号` 拒绝。拒绝、过期或中断不会自动重试。详见[协议及权限边界](../docs/realtime-model-protocol.md#可选的客户端工作目录工具)。

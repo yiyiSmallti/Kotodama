@@ -82,3 +82,16 @@ def test_workspace_interrupt_drops_late_results():
         assert not agents[0]._workspace_waiters
 
     play(Script(), script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_write_acknowledgement_cannot_certify_output():
+    d = Director(TaskState())
+    d.tools = {"write", "read"}
+    assert d.decide(request("write")) == "assign"
+    d.tool_result = '{"verified":true,"bytes":12}'
+    d.report("Workspace write returned an observation.")
+    proof = dict(doc=dict(target="report.txt", check="inspected", matches=True, content="Q3 total 250"))
+    with pytest.raises(ValueError, match="inspect actual content"):
+        d.decide(dict(decision="review", receipts=proof))
+    assert not d.state.inspected and not d.ready
+    assert d.decide(request("read")) == "assign"

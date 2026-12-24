@@ -167,6 +167,7 @@ class Director:
         self.tools: set[str] = set()
         self.tool: tuple[str, dict] | None = None
         self.tool_result = ""
+        self.needs_inspection = False
         self.ready = False
         self.regrounding = False
 
@@ -249,6 +250,8 @@ class Director:
         if decision == "blocked":
             state.stop = _text(data.get("reason"), 400)
             return "blocked"
+        if self.needs_inspection and (decision == "review" or data.get("receipts")):
+            raise ValueError("inspect actual content with a read or desktop action before accepting")
         if decision not in ("assign", "review"):
             raise ValueError("return assign, review or blocked")
         outputs = state._outputs(data)
@@ -314,6 +317,9 @@ class Director:
         if decision == "assign":
             self.attempts = 1 if item != self.item else self.attempts + 1
             self.tool, self.tool_result = tool, ""
+            # A write acknowledgement or a failed tool is not an observation.
+            # The next desktop assignment itself also needs a new observation.
+            self.needs_inspection = tool is not None
             self.waited = False
             self.issued = time.monotonic()
             self.delegated, self.navigation = delegated, navigation

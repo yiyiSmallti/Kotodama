@@ -776,7 +776,13 @@ class VisionAgent(Session):
                     observation = json.dumps(dict(tool=name, path=args.get("path"), result=result),
                                              ensure_ascii=False)
                     director.tool_result = self.masked(observation[:36000])
-                    director.report(f"Workspace {name} returned " + ("an error." if error else "an observation."))
+                    inspected = (name == "read" and isinstance(result.get("text"), str)
+                                 or name in ("find", "ls", "grep") and isinstance(result.get("entries"), list)
+                                 or name in ("bash", "powershell") and result.get("exit_code") == 0
+                                 and isinstance(result.get("stdout"), str) and bool(result["stdout"].strip()))
+                    director.needs_inspection = bool(error) or not inspected
+                    director.report(f"Workspace {name} returned " + ("an error." if error else "an observation.")
+                                    + (" Inspect actual content before receipts." if director.needs_inspection else ""))
                     if name in ("write", "edit", "bash", "powershell"):
                         if error:
                             state.stop = "Workspace request declined or failed. Check before attempting again."

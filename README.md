@@ -199,6 +199,7 @@ flowchart LR
 | [安装说明](packaging/INSTALL.md) | 各系统的权限、依赖和第一次运行 |
 | [虚拟鼠标](docs/virtual-mouse.md) | 你和模型怎么共用一台电脑，有哪些限制 |
 | [实时模型协议](docs/realtime-model-protocol.md) | 接入模型要实现的接口 |
+| [可选工作目录工具](model_server/README.md#在被控端使用工作目录工具) | 在被控端查找、读取、编辑文件或执行命令，默认关闭 |
 | [Python 模型模板](model_server/README.md) | 几行代码写一个模型服务 |
 | [架构与低延迟设计](docs/architecture.md) | 各个 crate 的分工和关键取舍 |
 | [录制与训练数据](docs/training.md) | 录制格式、统计和导出 |
