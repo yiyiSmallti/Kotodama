@@ -8,7 +8,7 @@ import pytest
 
 from kotodama_model.computer_use import Call, Reply, parse_reply, then_call, tool
 from kotodama_model.guide import Guide
-from kotodama_model.task import PLAN_LIFETIME, TaskState
+from kotodama_model.task import MAX_DESCRIPTION, PLAN_LIFETIME, PLANNER, REVIEW, TaskState
 from test_bridge_memory import DONE, Script, play, screen, when
 from test_guide import FRAME, Big, settle
 
@@ -34,12 +34,29 @@ def test_checkpoint_is_local_and_not_a_reflex():
 
 
 @pytest.mark.parametrize("steps", [[], [SAVE], [FIND, FIND], [FIND, dict(SAVE, depends_on=["save"])],
-                                   [dict(FIND, fallbacks={"run": "do it"})], [dict(FIND, objective="x" * 241)]])
+                                   [dict(FIND, fallbacks={"run": "do it"})], [dict(FIND, objective="x" * (MAX_DESCRIPTION + 1))]])
 def test_malformed_or_cyclic_plan_is_atomic(steps):
     state = TaskState()
     with pytest.raises(ValueError):
         state.apply(json.dumps(dict(decision="plan", steps=steps, facts={"x": "bad"})), 0, time.monotonic(), moved=False)
     assert not state.pending and not state.facts and state.version == 0
+
+
+@pytest.mark.parametrize("field", ["objective", "complete_when"])
+def test_long_description_preserves_the_whole_plan_and_rejects_oversize_updates(field):
+    state = TaskState()
+    now = time.monotonic()
+    assert all(str(MAX_DESCRIPTION) in prompt for prompt in (PLANNER, REVIEW))
+    # A real two-step plan had a 268-character second objective. Preserve its full condition.
+    def plan(size):
+        return json.dumps(dict(decision="plan", steps=[FIND, {**SAVE, field: "x" * size}]))
+
+    assert state.apply(plan(268), 0, now, moved=False)
+    assert getattr(state.pending[1], field) == "x" * 268
+    with pytest.raises(ValueError, match=field) as error:
+        state.apply(plan(MAX_DESCRIPTION + 1), state.version, now, moved=False)
+    assert "xxxxx" not in str(error.value)
+    assert getattr(state.pending[1], field) == "x" * 268 and state.version == 1
 
 
 def test_milestones_evidence_expiry_and_fallbacks(monkeypatch):

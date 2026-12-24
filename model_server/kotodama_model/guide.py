@@ -267,8 +267,8 @@ class Guide:
             if text and state is self._state:
                 try:
                     return state.review(text, self._began)
-                except ValueError:
-                    log.warning("invalid task review")
+                except ValueError as error:
+                    log.warning("invalid task review: %s", error)
             return "unavailable"
         finally:
             self._reviewing = False
@@ -292,10 +292,10 @@ class Guide:
                 self._advice = self._progress = None
                 self._failures = 0
                 return
-            except ValueError:
+            except ValueError as error:
                 # A legacy labelled reply can still supply hints, never a completion verdict.
                 if version != self._state.version or not _LABEL.search(text):
-                    log.warning("invalid task plan")
+                    log.warning("invalid task plan: %s", error)
                     text = None
         if text is None:
             self._failures += 1
