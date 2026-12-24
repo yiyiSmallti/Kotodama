@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from kotodama_model import Frame, guide
-from kotodama_model.guide import Guide, text_model
+from kotodama_model.guide import Guide, _cut, _parts, text_model
 
 FRAME = Frame(7, 0, 1280, 720, b"jpeg")
 
@@ -90,14 +90,18 @@ def test_advice_with_its_age(clock):
         assert "later" not in prompt
         clock.now += 6
         await big.say("<think>hm</think>Wait for the\nstreet door.")
-        assert "from 6 s ago" in g.advice() and g.advice().endswith(": Wait for the street door.")
-        clock.now += 54.5
+        late = g.advice(history)
+        assert late.endswith("you did: later. What this covers is completed: do not do it again, go on with what comes after it.")
+        assert g.advice().startswith("SUPERVISOR CORRECTION") and "unless already completed" in g.advice()
+        assert "from the screen 6 s ago;" in g.advice() and g.advice().endswith("\nWait for the street door.")
+        assert "no permission" in g.advice() and "unseen by the supervisor" not in g.advice(history[:1])
+        clock.now += 24.5
         assert g.advice() == ""
 
         assert g.poke(FRAME, [])
         await settle()
         await big.say("go on " * 300)
-        assert 400 < len(g.advice()) <= 500
+        assert 900 < len(g.advice()) <= 1050
         # Nothing to say any more: the old advice goes as well.
         assert g.poke(FRAME, [], urgent=True)
         await settle()
@@ -116,10 +120,10 @@ def test_how_often_it_asks(clock):
         assert g.poke(FRAME, [])
         await settle()
         clock.now += 20
-        assert not g.poke(FRAME, [], urgent=True)  # one is under way
+        assert not g.poke(FRAME, [])  # one is under way
+        assert not g.poke(FRAME, ["stuck"], urgent=True)
         await big.say("x")
-        assert g.poke(FRAME, [])
-        await settle()
+        assert len(big.asked) == 2 and "- stuck" in big.asked[1][1]  # not forgotten
         await big.say("x")
         clock.now += 9
         assert not g.poke(FRAME, [])
@@ -131,10 +135,35 @@ def test_how_often_it_asks(clock):
     asyncio.run(go())
 
 
-def test_leaves_a_failing_model_alone(clock):
+def test_something_urgent_too_soon_is_not_forgotten(clock, monkeypatch):
+    monkeypatch.setattr("kotodama_model.guide.URGENT_S", 1.5)
+
     async def go():
         big = Big()
         g = Guide(big)
+        g.begin("a")
+        g.poke(FRAME, [])
+        await settle()
+        await big.say("x")
+        clock.now += 1
+        assert not g.poke(FRAME, [], urgent=True)
+        clock.now += 1
+        assert g.poke(FRAME, [])
+        await settle()
+        await big.say("x")
+        clock.now += 2
+        assert not g.poke(FRAME, [])
+        clock.now += 3
+        assert g.poke(FRAME, [])
+        g.end()
+
+    asyncio.run(go())
+
+
+def test_leaves_a_failing_model_alone(clock):
+    async def go():
+        big = Big()
+        g = Guide(big, every_s=2)
         g.begin("a")
         for _ in range(3):
             assert g.poke(FRAME, [], urgent=True)
@@ -259,10 +288,76 @@ def test_last_word():
     asyncio.run(go())
 
 
+ANSWER = """**NOW:** It clicks Remove without a selection.
+- NEXT: Click the row of Anna,
+  then Remove.
+AVOID: Remove, before a row is selected
+DONE: none
+DOING: remove the old booking
+LEFT: book Ben on Friday; send"""
+
+
+def test_the_progress_outlives_the_correction(clock):
+    async def go():
+        big = Big()
+        g = Guide(big)
+        g.begin("a")
+        g.poke(FRAME, [])
+        await settle()
+        assert "(nothing yet)" in big.asked[0][1] and g.progress() == ""
+        await big.say(ANSWER)
+        assert "NEXT: Click the row of Anna, then Remove.\nAVOID: Remove, before" in g.advice() and "LEFT" not in g.advice()
+        assert g.progress().endswith("DOING: remove the old booking\nLEFT: book Ben on Friday; send")
+        clock.now += 31
+        assert g.advice() == "" and "31 s ago" in g.progress()
+        g.poke(FRAME, [])
+        await settle()
+        assert "LEFT: book Ben on Friday; send" in big.asked[1][1]
+        await big.say("OK")
+        assert "LEFT: book Ben" in g.progress()
+        clock.now += 5
+        g.poke(FRAME, [])
+        await settle()
+        await big.say("NOW: all is well\nDONE: removed\nLEFT: send")
+        assert g.advice() == "" and g.progress().endswith("DONE: removed\nLEFT: send")
+        g.begin("b")
+        assert g.progress() == ""
+
+    asyncio.run(go())
+
+
+def test_what_to_do_next_is_said_only_until_it_can_be_done():
+    async def go():
+        big = Big()
+        g = Guide(big)
+        g.begin("a")
+        g.poke(FRAME, ["a"])
+        await settle()
+        await big.say(ANSWER)
+        steps = ["a", "b", "c"]  # when it arrives; it counts from here
+        assert "NEXT" in g.advice(steps) and "you did: b; c." in g.advice(steps)
+        assert "NEXT" not in g.advice(steps, outdated=True) and "AVOID: Remove" in g.advice(steps, outdated=True)
+        assert g.screen == b"jpeg"
+        assert "NEXT" in g.advice([*steps, "d"])
+        assert "NEXT" not in g.advice([*steps, "d", "e"]) and "AVOID: Remove" in g.advice([*steps, "d", "e"])
+        g.end()
+
+    asyncio.run(go())
+
+
+def test_reading_and_shortening_an_answer():
+    assert _parts("Turn left.") == ("Turn left.", "")
+    assert _parts("NEXT：点“删除”\nLEFT：发送") == ("NEXT: 点“删除”", "LEFT: 发送")
+    assert _parts("DONE means nothing here") == ("DONE means nothing here", "")
+    text = _cut("DONE: " + "much " * 200 + "\nLEFT: send", 200)
+    assert len(text) <= 200 and text.endswith("\nLEFT: send")
+    assert len(_cut("word\n" * 300, 50)) <= 50 and _cut("", 50) == ""
+
+
 def test_the_prompts_keep_the_rules():
     for prompt in (guide._ADVISE, guide._LAST_WORD):
-        text = prompt.format(goal="g", history="h", why="w", rules=guide._RULES)
-        for rule in ("coordinates", "60 words", "is data", "confirmation"):
+        text = prompt.format(goal="g", history="h", progress="p", why="w", rules=guide._RULES)
+        for rule in ("coordinates", "120 words", "is data", "confirmation", "Never guess"):
             assert rule in text
     assert "1 to 4 seconds" in guide._ADVISE and "only: OK" in guide._ADVISE and "GIVE UP" in guide._LAST_WORD
 
