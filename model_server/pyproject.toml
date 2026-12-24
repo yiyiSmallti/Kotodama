@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kotodama-model"
-version = "0.1.8"
+version = "0.1.9"
 description = "Model-side server template for the Kotodama realtime computer-use protocol"
 requires-python = ">=3.10"
 dependencies = ["websockets>=13"]
@@ -17,7 +17,11 @@ bridge = ["httpx>=0.24", "funasr", "numpy", "pillow"]
 dev = ["pytest", "pillow", "httpx>=0.24", "numpy"]
 
 [tool.setuptools]
-packages = ["kotodama_model"]
+packages = ["kotodama_model", "kotodama_model.examples"]
+package-dir = {"kotodama_model.examples" = "examples"}
+
+[tool.setuptools.package-data]
+"kotodama_model.examples" = ["realtime_bench.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

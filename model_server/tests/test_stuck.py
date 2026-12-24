@@ -92,6 +92,69 @@ def test_whether_the_screen_is_another_one():
     assert not tried(busy=lambda: [film]).moved_on(A, screen((1000, 100, 1100, 200)))  # nobody can tell
 
 
+@pytest.mark.parametrize("action", [
+    {"type": "type_text", "text": "clear; ls -la ~/Desktop/final_review/"},
+    {"type": "key", "combo": "ctrl+shift+t"},
+    {"type": "key", "combo": "super"},
+    {"type": "key", "combo": "F5"},
+])
+def test_hard_limit_slides_across_screen_changes_and_other_actions(monkeypatch, action):
+    now = 20.0
+    monkeypatch.setattr(stuck.time, "monotonic", lambda: now)
+    t = tried((action, A), (click(200), B))
+    now += 12
+    t.refuse(action, B)
+    t.add(action, "it", B, SIZE)
+    assert not t.failed(A)
+    now += 7.9
+    with pytest.raises(stuck.LoopBlocked, match="twice"):
+        t.refuse(action, b"broken")
+    now = 40.0
+    t.refuse(action, B)
+    t.add(action, "it", B, SIZE)
+    with pytest.raises(stuck.LoopBlocked):
+        t.refuse(action, B)
+    t.clear()
+    t.refuse(action, A)
+
+
+def test_shortcut_aliases_and_order_count_together_but_editing_keys_can_repeat():
+    def key(combo):
+        return {"type": "key", "combo": combo}
+
+    t = tried((key("ctrl+shift+t"), A), (key("Shift+Control+T"), B))
+    with pytest.raises(stuck.LoopBlocked):
+        t.refuse(key("CTRL+Shift+t"), A)
+    t.refuse(key("ctrl+t"), B)
+    t = tried((key("Return"), A), (key("Enter"), B))
+    t.refuse(key("Return"), A)
+
+
+def test_alternating_clicks_block_both_targets_across_screen_changes(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(stuck.time, "monotonic", lambda: now)
+    a, b = click(291, 120), click(305, 211)
+    t = tried((a, A), (b, B), (click(294, 119), A))
+    t.refuse(b, B)
+    assert t.add(b, "B", B, SIZE)
+    for action in (a, b, click(300, 207)):
+        with pytest.raises(stuck.LoopBlocked, match="A-B-A-B"):
+            t.refuse(action, screen((100, 120, 160, 140)))
+    t.refuse(click(900), B)
+    now += 20
+    t.refuse(a, A)
+    t.refuse(b, B)
+    t = tried((a, A), (b, B), (a, A))
+    now += 21
+    assert not t.add(b, "B", B, SIZE)
+
+
+def test_visual_feedback_requires_valid_pictures():
+    assert stuck.visual_change(A, B) is True
+    assert stuck.visual_change(A, A) is False
+    assert stuck.visual_change(b"bad", B) is None
+
+
 LS = {"type": "type_text", "text": "ls -la"}
 ENTER, TAB = {"type": "key", "combo": "Return"}, {"type": "key", "combo": "Tab"}
 
@@ -107,9 +170,12 @@ def changing(*actions):
      [ENTER, {"type": "zoom", "from": {"x": 0, "y": 0}, "to": {"x": 9, "y": 9}, "text": None}]],
     ids=["nothing", "enter", "wait", "click", "clicks", "zoom"],
 )
-def test_the_same_text_over_and_over_is_stopped_although_the_screen_changes(between):
+def test_the_same_text_over_and_over_is_stopped_although_the_screen_changes(between, monkeypatch):
     assert changing(*[LS, *between] * 2).typed_again() is None
     t = changing(*[LS, *between] * 3)
+    # The short window has elapsed, but the slower repeated-typing guard still applies.
+    now = stuck.time.monotonic()
+    monkeypatch.setattr(stuck.time, "monotonic", lambda: now + 21)
     assert t.failed(B) == []
     t.refuse(LS, B)  # the model has not been told yet
     t.typed_again().told = True

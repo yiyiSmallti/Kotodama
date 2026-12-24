@@ -47,6 +47,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from kotodama_model import Frame, Kind, encode  # noqa: E402
+from kotodama_model.computer_use import MODIFIERS  # noqa: E402
 
 log = logging.getLogger("realtime_bench")
 
@@ -187,12 +188,6 @@ def read_results(text: str) -> list[tuple[str, str]]:
 
 # ---------------------------------------------------------------- actions
 
-_MODIFIERS = {
-    **dict.fromkeys(("shift", "shift_l"), "shift"),
-    **dict.fromkeys(("ctrl", "control", "ctl", "ctrl_l", "control_l"), "ctrl"),
-    **dict.fromkeys(("alt", "option", "opt", "alt_l"), "alt"),
-    **dict.fromkeys(("super", "cmd", "command", "meta", "win", "windows", "super_l"), "super"),
-}
 # Kotodama's other names for keys -> the benchmark's.
 _KEYS = {
     "return": "enter",
@@ -214,7 +209,7 @@ def _chord(combo: str) -> str:
     if combo.strip() in ("+", "plus") or combo.rstrip().endswith("++"):
         raise ValueError("the benchmark has no name for the + key; type it")
     keys = [k.strip().lower() if k.strip() else k for k in combo.split("+")]
-    keys = [_KEYS.get(k, _MODIFIERS.get(k, k)) for k in keys]
+    keys = [_KEYS.get(k, MODIFIERS.get(k, k)) for k in keys]
     if not all(keys):
         raise ValueError(f"empty key in {combo!r}")
     return "+".join(keys)
@@ -234,9 +229,9 @@ def to_gui(action: dict, at=lambda p: (p["x"], p["y"])) -> list[dict]:
 
     def held() -> dict:
         names = [str(m).lower() for m in action.get("modifiers") or ()]
-        if unknown := [m for m in names if m not in _MODIFIERS]:
+        if unknown := [m for m in names if m not in MODIFIERS]:
             raise ValueError(f"unknown modifier {unknown[0]!r}")
-        return {"modifier": "+".join(_MODIFIERS[m] for m in names)} if names else {}
+        return {"modifier": "+".join(MODIFIERS[m] for m in names)} if names else {}
 
     if kind == "click":
         button, count = action.get("button", "left"), action.get("count", 1)

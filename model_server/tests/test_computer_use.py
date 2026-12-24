@@ -356,3 +356,26 @@ def test_what_a_zoom_is_to_click_on():
         ({"click": "left_click"}, ""), ({"click": "left_click", "text": "gear"}, "gear"),
     ):  # fmt: skip
         assert clicks_in(Call("zoom", args)) == target, args
+
+
+@pytest.mark.parametrize("action", ["key", "hold_key"])
+@pytest.mark.parametrize("keys", [["command", "t"], "CMD+t", ["Cmd+t"]])
+def test_platform_key_names(action, keys):
+    call = Call(action, {"keys": keys})
+    assert to_action(call, px, platform="linux")["combo"] == "super+t"
+    for platform in ("darwin", "macos", "windows"):
+        assert to_action(call, px, platform=platform) == to_action(call, px)
+
+
+@pytest.mark.parametrize(("text", "parts"), [
+    ("abc\n", ["abc", "Return"]),
+    ("a\nb\r\n\r\n", ["a\nb", "Return"]),
+    ("a\nb ", ["a\nb "]),
+    ("\n", ["Return"]),
+])
+def test_only_trailing_newlines_submit(text, parts):
+    from kotodama_model.computer_use import input_steps
+
+    steps = input_steps(to_action(Call("type", {"text": text}), px))
+    assert steps == [{"type": "key", "combo": "Return"} if p == "Return" else {"type": "type_text", "text": p}
+                     for p in parts]

@@ -88,9 +88,9 @@ def tool(pixel_coords: bool = False, extras: Iterable[str] = ()) -> dict:
             "only_if": {
                 "type": "string",
                 "description": (
-                    "A short sentence that has to be true of `region` for `then`, for a place where other things may "
-                    "show too. Whenever `region` changes, only that part of the screen is checked against it, which "
-                    "takes about a second or two; if it is not true, `when` goes on waiting. Without it, any change counts."
+                    "Omit for instant reactions when a tight region changing or becoming the requested color "
+                    "is sufficient. Only if other events could match, state what must be visible there. "
+                    "This costs another model call on each match. If false, keep waiting."
                 ),
             },
             "expires_s": {"type": "number", "description": "How long `when` waits; 20 by default."},
@@ -143,7 +143,10 @@ def _tool(pixel_coords: bool) -> dict:
                         "items": {"type": "integer"},
                         "description": f"[x1, y1, x2, y2] for `zoom`. In {unit}.",
                     },
-                    "text": {"type": "string", "description": "What to `type`, or what to look for in a `zoom`."},
+                    "text": {"type": "string", "description": (
+                        "What to `type`, or what to look for in a `zoom`. A trailing newline in `type` presses "
+                        "Return once. Omit it if you will send Return separately."
+                    )},
                     "click": {
                         "type": "string",
                         "description": (
@@ -658,7 +661,15 @@ def then_call(call: Call) -> Call | None:
     return planned
 
 
-def _combo(v: Any) -> str:
+MODIFIERS = {
+    **dict.fromkeys(("ctrl", "control", "ctl", "ctrl_l", "control_l"), "ctrl"),
+    **dict.fromkeys(("cmd", "command", "meta", "win", "windows", "super", "super_l"), "super"),
+    **dict.fromkeys(("alt", "option", "opt", "alt_l"), "alt"),
+    **dict.fromkeys(("shift", "shift_l"), "shift"),
+}
+
+
+def _combo(v: Any, platform: str) -> str:
     if isinstance(v, str) and v.strip().startswith("[") and v.strip().endswith("]"):
         try:
             v = ast.literal_eval(v.strip())
@@ -668,7 +679,19 @@ def _combo(v: Any) -> str:
     keys = [str(k).strip() for k in keys if str(k).strip()]
     if not keys:
         raise ValueError("key needs keys")
-    return "+".join(keys)
+    combo = "+".join(keys)
+    if platform.lower() == "linux":
+        combo = "+".join(MODIFIERS.get(k.strip().lower(), k) for k in combo.split("+"))
+    return combo
+
+
+def input_steps(action: dict) -> list[dict]:
+    """Paste the content verbatim, then send one real Return for a trailing LF or CRLF."""
+    if action["type"] != "type_text" or not action["text"].endswith("\n"):
+        return [action]
+    text = action["text"].rstrip("\r\n")
+    steps = [{**action, "text": text}] if text else []
+    return [*steps, {"type": "key", "combo": "Return"}]
 
 
 def _scroll(args: dict) -> tuple[str, int]:
@@ -687,7 +710,9 @@ def _scroll(args: dict) -> tuple[str, int]:
     return direction, min(max(round(n / 100 if n > 20 else n), 1), 30)
 
 
-def to_action(call: Call, to_px: Callable[[float, float], tuple[int, int]], cursor: dict | None = None) -> dict:
+def to_action(
+    call: Call, to_px: Callable[[float, float], tuple[int, int]], cursor: dict | None = None, *, platform: str = ""
+) -> dict:
     """The Kotodama action for a call; ``to_px`` maps the model's coordinates to pixels.
 
     ``cursor`` is where the last action left the pointer, for drags that only
@@ -722,10 +747,10 @@ def to_action(call: Call, to_px: Callable[[float, float], tuple[int, int]], curs
         if text is None or text == "":
             raise ValueError("type needs text")
         return {"type": "type_text", "text": str(text)}
-    if a == "key":
-        return {"type": "key", "combo": _combo(args.get("keys", args.get("key", args.get("text"))))}
-    if a == "hold_key":
-        combo = _combo(args.get("keys", args.get("key", args.get("text"))))
+    if a in ("key", "hold_key"):
+        combo = _combo(args.get("keys", args.get("key", args.get("text"))), platform)
+        if a == "key":
+            return {"type": "key", "combo": combo}
         n = _numbers(args.get("time", args.get("duration", 1)))
         if not n or n[0] <= 0:
             raise ValueError("hold_key needs a time in seconds")
