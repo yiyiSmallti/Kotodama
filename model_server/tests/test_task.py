@@ -980,3 +980,31 @@ def test_repair_cannot_delegate_or_chain_actions(bad):
 
     with pytest.raises(ValueError):
         repair_call(bad)
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_one_off_watch_protects_only_while_armed_unless_task_is_live(live):
+    async def ask(images, prompt):
+        return json.dumps(dict(decision="keep", deliverables=OUTPUTS, live=live))
+
+    brain = Script((0.1, Reply(calls=[when()])), (3, DONE))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="Wait for export then check the files", ts_us=1)
+        while not agents or not agents[0].reflexes.armed:
+            await asyncio.sleep(0.01)
+        agent = agents[0]
+        assert agent.state.timed and agent.state.inventory_fixed
+        await show(screen(door="yellow"))
+        a = await gw.recv("action")
+        await gw.done(a)
+        await show(screen(door="yellow"))
+        while len(brain.prompts) < 2:
+            await asyncio.sleep(0.01)
+        assert not agent.reflexes.armed and agent.state.timed is live
+        agent.state.delivery_issues["csv"] = "wrong rows"
+        agent.state.note_attempt("csv", "fix rows")
+        assert bool(agent.state.attempts) is not live
+
+    play(brain, script, reflex=True, make_guide=planner(ask, every_s=1000))

@@ -413,7 +413,11 @@ class VisionAgent(Session):
                 self.reflexes.clear()
                 state.reconsider.clear()
                 look_again = True
-            if self.reflexes.armed and not look_again:
+            # A one-off watch for a dialog or file load does not make the rest
+            # of a persistent task time-critical. Re-evaluate after firing or expiry.
+            armed = bool(self.reflexes.armed)
+            state.timed = state.inventory.live or armed
+            if armed and not look_again:
                 # Nothing to ask until something happens.
                 outcome = await self.until_replanned(self.reflexes.wait)
                 if not outcome:
