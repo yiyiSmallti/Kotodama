@@ -202,7 +202,7 @@ uv run tide run -i <任务> -n 1 --job-name kotodama --agent-card $K/examples/re
 
 ## 在被控端使用工作目录工具
 
-在模型服务上配置 `--guide-model <模型> --guide-mode director`。工作目录由客户端选择。例如在启动客户端时使用以下参数。
+在模型服务上配置 `--guide-model <模型> --guide-mode director`。客户端一旦声明工作目录工具，Guide 会优先用工具完成材料读取、计算、文件处理和验收。工作目录由客户端选择。例如在启动客户端时使用以下参数。
 
 ```sh
 kotodama --screen native --live --workspace /path/to/project
@@ -210,7 +210,11 @@ kotodama --screen native --live --workspace /path/to/project
 
 默认只开放 `read`、`ls`、`find`、`grep`。需要更改文件时加 `--workspace-write` 开放 `write` 和 `edit`。需要执行命令时单独加 `--workspace-shell` 开放 `bash` 和 `powershell`，依赖目标机安装相应解释器（Windows PowerShell 或非 Windows 下的 pwsh）。命令在工作目录启动，拥有客户端用户的完整权限。每次写入、编辑和命令执行都要在客户端终端检查参数，30 秒内输入 `/allow-tool 序号` 批准，或 `/deny-tool 序号` 拒绝。拒绝、过期或中断不会自动重试。详见[协议及权限边界](../docs/realtime-model-protocol.md#可选的客户端工作目录工具)。
 
-在纯桌面评测时省略上述三个客户端选项。开启后请单独报告成绩。Guide 每次可以发出一项工具请求，结果作为不可信观察返回给 Guide，终局仍需逐项验收。小模型无权请求这些工具。
+在纯桌面评测时省略上述三个客户端选项。开启后请单独报告成绩。Guide 每次决策可以发出一项工具请求，小模型无权请求工具。只有确实依赖视觉或应用状态、用户明确要求界面操作、或现有工具无法完成某步时，Guide 才能把这一步交给小模型。交还后再次优先使用工具。是否确实需要界面仍由模型判断。未开放工具时保留纯桌面路径。
+
+- `write` 或 `edit` 返回写后比对成功且允许 `read` 时，桥接层立即回读相同路径。长文件需继续分段检查。
+- 只有最新的工具结果可直接作为证据。Guide 可参考最近三条历史结果的前 4000 个字符来对照来源。命令可一次核对多份输出，每项需引用当次完整输出中的独立比对行。最终仍需单独复核所有交付项。
+- 命令明确报告执行超时时，先用只读文件工具核对影响，同一命令不能原样重放。下一条命令仍需批准。通信超时、写入失败或审批被拒绝时暂停。
 
 ## X11 长输入和超时
 

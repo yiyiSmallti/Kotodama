@@ -204,3 +204,39 @@ def test_direct_write_reads_exact_target_before_next_decision(declined):
         assert not brain.prompts
 
     play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_tool_gui_tool_handoff_keeps_source_with_guide():
+    from kotodama_model.computer_use import Call, Reply
+
+    brain = Script(Reply(calls=[Call("left_click", {"coordinate": [500, 300]})]))
+    gui = request(gui={"reason": "visual_only", "detail": "check the print preview layout"},
+                  operations=[{"action": "left_click", "target": "print preview"}])
+    del gui["tool"]
+    proof = dict(doc=dict(target="report.txt", check="opened", matches=True, content="verified 250"))
+    decisions = iter([request(), gui, request(), dict(decision="review", receipts=proof),
+                      dict(decision="complete", reason="all verified", receipts=proof)])
+
+    async def ask(images, prompt):
+        if brain.prompts:
+            assert "private source row" in prompt and "Earlier workspace excerpts" in prompt
+        return json.dumps(next(decisions))
+
+    async def script(show, gw, agents):
+        await show(screen(cue="red"))
+        await gw.send(type="workspace_tools", tools=["read"])
+        await gw.send(type="user_text", text="review layout and saved value", ts_us=1)
+        first = await gw.recv("workspace_call")
+        await gw.send(type="workspace_result", req_id=first["req_id"], result={"text": "private source row"})
+        action = await gw.recv("action")
+        assert action["action"]["type"] == "click"
+        await gw.done(action)
+        await show(screen(cue="blue"))
+        second = await gw.recv("workspace_call")
+        assert second["name"] == "read" and second["req_id"] != first["req_id"]
+        await gw.send(type="workspace_result", req_id=second["req_id"], result={"text": "verified 250"})
+        assert (await gw.recv("text"))["text"] == "all verified"
+        await gw.recv("turn_done")
+        assert len(brain.prompts) == 1 and "private source row" not in brain.prompts[0]
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
