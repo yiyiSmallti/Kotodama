@@ -80,7 +80,7 @@ from kotodama_model.llm import APIS, Model  # noqa: E402
 from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
 from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
 from kotodama_model.server import within  # noqa: E402
-from kotodama_model.stuck import LoopBlocked, Tried, visual_change  # noqa: E402
+from kotodama_model.stuck import LoopBlocked, Tried  # noqa: E402
 
 log = logging.getLogger("vllm_sensevoice")
 
@@ -99,6 +99,7 @@ event will show, tight around it, and `then` the one call to make; it is made at
 For a brief cue, choose the smallest reliable region and omit `only_if` for an instant reaction. Use
 `becomes_color` if a particular color identifies the cue. Only add `only_if` when unrelated events can also
 match and you must check the content: it costs another model call and can miss a short deadline.
+For a reliable brief signal use hold_ms=0. By default changes wait 150 ms and becomes_color fires immediately.
 Decide on `then` from what the screen shows now. If it relies on something that may change before, name that place
 in `cancel_if_changes`, a different one than `region`: the plan is dropped if that changes first, and you make a
 new one. You are also asked again when anything else on the screen changes, so do not leave `then` out only
@@ -664,7 +665,8 @@ class VisionAgent(Session):
                 before=before,
                 color=tuple(color) if color else None,
                 unless=unless,
-                expires_s=min(max(float(call.args.get("expires_s") or 20), 1), 120),
+                expires_s=min(float(call.args.get("expires_s", 20)), 120),
+                hold_ms=float(call.args["hold_ms"]) if "hold_ms" in call.args else None,
                 only_if=only_if or None,
                 ignore=ignore,
             )
@@ -687,8 +689,8 @@ class VisionAgent(Session):
         if outcome.kind == "unsure":
             history.append(f"{label}: dropped, because it changed and could not be checked; look for yourself")
             return
-        if outcome.kind == "expired":
-            history.append(f"{label}: expired, it did not happen")
+        if outcome.kind == "expired" or (outcome.deadline is not None and time.monotonic() >= outcome.deadline):
+            history.append(f"{label}: expired, no action taken")
             return
         action, frame = outcome.reflex.action, outcome.frame
         if action is None:
@@ -739,10 +741,12 @@ class VisionAgent(Session):
             if isinstance(e, LoopBlocked):
                 self.alert_loop(history, frame)
             return False
-        if self.tried.add(action, what, screen, self.frame_size):
-            history.append("A-B-A-B loop detected. Both actions are now blocked. Try another approach.")
-            self.alert_loop(history, frame)
         return True
+
+    def record(self, action: dict, what: str, before: Frame, history: list[str]) -> None:
+        if self.tried.add(action, what, before.jpeg, self.frame_size):
+            history.append("A-B-A-B loop detected. Both actions are now blocked. Try another approach.")
+            self.alert_loop(history, before)
 
     async def execute(
         self, action: dict, what: str, history: list[str], frame: Frame, *, fired=False, crop=None, shown=None
@@ -757,14 +761,17 @@ class VisionAgent(Session):
             return False
         if not fired:
             self.drop_old_plans()
-        if not crop:
-            self._cursor = action.get("at") or action.get("to") or self._cursor
         for i, step in enumerate(steps):
             if i:
                 frame = self.latest_frame or frame
                 what = "key Return (trailing newline)"
+            before = self.latest_frame or frame
             if not await self.do(step, what, history, frame, crop, shown):
                 return False
+            if i == 0:
+                self.record(shown or step, what, before, history)
+                if not crop:
+                    self._cursor = step.get("at") or step.get("to") or self._cursor
         return True
 
     async def run_skill(self, call: Call, history: list[str]) -> bool:
@@ -814,6 +821,7 @@ class VisionAgent(Session):
         right, bottom = self.to_px(x2, y2, *self.frame_size)
         target = clicks_in(call)
         if not target:
+            before = self.latest_frame or frame
             look = {"type": "zoom", "from": {"x": x, "y": y}, "to": {"x": right, "y": bottom}, "text": call.args.get("text")}
             if not await self.attempt(look, str(call), frame, history):
                 return False
@@ -833,6 +841,8 @@ class VisionAgent(Session):
             log.debug("zoom showed: %r", saw)
             history.append(f"{call}: " + (f"it shows: {saw}" if saw else "you did not say what it shows")
                            + " (Nothing was clicked: that takes `click` in the `zoom`.)")
+            if saw:
+                self.record(look, str(call), before, history)
             return bool(saw)
         reply = await self.ask_unless_fired("zoom", crop.frame, ZOOM.format(target=target), history)
         if reply is None:
@@ -870,7 +880,7 @@ class VisionAgent(Session):
         if r["status"] == "done" and r.get("after_frame_seq") is not None:
             after = await self.wait_frame(min_seq=r["after_frame_seq"])
             if after and after.seq >= r["after_frame_seq"] and after.seq > before.seq:
-                change = await asyncio.to_thread(visual_change, before.jpeg, after.jpeg)
+                change = await asyncio.to_thread(self.tried.visual_change, before.jpeg, after.jpeg)
                 if change is not None:
                     history[-1] += " (screen changed)" if change else " (no visual change)"
         if r["status"] == "done" and self.learned:
