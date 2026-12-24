@@ -157,6 +157,9 @@ def test_invalid_worker_turn_stops_queued_calls(mode):
     async def brain(images, prompt):
         calls = [Call("left_click",dict(coordinate=[400,400]))]
         if mode == "stale":
+            if release.is_set():
+                assert "Locate the target anew" in prompt
+                return Reply(calls=[Call("checkpoint", {"facts": {"target": "gone"}})])
             release.set()
             await asyncio.sleep(.07)
         if mode == "timeout":
@@ -247,5 +250,55 @@ def test_failed_gateway_action_discards_subsequent_operations():
         assert (await gw.recv("escalate"))["reason"] == "unable to save"
         await gw.recv("turn_done")
         assert len(brain.prompts) == 1
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_long_discovery_can_use_more_than_twelve_assignments():
+    async def ask(images, prompt):
+        if len(brain.prompts) == 13:
+            return json.dumps(dict(decision="blocked", reason="discovery reached 13"))
+        return json.dumps(assignment(ops=[CLICK], deliverables=OUTPUTS, facts={"page": str(len(brain.prompts))}))
+
+    brain = Script(*(Reply(calls=[Call("left_click", {"coordinate":[i*60+10,50]})]) for i in range(13)))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="read report", ts_us=1)
+        for i in range(13):
+            await gw.done(await gw.recv("action"))
+            await show(screen(cue="red" if i%2 else "green"))
+        assert (await gw.recv("escalate"))["reason"] == "discovery reached 13"
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_new_grounding_discards_coordinates_and_remainder():
+    started = asyncio.Event()
+
+    async def ask(images, prompt):
+        if "Assigned inputs sent" in prompt:
+            return json.dumps(dict(decision="blocked", reason="inspect"))
+        return json.dumps(assignment(ops=[CLICK, TYPE], deliverables=OUTPUTS))
+
+    async def brain(images, prompt):
+        if not started.is_set():
+            started.set()
+            await asyncio.sleep(.06)
+            return Reply(calls=[Call("left_click", {"coordinate":[100,200]})])
+        assert "Locate the target anew" in prompt
+        return Reply(calls=[Call("left_click", {"coordinate":[500,500]})])
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="read report", ts_us=1)
+        await started.wait()
+        await show(screen(cue="green"))
+        a = await gw.recv("action")
+        assert a["action"]["at"] == {"x":640, "y":360} and a["frame_seq"]==gw.seq
+        await gw.done(a)
+        await show(screen())
+        assert (await gw.recv("escalate"))["reason"] == "inspect"
+        assert agents[0]._paused.actions == 1
 
     play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))

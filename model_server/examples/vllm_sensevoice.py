@@ -459,6 +459,9 @@ class VisionAgent(Session):
                 await self.say("I can't see the screen yet.")
                 break
             if planning and self.guide.director:
+                if state.idle >= REVIEW_AFTER * 2:
+                    state.stop = "Task paused. No new facts or delivery evidence after repeated direction."
+                    break
                 if await self.directed_step(frame, history):
                     success = True
                     await self.say(self.masked(state.feedback))
@@ -753,9 +756,6 @@ class VisionAgent(Session):
                 log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
                 if outcome == "blocked":
                     return False
-                if outcome == "assign" and director.attempts > 12:
-                    state.stop = "Task paused. Twelve assignments without delivery on the same target."
-                    return False
                 frame = self.latest_frame or frame
                 if outcome == "review":
                     verdict = await self.guide.direct(frame, history, final=True)
@@ -771,6 +771,8 @@ class VisionAgent(Session):
                 return False
         op = director.operations.pop(0)
         prompt = op.prompt(director.objective, director.until)
+        if director.regrounding:
+            prompt += "\nThe screen changed. Locate the target anew. If context or focus differs, report it instead."
         if self.desktop:
             prompt += f"\nTarget OS: {self.desktop}"
         if self.instructions:
@@ -788,8 +790,17 @@ class VisionAgent(Session):
                     raise ValueError("operator could not identify the target")
                 raise ValueError("worker observation (untrusted): " + self.masked(str(facts))[:400])
             call = op.bind(reply)
-            if time.monotonic() - director.issued >= PLAN_LIFETIME or await self.screen_moved(frame):
-                raise ValueError("assignment expired or screen changed before execution")
+            if time.monotonic() - director.issued >= PLAN_LIFETIME:
+                raise ValueError("assignment expired")
+            if await self.screen_moved(frame):
+                if not director.regrounding:
+                    # Discard the stale coordinates and all following operations. Only
+                    # the semantic request survives for one fresh grounding attempt.
+                    director.operations[:] = [op]
+                    director.regrounding = True
+                    log.info("director reground on changed screen")
+                    return False
+                raise ValueError("screen changed twice, choose a more stable approach")
         except ValueError as error:
             director.report(str(error))
             director.returns += 1
@@ -797,6 +808,7 @@ class VisionAgent(Session):
             if director.returns >= 4:
                 state.stop = "Task paused. The worker could not ground four consecutive assignments."
             return False
+        director.regrounding = False
         director.returns = 0
         if not await self.run_call(call, frame, history):
             director.report("Operation failed. Inspect the screen and choose a different route.")

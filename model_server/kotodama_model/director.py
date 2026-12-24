@@ -31,9 +31,12 @@ Use {"decision":"assign","item":"id","objective":"one precise subtask for this o
 For each operation, target specifies the control or exact screen precondition. No coordinates.
 Actions: left_click, double_click, right_click, left_click_drag (describe both endpoints),
 scroll (also direction and integer amount 1..20), key (also keys array), type (also exact text).
-Batch predictable operations only. The worker checks each on a new screen. A terminal newline in
+Prefer short batches for predictable operations. The worker checks each on a new screen. A terminal newline in
 type presses Return once. Stop before branching. Use the most direct allowed method. When comparing
 or organizing files, prefer a compact view exposing the source criteria, names and destinations.
+Choose the fastest permitted way to read designated materials. If terminal use is allowed, one
+carefully scoped command may show multiple relevant names, contents or comparisons at once.
+Minimize window changes. Use the actual application's GUI when the user requires it.
 If stuck or the last approach failed, change tactics, not just wording. Do not repeat a completed write.
 
 Keep the active item until proven. Send "receipts" for the active leaf ONLY on a current visible
@@ -122,6 +125,7 @@ class Director:
         self.attempts = 0
         self.issued = 0.0
         self.ready = False
+        self.regrounding = False
 
     def context(self) -> str:
         return json.dumps(dict(active_item=self.item or None, previous_objective=self.objective,
@@ -131,6 +135,7 @@ class Director:
 
     def report(self, reason: str) -> None:
         self.operations.clear()
+        self.regrounding = False
         self.feedback = reason[:500]
         if self.state.journal:
             self.state.journal.add("handoff", self.feedback)
