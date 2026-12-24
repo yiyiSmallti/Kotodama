@@ -370,6 +370,10 @@ class Guide:
 Only use complete with ALL receipts, blocked, or continue with reason and item (an ID to recheck).
 The inventory is frozen. Never alter it. Do not return steps, advance, focus or new children."""
         prompt = self._task_prompt(instruction, _steps([self._mask(h) for h in history[-12:]]), deep=not final)
+        if director.tools and director.tool_count >= 10 and not final:
+            prompt += (f"\nAlready used {director.tool_count} workspace calls. Stop directory exploration. "
+                       "Use known paths and existing evidence. Identify only decisive gaps. "
+                       "When resolved, submit all selected children and delivery now, before further auditing.")
         if director.attempts >= 3 and not final:
             prompt += "\nSeveral assignments without a receipt. Compare outcomes. Change strategy or verify now."
         if not final:

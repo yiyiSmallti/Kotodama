@@ -75,6 +75,7 @@ from kotodama_model.computer_use import (  # noqa: E402
     to_action,
     uses_pixels,
 )
+from kotodama_model.documents import scan_request, next_scan  # noqa: E402
 from kotodama_model.delivery import COMMANDS, READ_ONLY, verified_copies  # noqa: E402
 from kotodama_model.guide import PLANS, Guide, text_model  # noqa: E402
 from kotodama_model.llm import APIS, Model  # noqa: E402
@@ -744,6 +745,8 @@ class VisionAgent(Session):
         copies = director.copies.copy()
         observations = []
         plan = director.tool_plan
+        scan = director.documents
+        reading_documents = scan is not None
 
         def current():
             return self.state is state and self.guide.director is director and not state.stop
@@ -752,6 +755,7 @@ class VisionAgent(Session):
             if not current():
                 return
             director.tool = name, args
+            director.tool_count += 1
             mutating = name not in READ_ONLY
             try:
                 result = await self.workspace_call(name, args)
@@ -784,9 +788,14 @@ class VisionAgent(Session):
             ok = "error" not in result and (name not in COMMANDS or result.get("exit_code") == 0)
             if ok and not copies:
                 director.remember_source(observation)
-            if (not ok or result.get("truncated") or sum(map(len, observations)) > 30000
-                    or index + 1 == len(plan)):
+            if not ok or result.get("truncated") or sum(map(len, observations)) > 24000:
                 break
+            if scan and len(plan) < 6:
+                scan = next_scan(scan, result)
+                if scan:
+                    following = scan_request(scan, director.tools)
+                    if ("bash", following["args"]["command"]) not in director.timed_out:
+                        plan.append(("bash", following["args"]))
 
         if len(plan) > 1:
             log.info("workspace batch executed %d of %d", len(observations), len(plan))
@@ -795,6 +804,8 @@ class VisionAgent(Session):
         director.observe_tool(name, result, "\n".join(observations)[-36000:])
         if mutating and name != "read" and "error" in result and not director.inspect_timeout:
             state.stop = "Workspace request declined or failed. Check before attempting again."
+        if reading_documents:
+            director.needs_inspection = True
         if copies:
             verified = verified_copies(copies, result)
             if not verified:

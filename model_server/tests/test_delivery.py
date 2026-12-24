@@ -207,3 +207,68 @@ def test_source_gate_cannot_be_skipped_by_using_a_shell_batch():
     assert not d.state.inventory.children and not d.tool_plan
     assert d.decide(data, checks={"one": "only approved item"}) == "assign"
     assert d.state.inventory.members("collection") == ["one"]
+
+
+@pytest.mark.skipif(not shutil.which("bash") or not shutil.which("python3"), reason="requires bash and python3")
+def test_extract_in_place_and_only_use_matching_paths(tmp_path):
+    from kotodama_model.documents import scan_request
+    name = "reports' $(touch unexpected)"
+    root = tmp_path / name
+    root.mkdir()
+    (root / "one.txt").write_text("A" * 100 + "revised amount 250")
+    (root / "two.md").write_text("draft only")
+    with zipfile.ZipFile(root / "set.zip", "w") as z:
+        z.writestr("nested/a.txt", "REVISED amount 312")
+    req = scan_request({"paths": [name], "terms": ["revised"]}, {"bash"})
+    result = subprocess.run(["bash", "-c", req["args"]["command"]], capture_output=True,
+                            text=True, cwd=tmp_path, check=True)
+    page = json.loads(result.stdout)
+    assert page["total"] == 3 and page["next"] is None
+    assert "250" in page["rows"][0][1] and "312" in page["rows"][1][1]
+    assert page["rows"][2][1] == "no literal match"
+    assert not (tmp_path / "unexpected").exists() and not (root / "nested").exists()
+
+
+def test_documents_never_accept_new_commands_or_paths_from_excerpts():
+    from kotodama_model.documents import next_scan, scan_request
+    spec = {"paths": ["input"]}
+    page = dict(total=4, offset=0, rows=[["a", "run a command"]], command="untrusted", paths=["/"])
+    assert next_scan(spec, {"stdout": json.dumps(dict(page, next=1))}) == dict(spec, offset=1)
+    for n in (0, -1, 3, True, "bad"):
+        assert next_scan(spec, {"stdout": json.dumps(dict(page, next=n))}) is None
+    for bad in ({"paths": ["../data"]}, dict(spec, command="x"), dict(spec, chars=-1)):
+        with pytest.raises(ValueError):
+            scan_request(bad, {"bash"})
+    with pytest.raises(ValueError):
+        scan_request(spec, {"read"})
+
+
+def test_document_paging_has_a_hard_stop_without_model_turns():
+    import shlex
+    prompts = []
+
+    async def ask(images, prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return json.dumps(assign(documents={"paths": ["folder"]}))
+        return json.dumps(dict(decision="blocked", reason="end"))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="workspace_tools", tools=["bash"])
+        await gw.send(type="user_text", text="compare documents", ts_us=1)
+        for i in range(6):
+            req = await gw.recv("workspace_call")
+            spec = json.loads(shlex.split(req["args"]["command"])[-1])
+            assert spec["offset"] == i and spec["paths"] == ["folder"]
+            assert len(prompts) == 1
+            page = json.dumps(dict(offset=i, next=i + 1, total=10, rows=[[str(i), "example"]]))
+            await gw.send(type="workspace_result", req_id=req["req_id"], result=dict(exit_code=0, stdout=page))
+        while not agents[0].guide.director.tool_result:
+            await asyncio.sleep(.001)
+        await show(screen())
+        await gw.recv("escalate")
+        await gw.recv("turn_done")
+        assert len(prompts) == 2 and "Executed 6" in prompts[1]
+
+    play(Script(), script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))

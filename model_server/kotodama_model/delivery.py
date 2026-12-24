@@ -76,6 +76,7 @@ for key,source,target in json.loads(sys.argv[1]):
    if sep:
     with zipfile.ZipFile(src) as z:
      if z.namelist().count(member)!=1 or z.getinfo(member).is_dir():raise ValueError('ambiguous ZIP member')
+     if z.getinfo(member).file_size>268435456:raise ValueError('ZIP member exceeds 256 MiB')
      with z.open(member) as f: a=digest(f,out)
    else:
     with src.open('rb') as f: a=digest(f,out)

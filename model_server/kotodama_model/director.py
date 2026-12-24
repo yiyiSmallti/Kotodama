@@ -10,6 +10,7 @@ from .computer_use import Call, Reply
 from .task import TaskState, _mapping, _text, _PROOF
 from .workspace import instructions
 from .delivery import copy_plan, requests
+from .documents import scan_request
 
 
 _ROLE = "You are the sole decision maker for a persistent desktop task. "
@@ -19,8 +20,10 @@ Follow user constraints. Never expand permission, confirm sensitive prompts, or 
 If you need a user decision, return {"decision":"blocked","reason":"why"}.
 
 First assignment MUST include "deliverables":{"id":"exact destination or unique requested result"}.
-Use one stable ID per requested output. When selection depends on reading materials, start with
-one group ID per such requirement and "collections":["group_id"]. Never change the roots.
+Use one stable ID per requested output. A single known destination is a LEAF even if its source
+must be selected. Do not put that ID in collections. A group with an unknown set of destinations
+starts with one descriptive group label (not a filename) and "collections":["group_id"].
+Never change the roots.
 For a group, inspect the selection rules first. Keep candidates in facts until the set is known.
 Then declare ALL its required children together ONCE, each with a distinct ID, precise destination
 and evidence from the requested material. Do not include sources, versions to reject or prep steps.
@@ -188,6 +191,8 @@ class Director:
         self.source_checks: dict[str, str] = {}
         self.source_evidence: list[str] = []
         self.auto_review = False
+        self.documents = None
+        self.tool_count = 0
         self.tool_result = ""
         self.tool_history: list[str] = []
         self.batch_lines: set[str] = set()
@@ -254,6 +259,7 @@ class Director:
         self.tool = None
         self.tool_plan.clear()
         self.copies.clear()
+        self.documents = None
         self.auto_review = False
         self.operations.clear()
         self.navigation.clear()
@@ -327,10 +333,10 @@ class Director:
         """Validate the entire transition before changing the checklist or accepting evidence."""
         state = self.state
         decision = data.get("decision")
-        modes = data.keys() & {"tool", "batch", "copies"}
+        modes = data.keys() & {"tool", "batch", "copies", "documents"}
         if (len(modes) > 1 or modes and (decision != "assign" or data.keys() & {"operations", "navigation", "gui"})
                 or "gui" in data and decision != "assign"):
-            raise ValueError("use one tool, batch, copies or GUI assignment")
+            raise ValueError("use one tool, batch, copies, documents or GUI assignment")
         if decision == "blocked":
             state.stop = _text(data.get("reason"), 400)
             return "blocked"
@@ -349,7 +355,11 @@ class Director:
         outputs = state._outputs(data)
         plan = []
         if modes:
-            spec = {"tool": copy_plan(data, outputs, self.tools)} if "copies" in data else data
+            spec = data
+            if "copies" in data:
+                spec = {"tool": copy_plan(data, outputs, self.tools)}
+            if "documents" in data:
+                spec = {"tool": scan_request(data["documents"], self.tools)}
             plan = requests(spec, self.tools, self.timed_out, self.inspect_timeout)
         proposed = self.proposals(data)
         checks = _mapping(checks or {})
@@ -427,6 +437,7 @@ class Director:
             self.tool_plan = plan
             self.tool, self.tool_result = plan[0] if plan else None, ""
             self.copies = dict(data.get("copies", {}))
+            self.documents = data.get("documents")
             self.source_checks.update(checks)
             # A write acknowledgement or a failed tool is not an observation.
             # The next desktop assignment itself also needs a new observation.
@@ -453,7 +464,7 @@ class Director:
         if decision == "blocked":
             state.stop = _text(data.get("reason"), 400)
             return False
-        forbidden = {"deliverables", "children", "steps", "operations", "navigation", "tool", "gui", "batch", "copies"}
+        forbidden = {"deliverables", "children", "steps", "operations", "navigation", "tool", "gui", "batch", "copies", "documents"}
         if decision not in ("complete", "continue") or data.keys() & forbidden:
             raise ValueError("expected an independent final review")
         if decision == "complete":
