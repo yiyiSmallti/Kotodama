@@ -22,7 +22,7 @@ from typing import Awaitable, Callable
 
 from .computer_use import _without_thinking
 from .protocol import Frame
-from .task import PLANNER, REVIEW, TaskState
+from .task import PLANNER, REVIEW, ROUTE, TaskState, decode
 
 log = logging.getLogger(__name__)
 
@@ -164,6 +164,7 @@ class Guide:
         self._state: TaskState | None = None
         self._mask: Callable[[str], str] = str
         self._reviewing = False
+        self._route_version: int | None = None
         self._covered: tuple[int, int, float] | None = None
         self._ask = ask
         self.extra = ""  # what else the large model should know about the small one, such as PLANS
@@ -203,11 +204,18 @@ class Guide:
 
     def _drop(self) -> None:
         self._advice = self._waiting = None
+        self._route_version = None
         self._covered = None
         self._urgent = False
         if self._background:
             self._background.cancel()
             self._background = None
+
+    def request_route(self) -> None:
+        """Coalesce requests; the next eligible poke supplies a live frame and action history."""
+        if self.planning and self._state:
+            self._route_version = self._state.version
+            self._urgent = True
 
     def poke(self, frame: Frame, history: list[str], urgent: bool = False, notes: list[str] = ()) -> bool:
         """Asks for advice in the background if it is time to; says whether it did. Never waits.
@@ -248,12 +256,16 @@ class Guide:
         self._waiting = None
         steps = _steps(history) + "".join(f"\n({_short(n, 250)})" for n in notes)
         snapshot = None
+        route = False
         if self.planning and state:
-            prompt = self._task_prompt(PLANNER, steps)
+            state.expire()
+            route = self._route_version == state.version
+            self._route_version = None
+            prompt = self._task_prompt(ROUTE if route else PLANNER, steps)
             snapshot = state.version, state.actions
         else:
             prompt = _ADVISE.format(goal=self._goal, history=steps, progress=self._noted(), rules=_RULES) + self.extra
-        self._background = asyncio.create_task(self._consult(frame.jpeg, self._mask(prompt), seen, len(history), snapshot))
+        self._background = asyncio.create_task(self._consult(frame.jpeg, self._mask(prompt), seen, len(history), snapshot, route))
         return True
 
     def _task_prompt(self, instruction: str, steps: str) -> str:
@@ -289,13 +301,26 @@ class Guide:
     def _noted(self) -> str:
         return self._progress[0] if self._progress else "(nothing yet)"
 
-    async def _consult(self, jpeg: bytes, prompt: str, seen: float, steps: int, snapshot: tuple[int, int] | None) -> None:
+    async def _consult(self, jpeg: bytes, prompt: str, seen: float, steps: int,
+                       snapshot: tuple[int, int] | None, route: bool = False) -> None:
         me = asyncio.current_task()
         text = await self._request(jpeg, prompt, self._timeout_s)
         # Cancelled too late to notice: the task is another one by now.
         if self._background is not me:
             return
         self._background = None
+        if route:
+            # Advisory routes never replace a plan, certify outputs or cancel a foreground decision.
+            # An explicit, current request for user input still stops the task.
+            if text and snapshot and self._state:
+                try:
+                    data = decode(text)
+                    version, actions = snapshot
+                    moved = actions != self._state.actions or self._state.dispatching
+                    self._state.apply_route(data, version, seen, moved=moved)
+                except ValueError as error:
+                    log.warning("invalid route suggestion: %s", error)
+            return
         if text is not None and snapshot and self._state:
             version, actions = snapshot
             try:

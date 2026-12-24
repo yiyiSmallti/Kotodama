@@ -25,8 +25,8 @@ More for things that the model alone is too slow for, or would learn anew each t
 * ``--reflex``: the model says what to do *once* something happens (``when``), and
   this server does it as soon as a frame shows it, without asking again.
 * ``--guide-llm``/``--guide-model``: a large, slow model watches in the background.
-  The operator starts immediately and advances milestones locally. Recovery and
-  final verification may wait for the guide. Use --guide-mode advice for legacy hints.
+  With --reflex, routing and recovery run in the background. Final verification
+  can wait for the guide. Use --guide-mode advice for legacy hints.
 * ``--memory DIR``: lessons from what went wrong, and skills: steps that worked,
   done again without the model once the user approved them. See docs/memory.md.
 
@@ -445,30 +445,35 @@ class VisionAgent(Session):
                 if recovering:
                     state.stop = "Task unfinished. No new evidence after recovery."
                     break
-                if frame.seq < state.min_frame:
-                    frame = await self.wait_frame(state.min_frame)
-                    if not frame or frame.seq < state.min_frame:
-                        state.stop = "Task unverified. No fresh screen for recovery."
-                        break
                 redirected_at = len(state.completed)
                 recovering = state.idle >= REVIEW_AFTER
-                verdict = await self.guide.review(
-                    frame, history, "No progress. Check the actual current milestone against this screenshot. "
-                    "Advance with evidence if met. Otherwise choose a different, direct route, giving focus "
-                    "with an exact target, one next action and its expected effect. Avoid further blind scrolling."
-                )
-                if verdict == "complete" and frame.seq >= state.min_frame:
-                    success = True
-                    break
-                if verdict == "unavailable" and not recovering:
-                    # An optional route check timing out does not invalidate the pending task.
-                    history.append("Route check unavailable. Inspect the target and try a different approach.")
-                elif verdict != "continue":
-                    state.stop = state.stop or "Task unfinished. Recovery could not be verified."
-                    break
-                if recovering:
-                    state.idle = 0
-                frame = self.latest_frame or frame
+                if self.reflex:
+                    self.guide.request_route()
+                    if recovering:
+                        state.idle = 0
+                else:
+                    if frame.seq < state.min_frame:
+                        frame = await self.wait_frame(state.min_frame)
+                        if not frame or frame.seq < state.min_frame:
+                            state.stop = "Task unverified. No fresh screen for recovery."
+                            break
+                    verdict = await self.guide.review(
+                        frame, history, "No progress. Check the actual current milestone against this screenshot. "
+                        "Advance with evidence if met. Otherwise choose a different, direct route, giving focus "
+                        "with an exact target, one next action and its expected effect. Avoid further blind scrolling."
+                    )
+                    if verdict == "complete" and frame.seq >= state.min_frame:
+                        success = True
+                        break
+                    if verdict == "unavailable" and not recovering:
+                        # An optional route check timing out does not invalidate the pending task.
+                        history.append("Route check unavailable. Inspect the target and try a different approach.")
+                    elif verdict != "continue":
+                        state.stop = state.stop or "Task unfinished. Recovery could not be verified."
+                        break
+                    if recovering:
+                        state.idle = 0
+                    frame = self.latest_frame or frame
             elif not state.idle:
                 recovering = False
             useless = await asyncio.to_thread(self.tried.failed, frame.jpeg) if self.tried.suspects() else []
@@ -623,8 +628,15 @@ class VisionAgent(Session):
             if gave_up:
                 word = None
                 if self.guide and not advised and not (self.max_steps and steps >= self.max_steps):
-                    # The model has given up, so nobody is kept waiting by this.
                     advised = True
+                    if self.reflex:
+                        history.append("You reported being stuck. Inspect the live screen and try a different safe route.")
+                        if planning:
+                            self.guide.request_route()
+                        else:
+                            self.alert_loop(history, self.latest_frame or frame)
+                        look_again = True
+                        continue
                     if planning:
                         verdict = await self.guide.review(self.latest_frame or frame, history, f"Operator stuck: {gave_up}")
                         if verdict == "continue":

@@ -569,3 +569,135 @@ def test_optional_route_timeout_does_not_end_the_task_or_certify_success():
         await gw.recv("turn_done")
 
     play(brain, script, make_guide=planner(ask, every_s=1000, timeout_s=0.1))
+
+
+OUTPUTS = {"pdf": "/out/Q4  final.pdf", "csv": "/out/data.csv"}
+RECEIPTS = {
+    "pdf": dict(target=OUTPUTS["pdf"], check="opened", matches=True, content="Page 1 shows the Q4 totals"),
+    "csv": dict(target=OUTPUTS["csv"], check="compared", matches=True, content="All 30 records match"),
+}
+
+
+@pytest.mark.parametrize("bad", [None, {}, {"target": OUTPUTS["csv"]},
+                                  dict(RECEIPTS["csv"], content=OUTPUTS["csv"]),
+                                  dict(RECEIPTS["csv"], target="/source/data.csv"),
+                                  dict(RECEIPTS["csv"], matches=False),
+                                  dict(RECEIPTS["csv"], check="sent")])
+def test_delivery_requires_independent_content_checks_even_after_every_checkpoint(bad):
+    state = TaskState()
+    now = time.monotonic()
+    plan = json.dumps(dict(json.loads(PLAN), deliverables=OUTPUTS))
+    assert state.apply(plan, 0, now, moved=False)
+    for name in ("find", "save"):
+        state.checkpoint(dict(step_id=name, evidence="looks done", receipts=RECEIPTS), 1)
+    assert not state.pending and not state.receipts
+    verdict = dict(decision="complete", reason="files saved", deliverables={})
+    partial = {"pdf": RECEIPTS["pdf"]}
+    if bad is not None:
+        partial["csv"] = bad
+    assert state.review(json.dumps(dict(verdict, receipts=partial)), now) == "continue"
+    assert "csv" in state.feedback and "pdf" not in state.feedback
+    state.record_action({"type": "click"}, 2, {"status": "done"})
+    assert not state.receipts
+    assert state.review(json.dumps(dict(verdict, receipts=RECEIPTS)), now) == "complete"
+
+
+def test_manifest_survives_replanning_expiry_and_rejects_destination_substitution():
+    state = TaskState()
+    now = time.monotonic()
+    state.apply(json.dumps(dict(json.loads(PLAN), deliverables=OUTPUTS)), 0, now, moved=True)
+    state.apply(PLAN, state.version, now, moved=False)
+    state.invalidate()
+    assert state.deliverables == OUTPUTS and "/out/Q4  final.pdf" in state.context(compact=True)
+    with pytest.raises(ValueError):
+        state.apply(json.dumps(dict(json.loads(PLAN), deliverables={"pdf": "/out/Q4 final.pdf"})),
+                    state.version, now, moved=False)
+    assert state.deliverables == OUTPUTS and not state.pending
+    assert not state.corrected("use different targets").deliverables
+
+
+def test_long_task_review_must_inventory_outputs_even_without_a_plan():
+    state = TaskState()
+    for i in range(8):
+        state.record_action({"type": "key"}, i, {"status": "done"})
+    now = time.monotonic()
+    result = dict(decision="complete", reason="final state visible")
+    assert state.review(json.dumps(result), now) == "continue"
+    assert state.review(json.dumps(dict(result, deliverables={})), now) == "complete"
+
+
+def test_realtime_route_does_not_block_actions_or_replace_the_plan(monkeypatch):
+    monkeypatch.setattr("kotodama_model.guide.URGENT_S", 0)
+    started, release = asyncio.Event(), asyncio.Event()
+    reviews = []
+
+    async def ask(images, prompt):
+        if "different route in the background" in prompt:
+            started.set()
+            await release.wait()
+            return json.dumps(dict(decision="keep", focus=FOCUS, steps=[], deliverables=OUTPUTS))
+        if "independently review" in prompt:
+            reviews.append(prompt)
+            return json.dumps(dict(decision="complete", reason="PDF visible", verified={"find":"Q4", "save":"PDF"}))
+        return PLAN
+
+    scroll = Reply(calls=[Call("scroll", {"direction": "down", "pixels": -400})])
+    brain = Script(scroll, scroll, scroll, WAIT, DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="find report", ts_us=1)
+        for i in range(3):
+            await gw.done(await gw.recv("action"))
+            await show(screen(cue="green" if i % 2 else "red"))
+        await asyncio.wait_for(started.wait(), 2)
+        a = await asyncio.wait_for(gw.recv("action"), 1)
+        assert not reviews and agents[0].state.current.id == "find"
+        release.set()
+        while not agents[0].state.focus:
+            await asyncio.sleep(.01)
+        assert not agents[0].state.deliverables
+        await gw.done(a)
+        await show(screen())
+        await gw.recv("turn_done")
+        assert len(reviews) == 1 and FOCUS["target"] in brain.prompts[-1]
+
+    play(brain, script, make_guide=planner(ask, every_s=1000), reflex=True)
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_realtime_recovery_and_give_up_never_wait_for_guide(failure):
+    pending = asyncio.Event()
+
+    async def ask(images, prompt):
+        assert "independently review" not in prompt
+        await pending.wait()
+
+    fail = Reply(calls=[Call("terminate", {"status":"failure"})])
+    brain = Script(*([fail] if failure else [WAIT] * 12), WAIT)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="find report", ts_us=1)
+        for i in range(1 if failure else 13):
+            a = await asyncio.wait_for(gw.recv("action"), 2)
+            await gw.done(a)
+            await show(screen())
+        assert not pending.is_set()
+        await gw.send(type="interrupt", reason="user_stop", interrupt_id=1, ts_us=2)
+
+    play(brain, script, make_guide=planner(ask), reflex=True)
+
+
+def test_route_rejects_stale_and_conflicting_results():
+    state = TaskState()
+    now = time.monotonic()
+    state.apply(PLAN, 0, now, moved=False)
+    version = state.version
+    suggestion = dict(decision="keep", focus=FOCUS)
+    assert not state.apply_route(suggestion, version, now - 31, moved=False)
+    assert not state.apply_route(json.loads(ADVANCE), version, now, moved=False)
+    assert not state.apply_route(dict(decision="blocked", reason="stale"), version, now, moved=True)
+    state.checkpoint(dict(step_id="find", evidence="row"), 1)
+    assert not state.apply_route(suggestion, version, now, moved=False)
+    assert not state.focus and not state.stop and not state.reconsider.is_set()
