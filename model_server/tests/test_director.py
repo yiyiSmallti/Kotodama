@@ -449,3 +449,103 @@ def test_expected_window_transition_uses_settled_frame_without_new_assignment():
         await gw.recv("turn_done")
 
     play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+@pytest.mark.parametrize("visible", ["complete", "partial", "unfocused", "changed"])
+def test_timeout_observes_new_frame_without_replaying_or_submitting(visible):
+    text = "example prepared payload"
+    readback = asyncio.Event()
+    prompts = []
+    new = screen(cue="blue")
+
+    async def ask(images, prompt):
+        assert text not in prompt
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return json.dumps(assignment(ops=[dict(TYPE, text=text + "\n")], deliverables=OUTPUTS))
+        if "Input outcome check" in prompt:
+            assert images == [new]
+            readback.set()
+            if visible == "changed":
+                await asyncio.sleep(.1)
+            return json.dumps(dict(complete=True, focused=visible != "unfocused",
+                                   value=text[:4] if visible == "partial" else text))
+        assert visible == "complete" and "Input visible after timeout" in prompt
+        if len(prompts) == 3:
+            return json.dumps(assignment(ops=[dict(TYPE, text=text)]))
+        assert "already seen" in prompt
+        return json.dumps(dict(decision="blocked", reason="needs inspection"))
+
+    brain = Script(Reply(calls=[Call("type", {"text": "@prepared"})]))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="export", ts_us=1)
+        action = await gw.recv("action")
+        assert action["action"]["text"] == text
+        await gw.send(type="action_result", action_id=action["action_id"], status="failed",
+                      error="ReadTimeout", ts_us=2)
+        await asyncio.sleep(.05)
+        await show(new)
+        await asyncio.sleep(.05)
+        await show(new)
+        await asyncio.wait_for(readback.wait(), 2)
+        if visible == "changed":
+            await show(screen(cue="red"))
+        reason = (await gw.recv("escalate"))["reason"]
+        assert ("needs inspection" if visible == "complete" else "Input uncertain") in reason
+        await gw.recv("turn_done")
+        assert len(brain.prompts) == 1 and agents[0]._paused.actions == 1
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_one_loading_wait_does_not_return_authority_or_send_desktop_input():
+    seen = []
+
+    async def ask(images, prompt):
+        seen.append(prompt)
+        if len(seen) == 1:
+            return json.dumps(assignment(ops=[KEY], navigation=[], deliverables=OUTPUTS))
+        return json.dumps(dict(decision="blocked", reason="inspect"))
+
+    brain = Script(Reply(calls=[Call("wait", {"time": 500})]), Reply(calls=[Call("key", {"keys": KEY["keys"]})]))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="export", ts_us=1)
+        while not brain.prompts:
+            await asyncio.sleep(.01)
+        await show(screen(cue="blue"))
+        action = await gw.recv("action")
+        assert action["action"]["type"] == "key" and len(seen) == 1
+        await gw.done(action)
+        await show(screen(cue="green"))
+        await gw.recv("turn_done")
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_collection_scroll_compares_pages_in_same_guide_request():
+    pages = [screen(cue="blue"), screen(cue="green")]
+    seen = []
+
+    async def ask(images, prompt):
+        seen.append(images)
+        if len(seen) == 1:
+            return json.dumps(assignment("reports", [SCROLL], deliverables={"reports": "selected"},
+                                         collections=["reports"]))
+        assert "Only the LAST" in prompt
+        return json.dumps(dict(decision="blocked", reason="inspect"))
+
+    brain = Script(Reply(calls=[Call("scroll", dict(POINT, direction="down", amount=2))]))
+
+    async def script(show, gw, agents):
+        await show(pages[0])
+        await gw.send(type="user_text", text="inspect", ts_us=1)
+        await gw.done(await gw.recv("action"))
+        await show(pages[1])
+        await gw.recv("turn_done")
+        assert seen == [[pages[0]], pages]
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))

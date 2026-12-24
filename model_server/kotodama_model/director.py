@@ -45,8 +45,13 @@ focus in each target. Use navigation only for optional controls. Never delegate 
 A terminal newline in type presses Return once. Keep commands concise. Stop before branching.
 Use the most direct allowed method. When comparing
 or organizing files, prefer a compact view exposing the source criteria, names and destinations.
-Choose the fastest permitted way to read designated materials. If terminal use is allowed, one
-carefully scoped command may show multiple relevant names, contents or comparisons at once.
+For discovery, prioritize the decision rules and relevant evidence. When user constraints permit
+a terminal, prefer ONE scoped read-only command displaying a compact, labeled comparison of
+the designated sources together. Include filenames and relevant quotations, fit the useful result
+in the visible window, avoid listing unrelated files. Use the available document text extractors
+for non-plain formats. Keep discovery separate from writes. Record observed criteria, candidate paths
+and unresolved questions as facts now. Reuse those facts instead of reopening the same materials.
+If the terminal is already ready, send the entire prepared command with one trailing newline.
 Minimize window changes. Use the actual application's GUI when the user requires it.
 If stuck or the last approach failed, change tactics, not just wording. Do not repeat a completed write.
 
@@ -127,6 +132,7 @@ Stop immediately when the acceptance condition is visible, a decision is needed,
 the input destination is uncertain, a permission or unexpected confirmation appears, or no allowed
 action is appropriate. An expected dialog, terminal prompt or newly opened window is a normal
 transition if it matches the assignment. Use authorized navigation to establish focus when possible.
+If the expected window is still loading, use wait once for a fresh look. Do not wait on an error.
 If a new choice is required, do not guess. Return checkpoint
 with facts including status (complete, branch or error) and a specific observation. Never certify delivery.
 Otherwise perform only the FIRST remaining operation if its precondition holds, or use an explicitly listed
@@ -155,6 +161,9 @@ class Director:
         self.returns = 0
         self.attempts = 0
         self.issued = 0.0
+        self.waited = False
+        self.material: bytes | None = None
+        self.confirmed_input: str | None = None
         self.ready = False
         self.regrounding = False
 
@@ -201,6 +210,8 @@ class Director:
         target = op.target[:120]
         if sum(c.action == op.action and c.args == op.args for c in self.navigation) > 1:
             target = "navigation control"
+        self.waited = False
+        self.confirmed_input = None
         self.done.append(f"{op.action} on {target} ({outcome})")
         self.regrounding = False
         self.returns = 0
@@ -270,6 +281,10 @@ class Director:
             if any(c.action not in ("left_click", "double_click", "scroll") for c in navigation):
                 raise ValueError("only named clicks and scrolls for navigation")
             ops = [Operation.parse(op) for op in raw]
+            if self.confirmed_input is not None and any(
+                op.action == "type" and op.args["text"].rstrip("\r\n") == self.confirmed_input for op in ops
+            ):
+                raise ValueError("input already seen in the field, do not type it again")
             if any(c.action == op.action and c.args == op.args for c in navigation for op in ops):
                 raise ValueError("ambiguous action: keep overlapping gestures in operations only")
             for first, second in zip(ops, ops[1:]):
@@ -285,6 +300,7 @@ class Director:
         self.ready = decision == "review"
         if decision == "assign":
             self.attempts = 1 if item != self.item else self.attempts + 1
+            self.waited = False
             self.issued = time.monotonic()
             self.delegated, self.navigation = delegated, navigation
             self.done.clear()

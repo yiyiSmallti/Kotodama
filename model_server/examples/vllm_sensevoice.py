@@ -789,6 +789,16 @@ class VisionAgent(Session):
             director.report("No worker response. Recheck the screen before retrying.")
             return False
         try:
+            if (director.delegated and not director.regrounding and not director.waited and not reply.error
+                    and len(reply.calls) == 1 and reply.calls[0].action == "wait"
+                    and not reply.calls[0].args.keys() - {"time", "duration"}):
+                # A read-only, bounded look while the application loads. No
+                # desktop action, renewed deadline, or additional authority.
+                director.waited = True
+                state.min_frame = max(state.min_frame, frame.seq + 1)
+                await self.newer_frame(frame.seq, 1.0)
+                log.info("director waiting for application")
+                return False
             if len(reply.calls) == 1 and reply.calls[0].action == "checkpoint":
                 facts = reply.calls[0].args.get("facts")
                 if not isinstance(facts, dict):
@@ -806,13 +816,22 @@ class VisionAgent(Session):
             if time.monotonic() - director.issued >= PLAN_LIFETIME:
                 raise ValueError("assignment expired")
             if await self.screen_moved(frame):
-                if not director.regrounding:
+                # A tooltip or animation may already have disappeared. Require
+                # a return to the original frame before using the worker reply.
+                latest = self.latest_frame or frame
+                fresh = await self.newer_frame(latest.seq, 0.65)
+                if fresh and fresh.jpeg == frame.jpeg and self.latest_frame is fresh:
+                    frame = fresh
+                elif not director.regrounding:
                     # Discard the stale coordinates and all following operations. Only
                     # the semantic request survives for one fresh grounding attempt.
                     director.retry(op)
                     log.info("director reground on changed screen")
                     return False
-                raise ValueError("screen changed twice, choose a more stable approach")
+                else:
+                    raise ValueError("screen changed twice, choose a more stable approach")
+                if time.monotonic() - director.issued >= PLAN_LIFETIME:
+                    raise ValueError("assignment expired")
         except ValueError as error:
             director.report(str(error))
             director.returns += 1
@@ -821,8 +840,14 @@ class VisionAgent(Session):
                 state.stop = "Task paused. The worker could not ground four consecutive assignments."
             return False
         if not await self.run_call(call, frame, history):
-            director.report("Operation failed. Inspect the screen and choose a different route.")
+            if director.active:
+                director.report("Operation failed. Inspect the screen and choose a different route.")
         else:
+            if op.action == "scroll" and director.item in state.inventory.collections:
+                # Preserve one prior page for comparison, never as live proof.
+                director.material = frame.jpeg
+            elif op.action != "scroll":
+                director.material = None
             director.sent(op, state.outcome or "sent")
         return False
 
@@ -1303,6 +1328,35 @@ class VisionAgent(Session):
         state.record_action(action, before.seq, result)
         return result
 
+    async def verify_input(self, before: Frame, action: dict, history: list[str]) -> None:
+        """A timed-out sender may still be writing. Never replay or chain Return."""
+        state = self.state
+        director = self.guide.director if self.guide else None
+        self.reflexes.clear()
+        seq = (self.latest_frame or before).seq
+        state.min_frame = max(state.min_frame, seq + 1)
+        frame = await self.newer_frame(seq, 2.0)
+        matched = False
+        if frame and self.guide:
+            frame = await self.settled_frame(frame)
+            if (await asyncio.to_thread(visual_change, before.jpeg, frame.jpeg) is True
+                    and await self.guide.input_matches(frame, action["text"])):
+                latest = self.latest_frame or frame
+                matched = await asyncio.to_thread(visual_change, frame.jpeg, latest.jpeg) is False
+        if self.state is not state:
+            return
+        if matched:
+            result = "Input visible after timeout. Do not retype. No automatic Return. Check focus before continuing."
+        else:
+            result = "Input uncertain after timeout. Check the field before continuing. No automatic retry or Return."
+        history.append(result)
+        if director:
+            director.report(result)
+            if matched:
+                director.confirmed_input = action["text"]
+        if not matched or not director:
+            state.stop = result
+
     async def do(
         self, action: dict, what: str, history: list[str], frame: Frame, crop=None, shown: dict | None = None
     ) -> bool:
@@ -1331,6 +1385,10 @@ class VisionAgent(Session):
             from kotodama_model.skills import Done
 
             self._trace.append(Done(shown or action, before.jpeg, self.latest_frame.jpeg if self.latest_frame else None))
+        if action["type"] == "type_text" and r["status"] == "failed":
+            error = str(r.get("error", "")).lower()
+            if any(s in error for s in ("timeout", "timed out", "no result", "input_error")):
+                await self.verify_input(before, action, history)
         return r["status"] == "done"
 
     async def newer_frame(self, seq: int, timeout: float) -> Frame | None:
