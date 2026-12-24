@@ -9,6 +9,13 @@
 do not count, everything else does, however small, so that a checkbox or one more
 digit is enough to go on. As soon as the screen looks different, or some time later,
 the action may be tried again.
+
+Typing is watched in one more way, as it always changes the screen: the same text
+``TYPED`` times in a row is a loop, such as one command in a terminal over and over.
+Enter, waiting, looking and clicks on the same places in between do not make it another try;
+anything else does, such as Tab or a click somewhere new, as the text then goes elsewhere.
+
+    tried.typed_again()               # that text, if any; set ``told`` as above, and ``refuse`` stops it too
 """
 
 from __future__ import annotations
@@ -25,11 +32,15 @@ REPEATS = 2
 SHOTS = 3  # pictures kept for each action
 FORGET_S = 30.0  # a program that was busy may listen by now
 NEAR = 0.01  # of the longer side of the screen: two clicks closer than that are meant for the same thing
+TYPED = 3
+TYPED_FORGET_S = 60.0  # longer than FORGET_S, as typing, Enter and a look at the result are a step each
+MIN_TYPED = 2  # characters: a single one may be a move in a game, or one digit of many
 # A larger part of the screen that always moves is a game or a film, and an action may well work in there.
 MAX_BUSY = 0.02
 
 # To wait is not to try something, and where the pointer goes is not always to be seen.
 _IGNORED = ("wait", "mouse_move")
+_ENTER = ("enter", "return", "kp_enter")
 
 
 def same(a, b, near: float) -> bool:
@@ -51,6 +62,14 @@ class _Try:
     told: bool = False
 
 
+@dataclass
+class _Typed(_Try):
+    """A text typed several times in a row."""
+
+    between: list[dict] = field(default_factory=list)  # the clicks from one time to the next
+    since: list[dict] = field(default_factory=list)  # those after the last time
+
+
 class Tried:
     """The actions of one task. The methods take some hundredths of a second when there is a picture to compare."""
 
@@ -59,9 +78,11 @@ class Tried:
         self._busy = busy
         self._all: list[_Try] = []
         self._near = 0.0
+        self._typed: _Typed | None = None
 
     def clear(self) -> None:
         self._all = []
+        self._typed = None
 
     def _find(self, action: dict) -> _Try | None:
         return next((t for t in self._all if same(t.action, action, self._near)), None)
@@ -70,11 +91,43 @@ class Tried:
         if action["type"] in _IGNORED:
             return
         self._near = NEAR * max(size)
+        self._follow_typing(action, what)
         if not (t := self._find(action)):
             self._all.append(t := _Try(action, what))
         t.shots = [*t.shots, screen][-SHOTS:]
         t.times += 1
         t.last = time.monotonic()
+
+    def _follow_typing(self, action: dict, what: str) -> None:
+        if action["type"] == "type_text" and len(action["text"].strip()) >= MIN_TYPED:
+            if not self._goes_on(action):
+                self._typed = _Typed(action, what)
+            t = self._typed
+            if t.times == 1:
+                t.between = t.since
+            t.since = []
+            t.times += 1
+            t.last = time.monotonic()
+        elif self._typed and action["type"] == "click":
+            self._typed.since.append(action)
+        elif action["type"] != "zoom" and not (action["type"] == "key" and action["combo"].lower() in _ENTER):
+            self._typed = None
+
+    def _goes_on(self, action: dict) -> bool:
+        """Whether to do this now is to type the last text once more, in the same place."""
+        t = self._typed
+        return (
+            t is not None
+            and action["type"] == "type_text"
+            and action["text"].strip() == t.action["text"].strip()
+            and time.monotonic() - t.last < TYPED_FORGET_S
+            and (t.times == 1 or all(any(same(c, b, self._near) for b in t.between) for c in t.since))
+        )
+
+    def typed_again(self) -> _Try | None:
+        """The text that was typed ``TYPED`` times in a row or more, as long as once more would be the same again."""
+        t = self._typed
+        return t if t and t.times >= TYPED and self._goes_on(t.action) else None
 
     def suspects(self) -> bool:
         """Whether anything was done twice: if not, there is no need to compare pictures."""
@@ -109,6 +162,9 @@ class Tried:
 
     def refuse(self, action: dict, screen: bytes) -> None:
         """Raises ``ValueError``, in words for the model, if the action has just failed that often."""
+        if (t := self.typed_again()) and t.told and self._goes_on(action):
+            raise ValueError(f"the same text was typed {t.times} times in a row; read what the screen shows, "
+                             "and do something else")
         t = self._find(action)
         if t and t.told and any(t is f for f in self.failed(screen)):
             raise ValueError(f"it was done {t.times} times and the screen did not change; do something else, "

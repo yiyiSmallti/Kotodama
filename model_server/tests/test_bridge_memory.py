@@ -613,6 +613,29 @@ def test_a_click_may_be_repeated_while_it_does_something():
     play(brain, script)
 
 
+def test_the_same_command_is_not_typed_a_fourth_time():
+    ls = [Reply(calls=[Call("type", {"text": "ls"})]), Reply(calls=[Call("key", {"keys": ["enter"]})])]
+    brain = Script(*ls * 3, ls[0], Reply(calls=[Call("type", {"text": "cat a"})]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        did = []
+        for i in range(7):
+            a = await gw.recv("action")
+            did.append(a["action"].get("text"))
+            await gw.done(a)
+            await show(screen(extra=(100, 320, 200 + 50 * i, 700)))
+        await gw.recv("turn_done")
+        assert did == ["ls", None] * 3 + ["cat a"]
+        assert not any("REPEATED" in p for p in brain.prompts[:5])
+        assert "REPEATED 3 times in a row" in brain.prompts[5]
+        assert "not run (the same text was typed 3 times in a row" in brain.prompts[7]
+        assert "REPEATED" not in brain.prompts[8]
+
+    play(brain, script, max_steps=0)
+
+
 def test_the_same_look_is_not_taken_a_third_time():
     look = Reply(calls=[Call("zoom", {"region": [0, 0, 500, 500], "text": "the price"})])
 
