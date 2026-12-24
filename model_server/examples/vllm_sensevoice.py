@@ -737,6 +737,39 @@ class VisionAgent(Session):
         if self.learned:
             self.remember(goal, history, notes, trouble, success, platform)
 
+    async def run_workspace_step(self, director, frame: Frame) -> None:
+        """Dispatch on the desktop. Keep raw observations out of worker prompts and journals."""
+        state = director.state
+        name, args = director.tool
+        mutating = name in ("write", "edit", "bash", "powershell")
+
+        def current():
+            return self.state is state and self.guide.director is director and not state.stop
+
+        try:
+            result = await self.workspace_call(name, args)
+            if not current():
+                return
+            if mutating:
+                state.receipts.clear()
+                state.min_frame = max(state.min_frame, (self.latest_frame or frame).seq + 1)
+            if (name in ("write", "edit") and "error" not in result and result.get("verified") is True
+                    and "read" in self.workspace_tools and isinstance(args.get("path"), str)):
+                # Only read a successfully written target. No inference round or second mutation.
+                name = "read"
+                result = await self.workspace_call(name, {"path": args["path"]})
+                if not current():
+                    return
+        except asyncio.TimeoutError:
+            if current():
+                state.stop = "Workspace tool timed out. Inspect its effects before retrying."
+                director.report(state.stop)
+            return
+        observation = json.dumps(dict(tool=name, path=args.get("path"), result=result), ensure_ascii=False)
+        director.observe_tool(name, result, self.masked(observation[:36000]))
+        if mutating and name != "read" and "error" in result and not director.inspect_timeout:
+            state.stop = "Workspace request declined or failed. Check before attempting again."
+
     async def directed_step(self, frame: Frame, history: list[str]) -> bool:
         """Check a handoff or execute one authorized choice on a fresh frame."""
         state, director = self.state, self.guide.director
@@ -762,32 +795,7 @@ class VisionAgent(Session):
                 if outcome == "blocked":
                     return False
                 if director.tool:
-                    name, args = director.tool
-                    try:
-                        result = await self.workspace_call(name, args)
-                    except asyncio.TimeoutError:
-                        state.stop = "Workspace tool timed out. Inspect its effects before retrying."
-                        director.report(state.stop)
-                        return False
-                    if self.state is not state or self.guide.director is not director:
-                        return False
-                    error = result.get("error")
-                    # No raw commands, payloads or tool output in journal or worker prompts.
-                    observation = json.dumps(dict(tool=name, path=args.get("path"), result=result),
-                                             ensure_ascii=False)
-                    director.tool_result = self.masked(observation[:36000])
-                    inspected = (name == "read" and isinstance(result.get("text"), str)
-                                 or name in ("find", "ls", "grep") and isinstance(result.get("entries"), list)
-                                 or name in ("bash", "powershell") and result.get("exit_code") == 0
-                                 and isinstance(result.get("stdout"), str) and bool(result["stdout"].strip()))
-                    director.needs_inspection = bool(error) or not inspected
-                    director.report(f"Workspace {name} returned " + ("an error." if error else "an observation.")
-                                    + (" Inspect actual content before receipts." if director.needs_inspection else ""))
-                    if name in ("write", "edit", "bash", "powershell"):
-                        if error:
-                            state.stop = "Workspace request declined or failed. Check before attempting again."
-                        state.receipts.clear()
-                        state.min_frame = max(state.min_frame, (self.latest_frame or frame).seq + 1)
+                    await self.run_workspace_step(director, frame)
                     return False
                 if outcome == "assign" and director.delegated:
                     log.info("director subtask navigation=%d", len(director.navigation))

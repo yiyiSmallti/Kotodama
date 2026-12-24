@@ -95,3 +95,112 @@ def test_write_acknowledgement_cannot_certify_output():
         d.decide(dict(decision="review", receipts=proof))
     assert not d.state.inspected and not d.ready
     assert d.decide(request("read")) == "assign"
+
+
+def test_tools_first_requires_explicit_gui_exception_and_returns_to_tools():
+    d = Director(TaskState())
+    d.tools = {"read"}
+    data = request(operations=[dict(action="left_click", target="layout preview")])
+    del data["tool"]
+    for gui in (None, {}, dict(reason="convenience", detail="easier"), dict(reason="visual_only")):
+        with pytest.raises(ValueError):
+            d.decide(dict(data, gui=gui))
+    assert not d.active and not d.state.inventory_fixed
+    gui = dict(reason="visual_only", detail="inspect the rendered page")
+    with pytest.raises(ValueError):
+        d.decide(request(gui=gui))
+    assert d.decide(dict(data, gui=gui)) == "assign"
+    d.sent(d.operations[0], "done")
+    assert not d.active
+    with pytest.raises(ValueError):
+        d.decide(data)
+    assert d.decide(request()) == "assign"
+    assert not d.active
+
+
+def test_shell_timeout_requires_inspection_and_prevents_replay():
+    d = Director(TaskState())
+    d.tools = {"bash", "ls"}
+    data = request("bash")
+    data["tool"]["args"] = {"command": "long operation"}
+    d.decide(data)
+    d.observe_tool("bash", {"error": "command timed out"}, "timeout")
+    short = dict(data, tool=dict(name="bash", args={"command": "short operation"}))
+    with pytest.raises(ValueError, match="inspect actual effects"):
+        d.decide(short)
+    d.decide(request("ls"))
+    d.observe_tool("ls", {"error": "missing path"}, "error")
+    with pytest.raises(ValueError, match="inspect actual effects"):
+        d.decide(short)
+    d.decide(request("ls"))
+    d.observe_tool("ls", {"entries": ["report.txt"]}, "list")
+    assert d.needs_inspection
+    with pytest.raises(ValueError, match="replay"):
+        d.decide(data)
+    assert d.decide(short) == "assign"
+
+
+def test_batch_requires_current_distinct_readbacks_and_independent_review():
+    d = Director(TaskState())
+    d.tools = {"bash"}
+    data = request("bash")
+    data["tool"]["args"] = {"command": "compare files"}
+    data["deliverables"]["other"] = "second.txt"
+    proof = {k: dict(target=t, matches=True, check="compared", content="source equals destination",
+                     quote=f"{t} | matched bytes") for k, t in data["deliverables"].items()}
+    evidence = dict(exit_code=0, stdout="\n".join(r["quote"] for r in proof.values()))
+    for result in (dict(evidence, truncated=True), dict(evidence, exit_code=1),
+                   dict(evidence, stdout="report.txt | matched bytes")):
+        d.decide(data)
+        d.observe_tool("bash", result, "earlier")
+        with pytest.raises(ValueError):
+            d.decide(dict(decision="review", receipts=proof))
+        assert not d.state.inspected
+    d.decide(data)
+    d.observe_tool("bash", evidence, "latest")
+    wrong = dict(proof, other=dict(proof["other"], quote=proof["doc"]["quote"]))
+    with pytest.raises(ValueError):
+        d.decide(dict(decision="review", receipts=wrong))
+    assert d.decide(dict(decision="review", receipts=proof)) == "review"
+    assert not d.state.receipts and d.tool_history == ["earlier"] * 3
+    assert d.review(dict(decision="complete", reason="both verified", receipts=proof))
+
+
+@pytest.mark.parametrize("declined", [False, True])
+def test_direct_write_reads_exact_target_before_next_decision(declined):
+    brain, prompts = Script(), []
+    proof = dict(doc=dict(target="report.txt", check="opened", matches=True, content="sum 250"))
+
+    async def ask(images, prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            assert "Use workspace tools first" in prompt
+            data = request("write")
+            data["tool"]["args"]["content"] = "sum 250"
+            return json.dumps(data)
+        assert "sum 250" in prompt
+        if len(prompts) == 2:
+            return json.dumps(dict(decision="review", receipts=proof))
+        return json.dumps(dict(decision="complete", reason="verified", receipts=proof))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="workspace_tools", tools=["write", "read"])
+        await gw.send(type="user_text", text="save total", ts_us=1)
+        req = await gw.recv("workspace_call")
+        assert req["name"] == "write"
+        result = {"error": "local approval declined or expired"} if declined else {"verified": True}
+        await gw.send(type="workspace_result", req_id=req["req_id"], result=result)
+        if declined:
+            await gw.recv("escalate")
+            assert len(prompts) == 1
+        else:
+            read = await gw.recv("workspace_call")
+            assert read["name"] == "read" and read["args"] == {"path": "report.txt"} and len(prompts) == 1
+            await show(screen())
+            await gw.send(type="workspace_result", req_id=read["req_id"], result={"text": "sum 250"})
+            assert (await gw.recv("text"))["text"] == "verified"
+        await gw.recv("turn_done")
+        assert not brain.prompts
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
