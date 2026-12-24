@@ -538,6 +538,18 @@ impl Ctx<'_> {
             }
             Action::TypeText { text } => {
                 self.keyboard()?;
+                #[cfg(all(feature = "native", target_os = "linux"))]
+                if self.driver.native_text() {
+                    if let Some(mods) = crate::clipboard::stage(text)? {
+                        self.check()?;
+                        self.rig.watch.typed();
+                        anyhow::ensure!(
+                            self.driver.chord(&mods, &["v".into()])?,
+                            "keyboard taken over before paste"
+                        );
+                        return Ok(());
+                    }
+                }
                 let chars: Vec<char> = text.chars().collect();
                 let mut done = 0;
                 while done < chars.len() {
@@ -632,6 +644,9 @@ impl Marked {
 }
 
 impl InputDriver for Marked {
+    fn native_text(&self) -> bool {
+        self.inner.native_text()
+    }
     fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
         self.takeover.expect(self.inner.to_os(p));
         self.mark(|d| d.move_to(p))

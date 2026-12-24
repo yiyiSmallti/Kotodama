@@ -122,6 +122,8 @@ struct State {
     held: VecDeque<Held>,
     /// Ids already answered or cancelled, to ignore late duplicates.
     closed_ids: HashSet<String>,
+    workspace_tools: Vec<String>,
+    workspace_pending: Option<String>,
     /// Id of the last interrupt on its way to the model, 0 before the first.
     interrupt_id: u64,
     /// It is the model's turn: from the moment the user is done talking or typing, even if the
@@ -290,6 +292,8 @@ where
         in_flight: HashMap::new(),
         held: VecDeque::new(),
         closed_ids: HashSet::new(),
+        workspace_tools: Vec::new(),
+        workspace_pending: None,
         interrupt_id: 0,
         model_active: false,
         pending_speech_end: None,
@@ -590,6 +594,7 @@ async fn interrupt(
 ) {
     let now = st.clock.now_us();
     st.lat.interrupts += 1;
+    st.workspace_pending = None;
     st.model_active = false;
     // The client stops playback on cancel.
     st.playback_until_us = now;
@@ -637,6 +642,28 @@ async fn on_client(
 ) {
     let now = st.clock.now_us();
     match m {
+        ClientMsg::WorkspaceTools { tools } => {
+            if st.workspace_tools.is_empty() && tools.len() <= 8 {
+                st.workspace_tools.clone_from(&tools);
+                to_model(
+                    st,
+                    model_in,
+                    ModelIn::Control(ModelInput::WorkspaceTools { tools }),
+                )
+                .await;
+            }
+        }
+        ClientMsg::WorkspaceResult { req_id, result } => {
+            if st.workspace_pending.as_ref() == Some(&req_id) {
+                st.workspace_pending = None;
+                to_model(
+                    st,
+                    model_in,
+                    ModelIn::Control(ModelInput::WorkspaceResult { req_id, result }),
+                )
+                .await;
+            }
+        }
         ClientMsg::Hello { .. } => warn!("duplicate hello ignored"),
         ClientMsg::UserText { text, ts_us: _ } => {
             if let Some(r) = &st.rec {
@@ -646,7 +673,7 @@ async fn on_client(
                 });
             }
             // Typed input is a complete turn: treat it like the end of speech for latency.
-            if st.barge_in && st.busy(now) {
+            if st.workspace_pending.is_some() || st.barge_in && st.busy(now) {
                 interrupt(st, "new_user_text", model_in, out).await;
             }
             st.pending_speech_end = Some(now);
@@ -793,10 +820,60 @@ async fn on_model(
         ModelOutput::Action { after_interrupt: Some(n), .. }
         | ModelOutput::TurnDone { after_interrupt: Some(n) } if *n < st.interrupt_id
     );
-    if !outdated {
+    if !outdated && !matches!(o, ModelOutput::WorkspaceCall { .. }) {
         mark_first_output(st);
     }
     match o {
+        ModelOutput::WorkspaceCall {
+            req_id,
+            name,
+            args,
+            after_interrupt,
+        } => {
+            if after_interrupt != st.interrupt_id
+                || !st.model_active
+                || !st.workspace_tools.contains(&name)
+                || req_id.len() > 128
+                || !args.is_object()
+                || args.to_string().len() > 65536
+                || st.workspace_pending.is_some()
+                || !st.held.is_empty()
+                || !st.in_flight.is_empty()
+                || !st.closed_ids.insert(req_id.clone())
+            {
+                let result = serde_json::json!({"error":"workspace request denied or busy"});
+                to_model(
+                    st,
+                    model_in,
+                    ModelIn::Control(ModelInput::WorkspaceResult { req_id, result }),
+                )
+                .await;
+                return;
+            }
+            if matches!(name.as_str(), "bash" | "powershell" | "write" | "edit") {
+                let text = args.to_string();
+                if st.safety.check(&Action::TypeText { text }, now).verdict == Verdict::Block {
+                    let result = serde_json::json!({"error":"blocked by gateway policy"});
+                    to_model(
+                        st,
+                        model_in,
+                        ModelIn::Control(ModelInput::WorkspaceResult { req_id, result }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            mark_first_output(st);
+            st.workspace_pending = Some(req_id.clone());
+            let _ = out
+                .send(Out::Json(GatewayMsg::WorkspaceCall {
+                    req_id,
+                    name,
+                    args,
+                    after_interrupt,
+                }))
+                .await;
+        }
         ModelOutput::Action {
             action_id,
             action,
@@ -804,6 +881,17 @@ async fn on_model(
             crop,
             after_interrupt: _,
         } => {
+            if st.workspace_pending.is_some() {
+                refuse(
+                    st,
+                    action_id,
+                    ActionStatus::Blocked,
+                    "workspace tool active",
+                    model_in,
+                )
+                .await;
+                return;
+            }
             // Actions in crop pixels are checked (and recorded) in stream pixels.
             let mapped = crop.as_deref().map(|c| crop_to_stream(st, c, &action));
             if let Some(r) = &st.rec {
@@ -956,6 +1044,7 @@ async fn on_model(
             debug!(session = %st.session_id, "turn_done sent before the interrupt; ignored");
         }
         ModelOutput::TurnDone { .. } => {
+            st.workspace_pending = None;
             st.model_active = false;
             if let Some(r) = &st.rec {
                 r.event(RecordEvent::TurnDone { gw_us: now });

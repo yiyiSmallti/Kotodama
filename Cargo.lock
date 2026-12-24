@@ -1374,6 +1374,7 @@ dependencies = [
  "device_query",
  "enigo",
  "futures-util",
+ "glob",
  "kotodama-gateway",
  "kotodama-media",
  "kotodama-overlay",

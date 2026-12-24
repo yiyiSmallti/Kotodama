@@ -1,0 +1,84 @@
+import asyncio
+import json
+
+import pytest
+
+from kotodama_model.director import Director
+from kotodama_model.guide import Guide
+from kotodama_model.task import TaskState
+from kotodama_model.workspace import TOOLS
+from test_bridge_memory import Script, play, screen
+
+
+def request(name="read", **more):
+    return dict(decision="assign", item="doc", deliverables={"doc": "report.txt"},
+                objective="check report", until="total visible",
+                tool={"name": name, "args": {"path": "report.txt"}}, **more)
+
+
+@pytest.mark.parametrize("name", list(TOOLS))
+def test_off_by_default_and_no_mixed_authority(name):
+    d = Director(TaskState())
+    with pytest.raises(ValueError):
+        d.decide(request(name))
+    d.tools = {name}
+    with pytest.raises(ValueError):
+        d.decide(request(name, operations=[dict(action="key", target="window", keys=["Return"])]))
+    assert not d.state.inventory_fixed
+    assert d.decide(request(name)) == "assign"
+    assert d.tool == (name, {"path": "report.txt"})
+    assert not d.active
+
+
+def test_tool_result_only_reaches_guide_and_requires_review():
+    prompts = []
+    brain = Script()
+    proof = dict(doc=dict(target="report.txt", check="inspected", matches=True, content="Q3 total 250"))
+
+    async def ask(images, prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            assert "read: path" in prompt and "bash: command" not in prompt
+            return json.dumps(request())
+        assert "Q3 total 250" in prompt
+        if len(prompts) == 2:
+            return json.dumps(dict(decision="review", receipts=proof))
+        assert "independently review" in prompt
+        return json.dumps(dict(decision="complete", reason="verified", receipts=proof))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="workspace_tools", tools=["read", "mystery"])
+        await gw.send(type="user_text", text="check report", ts_us=1)
+        req = await gw.recv("workspace_call")
+        assert req["name"] == "read" and req["after_interrupt"] == 0
+        await gw.send(type="workspace_result", req_id="wrong", result={"text": "wrong"})
+        await gw.send(type="workspace_result", req_id=req["req_id"], result={"text": "Q3 total 250"})
+        assert (await gw.recv("text"))["text"] == "verified"
+        await gw.recv("turn_done")
+        assert len(prompts) == 3 and not brain.prompts
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_workspace_interrupt_drops_late_results():
+    async def ask(images, prompt):
+        assert "sensitive late value" not in prompt
+        if "next task" in prompt:
+            return json.dumps(dict(decision="blocked", reason="new task"))
+        return json.dumps(request())
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="workspace_tools", tools=["read"])
+        await gw.send(type="user_text", text="read", ts_us=1)
+        req = await gw.recv("workspace_call")
+        await gw.send(type="interrupt", interrupt_id=1, reason="new_user_text", ts_us=2)
+        await gw.send(type="workspace_result", req_id=req["req_id"], result={"text": "sensitive late value"})
+        await gw.send(type="user_text", text="/new next task", ts_us=3)
+        assert (await gw.recv("escalate"))["reason"] == "new task"
+        await gw.recv("turn_done")
+        await asyncio.sleep(0)
+        assert not agents[0]._workspace_waiters
+
+    play(Script(), script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))

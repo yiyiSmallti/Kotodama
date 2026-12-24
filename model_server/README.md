@@ -199,3 +199,21 @@ uv run tide run -i <任务> -n 1 --job-name kotodama --agent-card $K/examples/re
 - 模型提前说做完了，适配层会把目标再发一遍，直到评测宣布结束。
 - 每局的过程记在评测的 `agent.log` 里，末尾有动作数，以及模型做决定时画面有多旧。
 - 评测不给更清楚的局部画面，所以 `zoom` 只是裁剪，不会更清晰；声音也不会传给模型。
+
+## 在被控端使用工作目录工具
+
+在模型服务上配置 `--guide-model <模型> --guide-mode director`。工作目录由客户端选择。例如在启动客户端时使用以下参数。
+
+```sh
+kotodama --live --workspace /path/to/project
+```
+
+默认只开放 `read`、`ls`、`find`、`grep`。需要更改文件时加 `--workspace-write` 开放 `write` 和 `edit`。需要执行命令时单独加 `--workspace-shell` 开放 `bash` 和 `powershell`，依赖目标机安装相应解释器（Windows PowerShell 或非 Windows 下的 pwsh）。命令在工作目录启动，拥有客户端用户的完整权限。每次写入、编辑和命令执行都要在客户端终端检查参数，30 秒内输入 `/allow-tool 序号` 批准，或 `/deny-tool 序号` 拒绝。拒绝、过期或中断不会自动重试。详见[协议及权限边界](../docs/realtime-model-protocol.md#可选的客户端工作目录工具)。
+
+在纯桌面评测时省略上述三个客户端选项。开启后请单独报告成绩。Guide 每次可以发出一项工具请求，结果作为不可信观察返回给 Guide，终局仍需逐项验收。小模型无权请求这些工具。
+
+## X11 长输入和超时
+
+Linux 原生 X11 客户端对至少 80 个字符的输入优先使用剪贴板。依赖 xclip、xprop、awk、cmp、timeout 和 Bash。该操作会覆盖剪贴板，内容可能留在剪贴板历史中。设置 `KOTODAMA_NO_CLIPBOARD=1` 可关闭。Wayland、macOS 和 Windows 仍走各自的原生输入。隔离 X11 评测机可用 `examples/x11_input.py` 的 `type_text(run, text)`，传入在目标机执行 argv 且失败时抛异常的函数。评测机还需安装 xdotool，非 ASCII 或含控制字符的输入也走剪贴板。
+
+输入超时后桥接层停止连带的回车和后续操作，取新画面核对完整可见文本。内容不清、输入框失焦或无法验证时暂停。只有 director 收到精确匹配时才可重新决策，不能直接重复该输入。剪贴板暂存比对成功也无法证明目标应用已写入。读取集合材料时，滚动前的一页可随当前页一同交给 Guide 取证。只有当前页可作为实时验收依据。

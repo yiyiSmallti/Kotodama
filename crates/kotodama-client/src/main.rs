@@ -23,6 +23,15 @@ use tokio::sync::mpsc;
 #[derive(Parser, Debug)]
 #[command(name = "kotodama", version)]
 struct Args {
+    /// Expose read, ls, find and grep on a trusted desktop directory (live mode only).
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// Offer write and edit, requiring local approval on stdin for each request.
+    #[arg(long, requires = "workspace")]
+    workspace_write: bool,
+    /// Offer unsandboxed bash and PowerShell with per-command local approval.
+    #[arg(long, requires = "workspace")]
+    workspace_shell: bool,
     /// Config file [default: $KOTODAMA_CONFIG, ./kotodama.toml, next to the binary,
     /// or the user config dir, whichever exists first].
     #[arg(long)]
@@ -386,6 +395,15 @@ fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, quit: bool) {
         let input = match line {
             "/stop" => UserInput::Stop,
             "/quit" => UserInput::Quit,
+            l if l.starts_with("/allow-tool ") || l.starts_with("/deny-tool ") => {
+                let Some(number) = l.split_once(' ').and_then(|(_, n)| n.parse().ok()) else {
+                    continue;
+                };
+                UserInput::WorkspaceReply {
+                    number,
+                    approved: l.starts_with("/allow-tool "),
+                }
+            }
             l => match answer(l).and_then(|a| Some((pending.take()?, a))) {
                 Some((action_id, approved)) => UserInput::Confirm {
                     action_id,
@@ -465,6 +483,14 @@ fn main() -> anyhow::Result<()> {
     let mut screen = open_screen(&args)?;
     let stage = open_overlay(&args, &mut screen)?;
     let mut cfg = args.client_config();
+    if let Some(root) = &cli.workspace {
+        anyhow::ensure!(args.live, "workspace access requires live mode");
+        cfg.workspace = Some(kotodama_client::workspace::Workspace::new(
+            root,
+            cli.workspace_write,
+            cli.workspace_shell,
+        )?);
+    }
     let geometry = cfg.geometry(screen.source.size());
     let start = match &stage {
         Some(s) => s.start(),

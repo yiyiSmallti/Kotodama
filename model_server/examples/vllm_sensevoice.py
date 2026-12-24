@@ -753,12 +753,35 @@ class VisionAgent(Session):
             director.report("Assignment expired. Inspect the latest screen before continuing.")
         if not director.active:
             try:
+                director.tools = self.workspace_tools.copy()
                 decision = await self.guide.direct(frame, history)
                 if decision.get("receipts") and await self.screen_moved(frame):
                     raise ValueError("receipt screen changed, inspect the latest frame")
                 outcome = director.decide(decision)
                 log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
                 if outcome == "blocked":
+                    return False
+                if director.tool:
+                    name, args = director.tool
+                    try:
+                        result = await self.workspace_call(name, args)
+                    except asyncio.TimeoutError:
+                        state.stop = "Workspace tool timed out. Inspect its effects before retrying."
+                        director.report(state.stop)
+                        return False
+                    if self.state is not state or self.guide.director is not director:
+                        return False
+                    error = result.get("error")
+                    # No raw commands, payloads or tool output in journal or worker prompts.
+                    observation = json.dumps(dict(tool=name, path=args.get("path"), result=result),
+                                             ensure_ascii=False)
+                    director.tool_result = self.masked(observation[:36000])
+                    director.report(f"Workspace {name} returned " + ("an error." if error else "an observation."))
+                    if name in ("write", "edit", "bash", "powershell"):
+                        if error:
+                            state.stop = "Workspace request declined or failed. Check before attempting again."
+                        state.receipts.clear()
+                        state.min_frame = max(state.min_frame, (self.latest_frame or frame).seq + 1)
                     return False
                 if outcome == "assign" and director.delegated:
                     log.info("director subtask navigation=%d", len(director.navigation))

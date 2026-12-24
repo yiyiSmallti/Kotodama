@@ -164,6 +164,9 @@ class Director:
         self.waited = False
         self.material: bytes | None = None
         self.confirmed_input: str | None = None
+        self.tools: set[str] = set()
+        self.tool: tuple[str, dict] | None = None
+        self.tool_result = ""
         self.ready = False
         self.regrounding = False
 
@@ -221,6 +224,7 @@ class Director:
             self.report("Subtask action limit reached. Check progress on the current screen.")
 
     def report(self, reason: str) -> None:
+        self.tool = None
         self.operations.clear()
         self.navigation.clear()
         self.done.clear()
@@ -233,6 +237,15 @@ class Director:
         """Validate the entire transition before changing the checklist or accepting evidence."""
         state = self.state
         decision = data.get("decision")
+        tool = None
+        if "tool" in data:
+            request = data["tool"]
+            if (decision != "assign" or data.keys() & {"operations", "navigation"}
+                    or not isinstance(request, dict) or set(request) != {"name", "args"}
+                    or not isinstance(request["name"], str) or request["name"] not in self.tools
+                    or not isinstance(request["args"], dict)):
+                raise ValueError("expected one available workspace tool instead of desktop operations")
+            tool = request["name"], request["args"]
         if decision == "blocked":
             state.stop = _text(data.get("reason"), 400)
             return "blocked"
@@ -275,7 +288,7 @@ class Director:
             raw = data.get("operations", [])
             controls = data.get("navigation", [])
             if (not isinstance(controls, list) or len(controls) > 6 or not isinstance(raw, list)
-                    or len(raw) > (8 if delegated else 4) or not (raw or controls)):
+                    or len(raw) > (8 if delegated else 4) or not (raw or controls or tool)):
                 raise ValueError("supply up to 6 navigation controls and 8 ordered operations")
             navigation = [Operation.parse(c) for c in controls]
             if any(c.action not in ("left_click", "double_click", "scroll") for c in navigation):
@@ -300,6 +313,7 @@ class Director:
         self.ready = decision == "review"
         if decision == "assign":
             self.attempts = 1 if item != self.item else self.attempts + 1
+            self.tool, self.tool_result = tool, ""
             self.waited = False
             self.issued = time.monotonic()
             self.delegated, self.navigation = delegated, navigation
@@ -322,7 +336,7 @@ class Director:
         if decision == "blocked":
             state.stop = _text(data.get("reason"), 400)
             return False
-        forbidden = {"deliverables", "children", "steps", "operations", "navigation"}
+        forbidden = {"deliverables", "children", "steps", "operations", "navigation", "tool"}
         if decision not in ("complete", "continue") or data.keys() & forbidden:
             raise ValueError("expected an independent final review")
         if decision == "complete":
