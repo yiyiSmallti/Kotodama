@@ -91,7 +91,7 @@ def test_advice_with_its_age(clock):
         clock.now += 6
         await big.say("<think>hm</think>Wait for the\nstreet door.")
         late = g.advice(history)
-        assert late.endswith("you did: later. What this covers is completed: do not do it again, go on with what comes after it.")
+        assert late.endswith("you did: later.")
         assert g.advice().startswith("SUPERVISOR CORRECTION") and "unless already completed" in g.advice()
         assert "from the screen 6 s ago;" in g.advice() and g.advice().endswith("\nWait for the street door.")
         assert "no permission" in g.advice() and "unseen by the supervisor" not in g.advice(history[:1])
@@ -309,11 +309,13 @@ def test_the_progress_outlives_the_correction(clock):
         assert "NEXT: Click the row of Anna, then Remove.\nAVOID: Remove, before" in g.advice() and "LEFT" not in g.advice()
         assert g.progress().endswith("DOING: remove the old booking\nLEFT: book Ben on Friday; send")
         clock.now += 31
-        assert g.advice() == "" and "31 s ago" in g.progress()
+        assert "NOW:" not in g.advice() and "AVOID:" not in g.advice() and "31 s ago" in g.progress()
+        assert "NEXT:" in g.advice()
         g.poke(FRAME, [])
         await settle()
         assert "LEFT: book Ben on Friday; send" in big.asked[1][1]
         await big.say("OK")
+        assert g.advice() == ""
         assert "LEFT: book Ben" in g.progress()
         clock.now += 5
         g.poke(FRAME, [])
@@ -326,7 +328,7 @@ def test_the_progress_outlives_the_correction(clock):
     asyncio.run(go())
 
 
-def test_what_to_do_next_is_said_only_until_it_can_be_done():
+def test_only_screen_specific_advice_expires_while_a_plan_is_in_progress():
     async def go():
         big = Big()
         g = Guide(big)
@@ -336,11 +338,18 @@ def test_what_to_do_next_is_said_only_until_it_can_be_done():
         await big.say(ANSWER)
         steps = ["a", "b", "c"]  # when it arrives; it counts from here
         assert "NEXT" in g.advice(steps) and "you did: b; c." in g.advice(steps)
-        assert "NEXT" not in g.advice(steps, outdated=True) and "AVOID: Remove" in g.advice(steps, outdated=True)
+        changed = g.advice(steps, outdated=True)
+        assert "NEXT: Click the row of Anna, then Remove." in changed and "AVOID: Remove" in changed
+        assert "NOW:" not in changed and "go directly to step 2" in changed
         assert g.screen == b"jpeg"
         assert "NEXT" in g.advice([*steps, "d"])
-        assert "NEXT" not in g.advice([*steps, "d", "e"]) and "AVOID: Remove" in g.advice([*steps, "d", "e"])
+        assert "NEXT" in g.advice([*steps, "d", "e"]) and "NOW:" not in g.advice([*steps, "d", "e"])
+        g.poke(FRAME, steps, urgent=True)
+        await settle()
+        await big.say("PLAN: check the receipt")
+        assert "PLAN: check the receipt" in g.advice(steps, outdated=True) and "Anna" not in g.advice(steps)
         g.end()
+        assert not g.advice(steps)
 
     asyncio.run(go())
 

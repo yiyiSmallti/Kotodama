@@ -28,13 +28,13 @@ log = logging.getLogger(__name__)
 # JPEGs and a prompt -> what the model wrote.
 Ask = Callable[[list[bytes], str], Awaitable[str]]
 
-STALE_S = 30.0  # what to do next, judged by an older screenshot, is worth nothing
+STALE_S = 30.0  # lifetime of screen-specific observations
 BACK_OFF_S = 60.0  # after this many failures in a row:
 FAILURES = 3
 URGENT_S = 1.5  # between two requests even if all goes wrong at once
 MAX_CHARS = 850  # of a correction: 120 words, some of them long
 MAX_PROGRESS = 700
-STEPS = 2  # that a correction names, so it is said until as many were made
+STEPS = 2  # after this many steps even an unchanged screen needs a fresh diagnosis
 
 _RULES = """\
 - Name things on the screen by their text or by what they look like, and where they are, never by coordinates: \
@@ -62,7 +62,8 @@ The progress as you noted it last:
 
 Answer in these lines and nothing else, each label as it is here:
 NOW: what is going on, and what it does wrong, in one sentence
-NEXT: the one or two actions to take now, exactly
+NEXT: the next action, including how to tell if it has already worked
+PLAN: if more steps follow, list them in order with their prerequisites, otherwise omit this line
 AVOID: what it must not click or do again, because it did not work or is wrong; leave the line out if there is nothing
 DONE: the parts of the task that the screen or the steps show to be finished
 DOING: the part it is at
@@ -72,7 +73,7 @@ Rules:
 {rules}
 - Go through the whole task for DONE, DOING and LEFT. Something is done only once you can see that it worked, not \
 because it was tried. Leave out nothing the task asks for, and add nothing to it.
-- If it is doing well, leave out NOW, NEXT and AVOID. If the progress is the same too, answer only: OK"""
+- If it is doing well, leave out NOW, NEXT, PLAN and AVOID. If the progress is the same too, answer only: OK"""
 
 # Said with either when the small model has it.
 PLANS = """
@@ -98,7 +99,7 @@ Rules:
 {rules}
 - If the task cannot be done, or only the user can go on from here, answer only: GIVE UP"""
 
-_CORRECTION, _PROGRESS = ("NOW", "NEXT", "AVOID"), ("DONE", "DOING", "LEFT")
+_CORRECTION, _PROGRESS = ("NOW", "NEXT", "PLAN", "AVOID"), ("DONE", "DOING", "LEFT")
 _LABEL = re.compile(rf"^[\s*#>-]*({'|'.join(_CORRECTION + _PROGRESS)})\b[\s*]*[:\uff1a][\s*]*", re.M)
 
 
@@ -148,7 +149,7 @@ def _parts(text: str) -> tuple[str, str]:
         return "\n".join(f"{x}: {found[x]}" for x in labels if found.get(x))
 
     correction = lines(_CORRECTION)
-    if not found.get("NEXT") and not found.get("AVOID"):
+    if not any(found.get(label) for label in ("NEXT", "PLAN", "AVOID")):
         correction = ""  # nothing to follow
     return correction, lines(_PROGRESS)
 
@@ -280,21 +281,18 @@ class Guide:
     def advice(self, history: list[str] = (), outdated: bool = False) -> str:
         """The newest correction as a paragraph for the fast model's prompt, or an empty string.
 
-        ``history``: all its steps by now. The correction comes some steps late, so those that the large model
-        had not seen are named with it, and what to do next is said no longer than it takes to do it: a small
-        model that is told to type a name types it again and again. ``outdated``: the screen is another one by
-        now, so what to do next is left out, and only what to avoid is said.
+        A changed screen invalidates NOW and unstructured corrections. NEXT can itself contain several
+        steps, so keep it with PLAN as conditional guidance until the next answer, including an OK.
         """
         if not self._advice:
             return ""
         text, seen, then, _ = self._advice
         age = time.monotonic() - seen
-        if age > STALE_S:
-            return ""
         if self._told_at is None:
             self._told_at = len(history)
-        if outdated or len(history) - self._told_at >= STEPS:
-            text = "\n".join(line for line in text.splitlines() if line.startswith("AVOID"))
+        if outdated or age > STALE_S or len(history) - self._told_at >= STEPS:
+            keep = ("NEXT:", "PLAN:") if age > STALE_S else ("NEXT:", "PLAN:", "AVOID:")
+            text = "\n".join(line for line in text.splitlines() if line.startswith(keep))
             if not text:
                 return ""
         said = (
@@ -303,8 +301,13 @@ class Guide:
         )
         if since := history[then:]:
             said += (
-                "\nAfter that screen, unseen by the supervisor, you did: " + "; ".join(_short(h, 120) for h in since[-4:])
-                + ". What this covers is completed: do not do it again, go on with what comes after it."
+                "\nAfter that screen, unseen by the supervisor, you did: " + "; ".join(_short(h, 120) for h in since[-4:]) + "."
+            )
+        if any(line.startswith(("PLAN:", "NEXT:")) for line in text.splitlines()):
+            said += (
+                "\nCheck the current screen and results first. If step 1 is complete, go directly to step 2. "
+                "Skip completed steps. Ignore any step whose prerequisites no longer hold. A failed or blocked "
+                "attempt does not prove completion."
             )
         return said
 

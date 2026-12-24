@@ -439,9 +439,17 @@ def test_what_was_typed_reaches_neither_the_guide_nor_the_disk(tmp_path, typed):
     async def script(show, gw, _):
         await show(screen())
         await gw.send(type="user_text", text="log in as bob with password hunter2", ts_us=1)
-        await gw.done(await gw.recv("action"))
+        paste = await gw.recv("action")
+        assert paste["action"] == {"type": "type_text", "text": typed.rstrip("\n")}
+        await gw.done(paste)
         await show(screen())
+        if typed.endswith("\n"):
+            submit = await gw.recv("action")
+            assert submit["action"] == {"type": "key", "combo": "Return"}
+            await gw.done(submit)
+            await show(screen())
         a = await gw.recv("action")
+        assert a["action"]["type"] == "click"
         await gw.send(type="action_result", action_id=a["action_id"], status="failed", ts_us=1, error="no")
         await gw.recv("turn_done")
         for _ in range(200):
@@ -653,3 +661,183 @@ def test_the_guide_knows_of_the_plans():
         assert "it can prepare a plan" in asked[0] and "(plan ready now: when" in asked[1]
 
     play(brain, script, reflex=True, make_guide=staticmethod(lambda: Guide(ask, every_s=0)))
+
+
+def test_plan_survives_return_and_screen_change():
+    async def ask(images, prompt):
+        assert "Target OS: Linux" in prompt
+        return "NOW: Terminal awaits Enter\nNEXT: Press Enter, then run the editor\nPLAN: Check the document"
+
+    brain = Script(Reply(calls=[Call("key", {"keys": ["Enter"]})]), DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="open the document", ts_us=1)
+        action = await gw.recv("action")
+        while not agents[0].guide.screen:
+            await asyncio.sleep(0.01)
+        await gw.done(action)
+        await show(screen(cue="red"))
+        await gw.recv("turn_done")
+        prompt = brain.prompts[-1]
+        assert "NOW:" not in prompt and "NEXT: Press Enter, then run the editor" in prompt
+        assert "PLAN: Check the document" in prompt and "go directly to step 2" in prompt
+        assert "done (screen changed)" in prompt
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask)))
+
+
+@pytest.mark.parametrize(("call", "n"), [
+    (Call("type", {"text": "clear; ls -la ~/Desktop/final_review/"}), 68),
+    (Call("key", {"keys": ["ctrl", "shift", "t"]}), 8),
+])
+def test_repeated_inputs_stop_after_two_even_in_a_batch_and_alert_the_guide(call, n):
+    asked = []
+
+    async def ask(images, prompt):
+        asked.append(prompt)
+        return "OK"
+
+    brain = Script(Reply(calls=[call] * 3), *[Reply(calls=[call]) for _ in range(n - 3)], *clicks(1, 100), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for cue in ("red", "blue"):
+            a = await gw.recv("action")
+            assert a["action"]["type"] in ("type_text", "key")
+            await gw.done(a)
+            await show(screen(cue=cue))
+        a = await gw.recv("action")
+        assert a["action"]["type"] == "click"
+        await gw.done(a)
+        await show(screen(cue="blue"))
+        await gw.recv("turn_done")
+        assert len(brain.prompts) == n
+        assert "same input already sent twice" in brain.prompts[1]
+        assert "done (no visual change)" in brain.prompts[-1]
+        assert any("Detected an action loop" in p for p in asked)
+        assert not any("final_review" in p for p in asked)
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, every_s=1000)), max_steps=0)
+
+
+def test_click_cycle_blocks_both_until_another_approach_and_wakes_guide():
+    asked = []
+
+    async def ask(images, prompt):
+        asked.append(prompt)
+        return "OK"
+
+    a, b = [Call("left_click", {"coordinate": point}) for point in ([291, 120], [305, 211])]
+    brain = Script(Reply(calls=[a, b, a, b, a]), Reply(calls=[b]), *clicks(1, 100), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for x, cue in zip([291, 305, 291, 305, 100], ["red", "blue", "red", "blue", "gray"]):
+            action = await gw.recv("action")
+            assert action["action"]["at"]["x"] == x
+            await gw.done(action)
+            await show(screen(cue=cue))
+        await gw.recv("turn_done")
+        assert "A-B-A-B loop detected" in brain.prompts[1]
+        assert brain.prompts[2].count("not run (both actions") == 2
+        assert any("Detected an action loop" in p for p in asked)
+
+    play(brain, script, pixel_coords=True, make_guide=staticmethod(lambda: Guide(ask, every_s=1000)))
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_submit_waits_for_paste_and_stops_on_failure(failed):
+    brain = Script(Reply(calls=[Call("type", {"text": "pwd\r\n"})]), *clicks(1), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        a = await gw.recv("action")
+        assert a["action"] == {"type": "type_text", "text": "pwd"}
+        if failed:
+            await gw.send(type="action_result", action_id=a["action_id"], status="failed", ts_us=1)
+        else:
+            await gw.done(a)
+            await show(screen(cue="red"))
+            submit = await gw.recv("action")
+            assert submit["frame_seq"] == gw.seq
+            assert submit["action"] == {"type": "key", "combo": "Return"}
+            await gw.done(submit)
+            await show(screen(cue="blue"))
+        a = await gw.recv("action")
+        assert a["action"]["type"] == "click"
+        await gw.done(a)
+        await show(screen())
+        await gw.recv("turn_done")
+        assert ("key Return (trailing newline)" in brain.prompts[1]) != failed
+
+    play(brain, script)
+
+
+@pytest.mark.parametrize("condition", ["", "door open"])
+def test_fast_reflex_checks_only_explicit_conditions_and_normalizes_linux(condition):
+    checks = []
+
+    async def check(images, prompt):
+        checks.append(Image.open(io.BytesIO(images[0])).size)
+        assert "door open" in prompt
+        return "Yes"
+
+    plan = when(then={"action": "key", "keys": ["command"]}, only_if=condition)
+    brain = Script(Reply(calls=[plan]), DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        while not agents or not agents[0].reflexes.armed:
+            await asyncio.sleep(0.01)
+        await show(screen(door="yellow"))
+        a = await gw.recv("action")
+        assert a["action"] == {"type": "key", "combo": "super"}
+        assert "Target OS: Linux" in brain.prompts[0]
+        assert checks == ([(217, 97)] if condition else [])
+        await gw.done(a)
+        await show(screen(door="yellow"))
+        await gw.recv("turn_done")
+
+    play(brain, script, reflex=True, check_condition=staticmethod(check))
+
+
+def test_default_budget_runs_past_eight_steps():
+    brain = Script(*[Reply(calls=[Call("wait", {"time": 0.01})]) for _ in range(9)], DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for _ in range(9):
+            await gw.done(await gw.recv("action"))
+            await show(screen())
+        await gw.recv("turn_done")
+        assert len(brain.prompts) == 10 and agents[0].max_steps == 50
+
+    play(brain, script)
+
+
+def test_return_generated_for_a_repeated_line_does_not_block_other_commands():
+    line = Call("type", {"text": "pwd\n"})
+    brain = Script(Reply(calls=[line, line, line]), Reply(calls=[Call("type", {"text": "ls\n"})]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for text in ("pwd", "pwd", "ls"):
+            paste = await gw.recv("action")
+            assert paste["action"] == {"type": "type_text", "text": text}
+            await gw.done(paste)
+            await show(screen(cue="red"))
+            submit = await gw.recv("action")
+            assert submit["action"] == {"type": "key", "combo": "Return"}
+            await gw.done(submit)
+            await show(screen(cue="blue"))
+        await gw.recv("turn_done")
+        assert "same input already sent twice" in brain.prompts[1]
+
+    play(brain, script)

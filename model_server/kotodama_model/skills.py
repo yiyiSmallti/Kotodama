@@ -31,6 +31,7 @@ from typing import Any, Awaitable, Callable, Iterator, Protocol
 from PIL import Image
 
 from . import match
+from .computer_use import MODIFIERS
 from .notes import similarity
 from .protocol import Frame
 
@@ -100,12 +101,6 @@ def _open(jpeg: bytes) -> Image.Image:
 
 # ---------------------------------------------------------------- actions
 
-_MODIFIERS = {
-    **dict.fromkeys(["ctrl", "control", "ctl", "ctrl_l", "control_l"], "ctrl"),
-    **dict.fromkeys(["super", "cmd", "command", "meta", "win", "windows", "super_l"], "super"),
-    **dict.fromkeys(["alt", "option", "opt", "alt_l"], "alt"),
-    **dict.fromkeys(["shift", "shift_l"], "shift"),
-}
 # The names the clients know, but for "plus" and "minus", which type something.
 _KEYS = frozenset(
     "return enter kp_enter tab space backspace back_space bksp delete del escape esc home end pageup page_up prior "
@@ -122,11 +117,11 @@ def _keys(combo: Any) -> tuple[frozenset[str], str] | None:
     parts = [p.strip() for p in combo.split("+")]
     if combo.endswith("+"):  # "ctrl++"
         parts = parts[:-2] + ["+"]
-    if all(p in _MODIFIERS for p in parts):
-        return frozenset(_MODIFIERS[p] for p in parts), ""
-    if any(p not in _MODIFIERS for p in parts[:-1]) or not (parts[-1] in _KEYS or len(parts[-1]) == 1):
+    if all(p in MODIFIERS for p in parts):
+        return frozenset(MODIFIERS[p] for p in parts), ""
+    if any(p not in MODIFIERS for p in parts[:-1]) or not (parts[-1] in _KEYS or len(parts[-1]) == 1):
         return None
-    return frozenset(_MODIFIERS[p] for p in parts[:-1]), parts[-1]
+    return frozenset(MODIFIERS[p] for p in parts[:-1]), parts[-1]
 
 
 def _pastes(do: dict) -> bool:

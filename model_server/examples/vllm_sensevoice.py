@@ -66,6 +66,7 @@ from kotodama_model.computer_use import (  # noqa: E402
     Reply,
     clicks_in,
     coordinates,
+    input_steps,
     nested,
     parse_reply,
     region,
@@ -78,7 +79,7 @@ from kotodama_model.llm import APIS, Model  # noqa: E402
 from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
 from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
 from kotodama_model.server import within  # noqa: E402
-from kotodama_model.stuck import Tried  # noqa: E402
+from kotodama_model.stuck import LoopBlocked, Tried, visual_change  # noqa: E402
 
 log = logging.getLogger("vllm_sensevoice")
 
@@ -94,7 +95,9 @@ with status success. If you cannot go on without the user, say why and terminate
 
 REFLEX_HELP = """You take seconds to answer, too long for some moments. Prepare for those with `when`: `region` is where the
 event will show, tight around it, and `then` the one call to make; it is made at once when that region changes.
-If something else may show there first, say in `only_if` what has to be true of the region; else leave it out.
+For a brief cue, choose the smallest reliable region and omit `only_if` for an instant reaction. Use
+`becomes_color` if a particular color identifies the cue. Only add `only_if` when unrelated events can also
+match and you must check the content: it costs another model call and can miss a short deadline.
 Decide on `then` from what the screen shows now. If it relies on something that may change before, name that place
 in `cancel_if_changes`, a different one than `region`: the plan is dropped if that changes first, and you make a
 new one. You are also asked again when anything else on the screen changes, so do not leave `then` out only
@@ -219,11 +222,12 @@ class Desk:
 class VisionAgent(Session):
     brain: Brain
     asr: Asr | None = None
-    max_steps = 8  # per turn; 0: no limit
+    max_steps = 50  # per turn; 0: no limit
     pixel_coords = False
     preroll_ms = 300
     reflex = False
     glance: Callable[[list[bytes], str], Awaitable[str]] | None = None  # the same model without the tool, to describe a part
+    check_condition: Callable[[list[bytes], str], Awaitable[str]] | None = None
     make_guide: Callable[[], Guide] | None = None
     learned: Learned | None = None
 
@@ -235,10 +239,21 @@ class VisionAgent(Session):
         self._results: dict[str, asyncio.Future] = {}
         self._new_frame = asyncio.Event()
         self._cursor: dict | None = None
-        self.reflexes = Reflexes(lambda: self.latest_frame, self.newer_frame, self.is_met if self.reflex and self.glance else None)
+        check = self.is_met if self.reflex and (self.check_condition or self.glance) else None
+        self.reflexes = Reflexes(lambda: self.latest_frame, self.newer_frame, check)
+        self.platform = self.stream.get("platform", "").lower()
+        self.desktop = {
+            "linux": "Linux. Use Ctrl for application shortcuts and Super for the desktop.",
+            "windows": "Windows. Use Ctrl for application shortcuts and Win for the Windows key.",
+            "darwin": "macOS. Use Command for application shortcuts.",
+            "macos": "macOS. Use Command for application shortcuts.",
+        }.get(self.platform)
         self.guide = self.make_guide() if self.make_guide else None
-        if self.guide and self.reflex:
-            self.guide.extra = PLANS
+        if self.guide:
+            if self.desktop:
+                self.guide.extra += f"\nTarget OS: {self.desktop}"
+            if self.reflex:
+                self.guide.extra += PLANS
         self.tried = Tried(self.reflexes.busy)
         self._typed: list[str] = []
         self._cut_short: tuple[str, list[str]] | None = None  # goal and history of a turn that was interrupted
@@ -484,7 +499,10 @@ class VisionAgent(Session):
             learned.later(lambda: learned.skill(goal, trace, platform, self.frame_size))
 
     def prompt(self, goal: str, history: list[str], notes: list, skills: list, useless: list = (), advice: str = "") -> str:
-        prompt = f"{SYSTEM}\n\n"
+        prompt = f"{SYSTEM}\n"
+        if self.desktop:
+            prompt += f"Target OS: {self.desktop}\n"
+        prompt += "\n"
         if self.reflex:
             prompt += f"{REFLEX_HELP}\n\n"
         prompt += f"User goal: {goal}\n"
@@ -500,7 +518,7 @@ class VisionAgent(Session):
             if hint := self.next_steps(skills):
                 prompt += hint + "\n"
         if history:
-            prompt += "So far (steps marked done have been carried out, do not repeat them):\n"
+            prompt += "So far (done means sent. Verify the effect on screen before repeating or moving on):\n"
             prompt += "\n".join(f"- {h}" for h in history[-6:]) + "\n"
         if self.guide and (progress := self.guide.progress()):
             prompt += progress + "\n"
@@ -586,14 +604,15 @@ class VisionAgent(Session):
             image = open_jpeg(frame.jpeg)
             x1, y1, x2, y2 = plan.region
             part = image.crop((max(x1 - 8, 0), max(y1 - 8, 0), min(x2 + 8, image.width), min(y2 + 8, image.height)))
-            if max(part.size) < 640:  # small writing is easier to read enlarged
+            if not self.check_condition and max(part.size) < 640:  # small writing is easier to read enlarged
                 part = part.resize((part.width * 2, part.height * 2))
             out = io.BytesIO()
             part.save(out, "JPEG", quality=90)
             return out.getvalue()
 
         began = time.monotonic()
-        answer = await self.glance([await asyncio.to_thread(cut)], IS_MET.format(only_if=plan.only_if))
+        check = self.check_condition or self.glance
+        answer = await check([await asyncio.to_thread(cut)], IS_MET.format(only_if=plan.only_if))
         word = re.match(r"\W*(yes|no)\b", answer, re.I)
         log.info("checked %r in %.2f s: %s", plan.only_if, time.monotonic() - began, word[1].lower() if word else "unclear")
         return word[1].lower() == "yes" if word else None
@@ -623,7 +642,7 @@ class VisionAgent(Session):
             plan = Reflex(
                 region=box("region"),
                 event=str(call.args.get("event") or "changes"),
-                action=then and to_action(then, lambda x, y: self.to_px(x, y, *self.frame_size), self._cursor),
+                action=then and self.action_for(then),
                 label=f"when {call.args.get('region')} {call.args.get('event') or 'changes'}"
                 + (f" and {only_if!r} is true" if only_if else "") + f": {what}",
                 before=before,
@@ -661,8 +680,11 @@ class VisionAgent(Session):
             return
         what = f"it happened, so this was done at once: {label}"
         self._teachable = False  # it was right at that moment, not as one step after another
-        if not await self.do(action, what, history, frame):
+        if not await self.execute(action, what, history, frame, fired=True):
             self._trouble.append(history[-1])
+
+    def action_for(self, call: Call) -> dict:
+        return to_action(call, lambda x, y: self.to_px(x, y, *self.frame_size), self._cursor, platform=self.platform)
 
     async def run_call(self, call: Call, frame: Frame, history: list[str]) -> bool:
         try:
@@ -670,20 +692,56 @@ class VisionAgent(Session):
                 return await self.zoom(call, frame, history)
             if call.action == "run_skill":
                 return await self.run_skill(call, history)
-            action = to_action(call, lambda x, y: self.to_px(x, y, *self.frame_size), self._cursor)
-            await self.attempt(action, str(call), frame)
-            self.drop_old_plans()
+            action = self.action_for(call)
         except ValueError as e:
             history.append(f"{call}: not run ({e})")
             return False
-        self._cursor = action.get("at") or action.get("to") or self._cursor
-        return await self.do(action, str(call), history, frame)
+        return await self.execute(action, str(call), history, frame)
 
-    async def attempt(self, action: dict, what: str, frame: Frame) -> None:
-        """Before an action of the model: raises ``ValueError`` if it has just failed again and again."""
+    def alert_loop(self, history: list[str], frame: Frame) -> None:
+        if self.guide:
+            self.guide.poke(self.latest_frame or frame, [self.masked(h) for h in history], urgent=True,
+                            notes=["Detected an action loop. Suggest a different approach."])
+
+    async def attempt(self, action: dict, what: str, frame: Frame, history: list[str], fired: bool = False) -> bool:
         screen = (self.latest_frame or frame).jpeg
-        await asyncio.to_thread(self.tried.refuse, action, screen)
-        self.tried.add(action, what, screen, self.frame_size)
+        try:
+            if fired:  # don't delay a timed action for image comparison
+                self.tried.refuse(action, screen, visual=False)
+            else:
+                await asyncio.to_thread(self.tried.refuse, action, screen)
+        except ValueError as e:
+            history.append(f"{what}: not run ({e})")
+            if isinstance(e, LoopBlocked):
+                self.alert_loop(history, frame)
+            return False
+        if self.tried.add(action, what, screen, self.frame_size):
+            history.append("A-B-A-B loop detected. Both actions are now blocked. Try another approach.")
+            self.alert_loop(history, frame)
+        return True
+
+    async def execute(
+        self, action: dict, what: str, history: list[str], frame: Frame, *, fired=False, crop=None, shown=None
+    ) -> bool:
+        """Each step goes through the gateway. Never submit after a rejected or failed paste."""
+        if action["type"] == "type_text":
+            self._typed.append(action["text"])
+        steps = input_steps(action)
+        # Count a submitted line as one input. Its synthetic Return would otherwise turn
+        # two identical lines into A-B-A-B and block submission of an unrelated command.
+        if not await self.attempt(shown or steps[0], what, frame, history, fired):
+            return False
+        if not fired:
+            self.drop_old_plans()
+        if not crop:
+            self._cursor = action.get("at") or action.get("to") or self._cursor
+        for i, step in enumerate(steps):
+            if i:
+                frame = self.latest_frame or frame
+                what = "key Return (trailing newline)"
+            if not await self.do(step, what, history, frame, crop, shown):
+                return False
+        return True
 
     async def run_skill(self, call: Call, history: list[str]) -> bool:
         if not self.learned:
@@ -733,7 +791,8 @@ class VisionAgent(Session):
         target = clicks_in(call)
         if not target:
             look = {"type": "zoom", "from": {"x": x, "y": y}, "to": {"x": right, "y": bottom}, "text": call.args.get("text")}
-            await self.attempt(look, str(call), frame)
+            if not await self.attempt(look, str(call), frame, history):
+                return False
         try:
             crop = await self.request_crop(x, y, max(right - x, 8), max(bottom - y, 8))
         except CropError as e:
@@ -763,9 +822,7 @@ class VisionAgent(Session):
         self._cursor = None  # known in pixels of the crop only
         what = f"{call}: found it in the crop and did {click.action} on it"
         done = {**action, "at": dict(zip("xy", crop.to_stream(action["at"]["x"], action["at"]["y"])))}
-        await self.attempt(done, f"{click.action} on {target}", frame)
-        self.drop_old_plans()
-        return await self.do(action, what, history, frame, crop, done)
+        return await self.execute(action, what, history, frame, crop=crop, shown=done)
 
     async def result_of(self, action_id: str) -> dict:
         fut = asyncio.get_running_loop().create_future()
@@ -782,13 +839,16 @@ class VisionAgent(Session):
     ) -> bool:
         """Acts, and waits for the result and the first frame showing its effect. ``shown`` is the action in
         pixels of the frame, if it is not itself."""
-        if action["type"] == "type_text":
-            self._typed.append(action["text"])
         before = self.latest_frame or frame
         r = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
-        history.append(f"{what}: {r['status']}" + (f" ({r['error']})" if r.get("error") else ""))
+        result = f"{what}: {r['status']}" + (f" ({r['error']})" if r.get("error") else "")
+        history.append(result)
         if r["status"] == "done" and r.get("after_frame_seq") is not None:
-            await self.wait_frame(min_seq=r["after_frame_seq"])
+            after = await self.wait_frame(min_seq=r["after_frame_seq"])
+            if after and after.seq >= r["after_frame_seq"] and after.seq > before.seq:
+                change = await asyncio.to_thread(visual_change, before.jpeg, after.jpeg)
+                if change is not None:
+                    history[-1] += " (screen changed)" if change else " (no visual change)"
         if r["status"] == "done" and self.learned:
             from kotodama_model.skills import Done
 
@@ -853,9 +913,11 @@ if __name__ == "__main__":
                     help="what the model's coordinates are: 0..1000, or pixels of the image; auto: by its name")
     ap.add_argument("--max-tokens", type=int, default=4096, help="per reply, thinking included")
     ap.add_argument("--reasoning-effort", help="passed on to the server; less thinking acts sooner")
-    ap.add_argument("--max-steps", type=int, default=8, help="model calls per turn; 0: no limit")
+    ap.add_argument("--max-steps", type=int, default=VisionAgent.max_steps, help="model calls per turn (default: %(default)s; 0: no limit)")
     ap.add_argument("--reflex", action="store_true",
                     help="let the model prepare actions that run by themselves once something happens on the screen")
+    ap.add_argument("--reflex-check-tokens", type=int,
+                    help="check only_if at native crop size with this token budget (e.g. 4 for a non-thinking model)")
     ap.add_argument("--guide-model", help="a large model that corrects the other in the background and tracks what is left to do; nothing waits for it")
     ap.add_argument("--guide-llm", help="its base URL, if not that of --llm; its key: $KOTODAMA_GUIDE_KEY")
     ap.add_argument("--guide-api", choices=["auto", *APIS], default="auto")
@@ -865,6 +927,8 @@ if __name__ == "__main__":
     ap.add_argument("--asr", default="iic/SenseVoiceSmall", help="SenseVoice model id/path; 'none' to disable")
     ap.add_argument("--asr-device", default="cuda:0")
     a = ap.parse_args()
+    if a.reflex_check_tokens is not None and a.reflex_check_tokens < 1:
+        ap.error("--reflex-check-tokens must be positive")
     if a.verbose:
         log.setLevel(logging.DEBUG)
         logging.getLogger("kotodama_model.guide").setLevel(logging.DEBUG)
@@ -886,6 +950,9 @@ if __name__ == "__main__":
         max_steps = a.max_steps
         reflex = a.reflex
         glance = staticmethod(text_model(a.llm, a.model, api=a.api, reasoning_effort=a.reasoning_effort))
+        if a.reflex and a.reflex_check_tokens:
+            check_condition = staticmethod(text_model(a.llm, a.model, api=a.api, max_tokens=a.reflex_check_tokens,
+                                                     reasoning_effort=a.reasoning_effort))
         make_guide = staticmethod(lambda: Guide(guide_ask)) if guide_ask else None
         learned = memory
         brain = staticmethod(

@@ -1,4 +1,4 @@
-"""Notices an action that is tried again and again although it does nothing.
+"""Notices repeated ineffective actions, repeated inputs and alternating loops.
 
     tried = Tried()
     tried.add(action, "left_click(500, 300)", frame.jpeg, (1280, 720))   # before each action, with the screen it is done on
@@ -7,21 +7,23 @@
 
 "Nothing" is what :mod:`reflex` calls no change: a blinking caret and a small clock
 do not count, everything else does, however small, so that a checkbox or one more
-digit is enough to go on. As soon as the screen looks different, or some time later,
-the action may be tried again.
+digit is enough to go on. A separate short history catches loops that change the picture.
 """
 
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
 from PIL import Image
 
+from .computer_use import MODIFIERS
 from .reflex import Box, _changed, open_jpeg
 
 REPEATS = 2
+WINDOW_S = 20.0
 SHOTS = 3  # pictures kept for each action
 FORGET_S = 30.0  # a program that was busy may listen by now
 NEAR = 0.01  # of the longer side of the screen: two clicks closer than that are meant for the same thing
@@ -30,6 +32,32 @@ MAX_BUSY = 0.02
 
 # To wait is not to try something, and where the pointer goes is not always to be seen.
 _IGNORED = ("wait", "mouse_move")
+_FUNCTION_KEYS = {f"f{i}" for i in range(1, 13)}
+
+
+class LoopBlocked(ValueError):
+    """An input loop, even if the screen changed after every action."""
+
+
+def _signature(action: dict) -> dict:
+    if action["type"] != "key":
+        return action
+    keys = [k.strip().lower() for k in action["combo"].split("+")]
+    mods = sorted({MODIFIERS[k] for k in keys if k in MODIFIERS})
+    rest = [k if k not in ("enter", "kp_enter") else "return" for k in keys if k not in MODIFIERS]
+    return {"type": "key", "modifiers": mods, "keys": rest}
+
+
+def visual_change(before: bytes, after: bytes) -> bool | None:
+    """An observed change between two frames, without inferring whether the action succeeded."""
+    try:
+        a = open_jpeg(before)
+        if before == after:
+            return False
+        b = open_jpeg(after)
+        return a.size != b.size or _changed(a, b, (0, 0, *b.size))
+    except OSError:
+        return None
 
 
 def same(a, b, near: float) -> bool:
@@ -57,24 +85,40 @@ class Tried:
     def __init__(self, busy: Callable[[], list[Box]] | None = None):
         """``busy`` finds what is always changing on the screen, see :meth:`Reflexes.busy`."""
         self._busy = busy
-        self._all: list[_Try] = []
         self._near = 0.0
+        self.clear()
 
     def clear(self) -> None:
-        self._all = []
+        self._all: list[_Try] = []
+        self._recent: deque[tuple[float, dict]] = deque()
+        self._blocked: deque[tuple[float, dict]] = deque()
+
+    def _expire(self, now: float) -> None:
+        for entries in (self._recent, self._blocked):
+            while entries and now - entries[0][0] >= WINDOW_S:
+                entries.popleft()
 
     def _find(self, action: dict) -> _Try | None:
         return next((t for t in self._all if same(t.action, action, self._near)), None)
 
-    def add(self, action: dict, what: str, screen: bytes, size: tuple[int, int]) -> None:
+    def add(self, action: dict, what: str, screen: bytes, size: tuple[int, int]) -> bool:
+        """Record a dispatched action. True if it completed an A-B-A-B cycle."""
         if action["type"] in _IGNORED:
-            return
+            return False
         self._near = NEAR * max(size)
         if not (t := self._find(action)):
             self._all.append(t := _Try(action, what))
         t.shots = [*t.shots, screen][-SHOTS:]
         t.times += 1
         t.last = time.monotonic()
+        self._expire(t.last)
+        self._recent.append((t.last, _signature(action)))
+        if len(self._recent) >= 4:
+            a, b, c, d = (self._recent[i][1] for i in range(-4, 0))
+            if same(a, c, self._near) and same(b, d, self._near) and not same(a, b, self._near):
+                self._blocked.extend((t.last, s) for s in (a, b, c, d))
+                return True
+        return False
 
     def suspects(self) -> bool:
         """Whether anything was done twice: if not, there is no need to compare pictures."""
@@ -107,8 +151,19 @@ class Tried:
             return False
         return a.size != b.size or _changed(a, b, (0, 0, *b.size), boxes)
 
-    def refuse(self, action: dict, screen: bytes) -> None:
+    def refuse(self, action: dict, screen: bytes, *, visual: bool = True) -> None:
         """Raises ``ValueError``, in words for the model, if the action has just failed that often."""
+        self._expire(time.monotonic())
+        sig = _signature(action)
+        if any(same(sig, s, self._near) for _, s in self._blocked):
+            raise LoopBlocked("both actions in an A-B-A-B loop are blocked. Try another approach")
+        # Individual navigation and editing keys (Tab, arrows, Return, ...) often need repeating.
+        shortcut = sig["type"] == "key" and (sig["modifiers"] or any(k in _FUNCTION_KEYS for k in sig["keys"]))
+        if sig["type"] == "type_text" or shortcut:
+            if sum(s == sig for _, s in self._recent) >= REPEATS:
+                raise LoopBlocked(f"same input already sent twice in {WINDOW_S:g}s. Check the result and change approach")
+        if not visual:
+            return
         t = self._find(action)
         if t and t.told and any(t is f for f in self.failed(screen)):
             raise ValueError(f"it was done {t.times} times and the screen did not change; do something else, "
