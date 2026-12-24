@@ -391,3 +391,46 @@ def test_arming_and_finishing_together_still_waits_for_the_event_then_checks_the
 
     brain = Script(Reply("premature", [when(hold_ms=0), *DONE.calls]), Reply("confirmed", DONE.calls))
     play(brain, script, make_guide=planner(ask), reflex=True)
+
+
+def test_fallback_refresh_keeps_the_live_decision_but_a_new_condition_invalidates_it():
+    state = TaskState()
+    now = time.monotonic()
+    state.apply(PLAN, 0, now, moved=False)
+    original = state.current
+    for field, value in [("fallbacks", {"failed": "try search"}), ("complete_when", "invoice number visible")]:
+        plan = json.dumps(dict(decision="plan", steps=[{**FIND, field: value}, SAVE]))
+        state.apply(plan, state.version, now, moved=False)
+        assert original.same_target(state.current) == (field == "fallbacks")
+        assert state.reconsider.is_set() == (field == "complete_when")
+
+
+@pytest.mark.parametrize("trigger", ["urgent", "failed", "fact", "advance", "elapsed"])
+def test_slow_plan_has_room_to_run_but_new_evidence_or_urgency_wakes_it(monkeypatch, trigger):
+    async def go():
+        now = time.monotonic()
+        monkeypatch.setattr(time, "monotonic", lambda: now)
+        big = Big()
+        guide = Guide(big, every_s=4.5, planning=True)
+        state = TaskState()
+        guide.begin("report", state)
+        assert guide.poke(FRAME, [])
+        await settle()
+        now += 15
+        await big.say(PLAN)
+        state.record_action({"type": "click"}, 6, {"status": "done"})
+        assert not guide.poke(FRAME, ["click"])
+        now += 10
+        assert not guide.poke(FRAME, ["click"])
+        if trigger == "failed":
+            state.failed("click")
+        elif trigger == "fact":
+            state.observe("row", "Q4")
+        elif trigger == "advance":
+            state.checkpoint({"step_id": "find", "evidence": "row"}, 7)
+        elif trigger == "elapsed":
+            now += 8
+        assert guide.poke(FRAME, ["click"], urgent=trigger == "urgent")
+        guide.end()
+
+    asyncio.run(go())

@@ -32,6 +32,7 @@ Be brief so the plan arrives in time. Prefer 2-4 milestones, combining related a
 {"decision":"plan","steps":[{"id":"find","objective":"...","complete_when":"...","depends_on":[],
 "fallbacks":{"failed":"...","no_change":"...","stalled":"..."}}],"facts":{"name":"observed value"}}
 Keep prior completed IDs out of steps. Use {"decision":"keep"} if the plan is still appropriate.
+Preserve the current ID, objective and complete_when verbatim when only later steps or fallbacks change.
 To suspend for user input or authorization use {"decision":"blocked","reason":"..."}.
 """ + _LIMITS
 
@@ -89,6 +90,12 @@ class Step:
     complete_when: str
     depends_on: tuple[str, ...] = ()
     fallbacks: dict[str, str] = field(default_factory=dict)
+
+    def same_target(self, other: Step | None) -> bool:
+        """Unchanged acceptance criteria stay valid when only backup advice changes."""
+        return other is not None and (self.id, self.objective, self.complete_when) == (
+            other.id, other.objective, other.complete_when
+        )
 
 
 def _steps(items, completed: dict) -> list[Step]:
@@ -224,7 +231,7 @@ class TaskState:
         if decision == "plan":
             steps = _steps(data.get("steps"), self.completed)
             if self.pending != steps:
-                if self.pending and self.pending[0] != steps[0]:
+                if self.pending and not self.pending[0].same_target(steps[0]):
                     self.reconsider.set()
                 self.pending = steps
                 self.version += 1

@@ -486,7 +486,7 @@ class VisionAgent(Session):
             reply = await self.ask_unless_fired("screen", frame, prompt, history)
             if state.stop:
                 break
-            if state.reconsider.is_set() or (current and current != state.current):
+            if state.reconsider.is_set() or (current and not current.same_target(state.current)):
                 self.reflexes.clear()
                 look_again = True
                 continue
@@ -518,14 +518,14 @@ class VisionAgent(Session):
                     break
                 if call.action == "checkpoint":
                     try:
-                        if state.current != current and "step_id" in call.args:
+                        if "step_id" in call.args and (not current or not current.same_target(state.current)):
                             raise ValueError("check the new milestone first")
                         state.checkpoint(call.args, frame.seq)
                     except ValueError as e:
                         history.append(f"checkpoint rejected: {e}")
                         look_again = True
                         break
-                    if state.current != current:
+                    if "step_id" in call.args:
                         self.reflexes.clear()
                         look_again = True
                         break

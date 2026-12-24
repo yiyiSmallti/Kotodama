@@ -164,6 +164,7 @@ class Guide:
         self._state: TaskState | None = None
         self._mask: Callable[[str], str] = str
         self._reviewing = False
+        self._covered: tuple[int, int, float] | None = None
         self._ask = ask
         self.extra = ""  # what else the large model should know about the small one, such as PLANS
         self._every_s = every_s
@@ -202,6 +203,7 @@ class Guide:
 
     def _drop(self) -> None:
         self._advice = self._waiting = None
+        self._covered = None
         self._urgent = False
         if self._background:
             self._background.cancel()
@@ -229,11 +231,19 @@ class Guide:
         self._urgent = urgent = urgent or self._urgent
         if now - self._began < (min(URGENT_S, self._every_s) if urgent else self._every_s):
             return False
+        state = self._state
+        if self.planning and state and self._covered and not urgent:
+            # With a slow planner the usual start-to-start interval has often elapsed
+            # before the reply arrives. Give a useful plan time to run before rewriting it.
+            state.expire()
+            version, progress, until = self._covered
+            if (now < until and len(state.pending) >= 2 and state.version == version
+                    and state.progress == progress and state.outcome not in ("failed", "stalled")):
+                return False
         self._urgent = False
         self._began = now
         self._waiting = None
         steps = _steps(history) + "".join(f"\n({_short(n, 250)})" for n in notes)
-        state = self._state
         snapshot = None
         if self.planning and state:
             prompt = self._task_prompt(PLANNER, steps)
@@ -289,6 +299,8 @@ class Guide:
                 if not self._state.apply(text, version, seen, moved=actions != self._state.actions):
                     self._urgent = True
                     return
+                self._covered = (self._state.version, self._state.progress,
+                                 time.monotonic() + min(30.0, 4 * self._every_s))
                 self._advice = self._progress = None
                 self._failures = 0
                 return
