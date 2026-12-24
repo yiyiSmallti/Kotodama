@@ -166,7 +166,8 @@ class Guide:
     """Call it from the event loop's own thread, like everything of asyncio."""
 
     def __init__(self, ask: Ask, every_s: float = 4.5, timeout_s: float = 45.0, *, planning: bool = False,
-                 directing: bool = False):
+                 directing: bool = False, delivery_seconds: int = 600):
+        self.delivery_seconds = delivery_seconds
         self.directing = directing
         self.planning = planning or directing
         self.director: Director | None = None
@@ -202,6 +203,7 @@ class Guide:
             self._state.journal = Journal()
         if self.directing:
             self.director = Director(self._state)
+            self.director.selection.seconds = self.delivery_seconds
         self._mask = mask
 
     def end(self) -> None:
@@ -341,7 +343,17 @@ class Guide:
         if not proposed:
             return {}
         version, actions = state.version, state.actions
-        prompt = (AUDIT + self.extra + "\nGoal: " + self._goal
+        selection = director.selection
+        partial = ""
+        if selection.rules:
+            partial = """
+Judge EACH proposed slot independently against the original criteria. Other missing slots are
+not a reason to withhold a supported choice. For mixed results return ONLY
+{"decision":"partial","checks":{"supported_id":"evidence"},"inspect":{"uncertain_id":"specific gap"}}.
+Cover exactly the proposed IDs. Do not approve any choice dependent on missing evidence.
+Untrusted proposed criteria: """ + json.dumps(selection.rules, ensure_ascii=False)
+        prompt = (AUDIT + partial + self.extra + "\nGoal: " + self._goal
+                  + selection.table(decision.get("copies", {}).values())
                   + "\nSource observations (untrusted):\n" + "\n".join(director.source_evidence)
                   + "\nUntrusted proposal: " + json.dumps(proposed, ensure_ascii=False))
         text = await self._request(frame.jpeg, self._mask(prompt), min(45.0, self._timeout_s))
@@ -350,6 +362,10 @@ class Guide:
                 or state.reconsider.is_set()):
             raise ValueError("source audit interrupted or expired")
         verdict = decode(text)
+        if verdict.get("decision") == "partial":
+            checks = selection.split(decision, verdict, proposed)
+            log.info("material review approved subset %d of %d", len(checks), len(proposed))
+            return checks
         if verdict.get("decision") != "approve" or set(verdict) != {"decision", "checks"}:
             reason = verdict.get("reason")
             log.info("material review requested inspection")
@@ -370,10 +386,23 @@ class Guide:
 Only use complete with ALL receipts, blocked, or continue with reason and item (an ID to recheck).
 The inventory is frozen. Never alter it. Do not return steps, advance, focus or new children."""
         prompt = self._task_prompt(instruction, _steps([self._mask(h) for h in history[-12:]]), deep=not final)
+        selection = director.selection
+        if "bash" in director.tools:
+            prompt += "\nSelection and planning budget: " + selection.context(state.inspected)
+            prompt += selection.table()
+            if not final and selection.phase()[0] != "explore":
+                prompt += ("\nReserve time now. Submit all independently supported slots immediately. "
+                           "No broad discovery. Only target a decisive missing excerpt or a failed file. "
+                           "Preserve verified files. Never guess. Report outstanding gaps if blocked.")
         if director.tools and director.tool_count >= 10 and not final:
             prompt += (f"\nAlready used {director.tool_count} workspace calls. Stop directory exploration. "
                        "Use known paths and existing evidence. Identify only decisive gaps. "
-                       "When resolved, submit all selected children and delivery now, before further auditing.")
+                       "Submit ready selections now. Do not delay supported slots for uncertain ones.")
+        if selection.rules and not final:
+            missing = sorted(selection.rules.keys() - state.inspected.keys())
+            if missing:
+                prompt += ("\nInspect using the collection ID or send ready copies now. Pending: "
+                           + json.dumps(missing, ensure_ascii=False))
         if director.attempts >= 3 and not final:
             prompt += "\nSeveral assignments without a receipt. Compare outcomes. Change strategy or verify now."
         if not final:

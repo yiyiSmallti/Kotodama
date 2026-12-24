@@ -11,6 +11,7 @@ from .task import TaskState, _mapping, _text, _PROOF
 from .workspace import instructions
 from .delivery import copy_plan, requests
 from .documents import scan_request
+from .selection import Selection
 
 
 _ROLE = "You are the sole decision maker for a persistent desktop task. "
@@ -24,7 +25,9 @@ Use one stable ID per requested output. A single known destination is a LEAF eve
 must be selected. Do not put that ID in collections. A group with an unknown set of destinations
 starts with one descriptive group label (not a filename) and "collections":["group_id"].
 Never change the roots.
-For a group, inspect the selection rules first. Keep candidates in facts until the set is known.
+"""
+
+_GROUP = """For a group, inspect the selection rules first. Keep candidates in facts until the set is known.
 Then declare ALL its required children together ONCE, each with a distinct ID, precise destination
 and evidence from the requested material. Do not include sources, versions to reject or prep steps.
 "children":{"child_id":{"parent":"group_id","target":"exact destination","source":"material and rule"}}
@@ -75,12 +78,31 @@ _END = """To retrieve one historical observation return {"decision":"recall","ev
 """ + _PROOF
 
 
+_RULES = """For a collection of selected files, first read the controlling material. As soon as
+criteria are known (before proposing any child), include "rules":{"slot_id":"one output's selection
+rule, scope and tie-break"} with ALL required slots on an inspection assignment. Use ONE collection.
+Each slot is a future child ID. Freeze criteria independently of the winners. Use one slot for
+each requested result, never one per candidate. Do not invent unknown counts or criteria.
+For unchanged files, submit each independently supported choice IMMEDIATELY, even if other
+slots are unclear. In one assign include item=first ready slot, children and copies ONLY for
+ready slots. Example after setting rules for early and late:
+{"decision":"assign","item":"early","objective":"deliver earliest","until":"bytes verified",
+"children":{"early":{"parent":"group_id","target":"out/a.pdf","source":"earliest dated approved"}},
+"copies":{"early":"input/a.pdf"}}
+Use the collection ID for further research. Never repeat verified slots. The reviewer can approve
+a subset. Never wait for all choices before submitting the first. Final coverage requires every slot.
+For transformations or a set with unknown size keep the original single declaration convention:
+declare all children together when known, before production.
+"""
+
+
 def direction(tools: set[str]) -> str:
     if tools:
-        return (_ROLE + _GOAL + instructions(tools)
+        goal = _GOAL + (_RULES if "bash" in tools else _GROUP)
+        return (_ROLE + goal + instructions(tools)
                 + "\nGUI exception only. Add gui to this example.\n" + _GUI + _END)
     return (_ROLE + "Delegate a complete\nsubtask up to the next real decision or inspection. "
-            + _GOAL + _GUI + _DESKTOP + _END)
+            + _GOAL + _GROUP + _GUI + _DESKTOP + _END)
 
 
 EXECUTE = """Perform ONLY the current operation of this subtask. Check its target on this live screen.
@@ -190,6 +212,8 @@ class Director:
         self.copies: dict[str, str] = {}
         self.source_checks: dict[str, str] = {}
         self.source_evidence: list[str] = []
+        self.selection = Selection()
+        self.selection.rules = state.selection_rules.copy()
         self.auto_review = False
         self.documents = None
         self.tool_count = 0
@@ -290,6 +314,11 @@ class Director:
         self.needs_inspection = "error" in result or not inspected
         if shell and not self.needs_inspection and not result.get("truncated"):
             self.batch_lines = {line.strip() for line in stdout.splitlines() if line.strip()}
+        if self.documents is not None and self.inspect_timeout:
+            # Only our fixed read-only scanner is exempt. Never replay the timed-out command.
+            self.inspect_timeout = False
+            self.report("Document scan timed out. Narrow the paths or pages. Do not repeat this scan.")
+            return
         if self.inspect_timeout:
             self.report("Command timed out. Inspect effects with read, grep, find or ls before a smaller operation.")
             return
@@ -321,6 +350,15 @@ class Director:
             return {}
         outputs = self.state._outputs(data)
         pending = outputs.children.keys() - self.state.inventory.children.keys()
+        rules = self.selection.validate(data, outputs)
+        if rules:
+            if not self.selection.rules and (outputs.children or "copies" in data):
+                raise ValueError("freeze rules during inspection before selecting any member")
+            copies = data.get("copies", {})
+            if not isinstance(copies, dict) or pending - rules.keys() or pending - copies.keys():
+                raise ValueError("new children must have declared rules and matching copies")
+            if copies.keys() & self.state.inspected.keys():
+                raise ValueError("do not repeat verified slots")
         proposed = {k: dict(target=outputs.targets[k], basis=outputs.children[k]["source"])
                     for k in sorted(pending)}
         if "copies" in data:
@@ -353,6 +391,9 @@ class Director:
         if decision not in ("assign", "review"):
             raise ValueError("return assign, review or blocked")
         outputs = state._outputs(data)
+        rules = self.selection.validate(data, outputs)
+        if rules and "bash" not in self.tools:
+            raise ValueError("file selection requires the workspace bash capability")
         plan = []
         if modes:
             spec = data
@@ -361,6 +402,17 @@ class Director:
             if "documents" in data:
                 spec = {"tool": scan_request(data["documents"], self.tools)}
             plan = requests(spec, self.tools, self.timed_out, self.inspect_timeout)
+            if rules and "copies" in data:
+                plan = []
+                for key, source in data["copies"].items():
+                    single = dict(item=key, copies={key: source})
+                    request = copy_plan(single, outputs, self.tools)
+                    plan.extend(requests({"tool": request}, self.tools, self.timed_out, self.inspect_timeout))
+            if rules and self.selection.phase()[0] != "explore" and not self.inspect_timeout:
+                if "documents" in data and data["documents"].get("recursive"):
+                    raise ValueError("delivery reserve: select a verified slot or a specific source, no recursive scan")
+                if any(n in ("find", "ls") for n, _ in plan) and self.selection.rows:
+                    raise ValueError("delivery reserve: reuse index, submit a ready slot or inspect specific content")
         proposed = self.proposals(data)
         checks = _mapping(checks or {})
         if checks.keys() != proposed.keys():
@@ -370,7 +422,7 @@ class Director:
         added = outputs.children.keys() - state.inventory.children.keys()
         if state.inventory_fixed and outputs.collections != state.inventory.collections:
             raise ValueError("cannot change output kinds after opening")
-        if any(state.inventory.members(outputs.children[k]["parent"]) for k in added):
+        if not rules and any(state.inventory.members(outputs.children[k]["parent"]) for k in added):
             raise ValueError("members already fixed for this group")
         facts = _mapping(data.get("facts", {}))
         allowed = {self.item: outputs.targets[self.item]} if self.item else {}
@@ -386,6 +438,8 @@ class Director:
         leaves = outputs.targets.keys() - groups
         remaining = leaves - accepted
         unresolved = {k for k in groups if not outputs.members(k)}
+        if rules.keys() - outputs.children.keys():
+            unresolved.update(groups)
         if self.item in groups and checked and (self.item in unresolved or remaining.intersection(outputs.members(self.item))):
             raise ValueError("verify all members before group coverage")
         if decision == "review":
@@ -395,7 +449,8 @@ class Director:
             item = _text(data.get("item"), 48, "item")
             if item not in remaining | unresolved and not (item in groups and not remaining and not unresolved):
                 raise ValueError("select an unfinished leaf, unresolved collection or final coverage")
-            if self.item in remaining | unresolved and item != self.item:
+            if (self.item in remaining | unresolved and item != self.item
+                    and not (rules and self.item in groups and item in rules)):
                 raise ValueError("finish the active item before switching outputs")
             if self.item in groups and added and item not in outputs.members(self.item):
                 raise ValueError("start with a member of the active collection")
@@ -438,6 +493,10 @@ class Director:
             self.tool, self.tool_result = plan[0] if plan else None, ""
             self.copies = dict(data.get("copies", {}))
             self.documents = data.get("documents")
+            self.selection.rules = rules
+            state.selection_rules = rules.copy()
+            for key in checks:
+                self.selection.gaps.pop(key, None)
             self.source_checks.update(checks)
             # A write acknowledgement or a failed tool is not an observation.
             # The next desktop assignment itself also needs a new observation.

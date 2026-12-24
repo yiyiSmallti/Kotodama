@@ -49,7 +49,7 @@ Reopen destinations and compare to the original requirements. Successful text wr
 read back when read is available. Use actual readback for receipts. Do not repeat a completed write.
 
 Keep the current item until proven. A single command can handle several declared outputs together.
-When producing a collection, declare all children before writing, using the first child as item.
+When producing a collection, declare each child before writing it. Follow the slot rules if enabled.
 Before declaring children, gather source rules AND distinguishing content for every plausible
 alternative. A fresh reviewer checks each proposed source before any child or production step commits.
 Explain tie-breaks and exclusions in child.source. If review requests inspection, collect that evidence
@@ -66,11 +66,14 @@ Reasons are visual_only (application state or layout), user_required (explicit U
 or missing_capability (no permitted tool can perform this step). Delegate only this bounded GUI
 subtask. Return to tools as soon as possible. No GUI fallback for refused access or approvals.
 """ + ("""
-For many PDFs, ZIP archives or text files, strongly prefer "documents" INSTEAD of generating scripts.
+For document selection START with "documents" on scoped input directories. It builds a persistent
+evidence table across calls, including ZIP members and DOCX body text. Use "recursive":true for
+an authorized input tree. Never scan the entire workspace or home. Reuse the table. Prefer targeted
+longer excerpts for selection criteria or unresolved ties over scripts, GUI, ls and recall.
 Example: {"decision":"assign","item":"id","objective":"compare candidates","until":"decisive fields",
 "documents":{"paths":["input"],"chars":240}}. The bridge handles up to six chunks per decision.
 Use paths to files, ZIP files, archive.zip::member.pdf or directories (immediate supported files
-and ZIP contents, no nested directories). Requires bash, python3 and pdftotext for PDF text.
+and ZIP contents by default). Requires bash, python3 and pdftotext for PDF text.
 Options: first,last inclusive pages (default 1..2, at most 20), chars per file 40..1200,
 terms (literal strings, window around first hit of any term), offset (next cursor). Output lists
 paths and excerpts. Check next, failures and omissions. Read only missing decisive fields next.
@@ -79,7 +82,7 @@ For a SINGLE known output, e.g. deliverables {"report":"report.txt"}, use item "
 "copies":{"report":"chosen.txt"}. Do not declare children or collections for that target.
 In the same assign as children give "copies":{"leaf_id":"path/to/input","leaf2":"archive.zip::member/path"}.
 Each destination is the leaf's exact target path. Use 1..16 normalized workspace-relative paths.
-The bridge compiles one approved command, creates missing directories, preserves existing files,
+The bridge requests local approval for each command, creates missing directories, preserves existing files,
 reopens destinations, compares bytes, records matching receipts and requests final review automatically.
 Do not write copies during discovery. Never use copies for transformations.
 """ if "bash" in names else "") + "\nAvailable workspace tools:\n" + "\n".join(f"{name}: {description}" for name, description in TOOLS.items() if name in names)

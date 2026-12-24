@@ -747,6 +747,9 @@ class VisionAgent(Session):
         plan = director.tool_plan
         scan = director.documents
         reading_documents = scan is not None
+        incremental = bool(copies and director.selection.rules)
+        verified_slots = 0
+        indexed = 0
 
         def current():
             return self.state is state and self.guide.director is director and not state.stop
@@ -787,26 +790,44 @@ class VisionAgent(Session):
             observations.append(observation[:36000])
             ok = "error" not in result and (name not in COMMANDS or result.get("exit_code") == 0)
             if ok and not copies:
-                director.remember_source(observation)
+                indexed += director.selection.record(name, args, result, scan, self.masked)
+                if not reading_documents:
+                    director.remember_source(observation)
+            if incremental:
+                key = list(copies)[index]
+                checked = verified_copies({key: copies[key]}, result)
+                if not checked:
+                    break
+                state._accept(key, checked[key])
+                verified_slots += 1
+                log.info("workspace copies verified %d", 1)
             if not ok or result.get("truncated") or sum(map(len, observations)) > 24000:
                 break
-            if scan and len(plan) < 6:
+            if scan and len(plan) < 6 and director.selection.phase()[0] == "explore":
                 scan = next_scan(scan, result)
                 if scan:
                     following = scan_request(scan, director.tools)
                     if ("bash", following["args"]["command"]) not in director.timed_out:
                         plan.append(("bash", following["args"]))
 
+        if indexed:
+            log.info("workspace indexed excerpts %d", indexed)
         if len(plan) > 1:
             log.info("workspace batch executed %d of %d", len(observations), len(plan))
             observations.append(f"Executed {len(observations)} of {len(plan)}. Remaining steps discarded.")
         # Always retain the most recent result. Earlier responses are for context, not receipts.
         director.observe_tool(name, result, "\n".join(observations)[-36000:])
-        if mutating and name != "read" and "error" in result and not director.inspect_timeout:
+        scan_timeout = reading_documents and result.get("error") in (
+            "command timed out", "command interrupted or timed out, inspect effects before retrying")
+        if (mutating and name != "read" and "error" in result
+                and not director.inspect_timeout and not scan_timeout):
             state.stop = "Workspace request declined or failed. Check before attempting again."
         if reading_documents:
             director.needs_inspection = True
-        if copies:
+        if incremental and verified_slots != len(copies):
+            director.needs_inspection = True
+            return
+        if copies and not incremental:
             verified = verified_copies(copies, result)
             if not verified:
                 director.needs_inspection = True
@@ -814,8 +835,10 @@ class VisionAgent(Session):
             for key, evidence in verified.items():
                 state._accept(key, evidence)
             log.info("workspace copies verified %d", len(verified))
+        if copies:
             groups = state.inventory.collections
             director.auto_review = (not (state.deliverables.keys() - groups - state.inspected.keys())
+                                    and not (director.selection.rules.keys() - state.inspected.keys())
                                     and all(state.inventory.members(k) for k in groups))
 
     async def directed_step(self, frame: Frame, history: list[str]) -> bool:
@@ -1574,6 +1597,8 @@ if __name__ == "__main__":
                     help="what the model's coordinates are: 0..1000, or pixels of the image; auto: by its name")
     ap.add_argument("--max-tokens", type=int, default=4096, help="per reply, thinking included")
     ap.add_argument("--reasoning-effort", help="passed on to the server; less thinking acts sooner")
+    ap.add_argument("--delivery-seconds", type=int, default=600,
+                    help="director planning horizon, seconds (0 disables time reserves)")
     ap.add_argument("--max-steps", type=int, default=VisionAgent.max_steps, help="model calls per turn (default: %(default)s; 0: no limit)")
     ap.add_argument("--reflex", action="store_true",
                     help="let the model prepare actions that run by themselves once something happens on the screen")
@@ -1590,6 +1615,8 @@ if __name__ == "__main__":
     ap.add_argument("--asr", default="iic/SenseVoiceSmall", help="SenseVoice model id/path; 'none' to disable")
     ap.add_argument("--asr-device", default="cuda:0")
     a = ap.parse_args()
+    if a.delivery_seconds < 0:
+        ap.error("--delivery-seconds cannot be negative")
     if a.guide_mode == "director" and not a.guide_model:
         ap.error("--guide-mode director requires --guide-model")
     if a.reflex_check_tokens is not None and a.reflex_check_tokens < 1:
@@ -1619,7 +1646,7 @@ if __name__ == "__main__":
             check_condition = staticmethod(text_model(a.llm, a.model, api=a.api, max_tokens=a.reflex_check_tokens,
                                                      reasoning_effort=a.reasoning_effort))
         make_guide = staticmethod(lambda: Guide(guide_ask, planning=a.guide_mode == "plan",
-                                              directing=a.guide_mode == "director")) if guide_ask else None
+                                              directing=a.guide_mode == "director", delivery_seconds=a.delivery_seconds)) if guide_ask else None
         learned = memory
         brain = staticmethod(
             vllm_brain(a.llm, a.model, a.max_tokens, a.tools, api=a.api,

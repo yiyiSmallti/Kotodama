@@ -347,6 +347,7 @@ class TaskState:
         self.completed: dict[str, str] = {}
         # Survives plan expiry and replacement. Only a new/corrected user goal resets the contract.
         self.inventory = Inventory()
+        self.selection_rules: dict[str, str] = {}
         self.inventory_fixed = False
         self.inspected: dict[str, str] = {}
         self.delivery_issues: dict[str, str] = {}
@@ -397,6 +398,7 @@ class TaskState:
         new.prior = {**self.prior, **self.completed}
         new.failures = self.failures.copy()
         new.inventory, new.inventory_fixed = self.inventory, self.inventory_fixed
+        new.selection_rules = self.selection_rules.copy()
         new.journal = self.journal
         new.min_frame = self.min_frame
         if new.journal:
