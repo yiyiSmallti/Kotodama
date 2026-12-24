@@ -264,6 +264,7 @@ class VisionAgent(Session):
         self._cut_short: tuple[str, list[str]] | None = None  # goal and history of a turn that was interrupted
         self.state = TaskState()
         self._resume: TaskState | None = None
+        self._paused: TaskState | None = None
         self._working: asyncio.Task | None = None
 
     # ---------------------------------------------------------------- input
@@ -292,10 +293,12 @@ class VisionAgent(Session):
         self.start_turn(self.task(text))
 
     async def on_end(self) -> None:
+        self._paused = self._resume = None
         if self.guide:
             self.guide.end()
 
     async def on_interrupt(self, reason: str) -> None:
+        self._paused = None
         active = self._working and not self._working.done()
         self._resume = self.state if active and reason in ("barge_in", "new_user_text") else None
         self.reflexes.clear()
@@ -330,11 +333,19 @@ class VisionAgent(Session):
         if last and last is not self._working and not last.done():
             await asyncio.wait({last}, timeout=1)  # it was cancelled, and may still be cleaning up
         resume, self._resume = self._resume, None
+        paused, self._paused = self._paused, None
+        continuing = goal.strip() in ("/resume", "继续", "继续上次任务") and paused is not None
+        if goal.strip() == "/resume" and not continuing:
+            await self.say("No paused task in this session.")
+            await self.turn_done()
+            return
         if goal.startswith("/new "):
             goal, resume = goal[5:].strip(), None
         cut_short, self._cut_short = self._cut_short if resume else None, None
         history = cut_short[1][-6:] if cut_short else []
-        if resume:
+        if continuing:
+            self.state = paused.resumed()
+        elif resume:
             self.state = resume.corrected(goal)
         else:
             self.state = TaskState(goal)
@@ -343,6 +354,11 @@ class VisionAgent(Session):
             await self.learned.turn(True)
         try:
             await self.work(self.state.goal, history)
+            if (self._working is asyncio.current_task() and self.state.stop and self.state.journal
+                    and not self.state.timed and not self._resume):
+                self._paused = self.state
+                if self.latest_frame:
+                    self.state.min_frame = max(self.state.min_frame, self.latest_frame.seq + 1)
         except asyncio.CancelledError:
             if self._resume is self.state:
                 self._cut_short = self.masked(self.state.goal), [self.masked(h) for h in history]
@@ -361,7 +377,7 @@ class VisionAgent(Session):
                     why, platform = f"the user stepped in and said: {self.masked(goal)}", self.stream.get("platform", "")
                     self.learned.later(lambda: self.learned.note(before, did, None, why, platform, self.session_id))
 
-            if self._working is asyncio.current_task() and not self._resume:
+            if self._working is asyncio.current_task() and not self._resume and not self._paused:
                 self._typed = []
 
     def masked(self, text: str) -> str:
@@ -408,6 +424,8 @@ class VisionAgent(Session):
         while True:
             if state.stop:
                 break
+            if planning and len(history) > 256:
+                del history[:-128]  # Older observations are indexed by the session journal.
             state.expire()
             if state.reconsider.is_set():
                 self.reflexes.clear()
@@ -445,6 +463,25 @@ class VisionAgent(Session):
                 recovering = False
                 look_again = True
                 continue
+            journal = state.journal
+            if (planning and journal and not state.timed and journal.due()
+                    and (state.deliverables or journal.question)):
+                explicit = bool(journal.question)
+                if frame.seq < state.min_frame:
+                    frame = await self.wait_frame(state.min_frame)
+                if not frame or frame.seq < state.min_frame:
+                    state.stop = "Task paused. No fresh screen for reflection."
+                    break
+                accepted = await self.guide.reflect(frame, history)
+                if not accepted and explicit and not state.stop:
+                    state.stop = "Task paused. No valid answer to the planning question."
+                if state.stop:
+                    break
+                if accepted:
+                    redirected_at = len(state.completed)
+                    state.reconsider.clear()  # No in-flight operator decision during a planning pause.
+                    frame = self.latest_frame or frame
+                    history.append("Stage reviewed. Check the current screen against the updated plan before acting.")
             # New facts and rewritten plans are not evidence of a completed milestone.
             # Ask for a concrete choice once per stalled stage, not on every action.
             needs_direction = redirected_at != len(state.completed) and (
@@ -555,14 +592,18 @@ class VisionAgent(Session):
                     break
                 if call.action == "checkpoint":
                     try:
+                        if "reflect" in call.args and (len(reply.calls) != 1 or self.reflexes.armed):
+                            raise ValueError("request reflection alone and outside real-time watches")
                         if "step_id" in call.args and (not current or not current.same_target(state.current)):
                             raise ValueError("check the new milestone first")
                         state.checkpoint(call.args, frame.seq)
+                        if state.journal and not state.timed and "reflect" not in call.args:
+                            state.journal.add("checkpoint", self.masked(str(call.args)), frame.jpeg)
                     except ValueError as e:
                         history.append(f"checkpoint rejected: {e}")
                         look_again = True
                         break
-                    if "step_id" in call.args:
+                    if "step_id" in call.args or "reflect" in call.args:
                         self.reflexes.clear()
                         look_again = True
                         break
@@ -768,6 +809,8 @@ class VisionAgent(Session):
             prompt += "Use checkpoint with facts to remember important observed values for later. Omit secrets.\n"
         if self.state.facts or self.state.feedback or self.state.prior or (self.guide and self.guide.planning):
             prompt += self.state.context(compact=True) + "\n"
+        if self.state.journal and not self.state.timed:
+            prompt += self.masked(self.state.journal.render(compact=True)) + "\n"
         if notes:
             prompt += as_prompt(notes) + "\n"
         if skills:
@@ -1152,16 +1195,23 @@ class VisionAgent(Session):
         pixels of the frame, if it is not itself."""
         before = self.latest_frame or frame
         r = await self.dispatch(action, frame, crop)
+        observed = None
         result = f"{what}: {r['status']}" + (f" ({r['error']})" if r.get("error") else "")
         history.append(result)
         if r["status"] == "done" and r.get("after_frame_seq") is not None:
             after = await self.wait_frame(min_seq=r["after_frame_seq"])
             if after and after.seq >= r["after_frame_seq"] and after.seq > before.seq:
+                observed = after.jpeg
                 change = await asyncio.to_thread(self.tried.visual_change, before.jpeg, after.jpeg)
                 if change is False and action["type"] != "wait":
                     self.state.outcome = "no_change"
                 if change is not None:
                     history[-1] += " (screen changed)" if change else " (no visual change)"
+        journal = self.state.journal
+        if journal and not self.state.timed and action["type"] != "wait":
+            kind = "action" if r["status"] == "done" else "failure"
+            detail = self.masked(history[-1]) if action["type"] != "type_text" else f"type_text {r['status']}"
+            journal.add(kind, detail, observed)
         if r["status"] == "done" and self.learned:
             from kotodama_model.skills import Done
 

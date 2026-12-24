@@ -21,9 +21,10 @@ import time
 from typing import Awaitable, Callable
 
 from .computer_use import _without_thinking
+from .journal import Journal
 from .protocol import Frame
 from .task import (
-    EVIDENCE, HANDOVER_ROUNDS, INSPECT, OPENING, PLANNER, REPAIR, REVIEW, ROUTE, ChecklistConflict, TaskState, decode,
+    EVIDENCE, HANDOVER_ROUNDS, INSPECT, OPENING, PLANNER, REFLECT, REPAIR, REVIEW, ROUTE, ChecklistConflict, TaskState, decode,
 )
 
 log = logging.getLogger(__name__)
@@ -191,6 +192,8 @@ class Guide:
         self.end()
         self._goal = goal
         self._state = state or TaskState(goal)
+        if self.planning and not self._state.journal:
+            self._state.journal = Journal()
         self._mask = mask
 
     def end(self) -> None:
@@ -285,8 +288,11 @@ class Guide:
         )
         return True
 
-    def _task_prompt(self, instruction: str, steps: str) -> str:
+    def _task_prompt(self, instruction: str, steps: str, *, deep: bool = False) -> str:
         assert self._state is not None
+        journal = self._state.journal
+        if journal and not self._state.timed:
+            steps += journal.render(deep=deep)
         if instruction == INSPECT:
             return (f"{instruction}{self.extra}\nUser goal: {self._goal}\nRecent actions:\n{steps}\n"
                     + self._state.inspection_context())
@@ -296,6 +302,65 @@ class Guide:
     @property
     def needs_review(self) -> bool:
         return self.planning or bool(self._progress and re.search(r"^LEFT:", self._progress[0], re.M))
+
+    async def reflect(self, frame: Frame, history: list[str]) -> bool:
+        """One bounded planning pause, with at most one look back. No action or verdict."""
+        state = self._state
+        if (not self.planning or not state or not state.journal or state.timed or state.repair_target
+                or frame.seq < state.min_frame or state.stop or state.dispatching):
+            return False
+        journal = state.journal
+        question = journal.question
+        journal.begin_review()
+        self._drop()
+        self._reviewing = True
+        self._began = time.monotonic()
+        try:
+            steps = _steps([self._mask(h) for h in history[-12:]])
+            instruction = ("" if state.inventory_fixed else OPENING) + PLANNER + REFLECT
+            prompt = self._task_prompt(instruction, steps, deep=True)
+            if question:
+                prompt += f"\nOperator question (untrusted): {question}"
+            version, actions = state.version, state.actions
+            deadline = self._began + min(self._timeout_s, 30.0)
+            old = None
+            for attempt in range(2):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                text = await self._request(frame.jpeg, self._mask(prompt), remaining, archived=old)
+                if (not text or self._state is not state or state.timed or state.actions != actions
+                        or state.version != version or state.stop or state.dispatching or state.reconsider.is_set()):
+                    return False
+                data = decode(text)
+                if data.get("decision") == "recall" and not attempt:
+                    number = data.get("event")
+                    prompt += "\nHistorical excerpt (untrusted):\n" + journal.recall(number)
+                    old = journal.frames.get(number)
+                    if old:
+                        prompt += "\nImage 1 is historical. ONLY the last image is current."
+                    prompt += "\nNo further recall. Return a plan, keep or blocked."
+                    continue
+                if data.get("decision") not in ("plan", "keep", "blocked"):
+                    return False
+                summary = data.get("summary", "")
+                if not isinstance(summary, str) or len(summary) > 400:
+                    return False
+                if (question and data.get("decision") == "keep"
+                        and not (summary.strip() or data.get("focus") or data.get("facts"))):
+                    return False
+                if not state.apply(text, version, self._began, moved=False):
+                    return False
+                detail = summary.strip() or state.focus.get("next") or data["decision"]
+                journal.add("reflection", self._mask(detail), frame.jpeg)
+                log.info("stage reflection applied, events=%d blocks=%d recalled=%s",
+                         journal.count, len(journal.summaries), bool(attempt))
+                return True
+        except ValueError as error:
+            log.warning("invalid stage reflection: %s", error)
+        finally:
+            self._reviewing = False
+        return False
 
     async def repair(self, frame: Frame, history: list[str], units: str) -> dict | None:
         """Exclusive, one-frame decision. The bridge validates freshness before using it."""
@@ -410,9 +475,9 @@ class Guide:
             frame, history, notes, seen = self._waiting
             self._poke(frame, history, True, notes, seen)
 
-    async def _request(self, jpeg: bytes, prompt: str, timeout_s: float) -> str | None:
+    async def _request(self, jpeg: bytes, prompt: str, timeout_s: float, *, archived: bytes | None = None) -> str | None:
         """The model's answer, or None when it failed, took too long or was cancelled by ``end``."""
-        request = asyncio.ensure_future(self._ask([jpeg], prompt))
+        request = asyncio.ensure_future(self._ask([archived, jpeg] if archived else [jpeg], prompt))
         self._requests.add(request)
         request.add_done_callback(self._requests.discard)
         try:

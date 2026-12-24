@@ -105,6 +105,7 @@ def tool(pixel_coords: bool = False, extras: Iterable[str] = ()) -> dict:
         properties |= {
             "facts": {"type": "object", "description": "Short names mapped to observed strings. Omit secrets."},
             "step_id": {"type": "string", "description": "Current milestone ID, only if verified."},
+            "reflect": {"type": "string", "description": "Ask the planner a question, alone on a non-live task."},
             "evidence": {"type": "string", "description": "What visibly satisfies this milestone on this frame."},
         }
     if "run_skill" in extras:
