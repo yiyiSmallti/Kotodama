@@ -75,6 +75,7 @@ from kotodama_model.computer_use import (  # noqa: E402
     to_action,
     uses_pixels,
 )
+from kotodama_model.delivery import COMMANDS, READ_ONLY, verified_copies  # noqa: E402
 from kotodama_model.guide import PLANS, Guide, text_model  # noqa: E402
 from kotodama_model.llm import APIS, Model  # noqa: E402
 from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
@@ -740,35 +741,71 @@ class VisionAgent(Session):
     async def run_workspace_step(self, director, frame: Frame) -> None:
         """Dispatch on the desktop. Keep raw observations out of worker prompts and journals."""
         state = director.state
-        name, args = director.tool
-        mutating = name in ("write", "edit", "bash", "powershell")
+        copies = director.copies.copy()
+        observations = []
+        plan = director.tool_plan
 
         def current():
             return self.state is state and self.guide.director is director and not state.stop
 
-        try:
-            result = await self.workspace_call(name, args)
+        for index, (name, args) in enumerate(plan):
             if not current():
                 return
-            if mutating:
-                state.receipts.clear()
-                state.min_frame = max(state.min_frame, (self.latest_frame or frame).seq + 1)
-            if (name in ("write", "edit") and "error" not in result and result.get("verified") is True
-                    and "read" in self.workspace_tools and isinstance(args.get("path"), str)):
-                # Only read a successfully written target. No inference round or second mutation.
-                name = "read"
-                result = await self.workspace_call(name, {"path": args["path"]})
+            director.tool = name, args
+            mutating = name not in READ_ONLY
+            try:
+                result = await self.workspace_call(name, args)
                 if not current():
                     return
-        except asyncio.TimeoutError:
-            if current():
-                state.stop = "Workspace tool timed out. Inspect its effects before retrying."
-                director.report(state.stop)
-            return
-        observation = json.dumps(dict(tool=name, path=args.get("path"), result=result), ensure_ascii=False)
-        director.observe_tool(name, result, self.masked(observation[:36000]))
+                if mutating:
+                    state.receipts.clear()
+                    state.min_frame = max(state.min_frame, (self.latest_frame or frame).seq + 1)
+                if name in ("write", "edit") and "error" not in result:
+                    if result.get("verified") is not True:
+                        result = {"error": "write verification failed"}
+                    elif "read" in self.workspace_tools and isinstance(args.get("path"), str):
+                        name = "read"
+                        result = await self.workspace_call(name, {"path": args["path"]})
+                        if not current():
+                            return
+                        if ("error" not in result and not result.get("truncated")
+                                and "content" in args and result.get("text") != args["content"]):
+                            state.stop = "Written content changed on readback. Inspect before retrying."
+                            director.report(state.stop)
+                            return
+            except asyncio.TimeoutError:
+                if current():
+                    state.stop = "Workspace tool timed out. Inspect its effects before retrying."
+                    director.report(state.stop)
+                return
+            observation = self.masked(json.dumps(dict(tool=name, path=args.get("path"), result=result),
+                                                 ensure_ascii=False))
+            observations.append(observation[:36000])
+            ok = "error" not in result and (name not in COMMANDS or result.get("exit_code") == 0)
+            if ok and not copies:
+                director.remember_source(observation)
+            if (not ok or result.get("truncated") or sum(map(len, observations)) > 30000
+                    or index + 1 == len(plan)):
+                break
+
+        if len(plan) > 1:
+            log.info("workspace batch executed %d of %d", len(observations), len(plan))
+            observations.append(f"Executed {len(observations)} of {len(plan)}. Remaining steps discarded.")
+        # Always retain the most recent result. Earlier responses are for context, not receipts.
+        director.observe_tool(name, result, "\n".join(observations)[-36000:])
         if mutating and name != "read" and "error" in result and not director.inspect_timeout:
             state.stop = "Workspace request declined or failed. Check before attempting again."
+        if copies:
+            verified = verified_copies(copies, result)
+            if not verified:
+                director.needs_inspection = True
+                return
+            for key, evidence in verified.items():
+                state._accept(key, evidence)
+            log.info("workspace copies verified %d", len(verified))
+            groups = state.inventory.collections
+            director.auto_review = (not (state.deliverables.keys() - groups - state.inspected.keys())
+                                    and all(state.inventory.members(k) for k in groups))
 
     async def directed_step(self, frame: Frame, history: list[str]) -> bool:
         """Check a handoff or execute one authorized choice on a fresh frame."""
@@ -787,10 +824,15 @@ class VisionAgent(Session):
         if not director.active:
             try:
                 director.tools = self.workspace_tools.copy()
-                decision = await self.guide.direct(frame, history)
+                if director.auto_review:
+                    director.auto_review = False
+                    decision = {"decision": "review"}
+                else:
+                    decision = await self.guide.direct(frame, history)
+                checks = await self.guide.review_sources(frame, decision)
                 if decision.get("receipts") and await self.screen_moved(frame):
                     raise ValueError("receipt screen changed, inspect the latest frame")
-                outcome = director.decide(decision)
+                outcome = director.decide(decision, checks=checks)
                 log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
                 if outcome == "blocked":
                     return False

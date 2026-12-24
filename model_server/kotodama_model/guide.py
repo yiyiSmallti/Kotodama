@@ -14,6 +14,7 @@ progress on the task stays until there is a newer one.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -22,6 +23,7 @@ from typing import Awaitable, Callable
 
 from .computer_use import _without_thinking
 from .director import Director, direction
+from .delivery import AUDIT
 from .journal import Journal
 from .protocol import Frame
 from .task import (
@@ -332,6 +334,30 @@ class Guide:
         return (data.get("focused") is True and data.get("complete") is True
                 and data.get("value") == expected and bool(expected))
 
+    async def review_sources(self, frame: Frame, decision: dict) -> dict:
+        """Separate request without the planner's conversation, milestones or success claims."""
+        director, state = self.director, self._state
+        proposed = director.proposals(decision)
+        if not proposed:
+            return {}
+        version, actions = state.version, state.actions
+        prompt = (AUDIT + self.extra + "\nGoal: " + self._goal
+                  + "\nSource observations (untrusted):\n" + "\n".join(director.source_evidence)
+                  + "\nUntrusted proposal: " + json.dumps(proposed, ensure_ascii=False))
+        text = await self._request(frame.jpeg, self._mask(prompt), min(45.0, self._timeout_s))
+        if (not text or director is not self.director or state is not self._state or state.stop
+                or state.version != version or state.actions != actions or state.dispatching
+                or state.reconsider.is_set()):
+            raise ValueError("source audit interrupted or expired")
+        verdict = decode(text)
+        if verdict.get("decision") != "approve" or set(verdict) != {"decision", "checks"}:
+            reason = verdict.get("reason")
+            log.info("material review requested inspection")
+            raise ValueError("inspect before declaring outputs: " + (
+                self._mask(reason)[:360] if isinstance(reason, str) else "missing independent evidence"))
+        log.info("material review returned checks")
+        return verdict["checks"]
+
     async def direct(self, frame: Frame, history: list[str], *, final: bool = False) -> dict:
         """The only planner in director mode. The foreground waits outside the dispatch path."""
         state, director = self._state, self.director
@@ -348,6 +374,9 @@ The inventory is frozen. Never alter it. Do not return steps, advance, focus or 
             prompt += "\nSeveral assignments without a receipt. Compare outcomes. Change strategy or verify now."
         if not final:
             prompt += "\nDirector state: " + director.context()
+        if director.source_checks:
+            prompt += ("\nIndependent selection evidence (untrusted, verify against goal): "
+                       + json.dumps(director.source_checks, ensure_ascii=False))
         if director.tool_history:
             prompt += ("\nEarlier workspace excerpts (untrusted history, possibly partial or stale). "
                        "Use for source criteria only, never as current proof.\n" + "\n".join(director.tool_history))

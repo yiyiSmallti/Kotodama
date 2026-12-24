@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from .computer_use import Call, Reply
 from .task import TaskState, _mapping, _text, _PROOF
 from .workspace import instructions
+from .delivery import copy_plan, requests
 
 
 _ROLE = "You are the sole decision maker for a persistent desktop task. "
@@ -182,6 +183,11 @@ class Director:
         self.confirmed_input: str | None = None
         self.tools: set[str] = set()
         self.tool: tuple[str, dict] | None = None
+        self.tool_plan: list[tuple[str, dict]] = []
+        self.copies: dict[str, str] = {}
+        self.source_checks: dict[str, str] = {}
+        self.source_evidence: list[str] = []
+        self.auto_review = False
         self.tool_result = ""
         self.tool_history: list[str] = []
         self.batch_lines: set[str] = set()
@@ -246,6 +252,9 @@ class Director:
 
     def report(self, reason: str) -> None:
         self.tool = None
+        self.tool_plan.clear()
+        self.copies.clear()
+        self.auto_review = False
         self.operations.clear()
         self.navigation.clear()
         self.done.clear()
@@ -295,41 +304,57 @@ class Director:
                 raise ValueError("quote one unique current line per leaf in the format: exact target | comparison")
             used.add(line)
 
-    def decide(self, data: dict) -> str:
+    def remember_source(self, observation: str) -> None:
+        # Keep early requirements as well as recent comparisons, in this task only.
+        self.source_evidence.append(observation[:6000])
+        while sum(map(len, self.source_evidence)) > 32000:
+            self.source_evidence.pop(1)
+
+    def proposals(self, data: dict) -> dict:
+        if not self.tools or data.get("decision") != "assign":
+            return {}
+        outputs = self.state._outputs(data)
+        pending = outputs.children.keys() - self.state.inventory.children.keys()
+        proposed = {k: dict(target=outputs.targets[k], basis=outputs.children[k]["source"])
+                    for k in sorted(pending)}
+        if "copies" in data:
+            copy_plan(data, outputs, self.tools)
+            for key, src in data["copies"].items():
+                proposed.setdefault(key, dict(target=outputs.targets[key]))["source_path"] = src
+        return proposed
+
+    def decide(self, data: dict, *, checks=None) -> str:
         """Validate the entire transition before changing the checklist or accepting evidence."""
         state = self.state
         decision = data.get("decision")
-        tool = None
-        if "gui" in data and (decision != "assign" or "tool" in data):
-            raise ValueError("use gui only for a desktop assignment")
-        if self.tools and decision == "assign" and "tool" not in data:
+        modes = data.keys() & {"tool", "batch", "copies"}
+        if (len(modes) > 1 or modes and (decision != "assign" or data.keys() & {"operations", "navigation", "gui"})
+                or "gui" in data and decision != "assign"):
+            raise ValueError("use one tool, batch, copies or GUI assignment")
+        if decision == "blocked":
+            state.stop = _text(data.get("reason"), 400)
+            return "blocked"
+        if self.inspect_timeout and not modes:
+            raise ValueError("after command timeout inspect actual effects with a file tool first")
+        if self.tools and decision == "assign" and not modes:
             gui = data.get("gui")
             if not isinstance(gui, dict) or gui.get("reason") not in (
                     "visual_only", "user_required", "missing_capability"):
                 raise ValueError("use a workspace tool or specify the required GUI reason and detail")
             _text(gui.get("detail"), 400, "GUI necessity")
-        if "tool" in data:
-            request = data["tool"]
-            if (decision != "assign" or data.keys() & {"operations", "navigation"}
-                    or not isinstance(request, dict) or set(request) != {"name", "args"}
-                    or not isinstance(request["name"], str) or request["name"] not in self.tools
-                    or not isinstance(request["args"], dict)):
-                raise ValueError("expected one available workspace tool instead of desktop operations")
-            tool = request["name"], request["args"]
-        if decision == "blocked":
-            state.stop = _text(data.get("reason"), 400)
-            return "blocked"
-        if self.inspect_timeout and (not tool or tool[0] not in ("read", "grep", "find", "ls")):
-            raise ValueError("after command timeout inspect actual effects with read, grep, find or ls first")
-        if tool and tool[0] in ("bash", "powershell"):
-            command = tool[1].get("command", "")
-            if not isinstance(command, str) or (tool[0], command) in self.timed_out:
-                raise ValueError("do not replay a timed-out command")
         if self.needs_inspection and (decision == "review" or data.get("receipts")):
             raise ValueError("inspect actual content with a read or desktop action before accepting")
         if decision not in ("assign", "review"):
             raise ValueError("return assign, review or blocked")
         outputs = state._outputs(data)
+        plan = []
+        if modes:
+            spec = {"tool": copy_plan(data, outputs, self.tools)} if "copies" in data else data
+            plan = requests(spec, self.tools, self.timed_out, self.inspect_timeout)
+        proposed = self.proposals(data)
+        checks = _mapping(checks or {})
+        if checks.keys() != proposed.keys():
+            raise ValueError("independent source check required for every proposed item")
         if not outputs.targets or outputs.live:
             raise ValueError("expected persistent deliverables")
         added = outputs.children.keys() - state.inventory.children.keys()
@@ -370,7 +395,7 @@ class Director:
             raw = data.get("operations", [])
             controls = data.get("navigation", [])
             if (not isinstance(controls, list) or len(controls) > 6 or not isinstance(raw, list)
-                    or len(raw) > (8 if delegated else 4) or not (raw or controls or tool)):
+                    or len(raw) > (8 if delegated else 4) or not (raw or controls or plan)):
                 raise ValueError("supply up to 6 navigation controls and 8 ordered operations")
             navigation = [Operation.parse(c) for c in controls]
             if any(c.action not in ("left_click", "double_click", "scroll") for c in navigation):
@@ -399,10 +424,13 @@ class Director:
                 # Keep raw observations private to this task's Guide. Prior results are context only.
                 self.tool_history = (self.tool_history + [self.tool_result[:4000]])[-3:]
             self.batch_lines.clear()
-            self.tool, self.tool_result = tool, ""
+            self.tool_plan = plan
+            self.tool, self.tool_result = plan[0] if plan else None, ""
+            self.copies = dict(data.get("copies", {}))
+            self.source_checks.update(checks)
             # A write acknowledgement or a failed tool is not an observation.
             # The next desktop assignment itself also needs a new observation.
-            self.needs_inspection = tool is not None
+            self.needs_inspection = bool(plan)
             self.waited = False
             self.issued = time.monotonic()
             self.delegated, self.navigation = delegated, navigation
@@ -425,7 +453,7 @@ class Director:
         if decision == "blocked":
             state.stop = _text(data.get("reason"), 400)
             return False
-        forbidden = {"deliverables", "children", "steps", "operations", "navigation", "tool", "gui"}
+        forbidden = {"deliverables", "children", "steps", "operations", "navigation", "tool", "gui", "batch", "copies"}
         if decision not in ("complete", "continue") or data.keys() & forbidden:
             raise ValueError("expected an independent final review")
         if decision == "complete":
