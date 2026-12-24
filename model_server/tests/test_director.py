@@ -412,3 +412,40 @@ def test_navigation_matches_integer_scroll_and_avoids_claiming_ambiguous_clicks(
     op, _ = d.bind(Reply(calls=[Call("left_click", POINT)]))
     d.sent(op, "sent")
     assert "navigation control" in d.done[0] and FOCUS["target"] not in d.done[0]
+
+
+def test_expected_window_transition_uses_settled_frame_without_new_assignment():
+    seen, inputs = [], []
+    ready = screen(cue="green")
+
+    async def ask(images, prompt):
+        seen.append(prompt)
+        if len(seen) == 1:
+            return json.dumps(assignment(ops=[KEY, TYPE], navigation=[], deliverables=OUTPUTS))
+        return json.dumps(dict(decision="blocked", reason="inspect result"))
+
+    async def brain(images, prompt):
+        inputs.append(images[0][1])
+        if len(inputs) == 1:
+            assert TYPE["target"] in prompt and TYPE["text"] not in prompt
+            return Reply(calls=[Call("key", {"keys": KEY["keys"]})])
+        return Reply(calls=[Call("type", {"text": "@prepared"})])
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="export report", ts_us=1)
+        action = await gw.recv("action")
+        await gw.done(action)
+        await show(screen(cue="red"))
+        await asyncio.sleep(.05)
+        await show(ready)
+        await asyncio.sleep(.04)
+        await show(ready)
+        a = await gw.recv("action")
+        assert len(seen) == 1 and inputs[-1] == ready
+        assert a["action"]["text"] == TYPE["text"] and a["frame_seq"] == gw.seq
+        await gw.done(a)
+        await show(screen(cue="blue"))
+        await gw.recv("turn_done")
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))

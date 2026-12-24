@@ -745,6 +745,10 @@ class VisionAgent(Session):
         if not frame or frame.seq < state.min_frame:
             state.stop = "Task paused. No new screen after the assigned operation."
             return False
+        if director.delegated and director.done and not director.regrounding:
+            # Acknowledging input can precede the window it opens. Give the
+            # transition up to one second, without relaxing the dispatch check.
+            frame = await self.settled_frame(frame)
         if director.active and time.monotonic() - director.issued >= PLAN_LIFETIME:
             director.report("Assignment expired. Inspect the latest screen before continuing.")
         if not director.active:
@@ -821,6 +825,18 @@ class VisionAgent(Session):
         else:
             director.sent(op, state.outcome or "sent")
         return False
+
+    async def settled_frame(self, frame: Frame) -> Frame:
+        deadline = time.monotonic() + 1.0
+        while (remaining := deadline - time.monotonic()) > 0:
+            newer = await self.newer_frame(frame.seq, min(0.6, remaining))
+            if newer is None:
+                break
+            changed = await asyncio.to_thread(self.tried.visual_change, frame.jpeg, newer.jpeg)
+            frame = newer
+            if changed is False:
+                break
+        return self.latest_frame or frame
 
     async def screen_moved(self, frame: Frame) -> bool:
         latest = self.latest_frame or frame
