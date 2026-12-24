@@ -517,7 +517,8 @@ class VisionAgent(Session):
                 )
                 advice = self.guide.advice(history, outdated)
             prompt = self.prompt(goal, history, notes, skills, useless, advice, again)
-            issues = dict(state.delivery_issues)
+            target = state.priority_issue
+            issue = state.delivery_issues.get(target)
             current = state.current
             reply = await self.ask_unless_fired("screen", frame, prompt, history)
             if state.stop:
@@ -570,12 +571,12 @@ class VisionAgent(Session):
                     self.reflexes.clear()
                     continue
                 if call.action == "when" and self.reflex:
-                    self.drop_old_plans()
-                    self._planned = True
                     if not await self.arm(call, frame, history, acted):
+                        self.drop_old_plans()
                         trouble.append(history[-1])
                         look_again = True
                         break
+                    self._planned = True
                     continue
                 if call.action == "wait" and self.reflexes.armed:
                     continue  # for the plans, that is
@@ -585,11 +586,9 @@ class VisionAgent(Session):
                     previous = reply.calls[index - 1] if index else None
                     before = state.actions
                     done = await self.run_call(call, frame, history, previous)
-                    if state.actions > before and call.action not in ("scroll", "mouse_move", "wait"):
-                        for key, issue in issues.items():
-                            # A concurrent audit can rephrase the same defect. Preserve what
-                            # the operator actually saw so the next audit can judge relevance.
-                            state.note_attempt(key, f"{self.masked(str(call))[:90]} (issue shown: {issue[:90]})")
+                    if target and issue and state.actions > before and call.action not in ("scroll", "mouse_move", "wait"):
+                        # Keep the issue the operator saw, even if an audit rephrased it.
+                        state.note_attempt(target, f"{self.masked(str(call))[:90]} (issue shown: {issue[:90]})")
                 except Overtaken:
                     break
                 if not done:
@@ -692,7 +691,8 @@ class VisionAgent(Session):
         """One bounded supervisor turn. Never fall back to the operator without evidence."""
         state = self.state
         state.repair_rounds += 1
-        log.info("guide repair round %d", state.repair_rounds)
+        gathering = key == state.evidence_target
+        log.info("guide %s round %d", "evidence" if gathering else "repair", state.repair_rounds)
         frame = await self.wait_frame(state.min_frame)
         if not frame or frame.seq < state.min_frame:
             state.stop = "Task unverified. No fresh screen for repair."
@@ -713,7 +713,11 @@ class VisionAgent(Session):
             elif data.get("decision") == "blocked":
                 state.stop = str(data.get("reason") or "User input needed for repair.")[:400]
                 return
-            elif data.get("decision") == "discover" and set(data) == {"decision", "children"}:
+            elif gathering and data.get("decision") == "issue":
+                state.resolve_evidence(key, data)
+                history.append(f"Guide inspected {key} and confirmed a defect. Follow its correction.")
+                return
+            elif not gathering and data.get("decision") == "discover" and set(data) == {"decision", "children"}:
                 state.discover_members(key, data)
             elif data.get("decision") == "verified" and set(data) == {"decision", "receipts"}:
                 state.verify_repair(key, data)
@@ -722,7 +726,7 @@ class VisionAgent(Session):
                 return
             elif (data.get("decision") == "act" and set(data) == {"decision", "call"}
                   and state.repair_rounds < HANDOVER_ROUNDS):
-                call = repair_call(data["call"])
+                call = repair_call(data["call"], gathering=gathering)
                 self._teachable = False
                 if not await self.run_call(call, frame, history):
                     state.failed(call.action)
@@ -926,7 +930,7 @@ class VisionAgent(Session):
                 only_if=only_if or None,
                 ignore=ignore,
             )
-            self.reflexes.arm(plan)
+            self.reflexes.arm(plan, replace=not self._planned)
             self.state.timed = True
             if plan.action and plan.action["type"] == "type_text":
                 self._typed.append(plan.action["text"])
@@ -1181,7 +1185,7 @@ class VisionAgent(Session):
         return self.latest_frame
 
 
-def repair_call(raw: dict) -> Call:
+def repair_call(raw: dict, *, gathering: bool = False) -> Call:
     """Restrict the text-only supervisor to a single explicit desktop operation."""
     if not isinstance(raw, dict):
         raise ValueError("expected one call")
@@ -1205,6 +1209,14 @@ def repair_call(raw: dict) -> Call:
         valid = False
     if not valid:
         raise ValueError("invalid repair action")
+    if gathering:
+        if name == "key":
+            keys = tuple(k.lower() for k in args["keys"])
+            if keys not in {("tab",), ("shift", "tab"), ("ctrl", "tab"), ("alt", "tab"),
+                            ("pageup",), ("pagedown",), ("home",), ("end",), ("escape",)}:
+                raise ValueError("only navigation shortcuts while collecting evidence")
+        elif name not in ("left_click", "scroll"):
+            raise ValueError("only navigation while collecting evidence")
     return Call(name, args)
 
 

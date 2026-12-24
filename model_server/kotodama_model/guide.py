@@ -22,7 +22,9 @@ from typing import Awaitable, Callable
 
 from .computer_use import _without_thinking
 from .protocol import Frame
-from .task import HANDOVER_ROUNDS, INSPECT, OPENING, PLANNER, REPAIR, REVIEW, ROUTE, ChecklistConflict, TaskState, decode
+from .task import (
+    EVIDENCE, HANDOVER_ROUNDS, INSPECT, OPENING, PLANNER, REPAIR, REVIEW, ROUTE, ChecklistConflict, TaskState, decode,
+)
 
 log = logging.getLogger(__name__)
 
@@ -279,7 +281,7 @@ class Guide:
         else:
             prompt = _ADVISE.format(goal=self._goal, history=steps, progress=self._noted(), rules=_RULES) + self.extra
         self._background = asyncio.create_task(
-            self._consult(frame.jpeg, self._mask(prompt), seen, len(history), snapshot, route, inspect)
+            self._consult(frame.jpeg, self._mask(prompt), seen, len(history), snapshot, route, inspect, frame.seq)
         )
         return True
 
@@ -305,7 +307,8 @@ class Guide:
         self._began = time.monotonic()
         try:
             steps = _steps([self._mask(h) for h in history[-12:]])
-            prompt = self._task_prompt(REPAIR, steps)
+            purpose = EVIDENCE if key == state.evidence_target else REPAIR
+            prompt = self._task_prompt(purpose, steps)
             prompt += (f"\nRequired repair IDs: {state.repair_ids(key)}. "
                        f"Actions remaining: {HANDOVER_ROUNDS - state.repair_rounds}. {units}")
             text = await self._request(frame.jpeg, self._mask(prompt), min(self._timeout_s, 20.0))
@@ -340,7 +343,8 @@ class Guide:
         return self._progress[0] if self._progress else "(nothing yet)"
 
     async def _consult(self, jpeg: bytes, prompt: str, seen: float, steps: int,
-                       snapshot: tuple[int, int] | None, route: bool = False, inspect: bool = False) -> None:
+                       snapshot: tuple[int, int] | None, route: bool = False, inspect: bool = False,
+                       frame_seq: int | None = None) -> None:
         me = asyncio.current_task()
         text = await self._request(jpeg, prompt, self._timeout_s)
         # Cancelled too late to notice: the task is another one by now.
@@ -356,7 +360,8 @@ class Guide:
                     version, actions = snapshot
                     moved = actions != self._state.actions or self._state.dispatching
                     if inspect:
-                        self._state.inspect_outputs(data, version, seen, moved=moved, through=actions)
+                        self._state.inspect_outputs(data, version, seen, moved=moved, through=actions,
+                                                    frame_seq=frame_seq)
                     else:
                         self._state.apply_route(data, version, seen, moved=moved)
                 except ValueError as error:

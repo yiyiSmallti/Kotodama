@@ -1025,3 +1025,136 @@ def test_one_off_watch_protects_only_while_armed_unless_task_is_live(live):
         assert bool(agent.state.attempts) is not live
 
     play(brain, script, reflex=True, make_guide=planner(ask, every_s=1000))
+
+
+def test_evidence_uses_fresh_post_attempt_audits_and_prefers_leaf_outputs():
+    state = collection()
+    now = time.monotonic()
+    state.apply(json.dumps(dict(decision="keep", children=MEMBERS)), 0, now, moved=False)
+    state.delivery_issues = {"batch": "incomplete", "csv": "wrong totals", "pdf": "wrong page"}
+    assert state.priority_issue == "csv"
+    state.record_action({"type": "key"}, 1, {"status": "done"})
+    state.note_attempt("csv", "save")
+    assert '"collect_evidence": "csv"' in state.context(compact=True)
+    assert '"collect_evidence": "csv"' in state.inspection_context()
+    audit = dict(decision="inspect", unseen=["batch", "pdf", "csv"])
+
+    def check(seq, through=1, at=now):
+        return state.inspect_outputs(audit, 0, at, moved=True, through=through, frame_seq=seq)
+
+    assert check(1, through=0) and not state.evidence_misses
+    assert check(2) and check(2)
+    assert state.evidence_misses == {"csv": 1} and not state.repair_target
+    assert not check(3, at=now-31)
+    with pytest.raises(ValueError):
+        state.inspect_outputs(dict(decision="inspect", unseen=["csv"]), 0, now, moved=False, through=1, frame_seq=3)
+    assert not state.repair_target
+    assert check(4) and state.evidence_target == state.repair_target == "csv"
+    assert state.reconsider.is_set() and not state.repair_failures
+    assert not state.corrected("new output").collect_evidence
+    with pytest.raises(ValueError):
+        state.resolve_evidence("csv", dict(decision="issue", id="pdf", evidence="wrong row", fix="re-export"))
+    state.resolve_evidence("csv", dict(decision="issue", id="csv", evidence="row 2 says Q1", fix="export Q4"))
+    assert not state.evidence_misses and not state.repair_target and not state.receipts
+    assert "row 2" in state.delivery_issues["csv"] and "export Q4" in state.context()
+
+
+@pytest.mark.parametrize("visible", ["receipt", "defect", "timed"])
+def test_evidence_streak_stops_on_visibility_and_does_not_preempt_live_work(visible):
+    state = output_task()
+    state.delivery_issues["pdf"] = "wrong page"
+    state.record_action({"type": "click"}, 1, {"status": "done"})
+    state.note_attempt("pdf", "export")
+
+    def audit(seq, **kw):
+        state.inspect_outputs(dict(decision="inspect", **kw), state.version, time.monotonic(),
+                              moved=False, through=1, frame_seq=seq)
+
+    audit(2, unseen=list(OUTPUTS))
+    assert state.evidence_misses == {"pdf": 1}
+    if visible == "timed":
+        state.timed = True
+        audit(3, unseen=list(OUTPUTS))
+        assert not state.repair_target and not state.reconsider.is_set()
+        return
+    if visible == "receipt":
+        audit(3, unseen=["csv"], receipts={"pdf": RECEIPTS["pdf"]})
+    else:
+        audit(3, unseen=["csv"], issues={"pdf": "old month"})
+    assert not state.collect_evidence and not state.evidence_misses
+    audit(4, unseen=list(OUTPUTS))
+    assert not state.repair_target and not state.receipts
+
+
+@pytest.mark.parametrize("call", [
+    dict(action="key", keys=["Delete"]), dict(action="key", keys=["ctrl", "s"]),
+    dict(action="key", keys=["Tab+Return"]), dict(action="type", text="submit\n"),
+    dict(action="double_click", coordinate=[23, 10]), dict(action="run_skill"),
+])
+def test_evidence_rejects_write_shortcuts_and_chained_calls(call):
+    from vllm_sensevoice import repair_call
+
+    with pytest.raises(ValueError):
+        repair_call(call, gathering=True)
+
+
+@pytest.mark.parametrize("verdict", ["verified", "issue"])
+def test_two_unseen_reports_switch_to_navigation_only_then_return_to_foreground(verdict):
+    rounds = []
+    seen = []
+    final = []
+    keys = iter(range(1, 10))
+
+    async def ask(images, prompt):
+        if "independently review" in prompt:
+            final.append(prompt)
+            return json.dumps(dict(decision="complete", reason="reopened", receipts=RECEIPTS))
+        if "evidence collection only" in prompt:
+            rounds.append(prompt)
+            if len(rounds) == 1:
+                return json.dumps(dict(decision="act", call=dict(action="type", text="not permitted")))
+            if len(rounds) == 2:
+                return json.dumps(dict(decision="act", call=dict(action="key", keys=["Alt", "Tab"])))
+            if verdict == "issue":
+                return json.dumps(dict(decision="issue", id="pdf", evidence="wrong month", fix="export Q4"))
+            return json.dumps(dict(decision="verified", receipts={"pdf": RECEIPTS["pdf"]}))
+        if "Audit the fixed" in prompt:
+            seen.append(prompt)
+            if len(seen) == 1:
+                return json.dumps(dict(decision="inspect", issues={"pdf": "wrong page"}, unseen=["csv"]))
+            return json.dumps(dict(decision="inspect", unseen=list(OUTPUTS)))
+        return json.dumps(dict(decision="keep", deliverables=OUTPUTS))
+
+    async def brain(images, prompt):
+        if rounds:
+            if verdict == "issue":
+                assert "wrong month" in prompt
+                return Reply(calls=[Call("key", {"keys": ["F9"]})])
+            assert "Guide verified pdf" in prompt
+            return Reply("verified", DONE.calls)
+        await asyncio.sleep(0.07)
+        return Reply(calls=[Call("key", {"keys": [f"F{next(keys)}"]})])
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="Export Q4", ts_us=1)
+        for i in range(6):
+            a = await gw.recv("action")
+            await gw.done(a)
+            await show(screen(cue="yellow" if i % 2 else "blue"))
+        a = await gw.recv("action")
+        assert a["action"]["combo"].lower() == "alt+tab"
+        assert all('"collect_evidence": "pdf"' in p for p in seen[1:3])
+        assert not agents[0].state.repair_failures
+        await gw.done(a)
+        await show(screen(door="blue"))
+        if verdict == "verified":
+            assert (await gw.recv("text"))["text"] == "verified"
+            await gw.recv("turn_done")
+            assert len(final) == 1
+        else:
+            assert (await gw.recv("action"))["action"]["combo"] == "F9"
+            assert not agents[0].state.receipts and not final
+        assert len(rounds) == 3
+
+    play(brain, script, reflex=True, make_guide=planner(ask, every_s=0))

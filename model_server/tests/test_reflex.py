@@ -467,18 +467,18 @@ def test_the_wrong_change_does_not_fire_and_the_right_one_does_later():
     asyncio.run(go())
 
 
-def test_the_right_change_does_not_wait_for_the_answer_about_the_wrong_one():
+def test_an_obsolete_negative_does_not_suppress_the_latest_frame():
     async def go():
         screen = Screen(clock(0))
         judge = Judge(screen, {1: False, 2: True}, takes=0.8)
         screen.reflexes.CHECK_GAP_S = 0.1
         screen.reflexes.arm(conditional())
         screen.show(clock(0, "something else"))
-        start = time.monotonic()
         assert await screen.outcome(0.3) is None
         screen.show(clock(0, "it is done"))
-        assert (await screen.outcome(2)).kind == "fired"
-        assert time.monotonic() - start < 1.5 and judge.asked == [1, 2]
+        assert await screen.outcome(0.3) is None and judge.asked == [1]
+        got = await screen.outcome(2)
+        assert (got.kind, got.frame.seq, judge.asked, judge.cancelled) == ("fired", 2, [1, 2], 0)
 
     asyncio.run(go())
 
@@ -562,7 +562,7 @@ def test_only_if_answer_cannot_fire_after_the_signal_is_gone(event):
         assert await screen.outcome(0.27) is None and judge.asked == [1]
         screen.show(CLOSED)
         assert await screen.outcome(0.55) is None
-        assert judge.cancelled == 1 and screen.reflexes.armed
+        assert judge.cancelled == 0 and screen.reflexes.armed
         screen.show(desk(door=True))
         got = await screen.outcome()
         assert (got.kind, got.frame.seq) == ("fired", 3)
@@ -582,7 +582,59 @@ def test_new_contents_in_same_color_supersede_check_but_other_regions_do_not():
         assert await screen.outcome(0.25) is None and judge.asked == [1, 2]
         screen.show(desk(door=True, lamp="red", standby="S18"))
         got = await screen.outcome()
-        assert (got.kind, got.frame.seq, judge.cancelled) == ("fired", 3, 1)
+        assert (got.kind, got.frame.seq, judge.cancelled) == ("fired", 3, 0)
+
+    asyncio.run(go())
+
+
+def test_only_if_coalesces_a_burst_and_renewal_and_never_fires_a_stale_yes():
+    async def go():
+        screen = Screen(clock(0))
+        release = asyncio.Event()
+        requests = []
+
+        async def check(reflex, frame):
+            requests.append(frame.seq)
+            if len(requests) == 1:
+                await release.wait()
+                return True
+            return False
+
+        watches = screen.reflexes
+        watches._is_met = check
+        watches.CHECK_GAP_S = 0
+        watches.arm(conditional(hold_ms=0))
+        screen.show(clock(0, "possible"))
+        assert await screen.outcome(0.1) is None and requests == [1]
+        pending = watches._all[0].checking
+        for n in range(2, 10):
+            screen.show(clock(0, "different " + str(n)))
+            await watches._judge(screen.frame)
+            assert watches._outcome(screen.frame) is None
+        watches.arm(conditional(hold_ms=0), replace=True)
+        watches.arm(conditional(hold_ms=0))
+        assert len(watches.armed) == 1 and watches._all[0].checking is pending
+        assert requests == [1] and not pending.done()
+        release.set()
+        assert await screen.outcome(0.15) is None
+        assert requests == [1, 9] and not pending.cancelled()
+        watches.arm(conditional(hold_ms=0), replace=True)
+        screen.show(clock(1, "different 9"))
+        assert await screen.outcome(0.15) is None and requests == [1, 9]
+
+    asyncio.run(go())
+
+
+def test_replacing_the_action_retires_the_old_condition():
+    async def go():
+        screen = Screen(clock(0))
+        judge = Judge(screen, {1: True}, takes=0.4)
+        screen.reflexes.arm(conditional(hold_ms=0))
+        screen.show(clock(0, "it is done"))
+        assert await screen.outcome(0.15) is None
+        screen.reflexes.arm(conditional(hold_ms=0, action={"type": "key"}), replace=True)
+        got = await screen.outcome()
+        assert got.reflex.action == {"type": "key"} and judge.cancelled == 1
 
     asyncio.run(go())
 
