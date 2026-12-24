@@ -802,3 +802,181 @@ def test_opening_inventory_and_asynchronous_inspection_share_one_guide_slot():
         guide.end()
 
     asyncio.run(go())
+
+
+GROUP = {"batch": "All requested files under /out"}
+MEMBERS = {k: dict(parent="batch", target=v, source="Q4 brief, export table") for k, v in OUTPUTS.items()}
+COVERAGE = dict(target=GROUP["batch"], check="compared", matches=True, content="Both brief entries match the export")
+
+
+def collection():
+    state = TaskState("Deliver the files in the brief")
+    state.apply(json.dumps(dict(decision="keep", deliverables=GROUP, collections=["batch"])),
+                0, time.monotonic(), moved=False)
+    return state
+
+
+def test_discovered_members_survive_replanning_and_require_independent_final_coverage():
+    state = collection()
+    now = time.monotonic()
+    done = dict(decision="complete", reason="ready", receipts={"batch": COVERAGE})
+    assert state.review(json.dumps(done), now) == "continue"
+    scan = dict(decision="inspect", children=MEMBERS, unseen=["batch"])
+    assert state.inspect_outputs(scan, 0, now, moved=True)
+    assert state.check_due and state.deliverables == {**GROUP, **OUTPUTS}
+    assert "Q4 brief" in state.inspection_context() and "data.csv" in state.context(compact=True)
+    state.invalidate()
+    state.apply(json.dumps(dict(decision="keep")), state.version, now, moved=False)
+    proofs = {"batch": COVERAGE, **RECEIPTS}
+    state.inspect_outputs(dict(decision="inspect", receipts=proofs), state.version, now, moved=False)
+    assert state.inspected.keys() == proofs.keys() and not state.receipts
+    assert state.review(json.dumps(done), now) == "continue"
+    assert state.review(json.dumps(dict(done, receipts=RECEIPTS)), now) == "continue"
+    assert state.review(json.dumps(dict(done, receipts=proofs)), now) == "complete"
+    assert not state.corrected("new brief").inventory.children
+
+
+@pytest.mark.parametrize("bad", [
+    {"batch": MEMBERS["pdf"]}, {"a": dict(MEMBERS["pdf"], source=" ")},
+    {"a": dict(MEMBERS["pdf"], parent="csv")}, {"pdf": dict(MEMBERS["pdf"], target="/elsewhere")},
+    {"a": MEMBERS["pdf"]}, {"a": dict(MEMBERS["csv"], parent="bogus")},
+])
+def test_children_are_append_only_and_atomic(bad):
+    state = collection()
+    now = time.monotonic()
+    state.apply(json.dumps(dict(decision="keep", children={"pdf": MEMBERS["pdf"]})), 0, now, moved=False)
+    with pytest.raises(ValueError):
+        state.inspect_outputs(dict(decision="inspect", children={"csv": MEMBERS["csv"], **bad},
+                                   issues={"pdf": "bad"}, unseen=["batch"]), 0, now, moved=False)
+    assert state.inventory.children.keys() == {"pdf"} and not state.delivery_issues
+
+
+def test_repair_counts_only_confirmed_attempts_visible_at_request_time():
+    state = output_task()
+    now = time.monotonic()
+    data = dict(decision="inspect", issues={"pdf": "wrong page"}, unseen=["csv"], failed_repairs=["pdf"])
+    def check(seq):
+        state.inspect_outputs(data, state.version, now, moved=True, through=seq)
+    check(0)
+    state.record_action({"type":"key"}, 1, {"status":"done"})
+    state.note_attempt("pdf", "ctrl+s")
+    check(0)
+    assert not state.repair_failures
+    check(1)
+    check(1)
+    assert state.repair_failures == {"pdf": 1} and not state.repair_target
+    state.record_action({"type":"key"}, 2, {"status":"done"})
+    state.note_attempt("pdf", "Return")
+    check(2)
+    assert state.repair_target == "pdf" and state.reconsider.is_set()
+    assert not state.corrected("forget report").repair_target
+    with pytest.raises(ValueError):
+        state.verify_repair("pdf", dict(receipts={"pdf": RECEIPTS["csv"]}))
+    assert state.repair_target == "pdf"
+    state.verify_repair("pdf", dict(receipts={"pdf": RECEIPTS["pdf"]}))
+    assert not state.repair_failures and not state.repair_target and not state.receipts
+
+
+def test_live_inventory_does_not_pause_for_repair():
+    state = TaskState()
+    state.apply(json.dumps(dict(decision="keep", deliverables=OUTPUTS, live=True)), 0, time.monotonic(), moved=False)
+    state.delivery_issues["csv"] = "late"
+    state.note_attempt("csv", "press")
+    assert not state.attempts and state.timed and state.deliverables == OUTPUTS
+
+
+@pytest.mark.parametrize("mode", ["verified", "exhausted", "changed", "blocked"])
+def test_guide_actuation_requires_two_repairs_and_verified_handback(mode):
+    rounds = []
+    inspected = []
+    stale = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def ask(images, prompt):
+        if "independently review" in prompt:
+            return json.dumps(dict(decision="complete", reason="reopened", receipts=RECEIPTS))
+        if "operator is paused" in prompt:
+            rounds.append(prompt)
+            if mode == "changed" and len(rounds) == 1:
+                stale.set()
+                await resume.wait()
+                return json.dumps(dict(decision="act", call=dict(action="key", keys=["Delete"])))
+            if mode == "blocked":
+                return json.dumps(dict(decision="blocked", reason="Confirm destination"))
+            if mode == "exhausted":
+                return json.dumps(dict(decision="verified", receipts={}))
+            if "guide-key" in prompt:
+                return json.dumps(dict(decision="verified", receipts={"pdf": RECEIPTS["pdf"]}))
+            return json.dumps(dict(decision="act", call=dict(action="key", keys=["guide-key"])))
+        if "Audit the fixed" in prompt:
+            if rounds:
+                return json.dumps(dict(decision="inspect", receipts=RECEIPTS))
+            inspected.append(prompt)
+            return json.dumps(dict(decision="inspect", issues={"pdf":"bad page"}, unseen=["csv"],
+                                   failed_repairs=["pdf"] if "repair_candidates" in prompt else []))
+        return json.dumps(dict(decision="keep", deliverables=OUTPUTS))
+
+    def key(name):
+        return Reply(calls=[Call("key", {"keys": [name]})])
+
+    async def brain(images, prompt):
+        if rounds:
+            assert mode in ("verified", "changed") and "Guide verified pdf" in prompt
+            return Reply("finished", DONE.calls)
+        if "delivery_issues" in prompt:
+            await asyncio.sleep(0.06)
+            return key("fix" + str(len(inspected)))
+        await asyncio.sleep(0.06)
+        return key("open" + str(len(inspected)))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="Export Q4", ts_us=1)
+        for i in range(6):  # 3 actions, one already in flight at first audit, two attempts
+            a = await gw.recv("action")
+            await gw.done(a)
+            await show(screen(cue="green" if i % 2 else "yellow"))
+        if mode == "changed":
+            await stale.wait()
+            await show(screen(door="black"))
+            await asyncio.sleep(0.05)
+            resume.set()
+        if mode in ("verified", "changed"):
+            a = await gw.recv("action")
+            assert a["action"]["combo"] == "guide-key"
+            await gw.done(a)
+            await show(screen(door="blue"))
+            assert (await gw.recv("text"))["text"] == "finished"
+            assert len(rounds) == (3 if mode == "changed" else 2)
+        else:
+            await gw.recv("escalate")
+            assert len(rounds) == (6 if mode == "exhausted" else 1)
+        await gw.recv("turn_done")
+
+    play(brain, script, reflex=True, make_guide=planner(ask, every_s=0))
+
+
+def test_collection_repair_needs_every_member_even_after_discovery():
+    state = collection()
+    state.delivery_issues["batch"] = "missing exports"
+    state.repair_failures["batch"] = 2
+    parent = dict(receipts={"batch": COVERAGE})
+    with pytest.raises(ValueError):
+        state.verify_repair("batch", parent)
+    state.discover_members("batch", dict(children=MEMBERS))
+    with pytest.raises(ValueError):
+        state.verify_repair("batch", parent)
+    state.verify_repair("batch", dict(receipts={"batch": COVERAGE, **RECEIPTS}))
+    assert not state.repair_target and not state.receipts and len(state.inspected) == 3
+
+
+@pytest.mark.parametrize("bad", [
+    {"action":"terminate"}, {"action":"run_skill"}, {"action":"when"}, {"action":"type","text":42},
+    {"action":"key","keys":["ctrl","s"],"then":{"action":"key"}}, {"action":"left_click","coordinate":[1]},
+    [{"action":"left_click","coordinate":[1,2]}],
+])
+def test_repair_cannot_delegate_or_chain_actions(bad):
+    from vllm_sensevoice import repair_call
+
+    with pytest.raises(ValueError):
+        repair_call(bad)

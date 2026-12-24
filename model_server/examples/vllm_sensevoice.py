@@ -25,8 +25,8 @@ More for things that the model alone is too slow for, or would learn anew each t
 * ``--reflex``: the model says what to do *once* something happens (``when``), and
   this server does it as soon as a frame shows it, without asking again.
 * ``--guide-llm``/``--guide-model``: a large, slow model watches in the background.
-  With --reflex, routing and recovery run in the background. Final verification
-  can wait for the guide. Use --guide-mode advice for legacy hints.
+  Routing stays asynchronous with --reflex. For persistent work the guide can
+  take over failed repairs. Use --guide-mode advice for legacy hints.
 * ``--memory DIR``: lessons from what went wrong, and skills: steps that worked,
   done again without the model once the user approved them. See docs/memory.md.
 
@@ -80,8 +80,8 @@ from kotodama_model.llm import APIS, Model  # noqa: E402
 from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
 from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
 from kotodama_model.server import within  # noqa: E402
-from kotodama_model.stuck import LoopBlocked, Tried  # noqa: E402
-from kotodama_model.task import OPERATOR, REPLAN_AFTER, REVIEW_AFTER, TaskState  # noqa: E402
+from kotodama_model.stuck import LoopBlocked, Tried, visual_change  # noqa: E402
+from kotodama_model.task import HANDOVER_ROUNDS, OPERATOR, REPLAN_AFTER, REVIEW_AFTER, TaskState  # noqa: E402
 
 log = logging.getLogger("vllm_sensevoice")
 
@@ -436,6 +436,11 @@ class VisionAgent(Session):
             if frame is None:
                 await self.say("I can't see the screen yet.")
                 break
+            if planning and (target := state.repair_target):
+                await self.repair_output(target, history)
+                recovering = False
+                look_again = True
+                continue
             # New facts and rewritten plans are not evidence of a completed milestone.
             # Ask for a concrete choice once per stalled stage, not on every action.
             needs_direction = redirected_at != len(state.completed) and (
@@ -508,6 +513,7 @@ class VisionAgent(Session):
                 )
                 advice = self.guide.advice(history, outdated)
             prompt = self.prompt(goal, history, notes, skills, useless, advice, again)
+            issues = dict(state.delivery_issues)
             current = state.current
             reply = await self.ask_unless_fired("screen", frame, prompt, history)
             if state.stop:
@@ -573,7 +579,12 @@ class VisionAgent(Session):
                 acted = acted or call.action != "zoom" or bool(clicks_in(call))
                 try:
                     previous = reply.calls[index - 1] if index else None
+                    before = state.actions
                     done = await self.run_call(call, frame, history, previous)
+                    if state.actions > before and call.action not in ("scroll", "mouse_move", "wait"):
+                        for key, issue in issues.items():
+                            if state.delivery_issues.get(key) == issue:
+                                state.note_attempt(key, self.masked(str(call)))
                 except Overtaken:
                     break
                 if not done:
@@ -589,6 +600,8 @@ class VisionAgent(Session):
                 await self.compare(skills)
             if state.stop:
                 break
+            if state.repair_target:
+                continue
             if over and not gave_up:
                 if frame.seq < state.min_frame:
                     # This reply cannot have seen the result, even if do() already received it.
@@ -669,6 +682,51 @@ class VisionAgent(Session):
         await self.turn_done()
         if self.learned:
             self.remember(goal, history, notes, trouble, success, platform)
+
+    async def repair_output(self, key: str, history: list[str]) -> None:
+        """One bounded supervisor turn. Never fall back to the operator without evidence."""
+        state = self.state
+        state.repair_rounds += 1
+        log.info("guide repair round %d", state.repair_rounds)
+        frame = await self.wait_frame(state.min_frame)
+        if not frame or frame.seq < state.min_frame:
+            state.stop = "Task unverified. No fresh screen for repair."
+            return
+        try:
+            version = state.version
+            units = coordinates(frame.width, frame.height, self.pixel_coords)
+            data = await self.guide.repair(frame, history, units)
+            if not data:
+                state.stop = "Task unverified. Guide unavailable for repair."
+                return
+            latest = self.latest_frame or frame
+            changed = await asyncio.to_thread(visual_change, frame.jpeg, latest.jpeg)
+            state.expire()
+            if (changed is not False or state.version != version or state.reconsider.is_set()
+                    or state is not self.state or state.repair_target != key):
+                history.append("Repair decision discarded because the screen or task changed.")
+            elif data.get("decision") == "blocked":
+                state.stop = str(data.get("reason") or "User input needed for repair.")[:400]
+                return
+            elif data.get("decision") == "discover" and set(data) == {"decision", "children"}:
+                state.discover_members(key, data)
+            elif data.get("decision") == "verified" and set(data) == {"decision", "receipts"}:
+                state.verify_repair(key, data)
+                log.info("guide repair verified, returning control")
+                history.append(f"Guide verified {key}. Continue with remaining outputs and final review.")
+                return
+            elif (data.get("decision") == "act" and set(data) == {"decision", "call"}
+                  and state.repair_rounds < HANDOVER_ROUNDS):
+                call = repair_call(data["call"])
+                self._teachable = False
+                if not await self.run_call(call, frame, history):
+                    state.failed(call.action)
+            else:
+                raise ValueError("invalid repair decision")
+        except (ValueError, TypeError, OverflowError):
+            history.append("Repair rejected. Supply one valid action or current evidence for every repair ID.")
+        if state.repair_rounds >= HANDOVER_ROUNDS:
+            state.stop = "Task unverified. Guide repair budget exhausted."
 
     def remember(self, goal, history, notes, trouble, success, platform) -> None:
         """What there is to learn from a finished turn; in the background."""
@@ -864,6 +922,7 @@ class VisionAgent(Session):
                 ignore=ignore,
             )
             self.reflexes.arm(plan)
+            self.state.timed = True
             if plan.action and plan.action["type"] == "type_text":
                 self._typed.append(plan.action["text"])
         except (ValueError, TypeError) as e:
@@ -1115,6 +1174,33 @@ class VisionAgent(Session):
             except asyncio.TimeoutError:
                 break
         return self.latest_frame
+
+
+def repair_call(raw: dict) -> Call:
+    """Restrict the text-only supervisor to a single explicit desktop operation."""
+    if not isinstance(raw, dict):
+        raise ValueError("expected one call")
+    args = raw.copy()
+    name = args.pop("action", None)
+    if name == "type":
+        valid = set(args) == {"text"} and isinstance(args["text"], str)
+    elif name == "key":
+        keys = args.get("keys")
+        valid = (set(args) == {"keys"} and isinstance(keys, list) and bool(keys)
+                 and all(isinstance(k, str) and k.strip() for k in keys))
+    elif name in ("left_click", "double_click", "right_click", "scroll"):
+        point = args.get("coordinate")
+        valid = isinstance(point, list) and len(point) == 2 and all(type(v) is int for v in point)
+        if name == "scroll":
+            valid = (valid and set(args) == {"coordinate", "direction", "amount"}
+                     and args["direction"] in ("up", "down", "left", "right") and type(args["amount"]) is int)
+        else:
+            valid = valid and set(args) == {"coordinate"}
+    else:
+        valid = False
+    if not valid:
+        raise ValueError("invalid repair action")
+    return Call(name, args)
 
 
 def vllm_brain(base_url: str, model: str, max_tokens: int = 4096, tools: str = "auto", **options) -> Brain:

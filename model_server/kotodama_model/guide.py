@@ -22,7 +22,7 @@ from typing import Awaitable, Callable
 
 from .computer_use import _without_thinking
 from .protocol import Frame
-from .task import INSPECT, OPENING, PLANNER, REVIEW, ROUTE, ChecklistConflict, TaskState, decode
+from .task import HANDOVER_ROUNDS, INSPECT, OPENING, PLANNER, REPAIR, REVIEW, ROUTE, ChecklistConflict, TaskState, decode
 
 log = logging.getLogger(__name__)
 
@@ -231,6 +231,8 @@ class Guide:
         if self._goal is None or self._reviewing or now < self._not_before:
             return False
         state = self._state
+        if self.planning and state and state.repair_target:
+            return False
         inspect = bool(self.planning and state and state.check_due)
         urgent = urgent or inspect
         if self._background:
@@ -293,6 +295,26 @@ class Guide:
     def needs_review(self) -> bool:
         return self.planning or bool(self._progress and re.search(r"^LEFT:", self._progress[0], re.M))
 
+    async def repair(self, frame: Frame, history: list[str], units: str) -> dict | None:
+        """Exclusive, one-frame decision. The bridge validates freshness before using it."""
+        state = self._state
+        if not self.planning or not state or not (key := state.repair_target) or frame.seq < state.min_frame:
+            return None
+        self._drop()
+        self._reviewing = True
+        self._began = time.monotonic()
+        try:
+            steps = _steps([self._mask(h) for h in history[-12:]])
+            prompt = self._task_prompt(REPAIR, steps)
+            prompt += (f"\nRequired repair IDs: {state.repair_ids(key)}. "
+                       f"Actions remaining: {HANDOVER_ROUNDS - state.repair_rounds}. {units}")
+            text = await self._request(frame.jpeg, self._mask(prompt), min(self._timeout_s, 20.0))
+            if text and self._state is state and state.repair_target == key:
+                return decode(text)
+            return None
+        finally:
+            self._reviewing = False
+
     async def review(self, frame: Frame, history: list[str], why: str) -> str:
         """Freeze planning during an explicit final check or recovery. Unknown results fail closed."""
         state = self._state
@@ -334,7 +356,7 @@ class Guide:
                     version, actions = snapshot
                     moved = actions != self._state.actions or self._state.dispatching
                     if inspect:
-                        self._state.inspect_outputs(data, version, seen, moved=moved)
+                        self._state.inspect_outputs(data, version, seen, moved=moved, through=actions)
                     else:
                         self._state.apply_route(data, version, seen, moved=moved)
                 except ValueError as error:
