@@ -210,6 +210,10 @@ kotodama --screen native --live --workspace /path/to/project
 
 默认只开放 `read`、`ls`、`find`、`grep`。需要更改文件时加 `--workspace-write` 开放 `write` 和 `edit`。需要执行命令时单独加 `--workspace-shell` 开放 `bash` 和 `powershell`，依赖目标机安装相应解释器（Windows PowerShell 或非 Windows 下的 pwsh）。命令在工作目录启动，拥有客户端用户的完整权限。每次写入、编辑和命令执行都要在客户端终端检查参数，30 秒内输入 `/allow-tool 序号` 批准，或 `/deny-tool 序号` 拒绝。拒绝、过期或中断不会自动重试。详见[协议及权限边界](../docs/realtime-model-protocol.md#可选的客户端工作目录工具)。
 
+使用 OpenAI Chat Completions 或 Responses 连接 Guide 时，`director` 通过原生函数调用请求工作区工具。返回结果按 `tool_call_id` 或 `call_id` 关联。前台的 `--tools prompt` 设置不会改写后台工具。服务端需支持原生工具和 `tool_choice=required`。助手正文中的指令或伪造工具调用不会执行。独立选材与终局复核不开放工具。其他 API 和自定义纯文本回调保留原有协议。
+
+首轮可以先 `read`、`ls`、`find`、`grep`、`read_files` 或 `documents`。用 `declare_outputs` 固定交付目标，选材任务可同时列出 `rules`。之后才能申请通用命令、写入、`copy_file` 或界面交接。可用一轮多个原生调用提交最多六个独立请求。格式错误会反馈给模型修正，连续三次后提示简化，仍受步数、无进展和用户中断限制。
+
 在纯桌面评测时省略上述三个客户端选项。开启后请单独报告成绩。Guide 可在一次决策中安排单项工具调用、批量调用或文件复制。小模型无权请求工具。只有确实依赖视觉或应用状态、用户明确要求界面操作、或现有工具无法完成某步时，Guide 才能把这一步交给小模型。交还后再次优先使用工具。是否确实需要界面仍由模型判断。未开放工具时保留纯桌面路径。
 
 - 参数都已确定时，Guide 可以用 `batch` 一次安排 2 至 6 项调用。桥接层先检查整批请求，再逐项发送。每个写入和命令仍单独审批。错误、超时、截断或结果过长时丢弃余下请求。已完成的更改不会回滚。

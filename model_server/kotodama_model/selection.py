@@ -28,7 +28,7 @@ class Selection:
             return self.rules
         rules = _mapping(data["rules"], MAX_FACTS - 1)
         if (not rules or len(outputs.collections) != 1 or len(outputs.targets) - len(outputs.children)
-                + len(rules) > MAX_FACTS or data.get("decision") != "assign"
+                + len(rules) > MAX_FACTS or data.get("decision") not in ("assign", "declare")
                 or any(not re.fullmatch(r"[\w.-]{1,48}", k) for k in rules)
                 or rules.keys() & (outputs.targets.keys() - outputs.children.keys())):
             raise ValueError("rules require distinct future child IDs and one collection")

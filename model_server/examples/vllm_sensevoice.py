@@ -462,7 +462,9 @@ class VisionAgent(Session):
                 break
             if planning and self.guide.director:
                 if state.idle >= REVIEW_AFTER * 2:
-                    state.stop = "Task paused. No new facts or delivery evidence after repeated direction."
+                    state.stop = ("Task paused. No valid director progress within the idle budget."
+                                  if self.guide.director.failures else
+                                  "Task paused. No new facts or delivery evidence after repeated direction.")
                     break
                 if await self.directed_step(frame, history):
                     success = True
@@ -748,6 +750,7 @@ class VisionAgent(Session):
         scan = director.documents
         reading_documents = scan is not None
         incremental = bool(copies and director.selection.rules)
+        initial_index_size = len(director.selection.rows)
         verified_slots = 0
         indexed = 0
 
@@ -788,6 +791,9 @@ class VisionAgent(Session):
             observation = self.masked(json.dumps(dict(tool=name, path=args.get("path"), result=result),
                                                  ensure_ascii=False))
             observations.append(observation[:36000])
+            ids = list(copies)[index:index + 1] if incremental else copies
+            if not reading_documents:
+                director.exchange.record(ids, observation[:16000])
             ok = "error" not in result and (name not in COMMANDS or result.get("exit_code") == 0)
             if ok and not copies:
                 indexed += director.selection.record(name, args, result, scan, self.masked)
@@ -810,6 +816,10 @@ class VisionAgent(Session):
                     if ("bash", following["args"]["command"]) not in director.timed_out:
                         plan.append(("bash", following["args"]))
 
+        if reading_documents:
+            director.exchange.record([], "\n".join(observations)[-16000:])
+        if len(director.selection.rows) > initial_index_size:
+            state.idle = 0
         if indexed:
             log.info("workspace indexed excerpts %d", indexed)
         if len(plan) > 1:
@@ -868,7 +878,7 @@ class VisionAgent(Session):
                     raise ValueError("receipt screen changed, inspect the latest frame")
                 outcome = director.decide(decision, checks=checks)
                 log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
-                if outcome == "blocked":
+                if outcome in ("blocked", "declare"):
                     return False
                 if director.tool:
                     await self.run_workspace_step(director, frame)
@@ -886,7 +896,7 @@ class VisionAgent(Session):
                 director.report(f"Decision rejected: {error}. Send a corrected decision.")
                 log.info("director rejected decision")
                 if director.failures >= 3:
-                    state.stop = "Task paused. No valid director decision."
+                    director.feedback += " Simplify: one valid call, no explanation. Inspect before any change."
                 return False
         prompt = director.prompt()
         if director.regrounding:
