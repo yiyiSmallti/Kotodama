@@ -22,6 +22,7 @@ from typing import Awaitable, Callable
 
 from .computer_use import _without_thinking
 from .protocol import Frame
+from .task import PLANNER, REVIEW, TaskState
 
 log = logging.getLogger(__name__)
 
@@ -158,7 +159,11 @@ def _parts(text: str) -> tuple[str, str]:
 class Guide:
     """Call it from the event loop's own thread, like everything of asyncio."""
 
-    def __init__(self, ask: Ask, every_s: float = 4.5, timeout_s: float = 45.0):
+    def __init__(self, ask: Ask, every_s: float = 4.5, timeout_s: float = 45.0, *, planning: bool = False):
+        self.planning = planning
+        self._state: TaskState | None = None
+        self._mask: Callable[[str], str] = str
+        self._reviewing = False
         self._ask = ask
         self.extra = ""  # what else the large model should know about the small one, such as PLANS
         self._every_s = every_s
@@ -177,14 +182,18 @@ class Guide:
         self._failures = 0
         self._not_before = -math.inf
 
-    def begin(self, goal: str) -> None:
+    def begin(self, goal: str, state: TaskState | None = None, mask: Callable[[str], str] = str) -> None:
         """A new task: what was said or asked about the last one no longer counts."""
         self.end()
         self._goal = goal
+        self._state = state or TaskState(goal)
+        self._mask = mask
 
     def end(self) -> None:
         """The task is over or interrupted: cancels everything, also a ``last_word``."""
         self._goal = None
+        self._state = None
+        self._mask = str
         self._began = -math.inf
         self._drop()
         self._progress = None
@@ -209,10 +218,12 @@ class Guide:
 
     def _poke(self, frame: Frame, history: list[str], urgent: bool, notes: list[str], seen: float) -> bool:
         now = time.monotonic()
-        if self._goal is None or now < self._not_before:
+        if self._goal is None or self._reviewing or now < self._not_before:
             return False
         if self._background:
-            if urgent:
+            if urgent and self.planning:
+                self._urgent = True  # next live frame, never pair a queued frame with a newer milestone
+            elif urgent:
                 self._waiting = frame, list(history), list(notes), seen
             return False
         self._urgent = urgent = urgent or self._urgent
@@ -222,25 +233,77 @@ class Guide:
         self._began = now
         self._waiting = None
         steps = _steps(history) + "".join(f"\n({_short(n, 250)})" for n in notes)
-        prompt = _ADVISE.format(goal=self._goal, history=steps, progress=self._noted(), rules=_RULES) + self.extra
-        self._background = asyncio.create_task(self._consult(frame.jpeg, prompt, seen, len(history)))
+        state = self._state
+        snapshot = None
+        if self.planning and state:
+            prompt = self._task_prompt(PLANNER, steps)
+            snapshot = state.version, state.actions
+        else:
+            prompt = _ADVISE.format(goal=self._goal, history=steps, progress=self._noted(), rules=_RULES) + self.extra
+        self._background = asyncio.create_task(self._consult(frame.jpeg, self._mask(prompt), seen, len(history), snapshot))
         return True
+
+    def _task_prompt(self, instruction: str, steps: str) -> str:
+        assert self._state is not None
+        return (f"{instruction}{self.extra}\nUser goal: {self._goal}\n{self._state.context()}"
+                f"\nRecent actions:\n{steps}\nEarlier advice: {self._noted()}")
+
+    @property
+    def needs_review(self) -> bool:
+        return self.planning or bool(self._progress and re.search(r"^LEFT:", self._progress[0], re.M))
+
+    async def review(self, frame: Frame, history: list[str], why: str) -> str:
+        """Freeze planning during an explicit final check or recovery. Unknown results fail closed."""
+        state = self._state
+        if not state or self._goal is None or time.monotonic() < self._not_before:
+            return "unavailable"
+        self._drop()
+        self._reviewing = True
+        self._began = time.monotonic()
+        try:
+            steps = _steps([self._mask(h) for h in history[-12:]])
+            prompt = self._task_prompt(REVIEW, steps) + f"\nReview requested: {self._mask(why)[:600]}"
+            text = await self._request(frame.jpeg, self._mask(prompt), min(self._timeout_s, 20.0))
+            if text and state is self._state:
+                try:
+                    return state.review(text, self._began)
+                except ValueError:
+                    log.warning("invalid task review")
+            return "unavailable"
+        finally:
+            self._reviewing = False
 
     def _noted(self) -> str:
         return self._progress[0] if self._progress else "(nothing yet)"
 
-    async def _consult(self, jpeg: bytes, prompt: str, seen: float, steps: int) -> None:
+    async def _consult(self, jpeg: bytes, prompt: str, seen: float, steps: int, snapshot: tuple[int, int] | None) -> None:
         me = asyncio.current_task()
         text = await self._request(jpeg, prompt, self._timeout_s)
         # Cancelled too late to notice: the task is another one by now.
         if self._background is not me:
             return
         self._background = None
+        if text is not None and snapshot and self._state:
+            version, actions = snapshot
+            try:
+                if not self._state.apply(text, version, seen, moved=actions != self._state.actions):
+                    self._urgent = True
+                    return
+                self._advice = self._progress = None
+                self._failures = 0
+                return
+            except ValueError:
+                # A legacy labelled reply can still supply hints, never a completion verdict.
+                if version != self._state.version or not _LABEL.search(text):
+                    log.warning("invalid task plan")
+                    text = None
         if text is None:
             self._failures += 1
             self._waiting = None  # the next step asks again
             if self._failures >= FAILURES:
                 self._advice = None
+                if self._state and self._state.pending:
+                    self._state.invalidate()
                 log.warning("no advice %d times in a row; not asking for %.0f s", self._failures, BACK_OFF_S)
                 self._not_before = time.monotonic() + BACK_OFF_S
             return
@@ -332,7 +395,7 @@ class Guide:
     async def last_word(self, frame: Frame, history: list[str], why: str, timeout_s: float = 20.0) -> str | None:
         """What to try when the fast model gave up, or None if there is nothing left to try.
 
-        The only call to wait for: nothing is running that it could hold up. It replaces the advice
+        There is no ongoing desktop work for this request to hold up. It replaces the advice
         so far, which has evidently not helped.
         """
         if self._goal is None:
@@ -340,7 +403,7 @@ class Guide:
         self._drop()
         self._began = time.monotonic()
         prompt = _LAST_WORD.format(
-            goal=self._goal, history=_steps(history), progress=self._noted(), why=_short(why, 500), rules=_RULES
+            goal=self._mask(self._goal), history=_steps(history), progress=self._noted(), why=_short(self._mask(why), 500), rules=_RULES
         ) + self.extra
         text = await self._request(frame.jpeg, prompt, timeout_s)
         if not text or re.match(r"\W*give\W+up\b", text, re.I) or re.fullmatch(r"\W*ok(ay)?\W*", text, re.I):

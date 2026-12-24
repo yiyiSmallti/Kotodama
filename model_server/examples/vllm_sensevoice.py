@@ -25,8 +25,8 @@ More for things that the model alone is too slow for, or would learn anew each t
 * ``--reflex``: the model says what to do *once* something happens (``when``), and
   this server does it as soon as a frame shows it, without asking again.
 * ``--guide-llm``/``--guide-model``: a large, slow model watches in the background.
-  Its corrections, and what it notes as done and left to do, go into the next
-  prompt; the model that acts never waits for it.
+  The operator starts immediately and advances milestones locally. Recovery and
+  final verification may wait for the guide. Use --guide-mode advice for legacy hints.
 * ``--memory DIR``: lessons from what went wrong, and skills: steps that worked,
   done again without the model once the user approved them. See docs/memory.md.
 
@@ -81,6 +81,7 @@ from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
 from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
 from kotodama_model.server import within  # noqa: E402
 from kotodama_model.stuck import LoopBlocked, Tried  # noqa: E402
+from kotodama_model.task import OPERATOR, REPLAN_AFTER, REVIEW_AFTER, TaskState  # noqa: E402
 
 log = logging.getLogger("vllm_sensevoice")
 
@@ -218,7 +219,7 @@ class Desk:
         return await self.agent.newer_frame(newer_than, timeout)
 
     async def act(self, action: dict, frame: Frame) -> dict:
-        return await self.agent.result_of(await self.agent.act(action, frame_seq=frame.seq))
+        return await self.agent.dispatch(action, frame)
 
 
 class VisionAgent(Session):
@@ -252,6 +253,8 @@ class VisionAgent(Session):
         }.get(self.platform)
         self.guide = self.make_guide() if self.make_guide else None
         if self.guide:
+            if self.guide.planning and self.instructions:
+                self.guide.extra += f"\nStanding instructions: {self.instructions}"
             if self.desktop:
                 self.guide.extra += f"\nTarget OS: {self.desktop}"
             if self.reflex:
@@ -259,7 +262,8 @@ class VisionAgent(Session):
         self.tried = Tried(self.reflexes.busy)
         self._typed: list[str] = []
         self._cut_short: tuple[str, list[str]] | None = None  # goal and history of a turn that was interrupted
-        self._corrected = False  # by what the user said, not by a stop
+        self.state = TaskState()
+        self._resume: TaskState | None = None
         self._working: asyncio.Task | None = None
 
     # ---------------------------------------------------------------- input
@@ -292,7 +296,11 @@ class VisionAgent(Session):
             self.guide.end()
 
     async def on_interrupt(self, reason: str) -> None:
-        self._corrected = reason in ("barge_in", "new_user_text")
+        active = self._working and not self._working.done()
+        self._resume = self.state if active and reason in ("barge_in", "new_user_text") else None
+        self.reflexes.clear()
+        if self.guide:
+            self.guide.end()
 
     async def on_action_result(self, result: dict) -> None:
         fut = self._results.pop(result["action_id"], None)
@@ -304,6 +312,7 @@ class VisionAgent(Session):
     async def from_speech(self, pcm: bytes) -> None:
         text = (await asyncio.to_thread(self.asr, pcm)).strip()
         if not text:
+            self._resume = None
             await self.turn_done()
             return
         await self.transcript(text)
@@ -320,28 +329,40 @@ class VisionAgent(Session):
         last, self._working = self._working, asyncio.current_task()
         if last and last is not self._working and not last.done():
             await asyncio.wait({last}, timeout=1)  # it was cancelled, and may still be cleaning up
-        history: list[str] = []
-        self._typed: list[str] = []
-        cut_short, self._cut_short = self._cut_short if self._corrected else None, None
+        resume, self._resume = self._resume, None
+        if goal.startswith("/new "):
+            goal, resume = goal[5:].strip(), None
+        cut_short, self._cut_short = self._cut_short if resume else None, None
+        history = cut_short[1][-6:] if cut_short else []
+        if resume:
+            self.state = resume.corrected(goal)
+        else:
+            self.state = TaskState(goal)
+            self._typed = []
         if self.learned:
             await self.learned.turn(True)
         try:
-            await self.work(goal, history)
+            await self.work(self.state.goal, history)
         except asyncio.CancelledError:
-            if self._working is asyncio.current_task() or self._cut_short is None:
-                self._cut_short = self.masked(goal), [self.masked(h) for h in history]
+            if self._resume is self.state:
+                self._cut_short = self.masked(self.state.goal), [self.masked(h) for h in history]
             raise
         finally:
             if self._working is asyncio.current_task():
                 self.reflexes.clear()
                 if self.guide:
                     self.guide.end()
+                if not self._resume:
+                    self.state = TaskState()
             if self.learned:
                 await self.learned.turn(False)
                 if cut_short:  # only now is it known what must not be kept
                     before, did = self.masked(cut_short[0]), cut_short[1]
                     why, platform = f"the user stepped in and said: {self.masked(goal)}", self.stream.get("platform", "")
                     self.learned.later(lambda: self.learned.note(before, did, None, why, platform, self.session_id))
+
+            if self._working is asyncio.current_task() and not self._resume:
+                self._typed = []
 
     def masked(self, text: str) -> str:
         """Without what was typed: it may be a password, and what the task was is clear without it."""
@@ -373,15 +394,29 @@ class VisionAgent(Session):
         self.reflexes.clear()
         self.tried.clear()
         if self.guide:
-            self.guide.begin(goal)
+            self.guide.begin(goal, self.state, self.masked)
+        state = self.state
+        planning = self.guide and self.guide.planning
+        progress = state.progress
+        reviews = 0
+        recovering = False
         advised = False
         success = False
         steps = free = pressing = 0
         look_again = True
         while True:
+            if state.stop:
+                break
+            state.expire()
+            if state.reconsider.is_set():
+                self.reflexes.clear()
+                state.reconsider.clear()
+                look_again = True
             if self.reflexes.armed and not look_again:
                 # Nothing to ask until something happens.
-                outcome = await self.reflexes.wait()
+                outcome = await self.until_replanned(self.reflexes.wait)
+                if not outcome:
+                    continue
                 if outcome.kind not in ("expiring", "elsewhere"):
                     await self.settle(outcome, history)
                 elif free < 100:  # only to look after the plan
@@ -390,13 +425,31 @@ class VisionAgent(Session):
                 look_again = True
                 continue
             if self.max_steps and steps >= self.max_steps:
-                trouble.append("it was not finished within the allowed number of steps")
+                state.stop = "Task unfinished. The step limit was reached."
                 break
+            if steps:
+                state.tick(progress)
+            progress = state.progress
             steps += 1
             frame = await self.wait_frame()
             if frame is None:
                 await self.say("I can't see the screen yet.")
                 break
+            if planning and state.idle >= REVIEW_AFTER and not self.reflexes.armed:
+                if recovering:
+                    state.stop = "Task unfinished. No new evidence after recovery."
+                    break
+                recovering = True
+                verdict = await self.guide.review(frame, history, "No progress. Check the situation and suggest a new route.")
+                if verdict == "complete" and frame.seq >= state.min_frame:
+                    success = True
+                    break
+                if verdict != "continue":
+                    state.stop = state.stop or "Task unfinished. Recovery could not be verified."
+                    break
+                state.idle = 0
+            elif not state.idle:
+                recovering = False
             useless = await asyncio.to_thread(self.tried.failed, frame.jpeg) if self.tried.suspects() else []
             stuck = [t for t in useless if not t.told]
             for t in stuck:
@@ -408,17 +461,20 @@ class VisionAgent(Session):
                 stuck.append(again)
                 log.info("typed %d times in a row: %s", again.times, self.masked(again.what))
             if self.guide:
-                # A moment later, so that not even sending it gets in the way of the request below.
                 urgent = bool(stuck) or len(trouble) > max(pressing, 1) and not advised
                 pressing = len(trouble)
-                did = [self.masked(h) for h in history]
+                did = [self.masked(h) for h in (history[-12:] if planning else history)]
                 about = [f"did nothing {t.times} times, and is blocked now: {t.what}" for t in useless]
                 if again:
                     about.append(f"typed {again.times} times in a row, and is blocked now: {again.what}")
                 about += [f"plan ready now: {r.label}" for r in self.reflexes.armed]
-                asyncio.get_running_loop().call_later(
-                    0.1, self.poke_for_turn, asyncio.current_task(), frame, did, urgent, [self.masked(a) for a in about]
-                )
+                about = [self.masked(a) for a in about]
+                if planning:
+                    self.guide.poke(frame, did, urgent or state.idle >= REPLAN_AFTER, about)
+                else:
+                    asyncio.get_running_loop().call_later(
+                        0.1, self.poke_for_turn, asyncio.current_task(), frame, did, urgent, about
+                    )
             advice = ""
             if self.guide:
                 outdated = bool(self.guide.screen) and await asyncio.to_thread(
@@ -426,7 +482,14 @@ class VisionAgent(Session):
                 )
                 advice = self.guide.advice(history, outdated)
             prompt = self.prompt(goal, history, notes, skills, useless, advice, again)
+            current = state.current
             reply = await self.ask_unless_fired("screen", frame, prompt, history)
+            if state.stop:
+                break
+            if state.reconsider.is_set() or (current and current != state.current):
+                self.reflexes.clear()
+                look_again = True
+                continue
             if reply is None:
                 if self._asked_anew:
                     steps -= 1
@@ -435,21 +498,38 @@ class VisionAgent(Session):
             log.debug("replied %r, calls: %s%s", reply.text, "; ".join(map(str, reply.calls)) or "none",
                       f", then {reply.error}" if reply.error else "")
             look_again = False
-            if reply.text:
-                await self.say(reply.text)
             waiting = bool(self.reflexes.armed)
-            over = not reply.calls and not reply.error and bool(reply.text) and not waiting  # a plain answer
+            over = not reply.calls and not reply.error and bool(reply.text) and not waiting
+            ending = over or any(c.action in ("answer", "terminate") for c in reply.calls)
+            message = reply.text if ending else ""
+            if reply.text and not ending and not planning:
+                await self.say(reply.text)
             self._planned = acted = False
             gave_up = ""
             for index, call in enumerate(reply.calls):
+                if state.reconsider.is_set():
+                    break
                 if call.action in ("terminate", "answer"):
                     over = True
                     if call.action == "answer" and call.args.get("text"):
-                        await self.say(str(call.args["text"]))
+                        message = str(call.args["text"])
                     if call.args.get("status") == "failure":
                         gave_up = reply.text or str(call.args.get("text") or "the model gave up")
-                    success = not gave_up
                     break
+                if call.action == "checkpoint":
+                    try:
+                        if state.current != current and "step_id" in call.args:
+                            raise ValueError("check the new milestone first")
+                        state.checkpoint(call.args, frame.seq)
+                    except ValueError as e:
+                        history.append(f"checkpoint rejected: {e}")
+                        look_again = True
+                        break
+                    if state.current != current:
+                        self.reflexes.clear()
+                        look_again = True
+                        break
+                    continue
                 if call.action == "disarm":
                     self.reflexes.clear()
                     continue
@@ -471,6 +551,8 @@ class VisionAgent(Session):
                 except Overtaken:
                     break
                 if not done:
+                    if state.outcome != "failed":
+                        state.failed(call.action)
                     trouble.append(history[-1])
                     break
             else:
@@ -479,20 +561,78 @@ class VisionAgent(Session):
                     look_again = True
             if skills and acted and len(self._trace) >= 2 and not over:
                 await self.compare(skills)
+            if state.stop:
+                break
+            if over and not gave_up:
+                if frame.seq < state.min_frame:
+                    # This reply cannot have seen the result, even if do() already received it.
+                    after = await self.wait_frame(state.min_frame, timeout=1.5)
+                    if not after or after.seq < state.min_frame:
+                        state.stop = "Task unverified. No fresh screen after the last action."
+                        break
+                    history.append("Verify the last action on this new screen before reporting success.")
+                    look_again = True
+                    continue
+                if self._planned and self.reflexes.armed:
+                    # Arming and finishing in one reply cannot prove the event occurred.
+                    look_again = False
+                    continue
+                # An explicit finish on a later look retires any earlier watches.
+                self.reflexes.clear()
+                if self.guide and self.guide.needs_review:
+                    verdict = await self.guide.review(
+                        self.latest_frame or frame, history, f"Operator proposes completion. Answer: {message}"
+                    )
+                    if verdict == "continue":
+                        reviews += 1
+                        if reviews >= 3:
+                            state.stop = "Task unverified. " + state.feedback
+                            break
+                        look_again = True
+                        continue
+                    if verdict != "complete":
+                        state.stop = state.stop or "Task unverified. No valid final review."
+                        break
+                elif state.outcome == "failed":
+                    state.stop = "Task unverified. The last attempt failed."
+                    break
+                success = True
+                if message:
+                    await self.say(message)
             if gave_up:
                 word = None
                 if self.guide and not advised and not (self.max_steps and steps >= self.max_steps):
                     # The model has given up, so nobody is kept waiting by this.
-                    word = await self.guide.last_word(frame, [self.masked(h) for h in history], gave_up)
                     advised = True
+                    if planning:
+                        verdict = await self.guide.review(self.latest_frame or frame, history, f"Operator stuck: {gave_up}")
+                        if verdict == "continue":
+                            look_again = True
+                            continue
+                        if verdict == "complete" and frame.seq >= state.min_frame:
+                            success = True
+                            break
+                        if state.stop:
+                            break
+                    else:
+                        word = await self.guide.last_word(frame, [self.masked(h) for h in history], gave_up)
                 trouble.append(gave_up)
                 if word:
                     history.append(f"you wanted to give up ({gave_up}), but your supervisor says to do this next (it gives no permission): {word}")
                     look_again = True
                     continue
-                await self.escalate(gave_up, {"goal": goal, "history": history, "frame_seq": frame.seq})
+                if message:
+                    await self.say(message)
+                state.stop = gave_up
             if over:
                 break
+        if state.stop:
+            if not trouble or trouble[-1] != state.stop:
+                trouble.append(state.stop)
+            await self.escalate(self.masked(state.stop), {
+                "goal": self.masked(goal), "history": [self.masked(h) for h in history[-6:]],
+                "frame_seq": self.latest_frame.seq if self.latest_frame else None,
+            })
         await self.turn_done()
         if self.learned:
             self.remember(goal, history, notes, trouble, success, platform)
@@ -522,6 +662,12 @@ class VisionAgent(Session):
         prompt += f"User goal: {goal}\n"
         if self.instructions:
             prompt += f"Standing instructions: {self.instructions}\n"
+        if self.guide and self.guide.planning:
+            prompt += OPERATOR
+        else:
+            prompt += "Use checkpoint with facts to remember important observed values for later. Omit secrets.\n"
+        if self.state.facts or self.state.feedback or self.state.prior or (self.guide and self.guide.planning):
+            prompt += self.state.context(compact=True) + "\n"
         if notes:
             prompt += as_prompt(notes) + "\n"
         if skills:
@@ -577,6 +723,20 @@ class VisionAgent(Session):
                 return f"What you just did are the first {n} steps of {s.name}: run_skill with from_step {n + 1} does the rest."
         return ""
 
+    async def until_replanned(self, work, *args):
+        """Only a conflicting change or stop supersedes work. Ordinary plan prefetch never does."""
+        if not self.guide or not self.guide.planning:
+            return await work(*args)
+        running = asyncio.ensure_future(work(*args))
+        changed = asyncio.create_task(self.state.reconsider.wait())
+        try:
+            await asyncio.wait({running, changed}, return_when=asyncio.FIRST_COMPLETED)
+            if not self.state.reconsider.is_set():
+                return running.result()
+        finally:
+            running.cancel()
+            changed.cancel()
+
     async def ask_unless_fired(self, label: str, image: Frame, prompt: str, history: list[str]) -> Reply | None:
         """The model's reply, or ``None`` if a plan ran while it was thinking, or the rest of the screen changed:
         it had not seen that, and is asked again at once. Not twice in a row for the latter, or a film would
@@ -584,7 +744,7 @@ class VisionAgent(Session):
         began = time.monotonic()
         if label == "screen":
             self.reflexes.looked(image)
-        asking = asyncio.ensure_future(self.ask(label, image, prompt))
+        asking = asyncio.ensure_future(self.until_replanned(self.ask, label, image, prompt))
         watching = None
         try:
             while self.reflexes.armed:
@@ -842,6 +1002,7 @@ class VisionAgent(Session):
             history.append(f"{call}: " + (f"it shows: {saw}" if saw else "you did not say what it shows")
                            + " (Nothing was clicked: that takes `click` in the `zoom`.)")
             if saw:
+                self.state.observe(text, saw)
                 self.record(look, str(call), before, history)
             return bool(saw)
         reply = await self.ask_unless_fired("zoom", crop.frame, ZOOM.format(target=target), history)
@@ -868,19 +1029,32 @@ class VisionAgent(Session):
         finally:
             self._results.pop(action_id, None)
 
+    async def dispatch(self, action: dict, frame: Frame, crop=None) -> dict:
+        """One observation barrier for ordinary actions, reflexes, synthetic keys and skill replay."""
+        state = self.state
+        state.expire()
+        if state.stop or state.reconsider.is_set() or self._working is not asyncio.current_task():
+            return {"status": "blocked", "error": "task no longer active"}
+        before = self.latest_frame or frame
+        result = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
+        state.record_action(action, before.seq, result)
+        return result
+
     async def do(
         self, action: dict, what: str, history: list[str], frame: Frame, crop=None, shown: dict | None = None
     ) -> bool:
         """Acts, and waits for the result and the first frame showing its effect. ``shown`` is the action in
         pixels of the frame, if it is not itself."""
         before = self.latest_frame or frame
-        r = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
+        r = await self.dispatch(action, frame, crop)
         result = f"{what}: {r['status']}" + (f" ({r['error']})" if r.get("error") else "")
         history.append(result)
         if r["status"] == "done" and r.get("after_frame_seq") is not None:
             after = await self.wait_frame(min_seq=r["after_frame_seq"])
             if after and after.seq >= r["after_frame_seq"] and after.seq > before.seq:
                 change = await asyncio.to_thread(self.tried.visual_change, before.jpeg, after.jpeg)
+                if change is False and action["type"] != "wait":
+                    self.state.outcome = "no_change"
                 if change is not None:
                     history[-1] += " (screen changed)" if change else " (no visual change)"
         if r["status"] == "done" and self.learned:
@@ -952,7 +1126,9 @@ if __name__ == "__main__":
                     help="let the model prepare actions that run by themselves once something happens on the screen")
     ap.add_argument("--reflex-check-tokens", type=int,
                     help="check only_if at native crop size with this token budget (e.g. 4 for a non-thinking model)")
-    ap.add_argument("--guide-model", help="a large model that corrects the other in the background and tracks what is left to do; nothing waits for it")
+    ap.add_argument("--guide-model", help="a large model for background guidance")
+    ap.add_argument("--guide-mode", choices=["plan", "advice"], default="plan",
+                    help="plan ahead and review completion (default), or provide legacy background hints")
     ap.add_argument("--guide-llm", help="its base URL, if not that of --llm; its key: $KOTODAMA_GUIDE_KEY")
     ap.add_argument("--guide-api", choices=["auto", *APIS], default="auto")
     ap.add_argument("--guide-effort", help="as --reasoning-effort")
@@ -977,7 +1153,7 @@ if __name__ == "__main__":
     if a.memory:
         learner = guide_ask or text_model(a.llm, a.model, api=a.api, reasoning_effort=a.reasoning_effort)
         memory = Learned(a.memory, learner, shared=not guide_ask)
-    extras = (*(REFLEX if a.reflex else ()), *(SKILLS if a.memory else ()))
+    extras = (*(REFLEX if a.reflex else ()), *(SKILLS if a.memory else ()), "checkpoint")
 
     class Agent(VisionAgent):
         pixel_coords = pixels
@@ -987,7 +1163,7 @@ if __name__ == "__main__":
         if a.reflex and a.reflex_check_tokens:
             check_condition = staticmethod(text_model(a.llm, a.model, api=a.api, max_tokens=a.reflex_check_tokens,
                                                      reasoning_effort=a.reasoning_effort))
-        make_guide = staticmethod(lambda: Guide(guide_ask)) if guide_ask else None
+        make_guide = staticmethod(lambda: Guide(guide_ask, planning=a.guide_mode == "plan")) if guide_ask else None
         learned = memory
         brain = staticmethod(
             vllm_brain(a.llm, a.model, a.max_tokens, a.tools, api=a.api,

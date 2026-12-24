@@ -100,6 +100,13 @@ def tool(pixel_coords: bool = False, extras: Iterable[str] = ()) -> dict:
             },
             "expires_s": {"type": "number", "description": "Hard deadline in seconds, including checks. Default 20."},
         }
+    if "checkpoint" in extras:
+        properties["action"]["description"] += " `checkpoint`: remember observations or report a milestone locally."
+        properties |= {
+            "facts": {"type": "object", "description": "Short names mapped to observed strings. Omit secrets."},
+            "step_id": {"type": "string", "description": "Current milestone ID, only if verified."},
+            "evidence": {"type": "string", "description": "What visibly satisfies this milestone on this frame."},
+        }
     if "run_skill" in extras:
         properties["action"]["description"] += " `run_skill`: do the steps of a skill that you are told of."
         properties |= {
@@ -238,7 +245,7 @@ _ALIASES = {
     "done": "terminate",
     "fail": "terminate",
 }
-_ACTIONS = {*ACTIONS, *REFLEX, *SKILLS, "answer"}
+_ACTIONS = {*ACTIONS, *REFLEX, *SKILLS, "checkpoint", "answer"}
 _CLICKS = {
     "left_click": ("left", 1),
     "double_click": ("left", 2),
@@ -449,7 +456,7 @@ def _gemma(text: str) -> Iterator[Call]:
 
 _WRITTEN = re.compile(
     r"(?<![\w.])("
-    + "|".join(sorted({TOOL_NAME} | {*ACTIONS, "answer"} | set(_ALIASES), key=len, reverse=True))
+    + "|".join(sorted({TOOL_NAME} | {*ACTIONS, "answer", "checkpoint"} | set(_ALIASES), key=len, reverse=True))
     + r")\(",
     re.I,
 )
@@ -661,7 +668,7 @@ def then_call(call: Call) -> Call | None:
     planned = _json_call(then)
     if planned.action in ("wait", "zoom"):  # to look, that is: which it does when it is asked
         return None
-    if planned.action in (*REFLEX, *SKILLS, "terminate", "answer"):
+    if planned.action in (*REFLEX, *SKILLS, "checkpoint", "terminate", "answer"):
         raise ValueError(f"`then` cannot be {planned.action}")
     return planned
 

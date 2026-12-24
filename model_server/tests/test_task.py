@@ -1,0 +1,376 @@
+"""Task manager invariants and end-to-end turn handling over the real WebSocket protocol."""
+
+import asyncio
+import json
+import time
+
+import pytest
+
+from kotodama_model.computer_use import Call, Reply, parse_reply, then_call, tool
+from kotodama_model.guide import Guide
+from kotodama_model.task import PLAN_LIFETIME, TaskState
+from test_bridge_memory import DONE, Script, play, screen, when
+from test_guide import FRAME, Big, settle
+
+FIND = dict(id="find", objective="Find report", complete_when="Q4 row visible",
+            fallbacks={"failed": "use search", "no_change": "try sidebar", "stalled": "open recent"})
+SAVE = dict(id="save", objective="Export", complete_when="Q4.pdf visible", depends_on=["find"])
+PLAN = json.dumps(dict(decision="plan", steps=[FIND, SAVE], facts={"invoice": "old"}))
+COMPLETE = json.dumps(dict(decision="complete", reason="Q4.pdf appears in Files", verified={"save": "Q4.pdf visible"}))
+KEY = Call("key", {"keys": ["ctrl", "s"]})
+WAIT = Reply(calls=[Call("wait", {"time": 0})])
+
+
+def planner(ask, **kwargs):
+    return staticmethod(lambda: Guide(ask, planning=True, **kwargs))
+
+
+def test_checkpoint_is_local_and_not_a_reflex():
+    props = tool(extras=["checkpoint"])["function"]["parameters"]["properties"]
+    assert {"facts", "step_id", "evidence"} <= props.keys()
+    assert parse_reply('checkpoint(facts={"order":"VX732"})').calls[0].action == "checkpoint"
+    with pytest.raises(ValueError):
+        then_call(when(then={"action": "checkpoint", "facts": {"a": "b"}}))
+
+
+@pytest.mark.parametrize("steps", [[], [SAVE], [FIND, FIND], [FIND, dict(SAVE, depends_on=["save"])],
+                                   [dict(FIND, fallbacks={"run": "do it"})], [dict(FIND, objective="x" * 241)]])
+def test_malformed_or_cyclic_plan_is_atomic(steps):
+    state = TaskState()
+    with pytest.raises(ValueError):
+        state.apply(json.dumps(dict(decision="plan", steps=steps, facts={"x": "bad"})), 0, time.monotonic(), moved=False)
+    assert not state.pending and not state.facts and state.version == 0
+
+
+def test_milestones_evidence_expiry_and_fallbacks(monkeypatch):
+    now = time.monotonic()
+    state = TaskState()
+    state.apply(PLAN, 0, now, moved=False)
+    state.record_action({"type": "key"}, 4, {"status": "failed"})
+    assert '"suggested_fallback": "use search"' in state.context()
+    state.record_action({"type": "key"}, 5, {"status": "done", "after_frame_seq": 7})
+    for step, frame, evidence in [("save", 7, "saved"), ("find", 6, "row"), ("find", 7, "")]:
+        with pytest.raises(ValueError):
+            state.checkpoint(dict(step_id=step, evidence=evidence), frame)
+    state.checkpoint(dict(step_id="find", evidence="row"), 7)
+    assert state.current.id == "save"
+    assert not state.apply(PLAN, 1, now, moved=True)
+    assert state.review('{"decision":"complete","reason":"done"}', now) == "continue"
+    assert state.review(COMPLETE, now) == "complete"
+    monkeypatch.setattr(time, "monotonic", lambda: now + PLAN_LIFETIME)
+    assert not state.current and state.completed == {"find": "row"}
+
+
+def test_delayed_plans_cannot_revert_progress_or_overwrite_fresher_observations():
+    async def go():
+        big = Big()
+        state = TaskState()
+        guide = Guide(big, every_s=0, planning=True)
+        guide.begin("save", state)
+        guide.poke(FRAME, [])
+        await settle()
+        state.observe("invoice", "VX732")
+        state.record_action({"type": "click"}, 6, {"status": "done"})
+        await big.say(PLAN)
+        assert state.current.id == "find" and state.facts["invoice"] == "VX732"
+        guide.poke(FRAME, [])
+        await settle()
+        state.checkpoint(dict(step_id="find", evidence="row"), 7)
+        await big.say('{"decision":"blocked","reason":"old screen"}')
+        assert not state.stop and state.current.id == "save"
+        guide.end()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("order", ["VX732", "ZB944"])
+def test_zoom_observations_outlive_rolling_history(order):
+    brain = Script(Reply(calls=[Call("zoom", dict(region=[1, 2, 90, 80], text="order"))]),
+                   Reply(order), *([WAIT] * 20), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="look up the order", ts_us=1)
+        await gw.answer_crop(await gw.recv("request_crop"))
+        for i in range(20):
+            await gw.done(await gw.recv("action"))
+            await show(screen())
+        await gw.recv("turn_done")
+        assert order in brain.prompts[-1] and "it shows:" not in brain.prompts[-1]
+
+    play(brain, script)
+
+
+def test_planning_overlaps_actions_and_local_milestones_then_independent_review():
+    requests = []
+    release = asyncio.Event()
+
+    async def ask(images, prompt):
+        requests.append(prompt)
+        if "independently review" in prompt:
+            return COMPLETE
+        await release.wait()
+        return PLAN
+
+    brain = Script(WAIT, WAIT, Reply(calls=[Call("checkpoint", dict(step_id="find", evidence="Q4 row visible"))]),
+                   Reply("premature", [KEY, *DONE.calls]), Reply("verified", DONE.calls))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="Export Q4", ts_us=1)
+        for i in range(2):
+            a = await gw.recv("action")
+            if i == 1:
+                assert requests
+                release.set()
+                while not agents[0].state.current:
+                    await asyncio.sleep(0.01)
+            await gw.done(a)
+            await show(screen())
+        a = await gw.recv("action")
+        assert a["action"]["type"] == "key" and len(requests) == 1
+        assert '"current": "save"' in brain.prompts[3]
+        await gw.done(a)
+        await show(screen(cue="green"))
+        assert (await gw.recv("text"))["text"] == "verified"
+        await gw.recv("turn_done")
+        assert len(brain.prompts) == 5 and len(requests) == 2
+        assert "Q4 row visible" in requests[-1]
+
+    play(brain, script, make_guide=planner(ask, every_s=1000))
+
+
+@pytest.mark.parametrize("ending", [DONE, Reply("done"), Reply(calls=[Call("answer", {"text": "done"})])])
+def test_unfinished_checklist_blocks_all_completion_paths(ending):
+    async def ask(images, prompt):
+        if "independently review" in prompt:
+            return '{"decision":"continue","reason":"verify the copy and export PDF"}'
+        return "LEFT: verify the copy and export PDF"
+
+    brain = Script((0.2, ending), ending, ending)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="Export Q4", ts_us=1)
+        first = json.loads(await gw.ws.recv())
+        assert first["type"] == "escalate" and "verify the copy" in first["reason"]
+        assert len(brain.prompts) == 3 and "verify the copy" in brain.prompts[1]
+        await gw.recv("turn_done")
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask)))
+
+
+@pytest.mark.parametrize("reason,update,carry", [("new_user_text", "Use the second one", True),
+                                                ("barge_in", "Use the second one", True),
+                                                ("new_user_text", "/new open calendar", False),
+                                                ("user_stop", "open calendar", False)])
+def test_interrupted_goal_is_scoped_to_the_correction(reason, update, carry):
+    brain = Script(Reply(calls=[Call("checkpoint", {"facts": {"invoice": "VX732"}})]), (30, DONE), DONE, DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="Export Q4", ts_us=1)
+        while len(brain.prompts) < 2:
+            await asyncio.sleep(0.01)
+        await gw.send(type="interrupt", reason=reason, interrupt_id=1, ts_us=2)
+        await gw.send(type="user_text", text=update, ts_us=3)
+        await gw.recv("turn_done")
+        prompt = brain.prompts[-1]
+        assert ("Export Q4" in prompt) == carry and ("VX732" in prompt) == carry
+        assert update.removeprefix("/new ") in prompt
+        await gw.send(type="user_text", text="independent", ts_us=4)
+        await gw.recv("turn_done")
+        assert "Export Q4" not in brain.prompts[-1] and "VX732" not in brain.prompts[-1]
+
+    play(brain, script)
+
+
+def test_no_fresh_frame_is_not_success():
+    brain = Script(Reply("saved", [KEY, *DONE.calls]))
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="save", ts_us=1)
+        action = await gw.recv("action")
+        await gw.send(type="action_result", action_id=action["action_id"], status="done", ts_us=2)
+        assert "No fresh screen" in (await gw.recv("escalate"))["reason"]
+        await gw.recv("turn_done")
+
+    play(brain, script)
+
+
+def test_stalled_work_gets_one_recovery_then_hands_back_even_with_no_step_limit():
+    reviews = []
+
+    async def ask(images, prompt):
+        if "independently review" in prompt:
+            reviews.append(prompt)
+            return '{"decision":"continue","reason":"try a different path"}'
+        return '{"decision":"keep"}'
+
+    brain = Script(*([WAIT] * 30))
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="find the row", ts_us=1)
+        for i in range(24):
+            await gw.done(await gw.recv("action"))
+            await show(screen(cue="green" if i % 2 else "red"))
+        assert "No new evidence" in (await gw.recv("escalate"))["reason"]
+        assert len(reviews) == 1 and "try a different path" in brain.prompts[12]
+
+    play(brain, script, make_guide=planner(ask), max_steps=0)
+
+
+@pytest.mark.parametrize("secret", ["hunter2", "private-input-" * 30])
+def test_invalid_review_and_sensitive_text(secret):
+    seen = []
+
+    async def ask(images, prompt):
+        seen.append(prompt)
+        return "OK"
+
+    brain = Script(Reply(calls=[Call("type", {"text": secret})]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="enter value", ts_us=1)
+        await gw.done(await gw.recv("action"))
+        await show(screen())
+        assert "No valid final review" in (await gw.recv("escalate"))["reason"]
+        assert seen and secret[:12] not in "".join(seen)
+
+    play(brain, script, make_guide=planner(ask))
+
+
+@pytest.mark.parametrize("armed", [True, False])
+def test_blocked_plan_wakes_a_waiting_reflex_or_slow_operator(armed):
+    pause = asyncio.Event()
+
+    async def ask(images, prompt):
+        await pause.wait()
+        return '{"decision":"blocked","reason":"Which account?"}'
+
+    brain = Script(Reply(calls=[when()]) if armed else (30, Reply(calls=[KEY])))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="select account", ts_us=1)
+        while not brain.prompts or (armed and not agents[0].reflexes.armed):
+            await asyncio.sleep(0.01)
+        pause.set()
+        first = json.loads(await asyncio.wait_for(gw.ws.recv(), 1))
+        assert first["type"] == "escalate" and first["reason"] == "Which account?"
+        await gw.recv("turn_done")
+        assert not agents[0].reflexes.armed
+
+    play(brain, script, make_guide=planner(ask), reflex=True)
+
+
+def test_new_milestone_cancels_an_in_flight_foreground_decision():
+    second = asyncio.Event()
+    plans = []
+
+    async def ask(images, prompt):
+        if "independently review" in prompt:
+            return json.dumps(dict(decision="blocked", reason="check report"))
+        plans.append(prompt)
+        if len(plans) == 1:
+            return PLAN
+        await second.wait()
+        return json.dumps(dict(decision="plan", steps=[dict(FIND, id="alternative")]))
+
+    brain = Script(WAIT, (30, Reply(calls=[KEY])), DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="open report", ts_us=1)
+        a = await gw.recv("action")
+        while not agents[0].state.current:
+            await asyncio.sleep(0.01)
+        await gw.done(a)
+        await show(screen())
+        while len(brain.prompts) < 2:
+            await asyncio.sleep(0.01)
+        second.set()
+        assert "check report" in (await gw.recv("escalate"))["reason"]
+        assert '"current": "alternative"' in brain.prompts[2]
+
+    play(brain, script, make_guide=planner(ask, every_s=0))
+
+
+def test_review_timeout_does_not_report_success():
+    async def ask(images, prompt):
+        await asyncio.sleep(30)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="export Q4", ts_us=1)
+        first = json.loads(await asyncio.wait_for(gw.ws.recv(), 1))
+        assert first["type"] == "escalate" and "unverified" in first["reason"]
+        await gw.recv("turn_done")
+
+    play(Script(Reply("saved", DONE.calls)), script, make_guide=planner(ask, timeout_s=0.05))
+
+
+def test_interrupt_during_review_never_publishes_old_verdict():
+    started = asyncio.Event()
+
+    async def ask(images, prompt):
+        if "independently review" not in prompt:
+            return '{"decision":"keep"}'
+        if "second one" in prompt:
+            return '{"decision":"blocked","reason":"confirm second one"}'
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            return COMPLETE
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="export Q4", ts_us=1)
+        await started.wait()
+        await gw.send(type="interrupt", reason="new_user_text", interrupt_id=1, ts_us=2)
+        await gw.send(type="user_text", text="second one", ts_us=3)
+        first = json.loads(await gw.ws.recv())
+        assert first["type"] == "escalate" and first["reason"] == "confirm second one"
+        await gw.recv("turn_done")
+
+    play(Script(Reply("saved", DONE.calls), DONE), script, make_guide=planner(ask))
+
+
+def test_limit_cannot_certify_the_final_action_without_observation():
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="save", ts_us=1)
+        await gw.done(await gw.recv("action"))
+        await show(screen(cue="green"))
+        assert "step limit" in (await gw.recv("escalate"))["reason"]
+        await gw.recv("turn_done")
+
+    play(Script(Reply(calls=[KEY, *DONE.calls])), script, max_steps=1)
+
+
+def test_arming_and_finishing_together_still_waits_for_the_event_then_checks_the_result():
+    async def ask(images, prompt):
+        if "independently review" in prompt:
+            assert "it happened" in prompt
+            return '{"decision":"complete","reason":"confirmation visible after the click"}'
+        await asyncio.sleep(30)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="click when yellow", ts_us=1)
+        while not agents or not agents[0].reflexes.armed:
+            await asyncio.sleep(0.01)
+        await show(screen(door="yellow"))
+        a = await gw.recv("action")
+        assert a["action"]["type"] == "click"
+        await gw.done(a)
+        await show(screen(door="yellow", cue="green"))
+        assert (await gw.recv("text"))["text"] == "confirmed"
+        await gw.recv("turn_done")
+
+    brain = Script(Reply("premature", [when(hold_ms=0), *DONE.calls]), Reply("confirmed", DONE.calls))
+    play(brain, script, make_guide=planner(ask), reflex=True)
