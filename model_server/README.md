@@ -122,7 +122,8 @@ python examples/vllm_sensevoice.py --llm <小模型地址> --model <小模型> -
   --guide-llm <大模型地址> --guide-model <大模型> --memory ~/.kotodama/memory
 ```
 
-- 同一个动作做了两次、画面都没变化时，第三次不会执行，模型要换个办法。这一条不用开关。
+- 同一个动作做了两次、画面都没变化时，第三次不会执行，模型要换个办法。连续输入同一段文字 3 次后，
+  第四次也不会执行，比如在终端里反复敲同一条命令。这两条不用开关。
 - 大模型和小模型在同一个地址时，可以不写 `--guide-llm`。大模型也会收到你的屏幕截图。
 - `--memory` 需要 numpy：`pip install -e ".[memory]"`。
 

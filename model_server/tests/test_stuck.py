@@ -90,3 +90,60 @@ def test_whether_the_screen_is_another_one():
     assert tried().moved_on(A, B) and not tried().moved_on(A, A) and not tried().moved_on(b"jpeg", B)
     assert not tried(busy=lambda: [clock]).moved_on(A, B)
     assert not tried(busy=lambda: [film]).moved_on(A, screen((1000, 100, 1100, 200)))  # nobody can tell
+
+
+LS = {"type": "type_text", "text": "ls -la"}
+ENTER, TAB = {"type": "key", "combo": "Return"}, {"type": "key", "combo": "Tab"}
+
+
+def changing(*actions):
+    """Each action is done on another screen, as in a terminal."""
+    return tried(*[(a, screen((0, 20 * i, 600, 20 * i + 10))) for i, a in enumerate(actions)])
+
+
+@pytest.mark.parametrize(
+    "between",
+    [[], [ENTER], [ENTER, {"type": "wait", "duration_ms": 1}], [ENTER, click(500)], [click(900), click(500)],
+     [ENTER, {"type": "zoom", "from": {"x": 0, "y": 0}, "to": {"x": 9, "y": 9}, "text": None}]],
+    ids=["nothing", "enter", "wait", "click", "clicks", "zoom"],
+)
+def test_the_same_text_over_and_over_is_stopped_although_the_screen_changes(between):
+    assert changing(*[LS, *between] * 2).typed_again() is None
+    t = changing(*[LS, *between] * 3)
+    assert t.failed(B) == []
+    t.refuse(LS, B)  # the model has not been told yet
+    t.typed_again().told = True
+    for text in ("ls -la", "ls -la\n"):
+        with pytest.raises(ValueError, match="typed 3 times in a row"):
+            t.refuse({"type": "type_text", "text": text}, B)
+    t.refuse({"type": "type_text", "text": "cat a.txt"}, B)
+    t.refuse(ENTER, B)
+    t.add(click(100), "it", B, SIZE)
+    t.refuse(LS, B)  # it goes somewhere else now
+    assert t.typed_again() is None
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        [LS, TAB] * 5,
+        [LS, ENTER, {"type": "type_text", "text": "make"}, ENTER] * 5,
+        [a for i in range(5) for a in (click(100 + 100 * i), LS)],
+        [{"type": "type_text", "text": "w"}] * 5,
+    ],
+    ids=["fields", "in turns", "places", "one letter"],
+)
+def test_the_same_text_may_be_typed_again_elsewhere(actions):
+    assert changing(*actions).typed_again() is None
+
+
+def test_a_repeated_text_is_forgotten_in_time(monkeypatch):
+    t = changing(*[LS, ENTER] * 3)
+    now = stuck.time.monotonic()
+    monkeypatch.setattr(stuck.time, "monotonic", lambda: now + 61)
+    assert t.typed_again() is None
+    t.add(LS, "it", A, SIZE)
+    assert t.typed_again() is None
+    changed = changing(*[LS] * 3)
+    changed.clear()
+    assert changed.typed_again() is None
