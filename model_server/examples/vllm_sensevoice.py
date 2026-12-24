@@ -587,8 +587,9 @@ class VisionAgent(Session):
                     done = await self.run_call(call, frame, history, previous)
                     if state.actions > before and call.action not in ("scroll", "mouse_move", "wait"):
                         for key, issue in issues.items():
-                            if state.delivery_issues.get(key) == issue:
-                                state.note_attempt(key, self.masked(str(call)))
+                            # A concurrent audit can rephrase the same defect. Preserve what
+                            # the operator actually saw so the next audit can judge relevance.
+                            state.note_attempt(key, f"{self.masked(str(call))[:90]} (issue shown: {issue[:90]})")
                 except Overtaken:
                     break
                 if not done:

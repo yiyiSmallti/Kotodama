@@ -816,6 +816,23 @@ def collection():
     return state
 
 
+@pytest.mark.parametrize("review", [True, False])
+def test_discovery_advance_commits_members_and_progress_together(review):
+    state = collection()
+    now = time.monotonic()
+    state.apply(PLAN, 0, now, moved=False)
+
+    def advance(children):
+        text = json.dumps(dict(json.loads(ADVANCE), children=children))
+        return state.review(text, now) if review else state.apply(text, state.version, now, moved=False)
+
+    with pytest.raises(ValueError):
+        advance({"pdf": dict(MEMBERS["pdf"], parent="unknown")})
+    assert state.current.id == "find" and not state.inventory.children
+    assert advance(MEMBERS)
+    assert state.current.id == "save" and state.deliverables == {**GROUP, **OUTPUTS}
+
+
 def test_discovered_members_survive_replanning_and_require_independent_final_coverage():
     state = collection()
     now = time.monotonic()
@@ -912,7 +929,7 @@ def test_guide_actuation_requires_two_repairs_and_verified_handback(mode):
             if rounds:
                 return json.dumps(dict(decision="inspect", receipts=RECEIPTS))
             inspected.append(prompt)
-            return json.dumps(dict(decision="inspect", issues={"pdf":"bad page"}, unseen=["csv"],
+            return json.dumps(dict(decision="inspect", issues={"pdf":f"bad page (audit {len(inspected)})"}, unseen=["csv"],
                                    failed_repairs=["pdf"] if "repair_candidates" in prompt else []))
         return json.dumps(dict(decision="keep", deliverables=OUTPUTS))
 

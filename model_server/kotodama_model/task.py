@@ -77,7 +77,8 @@ or issues when a concrete defect is visible. issues maps output ID to a short pr
 an ID across fields. Leave it in unseen when you cannot tell. Offscreen is unseen, not missing.
 Assess only prefilled IDs this round. New children go only in children and are checked next round.
 For each repair_candidate, include its ID in "failed_repairs" ONLY when the listed actions actually
-attempted to correct that defect AND you can see the same defect remains. Put that ID in issues too.
+attempted to correct the issue shown to the operator AND you can see the SAME defect remains.
+Put that ID in issues too. A different defect at the same destination does not count.
 Preparation, navigation, repeated advice and lack of evidence are not failed repairs.
 Prioritize a direct route to produce missing results or compare the saved content.
 Return one JSON object with decision "inspect", receipts, issues, unseen and optional
@@ -427,7 +428,11 @@ class TaskState:
         step = self.current
         if not step or data.get("step_id") != step.id:
             raise ValueError("guide can only advance the current milestone")
-        self._advance(step, _text(data.get("evidence"), 400))
+        # The discovery step may be the only frame showing the required members.
+        evidence = _text(data.get("evidence"), 400)
+        outputs = self._outputs(data)
+        self._commit_outputs(data, outputs)
+        self._advance(step, evidence)
 
     def _set_focus(self, focus: dict[str, str], seen: float, *, moved=False) -> None:
         self.focus = focus
