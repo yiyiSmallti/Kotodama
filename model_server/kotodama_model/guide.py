@@ -22,7 +22,7 @@ from typing import Awaitable, Callable
 
 from .computer_use import _without_thinking
 from .protocol import Frame
-from .task import PLANNER, REVIEW, ROUTE, TaskState, decode
+from .task import INSPECT, OPENING, PLANNER, REVIEW, ROUTE, ChecklistConflict, TaskState, decode
 
 log = logging.getLogger(__name__)
 
@@ -230,6 +230,9 @@ class Guide:
         now = time.monotonic()
         if self._goal is None or self._reviewing or now < self._not_before:
             return False
+        state = self._state
+        inspect = bool(self.planning and state and state.check_due)
+        urgent = urgent or inspect
         if self._background:
             if urgent and self.planning:
                 self._urgent = True  # next live frame, never pair a queued frame with a newer milestone
@@ -239,7 +242,6 @@ class Guide:
         self._urgent = urgent = urgent or self._urgent
         if now - self._began < (min(URGENT_S, self._every_s) if urgent else self._every_s):
             return False
-        state = self._state
         if self.planning and state and frame.seq < state.min_frame:
             self._urgent = True
             return False
@@ -259,13 +261,24 @@ class Guide:
         route = False
         if self.planning and state:
             state.expire()
-            route = self._route_version == state.version
+            route = not inspect and self._route_version == state.version
             self._route_version = None
-            prompt = self._task_prompt(ROUTE if route else PLANNER, steps)
+            if inspect:
+                # One consultation can check the outputs and suggest a corrective route.
+                state.checked_at = state.actions
+                state.check_requested = False
+                instruction = INSPECT
+            elif route:
+                instruction = ROUTE
+            else:
+                instruction = PLANNER if state.inventory_fixed else OPENING + PLANNER
+            prompt = self._task_prompt(instruction, steps)
             snapshot = state.version, state.actions
         else:
             prompt = _ADVISE.format(goal=self._goal, history=steps, progress=self._noted(), rules=_RULES) + self.extra
-        self._background = asyncio.create_task(self._consult(frame.jpeg, self._mask(prompt), seen, len(history), snapshot, route))
+        self._background = asyncio.create_task(
+            self._consult(frame.jpeg, self._mask(prompt), seen, len(history), snapshot, route, inspect)
+        )
         return True
 
     def _task_prompt(self, instruction: str, steps: str) -> str:
@@ -302,14 +315,14 @@ class Guide:
         return self._progress[0] if self._progress else "(nothing yet)"
 
     async def _consult(self, jpeg: bytes, prompt: str, seen: float, steps: int,
-                       snapshot: tuple[int, int] | None, route: bool = False) -> None:
+                       snapshot: tuple[int, int] | None, route: bool = False, inspect: bool = False) -> None:
         me = asyncio.current_task()
         text = await self._request(jpeg, prompt, self._timeout_s)
         # Cancelled too late to notice: the task is another one by now.
         if self._background is not me:
             return
         self._background = None
-        if route:
+        if route or inspect:
             # Advisory routes never replace a plan, certify outputs or cancel a foreground decision.
             # An explicit, current request for user input still stops the task.
             if text and snapshot and self._state:
@@ -317,9 +330,12 @@ class Guide:
                     data = decode(text)
                     version, actions = snapshot
                     moved = actions != self._state.actions or self._state.dispatching
-                    self._state.apply_route(data, version, seen, moved=moved)
+                    if inspect:
+                        self._state.inspect_outputs(data, version, seen, moved=moved)
+                    else:
+                        self._state.apply_route(data, version, seen, moved=moved)
                 except ValueError as error:
-                    log.warning("invalid route suggestion: %s", error)
+                    log.warning("invalid %s: %s", "output inspection" if inspect else "route suggestion", error)
             return
         if text is not None and snapshot and self._state:
             version, actions = snapshot
@@ -332,6 +348,11 @@ class Guide:
                                  time.monotonic() + min(30.0, 4 * self._every_s))
                 self._advice = self._progress = None
                 self._failures = 0
+                return
+            except ChecklistConflict:
+                # A competing target must not retire the accepted plan or cause a model outage.
+                self._state.check_requested = True
+                log.warning("delivery checklist change rejected; retaining original targets")
                 return
             except ValueError as error:
                 # A legacy labelled reply can still supply hints, never a completion verdict.

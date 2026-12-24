@@ -701,3 +701,101 @@ def test_route_rejects_stale_and_conflicting_results():
     state.checkpoint(dict(step_id="find", evidence="row"), 1)
     assert not state.apply_route(suggestion, version, now, moved=False)
     assert not state.focus and not state.stop and not state.reconsider.is_set()
+
+
+def output_task():
+    state = TaskState("Export Q4")
+    state.apply(json.dumps(dict(json.loads(PLAN), deliverables=OUTPUTS)), 0, time.monotonic(), moved=False)
+    return state
+
+
+def test_first_explicit_inventory_is_fixed_even_if_empty():
+    state = TaskState()
+    state.apply(PLAN, 0, time.monotonic(), moved=False)
+    assert not state.inventory_fixed
+    state.apply('{"decision":"keep","deliverables":{}}', state.version, time.monotonic(), moved=False)
+    with pytest.raises(ValueError):
+        state.apply(json.dumps(dict(decision="keep", deliverables=OUTPUTS)), state.version, time.monotonic(), moved=False)
+    assert state.inventory_fixed and not state.deliverables and not state.check_due
+    assert not state.corrected("also save data").inventory_fixed
+
+
+def test_interim_check_tracks_corrections_across_frames_without_certifying_delivery():
+    state = output_task()
+    now = time.monotonic()
+    data = dict(decision="inspect", receipts={"pdf": RECEIPTS["pdf"]},
+                issues={"csv": "Wrong location, compare the saved CSV"}, focus=FOCUS)
+    assert state.inspect_outputs(data, state.version, now, moved=True)
+    assert state.inspected.keys() == {"pdf"} and not state.receipts
+    assert state.delivery_issues == data["issues"] and "recheck_focus" in state.context(compact=True)
+    state.record_action({"type":"key"}, 1, {"status":"done"})
+    invisible = dict(decision="inspect", unseen=["pdf","csv"])
+    assert state.inspect_outputs(invisible, state.version, now, moved=False)
+    assert state.delivery_issues and state.inspected
+    corrected = dict(decision="inspect", receipts={"csv": RECEIPTS["csv"]}, issues={"pdf":"wrong month"})
+    assert state.inspect_outputs(corrected, state.version, now, moved=False)
+    assert state.inspected.keys() == {"csv"} and state.delivery_issues == {"pdf":"wrong month"}
+    assert state.inspect_outputs(dict(decision="inspect", receipts=RECEIPTS), state.version, now, moved=False)
+    assert not state.delivery_issues and not state.completed and not state.receipts
+    assert state.review(COMPLETE, now) == "continue"
+    assert not state.corrected("change month").inspected
+
+
+@pytest.mark.parametrize("data", [
+    dict(unseen=["pdf"]), dict(unseen=["csv","csv"]), dict(unseen=["pdf","other"]),
+    dict(issues={"pdf":"missing"}, unseen=["pdf","csv"]),
+    dict(receipts={"pdf": dict(RECEIPTS["pdf"], matches=False)}, unseen=["csv"]),
+    dict(receipts={"pdf": dict(RECEIPTS["pdf"], target="/incorrect")}, unseen=["csv"]),
+])
+def test_partial_or_contradictory_inspection_is_atomic(data):
+    state = output_task()
+    with pytest.raises(ValueError):
+        state.inspect_outputs(dict(decision="inspect", **data), state.version, time.monotonic(), moved=False)
+    assert not state.inspected and not state.delivery_issues
+
+
+def test_old_inspection_cannot_redirect_current_work():
+    state = output_task()
+    now = time.monotonic()
+    data = dict(decision="inspect", receipts=RECEIPTS, focus=FOCUS)
+    version = state.version
+    assert not state.inspect_outputs(data, version, now-31, moved=False)
+    state.checkpoint(dict(step_id="find", evidence="Q4 row"), 3)
+    assert not state.inspect_outputs(data, version, now, moved=False)
+    assert not state.focus and not state.inspected and state.check_due
+
+
+def test_opening_inventory_and_asynchronous_inspection_share_one_guide_slot():
+    async def go():
+        big = Big()
+        state = TaskState("Export Q4")
+        guide = Guide(big, every_s=0, planning=True)
+        guide.begin(state.goal, state)
+        assert guide.poke(FRAME, [])
+        await settle()
+        assert "fixed delivery checklist" in big.asked[0][1]
+        await big.say(json.dumps(dict(json.loads(PLAN), deliverables=OUTPUTS)))
+        for seq in (1,2,3):
+            state.record_action({"type":"click"}, seq, {"status":"done"})
+            assert state.check_due == (seq == 3)
+        guide.request_route()
+        assert guide.poke(FRAME, [])
+        await settle()
+        assert "Audit the fixed delivery checklist" in big.asked[-1][1]
+        assert not state.check_due
+        state.record_action({"type":"key"}, 4, {"status":"done"})
+        state.checkpoint(dict(facts={"row":"Q4"}), 7)
+        assert not guide.poke(FRAME, []) and len(big.waiting) == 1
+        await big.say(json.dumps(dict(decision="inspect", issues={"pdf":"check page"}, unseen=["csv"], focus=FOCUS)))
+        assert "check page" in state.context(compact=True) and not state.reconsider.is_set()
+        assert state.check_due and guide.poke(FRAME, [])
+        await settle()
+        await big.say(json.dumps(dict(decision="inspect", receipts=RECEIPTS)))
+        assert state.inspected.keys() == OUTPUTS.keys() and not state.delivery_issues
+        assert guide.poke(FRAME, [])
+        await settle()
+        await big.say(json.dumps(dict(decision="keep", deliverables={"extra":"new target"})))
+        assert state.check_due and state.deliverables == OUTPUTS and state.current.id == "find"
+        guide.end()
+
+    asyncio.run(go())
