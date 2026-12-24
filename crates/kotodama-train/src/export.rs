@@ -88,25 +88,6 @@ impl Default for ExportConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn norm1000() {
-        let f = Size::new(960, 540);
-        let n = |x, y| CoordSpace::Norm1000.map(Point::new(x, y), f);
-        assert_eq!(n(0, 0), Point::new(0, 0));
-        assert_eq!(n(959, 539), Point::new(999, 999));
-        assert_eq!(n(480, 270), Point::new(500, 500));
-        assert_eq!(n(10, 10), Point::new(10, 19));
-        assert_eq!(
-            CoordSpace::Pixels.map(Point::new(7, 8), f),
-            Point::new(7, 8)
-        );
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrameRef {
     pub path: String,
@@ -475,4 +456,23 @@ pub fn export(root: &Path, out_dir: &Path, cfg: &ExportConfig) -> anyhow::Result
         serde_json::to_vec_pretty(&manifest)?,
     )?;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn norm1000() {
+        let f = Size::new(960, 540);
+        let n = |x, y| CoordSpace::Norm1000.map(Point::new(x, y), f);
+        assert_eq!(n(0, 0), Point::new(0, 0));
+        assert_eq!(n(959, 539), Point::new(999, 999));
+        assert_eq!(n(480, 270), Point::new(500, 500));
+        assert_eq!(n(10, 10), Point::new(10, 19));
+        assert_eq!(
+            CoordSpace::Pixels.map(Point::new(7, 8), f),
+            Point::new(7, 8)
+        );
+    }
 }
