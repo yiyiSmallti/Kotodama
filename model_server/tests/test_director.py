@@ -302,3 +302,113 @@ def test_new_grounding_discards_coordinates_and_remainder():
         assert agents[0]._paused.actions == 1
 
     play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+SCROLL = dict(action="scroll", direction="down", amount=2, target="report pane")
+FOCUS = dict(action="left_click", target="export name field")
+POINT = dict(coordinate=[400, 300])
+
+
+@pytest.mark.parametrize("navigation", [
+    None, {}, [KEY], [TYPE], [dict(CLICK, action="left_click_drag")],
+    [dict(CLICK, then=TYPE)], [dict(SCROLL, amount=40)], [FOCUS] * 7,
+])
+def test_navigation_cannot_authorize_general_inputs(navigation):
+    d = Director(TaskState())
+    with pytest.raises(ValueError):
+        d.decide(assignment(navigation=navigation, deliverables=OUTPUTS))
+    assert not d.active and not d.state.deliverables
+
+
+def test_navigation_and_ordered_action_must_be_distinguishable():
+    d = Director(TaskState())
+    with pytest.raises(ValueError):
+        d.decide(assignment(ops=[CLICK], navigation=[FOCUS], deliverables=OUTPUTS))
+    assert not d.active
+
+
+def test_repeated_navigation_is_bounded_and_does_not_unlock_inputs():
+    d = Director(TaskState())
+    d.decide(assignment(ops=[KEY, TYPE], navigation=[SCROLL], deliverables=OUTPUTS))
+    for bad in (Call("type", {"text": "@prepared"}), Call("key", {"keys": ["Return"]}),
+                Call("scroll", dict(POINT, direction="up", amount=2)), Call("left_click", POINT)):
+        with pytest.raises(ValueError):
+            d.bind(Reply(calls=[bad]))
+    for _ in range(12):
+        op, call = d.bind(Reply(calls=[Call("scroll", dict(POINT, direction="down", amount=2))]))
+        assert call.action == "scroll" and len(d.operations) == 2
+        d.sent(op, "sent")
+    assert not d.active and not d.state.inspected
+    assert "limit" in d.feedback
+    with pytest.raises(ValueError):
+        d.bind(Reply(calls=[Call("key", {"keys": KEY["keys"]})]))
+
+
+def test_screen_retry_narrows_subtask_to_one_action():
+    d = Director(TaskState())
+    d.decide(assignment(ops=[TYPE, KEY], navigation=[FOCUS, SCROLL], deliverables=OUTPUTS))
+    op, _ = d.bind(Reply(calls=[Call("left_click", POINT)]))
+    d.retry(op)
+    with pytest.raises(ValueError):
+        d.bind(Reply(calls=[Call("type", {"text": "@prepared"})]))
+    op, _ = d.bind(Reply(calls=[Call("left_click", POINT)]))
+    d.sent(op, "sent")
+    assert not d.active and not d.regrounding
+
+
+@pytest.mark.parametrize("status", ["branch", "error", "complete"])
+def test_worker_navigates_between_inputs_and_returns_without_self_certifying(status):
+    seen = []
+
+    async def ask(images, prompt):
+        seen.append(prompt)
+        if len(seen) == 1:
+            return json.dumps(assignment(ops=[TYPE, KEY], navigation=[FOCUS, SCROLL], deliverables=OUTPUTS))
+        assert "worker observation" in prompt and "visible result" in prompt
+        return json.dumps(dict(decision="blocked", reason="verify independently"))
+
+    brain = Script(Reply(calls=[Call("left_click", POINT)]),
+                   Reply(calls=[Call("type", {"text": "@prepared"})]),
+                   Reply(calls=[Call("scroll", dict(POINT, direction="down", amount=2))]),
+                   Reply(calls=[Call("checkpoint", dict(facts={"status": status, "view": "visible result"}))]))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="original goal", ts_us=1)
+        for kind, color in zip(("click", "type_text", "scroll"), ("red", "blue", "green")):
+            action = await gw.recv("action")
+            assert len(seen) == 1 and action["action"]["type"] == kind
+            if kind == "type_text":
+                assert action["action"]["text"] == TYPE["text"]
+            await gw.done(action)
+            await show(screen(cue=color))
+        assert (await gw.recv("escalate"))["reason"] == "verify independently"
+        await gw.recv("turn_done")
+        assert len(seen) == 2 and len(brain.prompts) == 4
+        assert all("save dialog visible" in s and "original goal" not in s and TYPE["text"] not in s
+                   for s in brain.prompts)
+        assert "type on name field" in brain.prompts[-1]
+        assert not agents[0]._paused.inspected and not agents[0]._paused.receipts
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_navigation_without_ordered_inputs_hands_back_on_wrong_key():
+    d = Director(TaskState())
+    d.decide(assignment(ops=[], navigation=[FOCUS], deliverables=OUTPUTS))
+    assert d.active
+    with pytest.raises(ValueError):
+        d.bind(Reply(calls=[Call("key", {"keys": ["Return"]})]))
+    d.report("unavailable")
+    assert not d.active
+
+
+def test_navigation_matches_integer_scroll_and_avoids_claiming_ambiguous_clicks():
+    d = Director(TaskState())
+    d.decide(assignment(ops=[], navigation=[FOCUS, dict(FOCUS, target="preview pane"),
+                                            dict(SCROLL, amount=1)], deliverables=OUTPUTS))
+    with pytest.raises(ValueError):
+        d.bind(Reply(calls=[Call("scroll", dict(POINT, direction="down", amount=True))]))
+    op, _ = d.bind(Reply(calls=[Call("left_click", POINT)]))
+    d.sent(op, "sent")
+    assert "navigation control" in d.done[0] and FOCUS["target"] not in d.done[0]

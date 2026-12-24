@@ -738,16 +738,16 @@ class VisionAgent(Session):
             self.remember(goal, history, notes, trouble, success, platform)
 
     async def directed_step(self, frame: Frame, history: list[str]) -> bool:
-        """Check a handoff or bind exactly one worker reply to the current operation."""
+        """Check a handoff or execute one authorized choice on a fresh frame."""
         state, director = self.state, self.guide.director
         if frame.seq < state.min_frame:
             frame = await self.wait_frame(state.min_frame)
         if not frame or frame.seq < state.min_frame:
             state.stop = "Task paused. No new screen after the assigned operation."
             return False
-        if director.operations and time.monotonic() - director.issued >= PLAN_LIFETIME:
+        if director.active and time.monotonic() - director.issued >= PLAN_LIFETIME:
             director.report("Assignment expired. Inspect the latest screen before continuing.")
-        if not director.operations:
+        if not director.active:
             try:
                 decision = await self.guide.direct(frame, history)
                 if decision.get("receipts") and await self.screen_moved(frame):
@@ -756,6 +756,8 @@ class VisionAgent(Session):
                 log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
                 if outcome == "blocked":
                     return False
+                if outcome == "assign" and director.delegated:
+                    log.info("director subtask navigation=%d", len(director.navigation))
                 frame = self.latest_frame or frame
                 if outcome == "review":
                     verdict = await self.guide.direct(frame, history, final=True)
@@ -769,8 +771,7 @@ class VisionAgent(Session):
                 if director.failures >= 3:
                     state.stop = "Task paused. No valid director decision."
                 return False
-        op = director.operations.pop(0)
-        prompt = op.prompt(director.objective, director.until)
+        prompt = director.prompt()
         if director.regrounding:
             prompt += "\nThe screen changed. Locate the target anew. If context or focus differs, report it instead."
         if self.desktop:
@@ -788,16 +789,23 @@ class VisionAgent(Session):
                 facts = reply.calls[0].args.get("facts")
                 if not isinstance(facts, dict):
                     raise ValueError("operator could not identify the target")
-                raise ValueError("worker observation (untrusted): " + self.masked(str(facts))[:400])
-            call = op.bind(reply)
+                observation = "worker observation (untrusted): " + self.masked(str(facts))[:400]
+                if director.delegated and director.done and not reply.error:
+                    status = facts.get("status")
+                    if status not in ("complete", "branch", "error"):
+                        status = "unknown"
+                    log.info("director checkpoint %s", status)
+                    director.report(observation)
+                    return False
+                raise ValueError(observation)
+            op, call = director.bind(reply)
             if time.monotonic() - director.issued >= PLAN_LIFETIME:
                 raise ValueError("assignment expired")
             if await self.screen_moved(frame):
                 if not director.regrounding:
                     # Discard the stale coordinates and all following operations. Only
                     # the semantic request survives for one fresh grounding attempt.
-                    director.operations[:] = [op]
-                    director.regrounding = True
+                    director.retry(op)
                     log.info("director reground on changed screen")
                     return False
                 raise ValueError("screen changed twice, choose a more stable approach")
@@ -808,12 +816,10 @@ class VisionAgent(Session):
             if director.returns >= 4:
                 state.stop = "Task paused. The worker could not ground four consecutive assignments."
             return False
-        director.regrounding = False
-        director.returns = 0
         if not await self.run_call(call, frame, history):
             director.report("Operation failed. Inspect the screen and choose a different route.")
-        elif not director.operations:
-            director.report("Assigned inputs sent. Check their effect and verify the requested output.")
+        else:
+            director.sent(op, state.outcome or "sent")
         return False
 
     async def screen_moved(self, frame: Frame) -> bool:
