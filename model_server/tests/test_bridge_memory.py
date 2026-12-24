@@ -253,8 +253,7 @@ def test_the_guide_never_holds_up_the_model():
             return "Watch the left door, the right one is a decoy."
         await asyncio.sleep(60)
 
-    click = Reply(calls=[Call("left_click", {"coordinate": [500, 500]})])
-    brain = Script(*[click] * 5, DONE)
+    brain = Script(*(Reply(calls=[Call("left_click", {"coordinate": [100 * i, 500]})]) for i in range(5)), DONE)
 
     async def script(show, gw, _):
         await show(screen())
@@ -555,3 +554,102 @@ def test_a_plan_with_a_condition_asks_about_its_region_only():
     play(brain, script, reflex=True, glance=staticmethod(glance))
     assert len(looks) == 2 and "the door is yellow" in looks[0][1]
     assert looks[0][0][0] < 640 and looks[0][0][1] < 360
+
+
+def clicks(n, x=500):
+    return [Reply(calls=[Call("left_click", {"coordinate": [x + i, 500]})]) for i in range(n)]
+
+
+def test_a_click_that_does_nothing_is_blocked_and_the_guide_is_asked_at_once(monkeypatch):
+    monkeypatch.setattr("kotodama_model.guide.URGENT_S", 0)
+    asked = []
+
+    async def ask(images, prompt):
+        asked.append(prompt)
+        return "NEXT: Select the row first.\nDONE: nothing\nLEFT: remove the row, then add the new one"
+
+    brain = Script(*clicks(3), *clicks(1, 100), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for x in (640, 641):
+            a = await gw.recv("action")
+            assert a["action"]["at"]["x"] == x
+            await asyncio.sleep(0.15)  # the guide is asked a tenth of a second after the model
+            await gw.done(a)
+            await show(screen())
+        a = await gw.recv("action")
+        assert a["action"]["at"]["x"] == 128  # the third of them never came
+        await asyncio.sleep(0.2)
+        await gw.done(a)
+        await show(screen(cue="red"))
+        await gw.recv("turn_done")
+        assert "FAILED" not in brain.prompts[1]
+        assert "FAILED" in brain.prompts[2] and "(2 times)" in brain.prompts[2]
+        assert "not run (it was done 2 times and the screen did not change" in brain.prompts[3]
+        assert "FAILED" not in brain.prompts[4]  # the screen has changed
+        assert "SUPERVISOR CORRECTION" in brain.prompts[2] and "Select the row first." in brain.prompts[2]
+        assert "LEFT: remove the row, then add the new one" in brain.prompts[4]
+        # Long before its next turn, which would be in 1000 s.
+        assert len(asked) >= 2 and "(did nothing 2 times, and is blocked now: left_click" in asked[1]
+        assert "LEFT: remove the row" in asked[1]
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, every_s=1000)))
+
+
+def test_a_click_may_be_repeated_while_it_does_something():
+    brain = Script(*clicks(4), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for i in range(4):
+            await gw.done(await gw.recv("action"))
+            await show(screen(cue=("red", "gray")[i % 2]))  # on and off again
+        await gw.recv("turn_done")
+        assert not any("FAILED" in p for p in brain.prompts)
+
+    play(brain, script)
+
+
+def test_the_same_look_is_not_taken_a_third_time():
+    look = Reply(calls=[Call("zoom", {"region": [0, 0, 500, 500], "text": "the price"})])
+
+    async def brain(images, prompt):
+        if images[0][0] == "look":
+            return Reply("Nothing there.")
+        prompts.append(prompt)
+        return look if len(prompts) < 4 else DONE
+
+    prompts = []
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for _ in range(2):
+            await gw.answer_crop(await gw.recv("request_crop"))
+        await gw.recv("turn_done")
+        assert "not run (it was done 2 times" in prompts[3]
+
+    play(brain, script)
+
+
+def test_the_guide_knows_of_the_plans():
+    asked = []
+
+    async def ask(images, prompt):
+        asked.append(prompt)
+        return "OK"
+
+    brain = Script(Reply(calls=[when()]), Reply(calls=[Call("wait", {"time": 5})]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        await asyncio.sleep(0.3)
+        await show(screen(cue="red"))
+        await asyncio.sleep(1.4)
+        assert "it can prepare a plan" in asked[0] and "(plan ready now: when" in asked[1]
+
+    play(brain, script, reflex=True, make_guide=staticmethod(lambda: Guide(ask, every_s=0)))

@@ -429,6 +429,116 @@ class Export:
         return "not saved" if self.took is None else f"saved after {self.took:.1f} s"
 
 
+class Rebook:
+    """Several parts in one task: remove a booking, make another one instead, and send both. Remove does nothing
+    until a row is selected, nor does Save until the form is complete, and neither says why."""
+
+    seconds = 100.0
+    days = ("Mon", "Tue", "Wed", "Thu", "Fri")
+    rooms = ("Cedar", "Harbor", "Maple", "Comet", "Violet", "Quartz", "Lagoon", "Amber")  # no names of people: some services mask them
+
+    def __init__(self, seed: int = 0, linger_s: float = 6.0):
+        r = random.Random(f"rebook {seed}")
+        names = r.sample(self.rooms, 5)
+        self.new = names.pop(), r.choice(self.days)
+        self.rows = [(name, r.choice(self.days)) for name in names]
+        self.old = r.choice(self.rows)
+        self.wanted = sorted([row for row in self.rows if row != self.old] + [self.new])
+        self.goal = (
+            f"In the app Rooms, cancel the booking of the room {self.old[0]} and book the room {self.new[0]} on {self.new[1]} instead. "
+            "The other bookings stay as they are. Nothing counts before the changes have been sent."
+        )
+        self.linger_s = linger_s
+        self.selected: int | None = None
+        self.form = self.focus = False
+        self.text, self.day = "", None
+        self.status = "4 bookings"
+        self.took: float | None = None
+        self.pointer = Pointer()
+        self.verdict: str | None = None
+        self.log: list[tuple[float, str]] = []
+
+    def controls(self) -> dict[str, Box]:
+        if self.form:
+            found = {f"day {day}": (380 + i * 100, 330, 470 + i * 100, 374) for i, day in enumerate(self.days)}
+            return found | {"field": (380, 250, 860, 290), "Close": (380, 420, 500, 464), "Save": (740, 420, 860, 464)}
+        found = {f"row {i}": (240, 210 + i * 48, 1040, 258 + i * 48) for i in range(len(self.rows))}
+        return found | {n: (240 + i * 130, 130, 360 + i * 130, 174) for i, n in enumerate(("New", "Remove", "Send"))}
+
+    def draw(self, t: float) -> Image.Image:
+        image = Image.new("RGB", SIZE, (60, 72, 88))
+        d = ImageDraw.Draw(image)
+        d.rectangle((200, 60, 1080, 620), fill=(246, 246, 246))
+        d.rectangle((200, 60, 1080, 104), fill=(38, 70, 83))
+        d.text((216, 70), "Rooms: new booking" if self.form else "Rooms", font=font(22), fill="white")
+        d.text((216, 588), self.status, font=font(18), fill="black")
+        for name, box in self.controls().items():
+            kind, _, rest = name.partition(" ")
+            middle = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+            if kind == "row":
+                i = int(rest)
+                d.rectangle(box, fill=(190, 215, 245) if i == self.selected else "white", outline=(200, 200, 200))
+                for x, words in zip((260, 660), self.rows[i]):
+                    d.text((x, middle[1]), words, font=font(20), fill="black", anchor="lm")
+            elif kind == "field":
+                d.text((260, middle[1]), "Room", font=font(20), fill="black", anchor="lm")
+                d.rectangle(box, fill="white", outline=(40, 110, 220) if self.focus else (120, 120, 120), width=2)
+                d.text((box[0] + 10, middle[1]), self.text, font=font(20), fill="black", anchor="lm")
+                if self.focus:
+                    end = box[0] + 12 + d.textlength(self.text, font=font(20))
+                    d.line((end, box[1] + 8, end, box[3] - 8), fill="black", width=2)
+            else:
+                chosen = kind == "day" and rest == self.day
+                d.rectangle(box, fill=(40, 110, 220) if chosen else (222, 226, 232), outline=(90, 90, 90))
+                d.text(middle, rest or kind, font=font(20), fill="white" if chosen else "black", anchor="mm")
+        if self.took is not None and t >= min(self.took + self.linger_s, self.seconds):
+            self.verdict = "won"
+        return image
+
+    def do(self, t: float, action: dict) -> None:
+        said = action["action"]
+        if self.pointer.clicks(action):
+            name = next((n for n, box in self.controls().items() if inside(box, *self.pointer.at)), None)
+            said = f"clicked {name or 'nothing'}"
+            self.click(t, name or "")
+        elif action["action"] == "type" and self.focus:
+            self.text += action["text"].replace("\n", "")
+        elif action["action"] == "key" and self.focus:
+            if action["key"] == "backspace":
+                self.text = self.text[: -action.get("repeat", 1)]
+            elif action["key"] in ("ctrl+a", "super+a"):
+                self.text = ""  # what is typed next replaces it all
+        self.log.append((round(t, 1), said))
+
+    def click(self, t: float, name: str) -> None:
+        kind, _, rest = name.partition(" ")
+        self.focus = kind == "field"
+        if kind == "row":
+            self.selected = int(rest)
+        elif kind == "day":
+            self.day = rest
+        elif kind == "New":
+            self.form, self.text, self.day = True, "", None
+        elif kind == "Close":
+            self.form = False
+        elif kind == "Save" and self.text and self.day:
+            self.rows.append((self.text.strip(), self.day))
+            self.form, self.selected = False, None
+            self.status = f"{len(self.rows)} bookings, not sent"
+        elif kind == "Remove" and self.selected is not None:
+            del self.rows[self.selected]
+            self.selected = None
+            self.status = f"{len(self.rows)} bookings, not sent"
+        elif kind == "Send":
+            self.status = "Sent"
+            self.took = round(t, 2) if sorted(self.rows) == self.wanted else None
+
+    def score(self) -> str:
+        if self.took is not None:
+            return f"sent after {self.took:.1f} s"
+        return f"{'removed' if self.old not in self.rows else 'not removed'}, {'booked' if self.new in self.rows else 'not booked'}, {self.status}"
+
+
 GAMES = {
     "buttons": lambda seed: Buttons(),  # always the same
     "door": Door,
@@ -436,6 +546,7 @@ GAMES = {
     "notice": Notice,
     "export": Export,
     "export-popup": lambda seed: Export(seed, popup=True),
+    "rebook": Rebook,
 }
 
 

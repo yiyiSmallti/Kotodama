@@ -5,7 +5,7 @@ import io
 import pytest
 from PIL import Image, ImageChops
 
-from fake_bench import GAMES, SIZE, Buttons, Door, Export, FakeBench, FalseDoor
+from fake_bench import GAMES, SIZE, Buttons, Door, Export, FakeBench, FalseDoor, Rebook
 
 
 def click(box, **more):
@@ -24,7 +24,7 @@ def test_a_seed_gives_the_same_pictures(name):
         assert not differ(a, b)
 
 
-@pytest.mark.parametrize("name", ["door", "false-door", "export"])
+@pytest.mark.parametrize("name", ["door", "false-door", "export", "rebook"])
 def test_seeds_differ(name):
     assert any(differ(GAMES[name](1).draw(t), GAMES[name](2).draw(t)) for t in range(0, 24, 4))
 
@@ -191,3 +191,30 @@ def test_notice_only_counts_the_right_news():
         g = Notice(seed)
         g.do(g.happens + 1, {"action": "click", "x": x, "y": y})
         assert g.verdict == "won" and g.reaction == 1
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_a_booking_is_moved_only_by_all_the_steps(seed):
+    g = Rebook(seed)
+
+    def press(name):
+        g.do(1, click(g.controls()[name]))
+
+    before = g.draw(0)
+    press("Remove")  # nothing is selected
+    assert not differ(before, g.draw(0))
+    press(f"row {g.rows.index(g.old)}")
+    press("Remove")
+    press("Send")
+    assert g.took is None and g.score() == "removed, not booked, Sent"
+    press("New")
+    press("Save")  # nothing is filled in
+    assert g.form
+    press("field")
+    g.do(1, {"action": "type", "text": g.new[0]})
+    press(f"day {g.new[1]}")
+    press("Save")
+    assert g.took is None
+    press("Send")
+    g.draw(g.seconds)
+    assert g.verdict == "won"
