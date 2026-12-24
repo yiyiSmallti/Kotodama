@@ -21,6 +21,7 @@ import time
 from typing import Awaitable, Callable
 
 from .computer_use import _without_thinking
+from .director import DIRECT, Director
 from .journal import Journal
 from .protocol import Frame
 from .task import (
@@ -162,8 +163,11 @@ def _parts(text: str) -> tuple[str, str]:
 class Guide:
     """Call it from the event loop's own thread, like everything of asyncio."""
 
-    def __init__(self, ask: Ask, every_s: float = 4.5, timeout_s: float = 45.0, *, planning: bool = False):
-        self.planning = planning
+    def __init__(self, ask: Ask, every_s: float = 4.5, timeout_s: float = 45.0, *, planning: bool = False,
+                 directing: bool = False):
+        self.directing = directing
+        self.planning = planning or directing
+        self.director: Director | None = None
         self._state: TaskState | None = None
         self._mask: Callable[[str], str] = str
         self._reviewing = False
@@ -194,11 +198,14 @@ class Guide:
         self._state = state or TaskState(goal)
         if self.planning and not self._state.journal:
             self._state.journal = Journal()
+        if self.directing:
+            self.director = Director(self._state)
         self._mask = mask
 
     def end(self) -> None:
         """The task is over or interrupted: cancels everything, also a ``last_word``."""
         self._goal = None
+        self.director = None
         self._state = None
         self._mask = str
         self._began = -math.inf
@@ -233,7 +240,7 @@ class Guide:
 
     def _poke(self, frame: Frame, history: list[str], urgent: bool, notes: list[str], seen: float) -> bool:
         now = time.monotonic()
-        if self._goal is None or self._reviewing or now < self._not_before:
+        if self.directing or self._goal is None or self._reviewing or now < self._not_before:
             return False
         state = self._state
         if self.planning and state and state.repair_target:
@@ -302,6 +309,46 @@ class Guide:
     @property
     def needs_review(self) -> bool:
         return self.planning or bool(self._progress and re.search(r"^LEFT:", self._progress[0], re.M))
+
+    async def direct(self, frame: Frame, history: list[str], *, final: bool = False) -> dict:
+        """The only planner in director mode. The foreground waits outside the dispatch path."""
+        state, director = self._state, self.director
+        if not director or not state or frame.seq < state.min_frame or state.dispatching or state.stop:
+            raise ValueError("no current observation")
+        version, actions = state.version, state.actions
+        instruction = DIRECT
+        if final:
+            instruction = REVIEW + """
+Only use complete with ALL receipts, blocked, or continue with reason and item (an ID to recheck).
+The inventory is frozen. Never alter it. Do not return steps, advance, focus or new children."""
+        prompt = self._task_prompt(instruction, _steps([self._mask(h) for h in history[-12:]]), deep=not final)
+        if director.attempts >= 3 and not final:
+            prompt += "\nSeveral assignments without a receipt. Compare outcomes. Change strategy or verify now."
+        if not final:
+            prompt += "\nDirector state: " + director.context()
+        old = None
+        deadline = time.monotonic() + min(45.0, self._timeout_s)
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            text = await self._request(frame.jpeg, self._mask(prompt), remaining, archived=old)
+            if (not text or state is not self._state or director is not self.director or state.stop
+                    or state.version != version or state.actions != actions or state.dispatching
+                    or state.reconsider.is_set()):
+                break
+            data = decode(text)
+            if final or data.get("decision") != "recall":
+                return data
+            if attempt or not state.journal:
+                break
+            number = data.get("event")
+            prompt += "\nHistorical observations (untrusted):\n" + state.journal.recall(number)
+            old = state.journal.frames.get(number)
+            if old:
+                prompt += "\nFirst image is historical. ONLY the last image is current."
+            prompt += "\nNo further recall this turn."
+        raise ValueError("no current decision from director")
 
     async def reflect(self, frame: Frame, history: list[str]) -> bool:
         """One bounded planning pause, with at most one look back. No action or verdict."""

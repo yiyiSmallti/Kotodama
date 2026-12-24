@@ -81,7 +81,7 @@ from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
 from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
 from kotodama_model.server import within  # noqa: E402
 from kotodama_model.stuck import LoopBlocked, Tried, visual_change  # noqa: E402
-from kotodama_model.task import HANDOVER_ROUNDS, OPERATOR, REPLAN_AFTER, REVIEW_AFTER, TaskState  # noqa: E402
+from kotodama_model.task import HANDOVER_ROUNDS, OPERATOR, PLAN_LIFETIME, REPLAN_AFTER, REVIEW_AFTER, TaskState  # noqa: E402
 
 log = logging.getLogger("vllm_sensevoice")
 
@@ -257,7 +257,7 @@ class VisionAgent(Session):
                 self.guide.extra += f"\nStanding instructions: {self.instructions}"
             if self.desktop:
                 self.guide.extra += f"\nTarget OS: {self.desktop}"
-            if self.reflex:
+            if self.reflex and not self.guide.directing:
                 self.guide.extra += PLANS
         self.tried = Tried(self.reflexes.busy)
         self._typed: list[str] = []
@@ -458,6 +458,12 @@ class VisionAgent(Session):
             if frame is None:
                 await self.say("I can't see the screen yet.")
                 break
+            if planning and self.guide.director:
+                if await self.directed_step(frame, history):
+                    success = True
+                    await self.say(self.masked(state.feedback))
+                    break
+                continue
             if planning and (target := state.repair_target):
                 await self.repair_output(target, history)
                 recovering = False
@@ -727,6 +733,81 @@ class VisionAgent(Session):
         await self.turn_done()
         if self.learned:
             self.remember(goal, history, notes, trouble, success, platform)
+
+    async def directed_step(self, frame: Frame, history: list[str]) -> bool:
+        """Check a handoff or bind exactly one worker reply to the current operation."""
+        state, director = self.state, self.guide.director
+        if frame.seq < state.min_frame:
+            frame = await self.wait_frame(state.min_frame)
+        if not frame or frame.seq < state.min_frame:
+            state.stop = "Task paused. No new screen after the assigned operation."
+            return False
+        if director.operations and time.monotonic() - director.issued >= PLAN_LIFETIME:
+            director.report("Assignment expired. Inspect the latest screen before continuing.")
+        if not director.operations:
+            try:
+                decision = await self.guide.direct(frame, history)
+                if decision.get("receipts") and await self.screen_moved(frame):
+                    raise ValueError("receipt screen changed, inspect the latest frame")
+                outcome = director.decide(decision)
+                log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
+                if outcome == "blocked":
+                    return False
+                if outcome == "assign" and director.attempts > 12:
+                    state.stop = "Task paused. Twelve assignments without delivery on the same target."
+                    return False
+                frame = self.latest_frame or frame
+                if outcome == "review":
+                    verdict = await self.guide.direct(frame, history, final=True)
+                    if await self.screen_moved(frame):
+                        raise ValueError("screen changed during final review")
+                    return director.review(verdict)
+            except ValueError as error:
+                director.failures += 1
+                director.report(f"Decision rejected: {error}. Send a corrected decision.")
+                log.info("director rejected decision")
+                if director.failures >= 3:
+                    state.stop = "Task paused. No valid director decision."
+                return False
+        op = director.operations.pop(0)
+        prompt = op.prompt(director.objective, director.until)
+        if self.desktop:
+            prompt += f"\nTarget OS: {self.desktop}"
+        if self.instructions:
+            prompt += f"\nStanding instructions: {self.instructions}"
+        reply = await self.ask_unless_fired("screen", frame, prompt, history)
+        if self.state is not state or self.guide.director is not director:
+            return False
+        if reply is None:
+            director.report("No worker response. Recheck the screen before retrying.")
+            return False
+        try:
+            if len(reply.calls) == 1 and reply.calls[0].action == "checkpoint":
+                facts = reply.calls[0].args.get("facts")
+                if not isinstance(facts, dict):
+                    raise ValueError("operator could not identify the target")
+                raise ValueError("worker observation (untrusted): " + self.masked(str(facts))[:400])
+            call = op.bind(reply)
+            if time.monotonic() - director.issued >= PLAN_LIFETIME or await self.screen_moved(frame):
+                raise ValueError("assignment expired or screen changed before execution")
+        except ValueError as error:
+            director.report(str(error))
+            director.returns += 1
+            log.info("director worker handback")
+            if director.returns >= 4:
+                state.stop = "Task paused. The worker could not ground four consecutive assignments."
+            return False
+        director.returns = 0
+        if not await self.run_call(call, frame, history):
+            director.report("Operation failed. Inspect the screen and choose a different route.")
+        elif not director.operations:
+            director.report("Assigned inputs sent. Check their effect and verify the requested output.")
+        return False
+
+    async def screen_moved(self, frame: Frame) -> bool:
+        latest = self.latest_frame or frame
+        return (latest.seq != frame.seq and
+                await asyncio.to_thread(self.tried.visual_change, frame.jpeg, latest.jpeg) is not False)
 
     async def repair_output(self, key: str, history: list[str]) -> None:
         """One bounded supervisor turn. Never fall back to the operator without evidence."""
@@ -1317,8 +1398,8 @@ if __name__ == "__main__":
     ap.add_argument("--reflex-check-tokens", type=int,
                     help="check only_if at native crop size with this token budget (e.g. 4 for a non-thinking model)")
     ap.add_argument("--guide-model", help="a large model for background guidance")
-    ap.add_argument("--guide-mode", choices=["plan", "advice"], default="plan",
-                    help="plan ahead and review completion (default), or provide legacy background hints")
+    ap.add_argument("--guide-mode", choices=["plan", "advice", "director"], default="plan",
+                    help="async planning (default), legacy hints or exclusive direction of long tasks")
     ap.add_argument("--guide-llm", help="its base URL, if not that of --llm; its key: $KOTODAMA_GUIDE_KEY")
     ap.add_argument("--guide-api", choices=["auto", *APIS], default="auto")
     ap.add_argument("--guide-effort", help="as --reasoning-effort")
@@ -1327,6 +1408,8 @@ if __name__ == "__main__":
     ap.add_argument("--asr", default="iic/SenseVoiceSmall", help="SenseVoice model id/path; 'none' to disable")
     ap.add_argument("--asr-device", default="cuda:0")
     a = ap.parse_args()
+    if a.guide_mode == "director" and not a.guide_model:
+        ap.error("--guide-mode director requires --guide-model")
     if a.reflex_check_tokens is not None and a.reflex_check_tokens < 1:
         ap.error("--reflex-check-tokens must be positive")
     if a.verbose:
@@ -1353,7 +1436,8 @@ if __name__ == "__main__":
         if a.reflex and a.reflex_check_tokens:
             check_condition = staticmethod(text_model(a.llm, a.model, api=a.api, max_tokens=a.reflex_check_tokens,
                                                      reasoning_effort=a.reasoning_effort))
-        make_guide = staticmethod(lambda: Guide(guide_ask, planning=a.guide_mode == "plan")) if guide_ask else None
+        make_guide = staticmethod(lambda: Guide(guide_ask, planning=a.guide_mode == "plan",
+                                              directing=a.guide_mode == "director")) if guide_ask else None
         learned = memory
         brain = staticmethod(
             vllm_brain(a.llm, a.model, a.max_tokens, a.tools, api=a.api,

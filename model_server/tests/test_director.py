@@ -1,0 +1,251 @@
+"""Decision authority, per-output proof and the real WebSocket dispatch path."""
+
+import asyncio
+import json
+import time
+
+import pytest
+
+from kotodama_model.computer_use import Call, Reply
+from kotodama_model.director import Director, Operation
+from kotodama_model.guide import Guide
+from kotodama_model.task import TaskState
+from test_bridge_memory import DONE, Script, play, screen
+
+KEY = dict(action="key", keys=["ctrl", "s"], target="editor in foreground")
+CLICK = dict(action="left_click", target="save button")
+TYPE = dict(action="type", target="name field", text="chosen by supervisor")
+OUTPUTS = dict(pdf="summary.pdf", sheet="details.csv")
+PROOF = {k: dict(target=v, check="opened", content="Q4 sales with total 950", matches=True)
+         for k, v in OUTPUTS.items()}
+
+
+def assignment(item="pdf", ops=None, **extra):
+    return dict(decision="assign", item=item, objective="save summary", until="save dialog visible",
+                operations=ops if ops is not None else [KEY], **extra)
+
+
+def test_discovery_is_atomic_and_cannot_keep_adding_members():
+    state = TaskState()
+    d = Director(state)
+    d.decide(assignment("files", deliverables={"files": "selected reports"}, collections=["files"]))
+    children = {k: dict(parent="files", target=v, source="user's brief, line 1") for k, v in OUTPUTS.items()}
+    with pytest.raises(ValueError):
+        d.decide(assignment(children=children, ops=[CLICK, dict(action="terminate")]))
+    assert not state.inventory.children
+    d.decide(assignment(children=children))
+    assert d.item == "pdf" and not state.inspected
+    with pytest.raises(ValueError):
+        d.decide(assignment(children={"extra": dict(parent="files", target="extra", source="some page")}))
+    with pytest.raises(ValueError):
+        d.decide(assignment("sheet", receipts={"files": dict(PROOF["pdf"], target="selected reports")}))
+    d.decide(assignment("sheet", receipts={"pdf": PROOF["pdf"]}))
+    d.decide(dict(decision="review", receipts={"sheet": PROOF["sheet"]}))
+    assert not d.review(dict(decision="complete", reason="done", receipts=PROOF))
+    assert "files" not in state.receipts
+
+
+@pytest.mark.parametrize("bad", [
+    assignment("sheet"), assignment("other"), assignment("sheet", facts={"a": "typed"}),
+    assignment("sheet", receipts={"pdf": dict(PROOF["pdf"], matches=False)}),
+    assignment("sheet", receipts={"sheet": PROOF["sheet"]}),
+    assignment("sheet", receipts={"pdf": dict(PROOF["pdf"], target="wrong")}),
+    assignment("sheet", receipts={"pdf": dict(PROOF["pdf"], content="summary.pdf")}),
+    assignment("pdf", ops=[]), assignment("pdf", ops=[KEY]*5),
+    assignment("pdf", ops=[dict(TYPE, text="go\n"),dict(KEY, keys=["Return"])]),
+    assignment("pdf", ops=[dict(CLICK, coordinate=[0,0])]),
+    assignment("sheet", children={"sheet2":dict(target="xxx", parent="pdf", source="report")}),
+    dict(decision="advance", step_id="pdf"), dict(decision="complete"), dict(decision="review"),
+])
+def test_unsupported_transition_never_mutates_the_contract(bad):
+    state = TaskState()
+    d = Director(state)
+    d.decide(assignment(deliverables=OUTPUTS))
+    with pytest.raises(ValueError):
+        d.decide(bad)
+    assert state.deliverables == OUTPUTS and d.item == "pdf"
+    assert not state.inspected and not state.facts and not d.ready
+
+
+@pytest.mark.parametrize("call", [
+    Call("terminate"), Call("when"), Call("run_skill"), Call("zoom"),
+    Call("type", {"text":"different input"}), Call("key", {"keys":["Delete"]}),
+    Call("left_click", {"coordinate":[500,200],"then":{"action":"key"}}),
+])
+def test_no_action_substitution_or_chaining(call):
+    op = Operation.parse(CLICK)
+    with pytest.raises(ValueError):
+        op.bind(Reply(calls=[call]))
+    with pytest.raises(ValueError):
+        op.bind(Reply(calls=[Call("left_click", dict(coordinate=[1,1])), call]))
+
+
+def test_foreground_cannot_change_payload_or_key():
+    with pytest.raises(ValueError):
+        Operation.parse(KEY).bind(Reply(calls=[Call("key", {"keys":["Delete"]})]))
+    op = Operation.parse(TYPE)
+    with pytest.raises(ValueError):
+        op.bind(Reply(calls=[Call("type", {"text":"new payload"})]))
+    assert op.bind(Reply(calls=[Call("type", {"text":"@prepared"})])).args["text"] == TYPE["text"]
+
+
+def test_reopen_one_leaf_after_review():
+    state = TaskState()
+    d = Director(state)
+    with pytest.raises(ValueError):
+        d.review(dict(decision="complete",reason="mine"))
+    d.decide(assignment(deliverables=OUTPUTS))
+    d.decide(assignment("sheet", receipts={"pdf":PROOF["pdf"]}))
+    d.decide(dict(decision="review",receipts={"sheet":PROOF["sheet"]}))
+    assert not d.review(dict(decision="continue",reason="see the actual PDF",item="pdf"))
+    assert d.item=="pdf" and set(state.inspected)=={"sheet"}
+    with pytest.raises(ValueError):
+        d.decide(dict(decision="review"))
+    d.decide(dict(decision="review",receipts={"pdf":PROOF["pdf"]}))
+    assert d.review(dict(decision="complete",reason="all confirmed",receipts=PROOF))
+
+
+def test_director_exclusively_assigns_and_reviews_on_new_screens():
+    seen = []
+    plans = [
+        assignment(ops=[CLICK,TYPE], deliverables=OUTPUTS),
+        assignment("sheet", receipts={"pdf": PROOF["pdf"]}),
+        dict(decision="review", receipts={"sheet":PROOF["sheet"]}),
+        dict(decision="complete", reason="verified", receipts=PROOF),
+    ]
+
+    async def ask(images, prompt):
+        seen.append((images, prompt))
+        return json.dumps(plans[len(seen)-1])
+
+    brain = Script(Reply(calls=[Call("left_click",dict(coordinate=[500,300]))]),
+                   Reply(calls=[Call("type",dict(text="@prepared"))]),
+                   Reply(calls=[Call("key",dict(keys=KEY["keys"]))]))
+
+    async def script(show, gw, agents):
+        pics = [screen(cue=color) for color in ("green", "red", "blue", "black")]
+        await show(pics[0])
+        await gw.send(type="user_text", text="top-level instruction", ts_us=1)
+        for i, expected in enumerate(["click","type_text","key"]):
+            action = await gw.recv("action")
+            assert action["action"]["type"] == expected
+            if i == 1:
+                assert action["action"]["text"] == TYPE["text"]
+            await gw.done(action)
+            await show(pics[i+1])
+        assert (await gw.recv("text"))["text"] == "verified"
+        await gw.recv("turn_done")
+        assert all("top-level instruction" not in s and "details.csv" not in s for s in brain.prompts)
+        assert "name field" not in brain.prompts[0] and TYPE["text"] not in brain.prompts[1]
+        assert len(seen)==4 and "independently review" in seen[-1][1]
+        assert [s[0][0] for s in seen] == [pics[0],pics[2],pics[3],pics[3]]
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask,directing=True)),reflex=True)
+
+
+@pytest.mark.parametrize("mode", ["stale","success","swap","extra","facts","timeout"])
+def test_invalid_worker_turn_stops_queued_calls(mode):
+    seen = []
+    release = asyncio.Event()
+
+    async def ask(images, prompt):
+        seen.append(prompt)
+        if len(seen) == 1:
+            return json.dumps(assignment(ops=[CLICK,TYPE],deliverables=OUTPUTS))
+        return json.dumps(dict(decision="blocked",reason="check focus"))
+
+    async def brain(images, prompt):
+        calls = [Call("left_click",dict(coordinate=[400,400]))]
+        if mode == "stale":
+            release.set()
+            await asyncio.sleep(.07)
+        if mode == "timeout":
+            agent[0].guide.director.issued = time.monotonic()-100
+        if mode == "success":
+            return DONE
+        if mode == "facts":
+            return Reply(calls=[Call("checkpoint",dict(facts={"paper":"not visible"},step_id="pdf"))])
+        if mode == "swap":
+            calls = [Call("type",dict(text="external"))]
+        if mode == "extra":
+            calls.append(Call("key",dict(keys=["Return"])))
+        return Reply(calls=calls)
+
+    agent=[]
+    async def script(show,gw,agents):
+        await show(screen())
+        while not agents:
+            await asyncio.sleep(0)
+        agent.append(agents[0])
+        await gw.send(type="user_text",text="do task",ts_us=1)
+        if mode=="stale":
+            await release.wait()
+            await show(screen(cue="green"))
+        assert (await gw.recv("escalate"))["reason"]=="check focus"
+        await gw.recv("turn_done")
+        assert len(seen)==2
+        assert agents[0]._paused.actions == 0 and not agents[0]._paused.inspected
+
+    play(brain,script,make_guide=staticmethod(lambda: Guide(ask,directing=True)))
+
+
+def test_bad_decisions_and_user_stop_never_fall_back_to_free_execution():
+    async def ask(images, prompt):
+        return '{"decision":"keep"}'
+
+    brain = Script(DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="save report", ts_us=1)
+        assert "No valid director" in (await gw.recv("escalate"))["reason"]
+        await gw.recv("turn_done")
+        assert not brain.prompts and not agents[0]._paused.actions
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_user_interrupt_discards_the_remaining_assignment():
+    started = asyncio.Event()
+
+    async def ask(images, prompt):
+        if "independent goal" in prompt:
+            return json.dumps(dict(decision="blocked", reason="new task"))
+        return json.dumps(assignment(ops=[CLICK, TYPE], deliverables=OUTPUTS))
+
+    async def brain(images, prompt):
+        started.set()
+        await asyncio.sleep(10)
+        return Reply(calls=[Call("left_click", dict(coordinate=[0,0]))])
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="save report", ts_us=1)
+        await started.wait()
+        await gw.send(type="interrupt", interrupt_id=1, reason="new_user_text", ts_us=2)
+        await gw.send(type="user_text", text="/new independent goal", ts_us=3)
+        assert (await gw.recv("escalate"))["reason"] == "new task"
+        await gw.recv("turn_done")
+        assert not agents[0]._paused.actions and not agents[0]._paused.deliverables
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_failed_gateway_action_discards_subsequent_operations():
+    async def ask(images, prompt):
+        if "Operation failed" in prompt:
+            return json.dumps(dict(decision="blocked", reason="unable to save"))
+        return json.dumps(assignment(ops=[CLICK, TYPE], deliverables=OUTPUTS))
+
+    brain = Script(Reply(calls=[Call("left_click", {"coordinate":[200,300]})]))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="save report", ts_us=1)
+        a = await gw.recv("action")
+        await gw.send(type="action_result", action_id=a["action_id"], status="failed", ts_us=2)
+        assert (await gw.recv("escalate"))["reason"] == "unable to save"
+        await gw.recv("turn_done")
+        assert len(brain.prompts) == 1
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
