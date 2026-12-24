@@ -159,3 +159,51 @@ def test_independent_challenge_precedes_dispatch_and_auto_review():
         await gw.recv("turn_done")
 
     play(Script(), script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_interrupt_mid_batch_discards_pending_write(monkeypatch):
+    from kotodama_model.server import Session
+    sent = []
+    send = Session.workspace_call
+
+    async def record(self, name, args):
+        sent.append(name)
+        return await send(self, name, args)
+
+    monkeypatch.setattr(Session, "workspace_call", record)
+
+    async def ask(images, prompt):
+        if "second job" in prompt:
+            return json.dumps(dict(decision="blocked", reason="new task"))
+        return json.dumps(assign(batch=[READ, WRITE]))
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="workspace_tools", tools=["read", "write"])
+        await gw.send(type="user_text", text="first job", ts_us=1)
+        req = await gw.recv("workspace_call")
+        assert req["name"] == "read"
+        await gw.send(type="interrupt", interrupt_id=1, reason="new_user_text", ts_us=2)
+        await gw.send(type="workspace_result", req_id=req["req_id"], result={"text": "stale"})
+        await gw.send(type="user_text", text="/new second job", ts_us=3)
+        assert (await gw.recv("escalate"))["reason"] == "new task"
+        await gw.recv("turn_done")
+        assert not agents[0]._workspace_waiters and sent == ["read"]
+
+    play(Script(), script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_source_gate_cannot_be_skipped_by_using_a_shell_batch():
+    d = Director(TaskState())
+    d.tools = {"bash", "read"}
+    d.decide(dict(decision="assign", deliverables={"collection": "chosen files"}, collections=["collection"],
+                  item="collection", objective="read criteria", until="choices known", tool=READ))
+    d.observe_tool("read", {"text": "select approved"}, "select approved")
+    data = dict(decision="assign", item="one", objective="produce the choice", until="verified",
+                children={"one": {"parent": "collection", "target": "one", "source": "approved original"}},
+                batch=[READ, call("bash", command="echo ok")])
+    with pytest.raises(ValueError, match="source check"):
+        d.decide(data)
+    assert not d.state.inventory.children and not d.tool_plan
+    assert d.decide(data, checks={"one": "only approved item"}) == "assign"
+    assert d.state.inventory.members("collection") == ["one"]
