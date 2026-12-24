@@ -434,3 +434,138 @@ def test_slow_plan_has_room_to_run_but_new_evidence_or_urgency_wakes_it(monkeypa
         guide.end()
 
     asyncio.run(go())
+
+
+FOCUS = dict(target="Q4 report", next="Use the search field", expect="Q4 row visible")
+ADVANCE = json.dumps(dict(decision="advance", step_id="find", evidence="Q4 row visible"))
+
+
+def test_guide_can_advance_only_the_observed_step_and_cannot_certify_the_task():
+    state = TaskState()
+    now = time.monotonic()
+    state.apply(PLAN, 0, now, moved=False)
+    state.apply(json.dumps(dict(decision="keep", focus=FOCUS)), 1, now, moved=True)
+    assert "recheck_focus" in state.context(compact=True)
+    assert not state.apply(ADVANCE, 1, now, moved=True)
+    assert not state.apply(ADVANCE, 0, now, moved=False)
+    assert state.apply(ADVANCE, 1, now, moved=False)
+    assert state.current.id == "save" and state.completed == {"find": "Q4 row visible"}
+    assert state.reconsider.is_set() and not state.focus
+    with pytest.raises(ValueError):
+        state.review(ADVANCE, now)
+    assert state.review(json.dumps(dict(decision="advance", step_id="save", evidence="PDF visible")), now) == "continue"
+    assert not state.pending
+
+
+def test_invalid_focus_is_atomic_and_cannot_inject_actions():
+    state = TaskState()
+    now = time.monotonic()
+    for focus in [[], {**FOCUS, "click": [1, 2]}, {**FOCUS, "target": " "}]:
+        with pytest.raises(ValueError):
+            state.apply(json.dumps(dict(json.loads(PLAN), focus=focus)), 0, now, moved=False)
+        assert not state.pending and not state.facts and state.version == 0
+    state.review(json.dumps(dict(decision="continue", reason="find Q4", focus=FOCUS)), now)
+    assert "Q4 report" in state.context(compact=True) and "recheck_focus" not in state.context()
+    state.record_action({"type": "key"}, 5, {"status": "done"})
+    assert "recheck_focus" in state.context()
+
+
+def test_in_flight_action_and_stale_frames_prevent_background_advancement():
+    async def go():
+        big = Big()
+        state = TaskState()
+        guide = Guide(big, planning=True, every_s=0)
+        guide.begin("save", state)
+        state.apply(PLAN, 0, time.monotonic(), moved=False)
+        assert guide.poke(FRAME, [])
+        await settle()
+        state.dispatching = True
+        await big.say(ADVANCE)
+        assert state.current.id == "find" and not state.reconsider.is_set()
+        state.dispatching = False
+        state.record_action({"type": "key"}, FRAME.seq, {"status": "done"})
+        assert not guide.poke(FRAME, [], urgent=True)
+        assert await guide.review(FRAME, [], "check") == "unavailable"
+        guide.end()
+
+    asyncio.run(go())
+
+
+def test_same_direction_scroll_requests_a_single_route_change_before_next_decision():
+    reviews = []
+
+    async def ask(images, prompt):
+        if "independently review" not in prompt:
+            return PLAN
+        reviews.append(prompt)
+        if len(reviews) == 1:
+            return json.dumps(dict(decision="continue", reason="locate by name", focus=FOCUS))
+        return json.dumps(dict(decision="complete", reason="PDF visible", verified={"find":"Q4", "save":"PDF"}))
+
+    scroll = Reply(calls=[Call("scroll", {"direction": "down", "pixels": -400})])
+    brain = Script(scroll, scroll, scroll, WAIT, WAIT, DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="Export Q4", ts_us=1)
+        for i in range(5):
+            a = await gw.recv("action")
+            if i == 3:
+                assert len(reviews) == 1 and FOCUS["target"] in brain.prompts[3]
+            await gw.done(a)
+            await show(screen(cue="green" if i % 2 else "red"))
+        await gw.recv("turn_done")
+        assert len(reviews) == 2
+
+    play(brain, script, make_guide=planner(ask, every_s=1000))
+
+
+def test_guide_facts_do_not_postpone_milestone_recovery():
+    reviews = []
+
+    async def ask(images, prompt):
+        if "independently review" in prompt:
+            reviews.append(prompt)
+            return ADVANCE if len(reviews) == 1 else COMPLETE
+        return PLAN
+
+    brain = Script(*([WAIT] * 6), DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="Export Q4", ts_us=1)
+        for i in range(6):
+            a = await gw.recv("action")
+            while not agents[0].state.current:
+                await asyncio.sleep(.01)
+            agents[0].state.observe("page", str(i))
+            await gw.done(a)
+            await show(screen())
+        await gw.recv("turn_done")
+        assert len(reviews) == 2 and '"current": "save"' in brain.prompts[-1]
+
+    play(brain, script, make_guide=planner(ask, every_s=1000))
+
+
+def test_optional_route_timeout_does_not_end_the_task_or_certify_success():
+    async def ask(images, prompt):
+        if "independently review" in prompt:
+            await asyncio.sleep(5)
+        return PLAN
+
+    brain = Script(*([WAIT] * 6), DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="Export Q4", ts_us=1)
+        for i in range(6):
+            a = await gw.recv("action")
+            while not agents[0].state.current:
+                await asyncio.sleep(.01)
+            await gw.done(a)
+            await show(screen())
+        assert "No valid final review" in (await gw.recv("escalate"))["reason"]
+        assert "Route check unavailable" in brain.prompts[-1]
+        await gw.recv("turn_done")
+
+    play(brain, script, make_guide=planner(ask, every_s=1000, timeout_s=0.1))

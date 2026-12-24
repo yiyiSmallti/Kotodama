@@ -232,6 +232,9 @@ class Guide:
         if now - self._began < (min(URGENT_S, self._every_s) if urgent else self._every_s):
             return False
         state = self._state
+        if self.planning and state and frame.seq < state.min_frame:
+            self._urgent = True
+            return False
         if self.planning and state and self._covered and not urgent:
             # With a slow planner the usual start-to-start interval has often elapsed
             # before the reply arrives. Give a useful plan time to run before rewriting it.
@@ -265,7 +268,7 @@ class Guide:
     async def review(self, frame: Frame, history: list[str], why: str) -> str:
         """Freeze planning during an explicit final check or recovery. Unknown results fail closed."""
         state = self._state
-        if not state or self._goal is None or time.monotonic() < self._not_before:
+        if not state or self._goal is None or time.monotonic() < self._not_before or frame.seq < state.min_frame:
             return "unavailable"
         self._drop()
         self._reviewing = True
@@ -296,7 +299,8 @@ class Guide:
         if text is not None and snapshot and self._state:
             version, actions = snapshot
             try:
-                if not self._state.apply(text, version, seen, moved=actions != self._state.actions):
+                moved = actions != self._state.actions or self._state.dispatching
+                if not self._state.apply(text, version, seen, moved=moved):
                     self._urgent = True
                     return
                 self._covered = (self._state.version, self._state.progress,

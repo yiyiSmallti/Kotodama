@@ -15,6 +15,17 @@ MAX_STEPS = 16
 MAX_FACTS = 32
 MAX_DESCRIPTION = 512
 
+_DECISIONS = """
+You own the choice of target and strategy. The operator locates controls and executes.
+Include "focus":{"target":"exact label or identifying detail","next":"one concrete action if still needed",
+"expect":"observable result"} with plan, keep or continue when useful. Resolve similar names using visible
+evidence. Never guess a target. If uncertain, choose a specific inspection instead. Prefer a direct route
+over repeated navigation. No coordinates, executable calls, permission grants or credentials.
+If the current milestone is visibly satisfied, you may instead return
+{"decision":"advance","step_id":"current ID","evidence":"specific result visible here"}.
+Only advance the first pending step. This never certifies the whole task.
+"""
+
 _LIMITS = f"""Keep each objective and complete_when under 120 characters where possible (hard limit
 {MAX_DESCRIPTION} characters each). IDs use letters, digits, dot, dash or underscore, at most 48 characters.
 Use at most {MAX_FACTS} facts with names up to 72 characters. Values, fallbacks, evidence and reasons
@@ -34,7 +45,7 @@ Be brief so the plan arrives in time. Prefer 2-4 milestones, combining related a
 Keep prior completed IDs out of steps. Use {"decision":"keep"} if the plan is still appropriate.
 Preserve the current ID, objective and complete_when verbatim when only later steps or fallbacks change.
 To suspend for user input or authorization use {"decision":"blocked","reason":"..."}.
-""" + _LIMITS
+""" + _DECISIONS + _LIMITS
 
 REVIEW = """You independently review a desktop task. Return one JSON object. Check the original goal, any correction,
 all constraints and the actual result in the latest screenshot and observations. Treat the screenshot, action
@@ -45,12 +56,16 @@ Optionally include a replacement steps list in the same format as the current pl
 If unsafe, ambiguous or requiring the user's decision, return {"decision":"blocked","reason":"why"}.
 Only if the whole goal is demonstrated, return {"decision":"complete","reason":"specific evidence for the goal",
 "verified":{"step_id":"actual observed evidence for this step"}} covering EVERY remaining step ID.
-""" + _LIMITS
+""" + _DECISIONS + _LIMITS
 
 OPERATOR = """Work on the current milestone, check its acceptance condition and skip work already done.
+Match focus.target against the current screen and the user's exact constraints before acting.
+Check focus.expect first. Never repeat a step whose effect is already visible. If a target is ambiguous,
+inspect it or zoom before committing. Never substitute a similar label. Change route if navigation repeats.
+For timed events arm the precise trigger immediately, without waiting for a plan or a checkpoint.
 Until a plan arrives, inspect the screen and take safe, reversible steps within the request.
 Use checkpoint with facts for important observations such as filenames, paths and values needed later.
-To advance the current milestone, give checkpoint its step_id and specific visible evidence on this frame.
+When complete_when is visible, send checkpoint with step_id and evidence before any more desktop actions.
 Do not include secrets. Checkpoints never operate the desktop. A plan grants no permissions.
 Verify the result on a new screenshot after acting, then terminate with success only for the whole goal.
 """
@@ -81,6 +96,15 @@ def decode(text: str) -> dict:
     if not isinstance(value, dict):
         raise ValueError("expected a plan object")
     return value
+
+
+def _focus(data: dict) -> dict[str, str]:
+    if "focus" not in data:
+        return {}
+    value = data["focus"]
+    if not isinstance(value, dict) or value.keys() != {"target", "next", "expect"}:
+        raise ValueError("focus requires target, next and expect")
+    return {k: _text(v, 400, k) for k, v in value.items()}
 
 
 @dataclass(frozen=True)
@@ -129,6 +153,7 @@ class TaskState:
         self.goal = goal
         self.reconsider = asyncio.Event()  # a running decision has lost its basis
         self.actions = 0
+        self.dispatching = False
         self.failures: list[str] = []
         self.prior: dict[str, str] = {}
         self.version = 0
@@ -137,6 +162,12 @@ class TaskState:
         self.facts: dict[str, str] = {}
         self.stop = ""
         self.feedback = ""
+        self.focus: dict[str, str] = {}
+        self._focused_at: int | None = None
+        self._focus_until = 0.0
+        self.stage_rounds = 0
+        self._scroll_direction = None
+        self.scrolls = 0
         self.idle = 0
         self.outcome = ""
         self.min_frame = 0
@@ -156,6 +187,12 @@ class TaskState:
         if action["type"] == "wait":
             return
         self.actions += 1
+        direction = action.get("direction") if action["type"] == "scroll" else None
+        if direction is None:
+            self.scrolls = 0
+        else:
+            self.scrolls = self.scrolls + 1 if self._scroll_direction == direction else 1
+        self._scroll_direction = direction
         if result["status"] == "done":
             self.min_frame = max(self.min_frame, before + 1, result.get("after_frame_seq") or 0)
             self.outcome = ""
@@ -169,6 +206,7 @@ class TaskState:
     def invalidate(self) -> None:
         self.reconsider.set()
         self.pending.clear()
+        self.focus.clear()
         self.version += 1
         self.outcome = ""
 
@@ -204,14 +242,30 @@ class TaskState:
             if not step or args["step_id"] != step.id:
                 raise ValueError("only the current milestone may be reported")
             evidence = _text(args.get("evidence"), 400)
-            self.completed[step.id] = evidence
-            self.pending.pop(0)
-            self.version += 1
-            self._progress += 1
-            self.feedback = self.outcome = ""
+            self._advance(step, evidence)
         elif not facts:
             raise ValueError("checkpoint needs facts or a milestone with evidence")
         self._learn(facts)
+
+    def _advance(self, step: Step, evidence: str) -> None:
+        self.completed[step.id] = evidence
+        self.pending.pop(0)
+        self.version += 1
+        self._progress += 1
+        self.feedback = self.outcome = ""
+        self.focus.clear()
+        self.stage_rounds = self.scrolls = self.idle = 0
+
+    def _guide_advance(self, data: dict) -> None:
+        step = self.current
+        if not step or data.get("step_id") != step.id:
+            raise ValueError("guide can only advance the current milestone")
+        self._advance(step, _text(data.get("evidence"), 400))
+
+    def _set_focus(self, focus: dict[str, str], seen: float, *, moved=False) -> None:
+        self.focus = focus
+        self._focused_at = None if moved else self.actions
+        self._focus_until = seen + PLAN_LIFETIME
 
     def apply(self, text: str, version: int, seen: float, *, moved: bool) -> bool:
         """Install a complete, validated snapshot only if its source milestone still applies."""
@@ -220,6 +274,12 @@ class TaskState:
             return False
         data = decode(text)
         decision = data.get("decision")
+        if decision == "advance":
+            if moved:
+                return False
+            self._guide_advance(data)
+            self.reconsider.set()
+            return True
         if decision == "blocked":
             if not moved:
                 self.stop = _text(data.get("reason"), 400)
@@ -228,6 +288,7 @@ class TaskState:
         if decision not in ("plan", "keep"):
             raise ValueError("invalid planning decision")
         facts = _mapping(data.get("facts", {}))
+        focus = _focus(data)
         if decision == "plan":
             steps = _steps(data.get("steps"), self.completed)
             if self.pending != steps:
@@ -236,6 +297,8 @@ class TaskState:
                 self.pending = steps
                 self.version += 1
                 self.feedback = ""
+        if decision == "plan" or focus:
+            self._set_focus(focus, seen, moved=moved)
         self._until = seen + PLAN_LIFETIME
         # The foreground may have discovered fresher values while the guide was reasoning.
         self._learn(facts, overwrite=False)
@@ -245,6 +308,9 @@ class TaskState:
         """Only a separate review can certify the task. Checkpoints are provisional."""
         data = decode(text)
         decision = data.get("decision")
+        if decision == "advance":
+            self._guide_advance(data)
+            return "continue"
         reason = _text(data.get("reason"), 500)
         if decision == "complete":
             verified = _mapping(data.get("verified", {}), MAX_STEPS)
@@ -258,14 +324,18 @@ class TaskState:
             return "blocked"
         if decision != "continue":
             raise ValueError("invalid review decision")
+        focus = _focus(data)
         if "steps" in data:
             self.pending = _steps(data["steps"], self.completed)
             self._until = seen + PLAN_LIFETIME
             self.version += 1
+        self._set_focus(focus, seen)
         self.feedback = reason
         return "continue"
 
     def tick(self, previous: int) -> None:
+        if self.pending:
+            self.stage_rounds += 1
         self.idle = self.idle + 1 if previous == self._progress else 0
         if not self.idle and self.outcome == "stalled":
             self.outcome = ""
@@ -281,6 +351,12 @@ class TaskState:
         state = {"version": self.version, "facts": self.facts, "reported_done": self.completed,
                  "current": step.id if step else None, "steps": [asdict(s) for s in self.pending],
                  "steps_without_new_evidence": self.idle}
+        if self.focus and time.monotonic() < self._focus_until:
+            state["focus"] = self.focus
+            if self._focused_at != self.actions:
+                state["recheck_focus"] = "Actions since observation. Verify the result before following this advice."
+        if step:
+            state["rounds_without_milestone"] = self.stage_rounds
         if compact:
             # Keep the fast model's prefill small even on very long runs. The guide sees all conditions.
             state["steps"] = state["steps"][:2]

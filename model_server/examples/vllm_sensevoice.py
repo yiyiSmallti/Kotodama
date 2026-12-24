@@ -400,6 +400,7 @@ class VisionAgent(Session):
         progress = state.progress
         reviews = 0
         recovering = False
+        redirected_at = None
         advised = False
         success = False
         steps = free = pressing = 0
@@ -435,19 +436,39 @@ class VisionAgent(Session):
             if frame is None:
                 await self.say("I can't see the screen yet.")
                 break
-            if planning and state.idle >= REVIEW_AFTER and not self.reflexes.armed:
+            # New facts and rewritten plans are not evidence of a completed milestone.
+            # Ask for a concrete choice once per stalled stage, not on every action.
+            needs_direction = redirected_at != len(state.completed) and (
+                state.scrolls >= 3 or state.stage_rounds >= REPLAN_AFTER
+            )
+            if planning and not self.reflexes.armed and (state.idle >= REVIEW_AFTER or needs_direction):
                 if recovering:
                     state.stop = "Task unfinished. No new evidence after recovery."
                     break
-                recovering = True
-                verdict = await self.guide.review(frame, history, "No progress. Check the situation and suggest a new route.")
+                if frame.seq < state.min_frame:
+                    frame = await self.wait_frame(state.min_frame)
+                    if not frame or frame.seq < state.min_frame:
+                        state.stop = "Task unverified. No fresh screen for recovery."
+                        break
+                redirected_at = len(state.completed)
+                recovering = state.idle >= REVIEW_AFTER
+                verdict = await self.guide.review(
+                    frame, history, "No progress. Check the actual current milestone against this screenshot. "
+                    "Advance with evidence if met. Otherwise choose a different, direct route, giving focus "
+                    "with an exact target, one next action and its expected effect. Avoid further blind scrolling."
+                )
                 if verdict == "complete" and frame.seq >= state.min_frame:
                     success = True
                     break
-                if verdict != "continue":
+                if verdict == "unavailable" and not recovering:
+                    # An optional route check timing out does not invalidate the pending task.
+                    history.append("Route check unavailable. Inspect the target and try a different approach.")
+                elif verdict != "continue":
                     state.stop = state.stop or "Task unfinished. Recovery could not be verified."
                     break
-                state.idle = 0
+                if recovering:
+                    state.idle = 0
+                frame = self.latest_frame or frame
             elif not state.idle:
                 recovering = False
             useless = await asyncio.to_thread(self.tried.failed, frame.jpeg) if self.tried.suspects() else []
@@ -1036,7 +1057,11 @@ class VisionAgent(Session):
         if state.stop or state.reconsider.is_set() or self._working is not asyncio.current_task():
             return {"status": "blocked", "error": "task no longer active"}
         before = self.latest_frame or frame
-        result = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
+        state.dispatching = True
+        try:
+            result = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
+        finally:
+            state.dispatching = False
         state.record_action(action, before.seq, result)
         return result
 
