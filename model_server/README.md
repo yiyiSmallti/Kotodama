@@ -48,6 +48,9 @@ run(MyAgent, port=9000)
 
 ## 例子
 
+安装 Release 提供的 wheel 后，可在源码目录外运行 `python -m kotodama_model.examples.vllm_sensevoice --help`。
+只用文字输入时安装 `llm` 可选依赖并传 `--asr none`，使用语音识别时安装 `bridge` 可选依赖。
+
 - `examples/echo_agent.py`：不需要模型，只认几条打字命令（`click X Y`、`zoom X Y W H CX CY`、`escalate 原因`），用来联调。
 - `examples/vllm_sensevoice.py`：用 vLLM 或在线接口跑视觉语言模型，用 SenseVoice 做语音识别。
   模型调用 Qwen 式的 `computer_use` 工具，一次可以给出好几步，按顺序执行，有一步没成功就停下来重新看屏幕；

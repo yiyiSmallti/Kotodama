@@ -17,7 +17,11 @@ bridge = ["httpx>=0.24", "funasr", "numpy", "pillow"]
 dev = ["pytest", "pillow", "httpx>=0.24", "numpy"]
 
 [tool.setuptools]
-packages = ["kotodama_model"]
+packages = ["kotodama_model", "kotodama_model.examples"]
+package-dir = {"kotodama_model.examples" = "examples"}
+
+[tool.setuptools.package-data]
+"kotodama_model.examples" = ["realtime_bench.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
