@@ -31,7 +31,8 @@ More for things that the model alone is too slow for, or would learn anew each t
   done again without the model once the user approved them. See docs/memory.md.
 
 An action that has done nothing twice is not done a third time while the screen
-stays the same: the model is told to find another way.
+stays the same: the model is told to find another way. Nor is the same text typed
+a fourth time in a row, although that does change the screen.
 
 Coordinates are 0..1000 of the image, or its pixels for models known to answer
 in those (Claude, GPT, GLM-5, Qwen2.5-VL, UI-TARS-1.5, by name); ``--coords`` decides
@@ -400,12 +401,19 @@ class VisionAgent(Session):
             for t in stuck:
                 t.told = True
                 log.info("did nothing %d times: %s", t.times, self.masked(t.what))
+            again = self.tried.typed_again()
+            if again and not again.told:
+                again.told = True
+                stuck.append(again)
+                log.info("typed %d times in a row: %s", again.times, self.masked(again.what))
             if self.guide:
                 # A moment later, so that not even sending it gets in the way of the request below.
                 urgent = bool(stuck) or len(trouble) > max(pressing, 1) and not advised
                 pressing = len(trouble)
                 did = [self.masked(h) for h in history]
                 about = [f"did nothing {t.times} times, and is blocked now: {t.what}" for t in useless]
+                if again:
+                    about.append(f"typed {again.times} times in a row, and is blocked now: {again.what}")
                 about += [f"plan ready now: {r.label}" for r in self.reflexes.armed]
                 asyncio.get_running_loop().call_later(0.1, self.guide.poke, frame, did, urgent, [self.masked(a) for a in about])
             advice = ""
@@ -414,7 +422,7 @@ class VisionAgent(Session):
                     self.tried.moved_on, self.guide.screen, frame.jpeg
                 )
                 advice = self.guide.advice(history, outdated)
-            prompt = self.prompt(goal, history, notes, skills, useless, advice)
+            prompt = self.prompt(goal, history, notes, skills, useless, advice, again)
             reply = await self.ask_unless_fired("screen", frame, prompt, history)
             if reply is None:
                 if self._asked_anew:
@@ -498,7 +506,9 @@ class VisionAgent(Session):
         elif success and self._teachable:
             learned.later(lambda: learned.skill(goal, trace, platform, self.frame_size))
 
-    def prompt(self, goal: str, history: list[str], notes: list, skills: list, useless: list = (), advice: str = "") -> str:
+    def prompt(
+        self, goal: str, history: list[str], notes: list, skills: list, useless: list = (), advice: str = "", again=None
+    ) -> str:
         prompt = f"{SYSTEM}\n"
         if self.desktop:
             prompt += f"Target OS: {self.desktop}\n"
@@ -528,6 +538,9 @@ class VisionAgent(Session):
             prompt += "FAILED, the screen did not change. These are blocked until it does, so reach the goal another way, "
             prompt += "or wait if it may still be loading:\n"
             prompt += "\n".join(f"- {t.what} ({t.times} times)" for t in useless) + "\n"
+        if again:
+            prompt += f"REPEATED {again.times} times in a row, and blocked now: {again.what}. Read what the screen already "
+            prompt += "shows, and take the next step or another way.\n"
         if self.reflexes.armed:
             plans = "; ".join(r.label for r in self.reflexes.armed)
             prompt += (
