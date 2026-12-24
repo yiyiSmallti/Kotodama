@@ -283,6 +283,9 @@ class Guide:
 
     def _task_prompt(self, instruction: str, steps: str) -> str:
         assert self._state is not None
+        if instruction == INSPECT:
+            return (f"{instruction}{self.extra}\nUser goal: {self._goal}\nRecent actions:\n{steps}\n"
+                    + self._state.inspection_context())
         return (f"{instruction}{self.extra}\nUser goal: {self._goal}\n{self._state.context()}"
                 f"\nRecent actions:\n{steps}\nEarlier advice: {self._noted()}")
 

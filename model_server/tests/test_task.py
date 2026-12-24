@@ -782,6 +782,9 @@ def test_opening_inventory_and_asynchronous_inspection_share_one_guide_slot():
         assert guide.poke(FRAME, [])
         await settle()
         assert "Audit the fixed delivery checklist" in big.asked[-1][1]
+        inspection_prompt = big.asked[-1][1]
+        assert '"unseen": ["pdf", "csv"]' in inspection_prompt
+        assert '"find"' not in inspection_prompt and '"save"' not in inspection_prompt
         assert not state.check_due
         state.record_action({"type":"key"}, 4, {"status":"done"})
         state.checkpoint(dict(facts={"row":"Q4"}), 7)
