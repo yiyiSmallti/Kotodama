@@ -60,8 +60,8 @@ def functions(d):
         dict(reason=STR), ["reason"])
     if d.inspect_timeout:
         return result
-    if "bash" in d.tools:
-        add("documents", "Index excerpts from named directories, PDF, DOCX, TXT, MD, CSV or ZIP. "
+    if "bash" in d.tools and (opened or d.selection.empty_streak < 2):
+        add("documents", "Index excerpts from PDF, DOCX, TXT, MD, CSV and ZIP. Use recursive=true for a named input tree. "
             "Use archive.zip::member for a specific file. first/last are page numbers, chars 40..1200.",
             dict(paths=array(STR), first=INT, last=INT, chars=INT, terms=array(STR), recursive=BOOL,
                  offset=INT), ["paths"])

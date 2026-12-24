@@ -15,6 +15,8 @@ class Selection:
         self.omitted = False
         self.rules = {}
         self.gaps = {}
+        self.empty_scans = []
+        self.empty_streak = 0
 
     def phase(self):
         if not self.seconds:
@@ -47,6 +49,13 @@ class Selection:
                 if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
                     return 0
                 rows = page["rows"]
+                if not rows and page.get("total") == 0:
+                    self.empty_streak += 1
+                    entry = (tuple(sorted(scan["paths"])), scan.get("recursive", False))
+                    if entry not in self.empty_scans:
+                        self.empty_scans = (self.empty_scans + [entry])[-8:]
+                elif rows:
+                    self.empty_streak = 0
             except (KeyError, ValueError, TypeError):
                 return 0
         elif name == "read" and isinstance(result.get("text"), str):
@@ -72,6 +81,20 @@ class Selection:
                     previous[:] = (previous + [value])[-2:]
                 count += 1
         return count
+
+    def check_scan(self, spec):
+        scope = (tuple(sorted(spec["paths"])), spec.get("recursive", False))
+        if scope in self.empty_scans:
+            raise ValueError("no supported files in this scope. Use a different path, inspect the "
+                             "directory, or set recursive=true for an authorized input tree")
+
+    def guidance(self):
+        if not self.empty_scans:
+            return ""
+        return ("\nEmpty document scopes [paths,recursive], do not repeat. Page or term changes "
+                "cannot help an empty inventory. Use an explicit input directory with recursive=true "
+                "for nested files. No wildcards. For other formats declare outputs first to use "
+                "commands or the visual worker.\n" + json.dumps(self.empty_scans, ensure_ascii=False)[-2000:])
 
     def table(self, focus=()):
         if not self.rows:

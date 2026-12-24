@@ -795,6 +795,9 @@ class VisionAgent(Session):
             if not reading_documents:
                 director.exchange.record(ids, observation[:16000])
             ok = "error" not in result and (name not in COMMANDS or result.get("exit_code") == 0)
+            if ok and mutating and not reading_documents:
+                director.selection.empty_scans.clear()
+                director.selection.empty_streak = 0
             if ok and not copies:
                 indexed += director.selection.record(name, args, result, scan, self.masked)
                 if not reading_documents:
@@ -817,6 +820,8 @@ class VisionAgent(Session):
                         plan.append(("bash", following["args"]))
 
         if reading_documents:
+            if director.selection.empty_streak:
+                log.info("empty document scope %d", director.selection.empty_streak)
             director.exchange.record([], "\n".join(observations)[-16000:])
         if len(director.selection.rows) > initial_index_size:
             state.idle = 0

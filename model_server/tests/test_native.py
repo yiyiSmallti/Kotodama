@@ -118,3 +118,21 @@ def test_read_files_aggregates_results_and_preserves_order():
     history = d.exchange.history("chat", "", str)
     assert history[1]["tool_call_id"] == "two" and len(history) == 2
     assert history[1]["content"].strip() == "first note\nsecond note"
+
+
+def test_empty_scope_feedback_and_declaration_recovery():
+    d = Director(TaskState())
+    d.tools = {"bash", "read"}
+    empty = {"exit_code": 0, "stdout": json.dumps(dict(total=0, rows=[], next=None))}
+    for name in ["in/a", "in/b"]:
+        spec = dict(paths=[name])
+        d.selection.record("bash", {}, empty, spec, str)
+        with pytest.raises(ValueError, match="no supported files"):
+            d.decide(dict(decision="assign", documents=dict(spec, terms=["new"])))
+        d.selection.check_scan(dict(spec, recursive=True))
+    assert "in/a" in d.selection.guidance()
+    assert "documents" not in functions(d) and "read" in functions(d)
+    d.decide(dict(decision="declare", deliverables={"group": "selected"}, collections=["group"]))
+    assert "documents" in functions(d)
+    assert d.decide(dict(decision="assign", item="group", objective="inspect", until="indexed",
+                         documents=dict(paths=["in"], recursive=True))) == "assign"

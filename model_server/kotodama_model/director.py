@@ -420,6 +420,7 @@ class Director:
                 spec = {"tool": copy_plan(data, outputs, self.tools)}
             if "documents" in data:
                 spec = {"tool": scan_request(data["documents"], self.tools)}
+                self.selection.check_scan(data["documents"])
             plan = requests(spec, self.tools, self.timed_out, self.inspect_timeout)
             if rules and "copies" in data:
                 plan = []
@@ -442,6 +443,8 @@ class Director:
                 raise ValueError("defer selection and receipts until outputs are declared")
             facts = _mapping(data.get("facts", {}))
             state._learn(facts)
+            if self.tool_result:
+                self.tool_history = (self.tool_history + [self.tool_result[:4000]])[-3:]
             self.tool_plan, self.tool = plan, plan[0]
             self.documents = data.get("documents")
             self.tool_result, self.feedback = "", ""

@@ -434,6 +434,11 @@ The inventory is frozen. Never alter it. Do not return steps, advance, focus or 
             prompt += ("\nTwo views: the first is the earlier page of this material. Extract facts from both "
                        "in this decision. Only the LAST is live and eligible for actions or receipts.")
         if model:
+            prompt += selection.guidance()
+            if not state.deliverables and director.tool_count >= 2:
+                prompt += ("\nNow call declare_outputs to register what the user wants, even if some "
+                           "inputs are unresolved. A single descriptive collection is sufficient. "
+                           "Rules can be added later. This unlocks command tools and GUI delegation.")
             allowed = functions(director)
             exchange = director.exchange
             history_items = exchange.history(model.api, director.feedback, self._mask)
