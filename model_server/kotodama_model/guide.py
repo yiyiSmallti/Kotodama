@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 Ask = Callable[[list[bytes], str], Awaitable[str]]
 
 STALE_S = 30.0  # lifetime of screen-specific observations
+PLAN_S = 90.0  # even a slow or unavailable supervisor cannot keep an old instruction alive indefinitely
 BACK_OFF_S = 60.0  # after this many failures in a row:
 FAILURES = 3
 URGENT_S = 1.5  # between two requests even if all goes wrong at once
@@ -239,6 +240,7 @@ class Guide:
             self._failures += 1
             self._waiting = None  # the next step asks again
             if self._failures >= FAILURES:
+                self._advice = None
                 log.warning("no advice %d times in a row; not asking for %.0f s", self._failures, BACK_OFF_S)
                 self._not_before = time.monotonic() + BACK_OFF_S
             return
@@ -276,14 +278,20 @@ class Guide:
     @property
     def screen(self) -> bytes | None:
         """The screenshot that the correction is about, or None if there is no correction."""
+        self._expire_plan()
         return self._advice[3] if self._advice else None
+
+    def _expire_plan(self) -> None:
+        if self._advice and time.monotonic() - self._advice[1] >= PLAN_S:
+            self._advice = None
 
     def advice(self, history: list[str] = (), outdated: bool = False) -> str:
         """The newest correction as a paragraph for the fast model's prompt, or an empty string.
 
         A changed screen invalidates NOW and unstructured corrections. NEXT can itself contain several
-        steps, so keep it with PLAN as conditional guidance until the next answer, including an OK.
+        steps, so keep it with PLAN until the next answer, an outage or the plan deadline.
         """
+        self._expire_plan()
         if not self._advice:
             return ""
         text, seen, then, _ = self._advice

@@ -93,7 +93,12 @@ def tool(pixel_coords: bool = False, extras: Iterable[str] = ()) -> dict:
                     "This costs another model call on each match. If false, keep waiting."
                 ),
             },
-            "expires_s": {"type": "number", "description": "How long `when` waits; 20 by default."},
+            "hold_ms": {
+                "type": "number", "minimum": 0, "maximum": 1000,
+                "description": "Debounce in milliseconds. Default 150 for changes and 0 for becomes_color. "
+                               "Use 0 for a brief, reliable signal. This never bypasses only_if.",
+            },
+            "expires_s": {"type": "number", "description": "Hard deadline in seconds, including checks. Default 20."},
         }
     if "run_skill" in extras:
         properties["action"]["description"] += " `run_skill`: do the steps of a skill that you are told of."

@@ -1,7 +1,7 @@
 """Notices repeated ineffective actions, repeated inputs and alternating loops.
 
     tried = Tried()
-    tried.add(action, "left_click(500, 300)", frame.jpeg, (1280, 720))   # before each action, with the screen it is done on
+    tried.add(action, "left_click(500, 300)", frame.jpeg, (1280, 720))   # after success, with the pre-action screen
     tried.failed(frame.jpeg)          # those that did nothing, REPEATS times or more; set ``told`` once the model knows
     tried.refuse(action, frame.jpeg)  # raises ValueError for one it was told of
 
@@ -50,23 +50,27 @@ class LoopBlocked(ValueError):
     """An input loop, even if the screen changed after every action."""
 
 
-def _signature(action: dict) -> dict:
+def _signature(action: dict, field_index: int) -> dict:
+    if action["type"] == "type_text":
+        return {**action, "field": field_index}
     if action["type"] != "key":
         return action
     keys = [k.strip().lower() for k in action["combo"].split("+")]
     mods = sorted({MODIFIERS[k] for k in keys if k in MODIFIERS})
     rest = [k if k not in ("enter", "kp_enter") else "return" for k in keys if k not in MODIFIERS]
+    if rest == ["tab"] and mods in ([], ["shift"]):
+        return {"type": "field_traversal", "field": field_index, "modifiers": mods}
     return {"type": "key", "modifiers": mods, "keys": rest}
 
 
-def visual_change(before: bytes, after: bytes) -> bool | None:
+def visual_change(before: bytes, after: bytes, ignore: Callable[[Image.Image], list[Box]] | None = None) -> bool | None:
     """An observed change between two frames, without inferring whether the action succeeded."""
     try:
         a = open_jpeg(before)
         if before == after:
             return False
         b = open_jpeg(after)
-        return a.size != b.size or _changed(a, b, (0, 0, *b.size))
+        return a.size != b.size or _changed(a, b, (0, 0, *b.size), ignore(b) if ignore else ())
     except OSError:
         return None
 
@@ -109,6 +113,7 @@ class Tried:
 
     def clear(self) -> None:
         self._typed: _Typed | None = None
+        self._field = 0
         self._all: list[_Try] = []
         self._recent: deque[tuple[float, dict]] = deque()
         self._blocked: deque[tuple[float, dict]] = deque()
@@ -122,7 +127,7 @@ class Tried:
         return next((t for t in self._all if same(t.action, action, self._near)), None)
 
     def add(self, action: dict, what: str, screen: bytes, size: tuple[int, int]) -> bool:
-        """Record a dispatched action. True if it completed an A-B-A-B cycle."""
+        """Record a completed action. True if it completed an A-B-A-B cycle."""
         if action["type"] in _IGNORED:
             return False
         self._near = NEAR * max(size)
@@ -133,7 +138,11 @@ class Tried:
         t.times += 1
         t.last = time.monotonic()
         self._expire(t.last)
-        self._recent.append((t.last, _signature(action)))
+        sig = _signature(action, self._field)
+        if sig["type"] == "field_traversal":
+            # Each successful field traversal starts a new text target. Keep other limits intact.
+            self._field += 1
+        self._recent.append((t.last, sig))
         if len(self._recent) >= 4:
             a, b, c, d = (self._recent[i][1] for i in range(-4, 0))
             if same(a, c, self._near) and same(b, d, self._near) and not same(a, b, self._near):
@@ -190,6 +199,10 @@ class Tried:
         except OSError:
             return []  # a frame that cannot be read says nothing
 
+    def visual_change(self, before: bytes, screen: bytes) -> bool | None:
+        """Apply the same busy-region mask as failed(), including its large-animation fallback."""
+        return visual_change(before, screen, self._ignore)
+
     def moved_on(self, before: bytes, screen: bytes) -> bool:
         """Whether the screen is another one by now. No if much of it moves all the time, as that says nothing."""
         try:
@@ -206,7 +219,7 @@ class Tried:
     def refuse(self, action: dict, screen: bytes, *, visual: bool = True) -> None:
         """Raises ``ValueError``, in words for the model, if the action has just failed that often."""
         self._expire(time.monotonic())
-        sig = _signature(action)
+        sig = _signature(action, self._field)
         if any(same(sig, s, self._near) for _, s in self._blocked):
             raise LoopBlocked("both actions in an A-B-A-B loop are blocked. Try another approach")
         # Individual navigation and editing keys (Tab, arrows, Return, ...) often need repeating.

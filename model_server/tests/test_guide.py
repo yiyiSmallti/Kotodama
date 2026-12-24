@@ -423,3 +423,33 @@ def test_over_http_the_connection_is_closed():
     finally:
         http.shutdown()
         http.server_close()
+
+
+def test_plans_do_not_survive_an_outage_or_exceed_their_age_limit(clock):
+    async def go():
+        big = Big()
+        g = Guide(big, every_s=0)
+        g.begin("task")
+
+        async def reply(text):
+            assert g.poke(FRAME, [])
+            await settle()
+            await big.say(text)
+
+        await reply("NEXT: Open file\nPLAN: Check title\nLEFT: verify")
+        clock.now += 31
+        assert "PLAN:" in g.advice(outdated=True)
+        clock.now += 60
+        assert not g.advice() and g.screen is None and "verify" in g.progress()
+        await reply("NEXT: Try something else")
+        for i in range(guide.FAILURES):
+            await reply(RuntimeError("down"))
+            if i == 0:
+                assert "Try something else" in g.advice()
+        assert not g.advice() and g.screen is None and "verify" in g.progress()
+        clock.now += guide.BACK_OFF_S + 1
+        await reply("NEXT: Refreshed")
+        assert "Refreshed" in g.advice()
+        g.end()
+
+    asyncio.run(go())

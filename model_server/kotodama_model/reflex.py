@@ -172,6 +172,7 @@ class Reflex:
     expires_s: float = 20.0
     only_if: str | None = None  # what the region has to show then, in words
     ignore: list[Box] = field(default_factory=list)  # see busy()
+    hold_ms: float | None = None  # default: debounce generic changes, react immediately to a specific colour
 
     def check(self, image: Image.Image, last: Image.Image | None = None) -> str:
         """ "yes", "no", or "void", which wins: then the screen is not the one the plan was made for.
@@ -194,6 +195,7 @@ class Outcome:
     kind: str
     reflex: Reflex
     frame: Frame | None  # the newest frame it was judged on; None for "expired"
+    deadline: float | None = None  # a fired action can still expire before the bridge takes it
 
 
 @dataclass
@@ -208,10 +210,16 @@ class _Armed:
     since: float | None = None  # when it became "yes"
     warned: bool = False
     image: Image.Image | None = None  # of ``frame``
-    checks: dict = field(default_factory=dict)  # task -> the frame that a model is looking at, for only_if
-    last: Image.Image | None = None  # the newest of those
+    checking: asyncio.Task | None = None
+    last: Image.Image | None = None  # content that was sent to only_if, also remembered after a negative answer
     checked_at: float = -math.inf
-    color_seen: bool = False  # it has the color still, and was checked
+
+    def invalidate(self) -> None:
+        if self.checking is not None:
+            self.checking.cancel()
+            self.checking = None
+        self.last = None
+        self.since = None
 
 
 class Reflexes:
@@ -222,7 +230,7 @@ class Reflexes:
     EARLY_S = 5.0
     GAP_S, MAX_GAP_S = 1.0, 8.0  # between two looks that only the rest of the screen asks for; longer if it goes on
 
-    CHECKS, CHECK_GAP_S, CHECK_S = 3, 0.5, 10.0  # at once, from one to the next, and how long each may take
+    CHECK_GAP_S, CHECK_S = 0.5, 10.0  # between requests for one plan, and how long each may take
 
     def __init__(
         self,
@@ -233,6 +241,7 @@ class Reflexes:
         """``is_met`` tells whether the region of the frame shows what ``only_if`` says; None: no telling."""
         self._is_met = is_met
         self._past: deque[tuple[float, Frame]] = deque(maxlen=9)
+        self._busy_cache: tuple[tuple[int, ...], list[Box]] = ((), [])
         self._newest = newest
         self._wait_newer = wait_newer
         self._all: list[_Armed] = []
@@ -277,7 +286,9 @@ class Reflexes:
                 raise ValueError("becomes_color needs a color")
             if _has_color(r.before, region, r.color):
                 raise ValueError("the region has that color already; act now, or watch for something else")
-        if r.expires_s <= 0:
+        if r.hold_ms is not None and not 0 <= r.hold_ms <= 1000:
+            raise ValueError("hold_ms must be between 0 and 1000 milliseconds")
+        if not math.isfinite(r.expires_s) or r.expires_s <= 0:
             raise ValueError("expires_s has to be more than 0")
         self._ended.clear()
         self._all.append(_Armed(r, time.monotonic() + r.expires_s))
@@ -293,13 +304,20 @@ class Reflexes:
 
     def busy(self) -> list[Box]:
         """What is always changing now, for ``Reflex.ignore``. Takes a tenth of a second: not for the event loop."""
+        past = list(self._past)
+        key = tuple(frame.seq for _, frame in past)
+        cached, boxes = self._busy_cache
+        if key == cached:
+            return list(boxes)
         images = []
-        for _, frame in list(self._past):
+        for _, frame in past:
             try:
                 images.append(open_jpeg(frame.jpeg))
             except OSError:
                 pass
-        return busy(images) if images else []
+        boxes = busy(images) if images else []
+        self._busy_cache = key, boxes
+        return list(boxes)
 
     def looked(self, frame: Frame) -> None:
         """The model was asked about this frame. Once anything else than the regions looks different from it,
@@ -318,8 +336,7 @@ class Reflexes:
     def _drop(self, *gone: _Armed) -> None:
         for a in gone:
             self._all.remove(a)
-            for task in a.checks:
-                task.cancel()
+            a.invalidate()
 
     async def wait(self) -> Outcome:
         """The next thing that happens to a condition. Can be cancelled and called again: nothing is lost."""
@@ -332,6 +349,10 @@ class Reflexes:
             frame = self._newest()
             if frame and (any(a.seen < frame.seq for a in self._all) or self._rest_unseen(frame)):
                 await self._judge(frame)
+                # A newer frame may have arrived while the worker decoded this one.
+                newest = self._newest()
+                if newest and newest.seq > frame.seq and not any(a.verdict == "void" for a in self._all):
+                    continue
             if outcome := self._outcome(frame):
                 return outcome
             if self._all and not self._touched.is_set():
@@ -345,9 +366,16 @@ class Reflexes:
         looked, before = self._looked if self._rest_unseen(frame) else None, self._looked_image
         regions = [box for a in self._all for box in (a.reflex.region, *a.reflex.ignore)]
 
+        def inspect(a: _Armed, image: Image.Image) -> str:
+            r, last = a.reflex, a.last
+            verdict = r.check(image)
+            if verdict == "yes" and last is not None and not _changed(last, image, r.region, r.ignore):
+                return "same"  # the pending check (or its negative result) still applies
+            return verdict
+
         def look() -> tuple[Image.Image, list[str], Image.Image | None, bool]:
             image = open_jpeg(frame.jpeg)
-            verdicts = [a.reflex.check(image, a.last) for a in todo]
+            verdicts = [inspect(a, image) for a in todo]
             if not looked:
                 return image, verdicts, before, False
             first = before or open_jpeg(looked.jpeg)
@@ -358,6 +386,7 @@ class Reflexes:
         except OSError as e:
             log.warning("frame %d cannot be read: %s", frame.seq, e)
             for a in todo:
+                a.invalidate()
                 a.seen = frame.seq
             self._rest_seen = max(self._rest_seen, frame.seq)
             return
@@ -365,8 +394,11 @@ class Reflexes:
             self._rest_seen, self._looked_image, self._elsewhere = frame.seq, before, elsewhere
         for a, verdict in zip(todo, verdicts):
             a.seen, a.frame, a.image, a.verdict = frame.seq, frame, image, verdict
-            a.color_seen = a.color_seen and verdict == "yes"
-            if verdict != "yes" or a.color_seen:
+            if verdict == "same":
+                continue
+            if a.last is not None:
+                a.invalidate()
+            if verdict != "yes":
                 a.since = None
             elif a.since is None:
                 a.since = came
@@ -375,28 +407,27 @@ class Reflexes:
         self._expire()
         now = time.monotonic()
         for a in self._all:
-            for task, shown in list(a.checks.items()):
-                if task.done():
-                    del a.checks[task]
-                    if task.result() and a.verdict != "void":
-                        return self._fired(a, shown)
-                    if task.result() is None:
-                        self._drop(a)
-                        return Outcome("unsure", a.reflex, shown)
-        for a in self._all:
             if a.verdict == "void":
                 self._drop(a)
                 return Outcome("void", a.reflex, a.frame)
         for a in self._all:
+            if a.checking is not None and a.checking.done():
+                task, a.checking = a.checking, None
+                answer = None if task.cancelled() else task.result()
+                if answer:
+                    return self._fired(a, a.frame)
+                if answer is None:
+                    self._drop(a)
+                    return Outcome("unsure", a.reflex, a.frame)
+        for a in self._all:
             if a.since is not None and now >= self._due(a):
                 if not a.reflex.only_if:
                     return self._fired(a, a.frame)
-                if len(a.checks) < self.CHECKS:
-                    self._check(a)
+                self._check(a)
         if self._ended:
             return Outcome("expired", self._ended.pop(0), None)
         for a in self._all:
-            if not a.warned and a.since is None and not a.checks and now >= a.ends - self._early(a):
+            if not a.warned and a.since is None and not a.checking and now >= a.ends - self._early(a):
                 a.warned = True
                 return Outcome("expiring", a.reflex, frame)
         about_to = any(a.since is not None for a in self._all)
@@ -418,27 +449,28 @@ class Reflexes:
     def _fired(self, a: _Armed, frame: Frame) -> Outcome:
         self._drop(*self._all)
         self._ended.clear()
-        return Outcome("fired", a.reflex, frame)
+        return Outcome("fired", a.reflex, frame, a.ends)
 
     def _due(self, a: _Armed) -> float:
-        return max(a.since + self.HOLD_S, a.checked_at + self.CHECK_GAP_S)
+        hold = self.HOLD_S if a.reflex.event == "changes" else 0.0
+        if a.reflex.hold_ms is not None:
+            hold = a.reflex.hold_ms / 1000
+        return max(a.since + hold, a.checked_at + self.CHECK_GAP_S)
 
     def _check(self, a: _Armed) -> None:
-        """Has a model look at the region as it is now. The next change is another check, beside this one:
-        what came first may be the wrong thing, and the right one must not wait for the answer."""
+        """Only a result for the current contents may fire. A change invalidates the pending request."""
 
         async def ask(frame: Frame) -> bool | None:
             try:
-                return await within(self._is_met(a.reflex, frame), self.CHECK_S)
+                return await within(self._is_met(a.reflex, frame), min(self.CHECK_S, a.ends - time.monotonic()))
             except Exception as e:
                 log.warning("cannot check a condition: %s", e or type(e).__name__)
                 return None
 
         task = asyncio.ensure_future(ask(a.frame))
         task.add_done_callback(lambda _: self._touched.set())
-        a.checks[task] = a.frame
+        a.checking = task
         a.last, a.checked_at, a.since = a.image, time.monotonic(), None
-        a.color_seen = a.reflex.event == "becomes_color"
 
     def _rest_unseen(self, frame: Frame) -> bool:
         return bool(self._all and self._looked and self._rest_seen < frame.seq)
@@ -447,10 +479,11 @@ class Reflexes:
         """Until there is a newer frame, a condition was armed or cleared, or something is due."""
         due = []
         for a in self._all:
-            if a.since is not None and len(a.checks) < self.CHECKS:
+            due.append(a.ends)
+            if a.since is not None:
                 due.append(self._due(a))
-            elif not a.checks:
-                due.append(a.ends if a.warned else a.ends - self._early(a))
+            elif not a.checking and not a.warned:
+                due.append(a.ends - self._early(a))
         if self._elsewhere and all(a.since is None for a in self._all):
             due.append(self._looked_at + self._gap())
         timeout = max(min([*due, time.monotonic() + 30]) - time.monotonic(), 0.001)
@@ -467,9 +500,9 @@ class Reflexes:
                 task.cancel()
 
     def _expire(self) -> None:
-        """Disarms what is past its end. One that turned "yes" just before may still finish its hold."""
+        """The deadline applies even while debouncing or waiting for a model."""
         now = time.monotonic()
         for a in list(self._all):
-            if not a.checks and now >= a.ends + (0 if a.since is None else 2 * self.HOLD_S):
+            if now >= a.ends:
                 self._drop(a)
                 self._ended.append(a.reflex)

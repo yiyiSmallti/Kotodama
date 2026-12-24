@@ -152,7 +152,7 @@ def test_a_plan_that_expires_goes_back_to_the_model():
         await show(screen())
         await gw.send(type="user_text", text="go", ts_us=1)
         await gw.recv("turn_done", 4)
-        assert "expired, it did not happen" in brain.prompts[-1]
+        assert "expired, no action taken" in brain.prompts[-1]
 
     play(brain, script, reflex=True)
 
@@ -913,3 +913,90 @@ def test_delayed_guide_request_cannot_cross_into_a_new_turn():
         assert [image for image, prompt in seen if "second goal" in prompt] == [second]
 
     play(brain, script, make_guide=staticmethod(lambda: Guide(ask, every_s=1000)))
+
+
+@pytest.mark.parametrize("status", ["stale", "failed", "cancelled", "blocked"])
+def test_only_confirmed_actions_consume_the_repeat_budget(status):
+    text = Reply(calls=[Call("type", {"text": "report.txt"})])
+    brain = Script(*[text] * 5, *clicks(1), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for i in range(4):
+            a = await gw.recv("action")
+            assert a["action"]["type"] == "type_text"
+            if i < 2:
+                await gw.send(type="action_result", action_id=a["action_id"], status=status, ts_us=1)
+            else:
+                await gw.done(a)
+                await show(screen(cue=("red", "blue")[i - 2]))
+        a = await gw.recv("action")
+        assert a["action"]["type"] == "click"
+        await gw.done(a)
+        await show(screen())
+        await gw.recv("turn_done")
+        assert "already sent twice" in brain.prompts[-1]
+
+    play(brain, script)
+
+
+def test_same_value_in_successive_tab_fields_is_not_a_loop():
+    pair = [Call("type", {"text": "same value"}), Call("key", {"keys": ["Tab"]})]
+    brain = Script(Reply(calls=pair * 4), *clicks(1), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for i in range(8):
+            a = await gw.recv("action")
+            assert a["action"]["type"] == ("type_text", "key")[i % 2]
+            await gw.done(a)
+            await show(screen(extra=(50, 100 + 20 * i, 110, 110 + 20 * i)))
+        await gw.done(await gw.recv("action"))
+        await show(screen())
+        await gw.recv("turn_done")
+        assert "loop detected" not in brain.prompts[1]
+
+    play(brain, script)
+
+
+def test_history_ignores_the_same_clock_as_repeat_detection():
+    brain = Script(*clicks(1), DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        action = await gw.recv("action")
+        agents[0].tried._busy = lambda: [(950, 20, 1050, 75)]
+        await gw.done(action)
+        await show(screen(extra=(970, 30, 990, 50)))
+        await gw.recv("turn_done")
+        assert "(no visual change)" in brain.prompts[1]
+
+    play(brain, script)
+
+
+def test_when_passes_zero_debounce_and_cannot_dispatch_after_expiry():
+    brain = Script(Reply(calls=[when(hold_ms=0, expires_s=0.75)]), DONE)
+
+    async def script(show, gw, agents):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        while not agents or not agents[0].reflexes.armed:
+            await asyncio.sleep(0.01)
+        agent = agents[0]
+        [plan] = agent.reflexes.armed
+        assert plan.hold_ms == 0 and plan.expires_s == 0.75
+        # A result queued for the bridge can have expired by the time it is handled.
+        history = []
+        await agent.settle(bridge.Outcome("fired", plan, agent.latest_frame, deadline=0), history)
+        assert "expired, no action taken" in history[0]
+        await show(screen(door="yellow"))
+        action = await gw.recv("action")
+        assert action["frame_seq"] == gw.seq
+        await gw.done(action)
+        await show(screen(door="yellow"))
+        await gw.recv("turn_done")
+
+    play(brain, script, reflex=True)

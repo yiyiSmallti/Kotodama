@@ -213,3 +213,22 @@ def test_a_repeated_text_is_forgotten_in_time(monkeypatch):
     changed = changing(*[LS] * 3)
     changed.clear()
     assert changed.typed_again() is None
+
+
+@pytest.mark.parametrize("key", ["Tab", "shift+Tab"])
+def test_field_navigation_separates_text_but_preserves_shortcut_limits(key):
+    t = Tried()
+    shortcut = {"type": "key", "combo": "ctrl+shift+t"}
+    t.add(shortcut, "new tab", A, SIZE)
+    for i in range(5):
+        for action in (LS, {"type": "key", "combo": key}):
+            t.refuse(action, A)
+            assert not t.add(action, "fill field", A, SIZE)
+    t.add(shortcut, "new tab", B, SIZE)
+    with pytest.raises(stuck.LoopBlocked):
+        t.refuse(shortcut, A)
+    for _ in range(2):
+        t.refuse(LS, B)
+        t.add(LS, "type", B, SIZE)
+    with pytest.raises(stuck.LoopBlocked):
+        t.refuse(LS, B)

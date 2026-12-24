@@ -272,8 +272,8 @@ def test_expiring_then_expired(monkeypatch):
         assert await screen.outcome(0.1) is None  # each is said once
 
         # A short one is announced at once, and still fires while the model is thinking.
-        screen.reflexes.arm(plan(expires_s=0.29))
-        assert (await screen.outcome(0.15)).kind == "expiring"
+        screen.reflexes.arm(plan(expires_s=0.6))
+        assert (await screen.outcome(0.45)).kind == "expiring"
         screen.show(desk(door=True))
         assert (await screen.outcome()).kind == "fired"
 
@@ -535,3 +535,70 @@ def test_a_color_that_stays_is_checked_once():
 def test_only_if_needs_somebody_to_ask():
     with pytest.raises(ValueError, match="cannot be checked"):
         Screen().reflexes.arm(conditional())
+
+
+def test_expiry_cancels_pending_check_and_preempts_debounce():
+    async def go():
+        screen = Screen(desk(door=True))
+        judge = Judge(screen, {0: True}, takes=1.2)
+        screen.reflexes.arm(plan(only_if="door open", expires_s=0.55))
+        got = await screen.outcome(1.6)
+        assert got.kind == "expired" and not screen.reflexes.armed
+        await asyncio.sleep(0.01)
+        assert judge.asked == [0] and judge.cancelled == 1
+        screen.reflexes.arm(plan(expires_s=0.08))
+        assert (await screen.outcome()).kind == "expired"
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("event", ["changes", "becomes_color"])
+def test_only_if_answer_cannot_fire_after_the_signal_is_gone(event):
+    async def go():
+        screen = Screen()
+        judge = Judge(screen, {1: True, 3: True}, takes=0.35)
+        screen.reflexes.arm(plan(event=event, color=(200, 160, 40), only_if="door open"))
+        screen.show(desk(door=True))
+        assert await screen.outcome(0.27) is None and judge.asked == [1]
+        screen.show(CLOSED)
+        assert await screen.outcome(0.55) is None
+        assert judge.cancelled == 1 and screen.reflexes.armed
+        screen.show(desk(door=True))
+        got = await screen.outcome()
+        assert (got.kind, got.frame.seq) == ("fired", 3)
+
+    asyncio.run(go())
+
+
+def test_new_contents_in_same_color_supersede_check_but_other_regions_do_not():
+    async def go():
+        screen = Screen()
+        judge = Judge(screen, {1: True, 2: True}, takes=0.35)
+        screen.reflexes.CHECK_GAP_S = 0
+        screen.reflexes.arm(plan(event="becomes_color", color=(200, 160, 40), only_if="right label"))
+        screen.show(desk(door=True))
+        assert await screen.outcome(0.25) is None and judge.asked == [1]
+        screen.show(desk(door=True, lamp="red"))
+        assert await screen.outcome(0.25) is None and judge.asked == [1, 2]
+        screen.show(desk(door=True, lamp="red", standby="S18"))
+        got = await screen.outcome()
+        assert (got.kind, got.frame.seq, judge.cancelled) == ("fired", 3, 1)
+
+    asyncio.run(go())
+
+
+def test_explicit_debounce_and_instant_color_default():
+    async def go():
+        screen = Screen(desk(door=True))
+        screen.reflexes.HOLD_S = 2
+        for r in [plan(hold_ms=0), plan(event="becomes_color", color=(200, 160, 40))]:
+            screen.reflexes.arm(r)
+            assert (await screen.outcome(0.5)).kind == "fired"
+        screen.reflexes.arm(plan(event="becomes_color", color=(200, 160, 40), hold_ms=250))
+        assert await screen.outcome(0.1) is None
+        assert (await screen.outcome()).kind == "fired"
+        for invalid in (-1, float("nan"), 1001):
+            with pytest.raises(ValueError, match="hold_ms"):
+                screen.reflexes.arm(plan(hold_ms=invalid))
+
+    asyncio.run(go())
