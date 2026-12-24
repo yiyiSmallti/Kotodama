@@ -872,3 +872,44 @@ def test_return_generated_for_a_repeated_line_does_not_block_other_commands():
         assert "same input already sent twice" in brain.prompts[1]
 
     play(brain, script)
+
+
+def test_a_newline_and_immediate_enter_submit_only_once():
+    brain = Script(Reply(calls=[
+        Call("type", {"text": "pwd\n"}), Call("key", {"keys": ["Enter"]}),
+        Call("key", {"keys": ["shift", "Return"]}),
+    ]), DONE)
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="go", ts_us=1)
+        for expected in ("pwd", "Return", "shift+Return"):
+            a = await gw.recv("action")
+            assert a["action"].get("text", a["action"].get("combo")) == expected
+            await gw.done(a)
+            await show(screen())
+        await gw.recv("turn_done")
+
+    play(brain, script)
+
+
+def test_delayed_guide_request_cannot_cross_into_a_new_turn():
+    seen = []
+
+    async def ask(images, prompt):
+        seen.append((images[0], prompt))
+        return "OK"
+
+    brain = Script(DONE, (0.4, DONE))
+
+    async def script(show, gw, _):
+        await show(screen())
+        await gw.send(type="user_text", text="first goal", ts_us=1)
+        await gw.recv("turn_done")
+        second = screen(cue="red")
+        await show(second)
+        await gw.send(type="user_text", text="second goal", ts_us=2)
+        await gw.recv("turn_done")
+        assert [image for image, prompt in seen if "second goal" in prompt] == [second]
+
+    play(brain, script, make_guide=staticmethod(lambda: Guide(ask, every_s=1000)))

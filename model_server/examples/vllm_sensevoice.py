@@ -415,7 +415,9 @@ class VisionAgent(Session):
                 if again:
                     about.append(f"typed {again.times} times in a row, and is blocked now: {again.what}")
                 about += [f"plan ready now: {r.label}" for r in self.reflexes.armed]
-                asyncio.get_running_loop().call_later(0.1, self.guide.poke, frame, did, urgent, [self.masked(a) for a in about])
+                asyncio.get_running_loop().call_later(
+                    0.1, self.poke_for_turn, asyncio.current_task(), frame, did, urgent, [self.masked(a) for a in about]
+                )
             advice = ""
             if self.guide:
                 outdated = bool(self.guide.screen) and await asyncio.to_thread(
@@ -438,7 +440,7 @@ class VisionAgent(Session):
             over = not reply.calls and not reply.error and bool(reply.text) and not waiting  # a plain answer
             self._planned = acted = False
             gave_up = ""
-            for call in reply.calls:
+            for index, call in enumerate(reply.calls):
                 if call.action in ("terminate", "answer"):
                     over = True
                     if call.action == "answer" and call.args.get("text"):
@@ -463,7 +465,8 @@ class VisionAgent(Session):
                 look_again = look_again or call.action != "wait"
                 acted = acted or call.action != "zoom" or bool(clicks_in(call))
                 try:
-                    done = await self.run_call(call, frame, history)
+                    previous = reply.calls[index - 1] if index else None
+                    done = await self.run_call(call, frame, history, previous)
                 except Overtaken:
                     break
                 if not done:
@@ -699,17 +702,25 @@ class VisionAgent(Session):
     def action_for(self, call: Call) -> dict:
         return to_action(call, lambda x, y: self.to_px(x, y, *self.frame_size), self._cursor, platform=self.platform)
 
-    async def run_call(self, call: Call, frame: Frame, history: list[str]) -> bool:
+    async def run_call(self, call: Call, frame: Frame, history: list[str], previous: Call | None = None) -> bool:
         try:
             if call.action == "zoom":
                 return await self.zoom(call, frame, history)
             if call.action == "run_skill":
                 return await self.run_skill(call, history)
             action = self.action_for(call)
+            if (action["type"] == "key" and action["combo"].lower() in ("enter", "return", "kp_enter")
+                    and previous and previous.action == "type" and self.action_for(previous)["text"].endswith("\n")):
+                return True  # the immediately preceding call already submitted this line
         except ValueError as e:
             history.append(f"{call}: not run ({e})")
             return False
         return await self.execute(action, str(call), history, frame)
+
+    def poke_for_turn(self, turn: asyncio.Task, frame: Frame, history: list[str], urgent: bool, notes: list[str]) -> None:
+        """A delayed callback must never attach an old screenshot to a new goal."""
+        if turn is self._working and not turn.done() and self.guide:
+            self.guide.poke(frame, history, urgent, notes)
 
     def alert_loop(self, history: list[str], frame: Frame) -> None:
         if self.guide:
