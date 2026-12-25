@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass
@@ -9,9 +10,9 @@ from dataclasses import dataclass
 from .computer_use import Call, Reply
 from .task import TaskState, _mapping, _text, _PROOF
 from .workspace import instructions
-from .delivery import READ_ONLY, copy_plan, requests
+from .delivery import COMMANDS, READ_ONLY, copy_plan, requests
 from .native import CLICKS, GUI_HINT, GUI_REASONS, MAX_GUI_OPERATIONS, Exchange
-from .feedback import Rejection, problem, record
+from .feedback import TIMEOUTS, Rejection, problem, record, unclear
 from .documents import scan_request
 from .selection import Selection
 
@@ -95,6 +96,21 @@ Use the collection ID for further research. Never repeat verified slots. The rev
 a subset. Never wait for all choices before submitting the first. Final coverage requires every slot.
 For transformations or a set with unknown size keep the original single declaration convention:
 declare all children together when known, before production.
+"""
+
+
+AUTONOMY = """
+Unattended run: nobody can answer a question. If a non-critical detail is missing or ambiguous (a default
+date, a format, a name, a tie-break), pick the most conventional choice consistent with the goal and
+the materials, continue, and state it in "assumptions":["what was unclear: what you chose"].
+A missing grader, sample or reference file is not a blocker. Work from the stated requirements.
+An assumption never grants permission, credentials or a wider scope. Report blocked ONLY if the next
+necessary step is irreversible or affects others without clear authorization, or nothing useful can be done.
+"""
+
+AUTONOMOUS_REVIEW = """
+Unattended run: nobody can answer a question. Accept a stated, conventional default where the goal and the
+materials leave a detail open. Never accept one that contradicts them, widens the scope or replaces evidence.
 """
 
 
@@ -229,6 +245,43 @@ class Director:
         self.timed_out: set[tuple[str, str]] = set()
         self.ready = False
         self.regrounding = False
+        self.autonomous = False
+        self.pushed_back = False  # the last decision was a question, answered with "use a default"
+        self.push_backs = 0
+        self.outages = 0  # requests in a row that the model did not answer
+        self.rounds = 0  # choices since something was last written or verified
+        self.old_screen = -1  # frames up to this one were taken before the last write or command
+        self._seen: set[str] = set()
+        self._last_request = ""
+
+    def novel(self, request, outcome=None, *, failed: bool = False) -> bool:
+        """Whether a step brought anything new. Not so: the same request again, or an outcome or error seen before."""
+        def digest(value):
+            return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+        asked = digest(request)
+        key = digest(["error", outcome] if failed else [request, outcome])
+        new = asked != self._last_request and key not in self._seen
+        self._last_request = asked
+        self._seen.add(key)
+        return new
+
+    def unanswered(self, stage, issue) -> None:
+        """Neither a wrong decision nor a step. Keeps the feedback, evidence and failure count as they were."""
+        self.outages += 1
+        record(stage, issue)
+
+    def _block(self, data) -> str:
+        reason = _text(data.get("reason"), 400)
+        if self.autonomous and not self.pushed_back and self.push_backs < 3:
+            self.pushed_back = True
+            self.push_backs += 1
+            self.state.assume(["Open question, continued without an answer: " + reason])
+            raise Rejection("unattended", "Nobody can answer. Choose a conventional default and continue. Repeat "
+                            "blocked only for an irreversible or unauthorized step, or if nothing useful can be done.",
+                            reason)
+        self.state.stop = reason
+        return "blocked"
 
     def context(self) -> str:
         return json.dumps(dict(active_item=self.item or None, previous_objective=self.objective,
@@ -289,6 +342,7 @@ class Director:
         issue = problem(stage, error)
         self.refusals = (self.refusals + [issue.code])[-6:]
         self.failures += 1
+        self.outages = 0
         self.report("Decision rejected: " + record(stage, issue))
         if self.failures >= 3:
             self.feedback += " Change approach. Use one targeted inspection or a different pending output."
@@ -311,10 +365,9 @@ class Director:
         """Only the latest successful content observation can certify a delivery."""
         self.tool_result = observation
         self.batch_lines.clear()
-        if name in ("bash", "powershell") and result.get("error") in (
-            "command timed out", "command interrupted or timed out, inspect effects before retrying"
-        ) and self.tool:
-            self.timed_out.add((name, self.tool[1].get("command", "")))
+        if name not in READ_ONLY and unclear(result) and self.tool:
+            if name in COMMANDS:
+                self.timed_out.add((name, self.tool[1].get("command", "")))
             self.inspect_timeout = True
         elif (name in ("read", "grep", "find", "ls") and "error" not in result
               and (isinstance(result.get("text"), str) or isinstance(result.get("entries"), list))):
@@ -334,7 +387,8 @@ class Director:
             self.report("Document scan timed out. Narrow the paths or pages. Do not repeat this scan.")
             return
         if self.inspect_timeout:
-            self.report("Command timed out. Inspect effects with read, grep, find or ls before a smaller operation.")
+            self.report(("Command timed out." if result.get("error") in TIMEOUTS else "Effects of the last request unclear.")
+                        + " Inspect effects with read, grep, find or ls before a smaller operation.")
             return
         self.report(f"Workspace {name} returned " + ("an error." if "error" in result else "an observation.")
                     + (" Inspect actual content before receipts." if self.needs_inspection else ""))
@@ -430,6 +484,7 @@ class Director:
         self.batch_lines.clear()
         self.tool_plan = plan
         self.tool, self.tool_result = plan[0] if plan else None, ""
+        self.rounds = 0 if "copies" in data or any(n in ("write", "edit") for n, _ in plan) else self.rounds + 1
         self.copies = dict(data.get("copies", {}))
         self.documents = data.get("documents")
         self.feedback = ""
@@ -470,6 +525,17 @@ class Director:
         return self._inspect(data, plan) if plan else "declare"
 
     def decide(self, data: dict, *, checks=None) -> str:
+        assumed = data.pop("assumptions", [])
+        if not isinstance(assumed, list) or len(assumed) > 16:
+            raise Rejection("assumptions", "assumptions must be a list of up to 16 short texts")
+        assumed = [_text(a, 400, "assumption") for a in assumed]
+        outcome = self._decide(data, checks)
+        if outcome != "blocked":
+            self.pushed_back = False
+        self.state.assume(assumed)
+        return outcome
+
+    def _decide(self, data: dict, checks) -> str:
         """Validate the entire transition before changing the checklist or accepting evidence."""
         state = self.state
         decision = data.get("decision")
@@ -485,8 +551,7 @@ class Director:
                 or "gui" in data and decision != "assign"):
             raise Rejection("mixed_modes", "use one tool, batch, copies, documents or GUI assignment")
         if decision == "blocked":
-            state.stop = _text(data.get("reason"), 400)
-            return "blocked"
+            return self._block(data)
         if self.tools and decision == "assign" and not modes:
             gui = data.get("gui")
             if not isinstance(gui, dict) or gui.get("reason") not in GUI_REASONS:
@@ -573,6 +638,8 @@ class Director:
                     raise Rejection("duplicate_return", "trailing newline already submits the input")
         state._commit_outputs(data, outputs)
         state._learn(facts)
+        if checked:
+            self.rounds = 0
         for key, evidence in checked.items():
             state._accept(key, evidence)
             if state.journal:
@@ -606,7 +673,7 @@ class Director:
         self.ready = False
         decision = data.get("decision")
         if decision == "blocked":
-            state.stop = _text(data.get("reason"), 400)
+            self._block(data)
             return False
         forbidden = {"deliverables", "children", "steps", "operations", "navigation", "tool", "gui", "batch", "copies", "documents"}
         if decision not in ("complete", "continue") or data.keys() & forbidden:

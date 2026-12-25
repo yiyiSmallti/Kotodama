@@ -76,9 +76,9 @@ from kotodama_model.computer_use import (  # noqa: E402
     uses_pixels,
 )
 from kotodama_model.documents import scan_request, next_scan  # noqa: E402
-from kotodama_model.feedback import Rejection, record, workspace_issue  # noqa: E402
+from kotodama_model.feedback import Outage, Rejection, record, refused, workspace_issue  # noqa: E402
 from kotodama_model.delivery import COMMANDS, READ_ONLY, verified_copies  # noqa: E402
-from kotodama_model.guide import PLANS, Guide, text_model  # noqa: E402
+from kotodama_model.guide import DIRECT_S, PLANS, TIMEOUT_S, Guide, text_model  # noqa: E402
 from kotodama_model.llm import APIS, Model  # noqa: E402
 from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
 from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
@@ -87,6 +87,9 @@ from kotodama_model.stuck import LoopBlocked, Tried, visual_change  # noqa: E402
 from kotodama_model.task import HANDOVER_ROUNDS, OPERATOR, PLAN_LIFETIME, REPLAN_AFTER, REVIEW_AFTER, TaskState  # noqa: E402
 
 log = logging.getLogger("vllm_sensevoice")
+
+OUTAGES = 5  # requests in a row that the directing model may leave unanswered
+RETRY_S = 2.0  # before asking it again; doubles each time
 
 # (label, jpeg) images + prompt -> the model's reply, parsed or as text
 Brain = Callable[[list[tuple[str, bytes]], str], Awaitable["Reply | str"]]
@@ -453,7 +456,7 @@ class VisionAgent(Session):
             if self.max_steps and steps >= self.max_steps:
                 state.stop = "Task unfinished. The step limit was reached."
                 break
-            if steps:
+            if steps and not (self.guide and self.guide.director and self.guide.director.outages):
                 state.tick(progress)
             progress = state.progress
             steps += 1
@@ -465,12 +468,17 @@ class VisionAgent(Session):
                 if state.idle >= REVIEW_AFTER * 2:
                     state.stop = ("Task paused. No valid director progress within the idle budget."
                                   if self.guide.director.failures else
-                                  "Task paused. No new facts or delivery evidence after repeated direction.")
+                                  "Task paused. The same steps or errors kept repeating without anything new.")
                     break
                 if await self.directed_step(frame, history):
                     success = True
-                    await self.say(self.masked(state.feedback))
+                    said = state.feedback
+                    if state.assumptions:
+                        said += "\nAssumptions:\n" + "\n".join("- " + a for a in state.assumptions)
+                    await self.say(self.masked(said))
                     break
+                if self.guide.director.outages:
+                    steps -= 1  # nothing was decided
                 continue
             if planning and (target := state.repair_target):
                 await self.repair_output(target, history)
@@ -751,7 +759,6 @@ class VisionAgent(Session):
         scan = director.documents
         reading_documents = scan is not None
         incremental = bool(copies and director.selection.rules)
-        initial_index_size = len(director.selection.rows)
         verified_slots = 0
         indexed = 0
 
@@ -764,13 +771,15 @@ class VisionAgent(Session):
             director.tool = name, args
             director.tool_count += 1
             mutating = name not in READ_ONLY
+            request = [name, args]
             try:
                 result = await self.workspace_call(name, args)
                 if not current():
                     return
                 if mutating:
                     state.receipts.clear()
-                    state.min_frame = max(state.min_frame, (self.latest_frame or frame).seq + 1)
+                    # The result is the evidence. Files can change without a new picture ever coming.
+                    director.old_screen = (self.latest_frame or frame).seq
                 if name in ("write", "edit") and "error" not in result:
                     if result.get("verified") is not True:
                         result = {"error": "write verification failed"}
@@ -796,6 +805,10 @@ class VisionAgent(Session):
             if not reading_documents:
                 director.exchange.record(ids, observation[:16000])
             ok = "error" not in result and (name not in COMMANDS or result.get("exit_code") == 0)
+            outcome = result if ok else result.get("error") or [result.get("exit_code"), result.get("stderr"),
+                                                                result.get("stdout")]
+            if director.novel(request, outcome, failed=not ok):
+                state.idle = 0
             if ok and mutating and not reading_documents:
                 director.selection.empty_scans.clear()
                 director.selection.empty_streak = 0
@@ -827,8 +840,6 @@ class VisionAgent(Session):
             if director.selection.empty_streak:
                 log.info("empty document scope %d", director.selection.empty_streak)
             director.exchange.record([], "\n".join(observations)[-16000:])
-        if len(director.selection.rows) > initial_index_size:
-            state.idle = 0
         if indexed:
             log.info("workspace indexed excerpts %d", indexed)
         if len(plan) > 1:
@@ -838,11 +849,9 @@ class VisionAgent(Session):
         director.observe_tool(name, result, "\n".join(observations)[-36000:])
         if failure:
             director.feedback = failure
-        scan_timeout = reading_documents and result.get("error") in (
-            "command timed out", "command interrupted or timed out, inspect effects before retrying")
-        if (mutating and name != "read" and "error" in result
-                and not director.inspect_timeout and not scan_timeout):
-            state.stop = "Workspace request declined or failed. Check before attempting again."
+        if mutating and refused(result):
+            state.stop = "Workspace request declined. Check before attempting again."
+            return
         if reading_documents:
             director.needs_inspection = True
         if incremental and verified_slots != len(copies):
@@ -893,6 +902,8 @@ class VisionAgent(Session):
                 if decision.get("receipts") and await self.screen_moved(frame):
                     raise Rejection("stale_receipt", "Receipt screen changed, inspect the latest frame.")
                 outcome = director.decide(decision, checks=checks)
+                if outcome != "review":  # else the verdict is still to come
+                    director.outages = 0
                 log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
                 if outcome in ("blocked", "declare"):
                     return False
@@ -906,9 +917,18 @@ class VisionAgent(Session):
                 if outcome == "review":
                     stage = "review"
                     verdict = await self.guide.direct(frame, history, final=True)
+                    director.outages = 0
                     if await self.screen_moved(frame):
                         raise Rejection("stale_review", "Screen changed during final review. Verify again.")
                     return director.review(verdict)
+            except Outage as error:
+                director.unanswered(stage, error)
+                director.auto_review = stage == "review"  # all was accepted; only the verdict is missing
+                if director.outages >= OUTAGES:
+                    state.stop = f"Task paused. The guide model gave no answer {OUTAGES} times in a row."
+                else:
+                    await asyncio.sleep(min(30.0, RETRY_S * 2 ** (director.outages - 1)))
+                return False
             except ValueError as error:
                 director.reject(stage, error)
                 log.info("director rejected decision")
@@ -988,6 +1008,8 @@ class VisionAgent(Session):
                 director.material = frame.jpeg
             elif op.action != "scroll":
                 director.material = None
+            if state.outcome != "no_change" and director.novel(["gui", op.action, op.target, op.args]):
+                state.idle = 0
             director.sent(op, state.outcome or "sent")
         return False
 
@@ -1636,6 +1658,13 @@ if __name__ == "__main__":
                     help="async planning (default), legacy hints or experimental direction of long tasks")
     ap.add_argument("--guide-llm", help="its base URL, if not that of --llm; its key: $KOTODAMA_GUIDE_KEY")
     ap.add_argument("--guide-api", choices=["auto", *APIS], default="auto")
+    ap.add_argument("--guide-max-tokens", type=int, default=4096,
+                    help="per answer of the guide, thinking and scripts included (default: %(default)s)")
+    ap.add_argument("--guide-timeout", type=float, metavar="SECONDS",
+                    help="for one answer of the guide (default: 240 with --guide-mode director, otherwise 45)")
+    ap.add_argument("--autonomous", action="store_true",
+                    help="director: nobody is there to ask; go on with conventional defaults and report them at the end. "
+                         "Approvals stay as they are")
     ap.add_argument("--guide-effort", help="as --reasoning-effort")
     ap.add_argument("--memory", metavar="DIR", help="learn from what is done, and keep it in this directory")
     ap.add_argument("--verbose", action="store_true", help="log the model's replies, what it types included")
@@ -1646,6 +1675,13 @@ if __name__ == "__main__":
         ap.error("--delivery-seconds cannot be negative")
     if a.guide_mode == "director" and not a.guide_model:
         ap.error("--guide-mode director requires --guide-model")
+    if a.autonomous and a.guide_mode != "director":
+        ap.error("--autonomous requires --guide-mode director")
+    if a.guide_timeout is not None and not 0 < a.guide_timeout < float("inf"):
+        ap.error("--guide-timeout must be positive")
+    if a.guide_max_tokens < 1:
+        ap.error("--guide-max-tokens must be positive")
+    guide_timeout = a.guide_timeout or (DIRECT_S if a.guide_mode == "director" else TIMEOUT_S)
     if a.reflex_check_tokens is not None and a.reflex_check_tokens < 1:
         ap.error("--reflex-check-tokens must be positive")
     if a.verbose:
@@ -1657,6 +1693,7 @@ if __name__ == "__main__":
     guide_ask = a.guide_model and text_model(
         a.guide_llm or a.llm, a.guide_model, api=a.guide_api if a.guide_llm else a.api,
         api_key=os.environ.get("KOTODAMA_GUIDE_KEY"), reasoning_effort=a.guide_effort,
+        max_tokens=a.guide_max_tokens, timeout=max(120, guide_timeout + 10),  # the guide's own deadline comes first
     )  # fmt: skip
     memory = None
     if a.memory:
@@ -1672,7 +1709,8 @@ if __name__ == "__main__":
         if a.reflex and a.reflex_check_tokens:
             check_condition = staticmethod(text_model(a.llm, a.model, api=a.api, max_tokens=a.reflex_check_tokens,
                                                      reasoning_effort=a.reasoning_effort))
-        make_guide = staticmethod(lambda: Guide(guide_ask, planning=a.guide_mode == "plan",
+        make_guide = staticmethod(lambda: Guide(guide_ask, timeout_s=guide_timeout, autonomous=a.autonomous,
+                                              planning=a.guide_mode == "plan",
                                               directing=a.guide_mode == "director", delivery_seconds=a.delivery_seconds)) if guide_ask else None
         learned = memory
         brain = staticmethod(

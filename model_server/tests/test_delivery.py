@@ -1,5 +1,4 @@
 """Tool batches, source arbitration and deterministic delivery through the real bridge."""
-import asyncio
 import json
 import shutil
 import subprocess
@@ -152,9 +151,6 @@ def test_independent_challenge_precedes_dispatch_and_auto_review():
         digest = "f" * 64
         stdout = "".join(f"{k} {digest} {digest}\n" for k in COPIES)
         await gw.send(type="workspace_result", req_id=req["req_id"], result=dict(exit_code=0, stdout=stdout))
-        while agents[0].state.min_frame < 2:
-            await asyncio.sleep(0.001)
-        await show(screen())
         assert (await gw.recv("text"))["text"] == "verified"
         await gw.recv("turn_done")
 
@@ -264,9 +260,6 @@ def test_document_paging_has_a_hard_stop_without_model_turns():
             assert len(prompts) == 1
             page = json.dumps(dict(offset=i, next=i + 1, total=10, rows=[[str(i), "example"]]))
             await gw.send(type="workspace_result", req_id=req["req_id"], result=dict(exit_code=0, stdout=page))
-        while not agents[0].guide.director.tool_result:
-            await asyncio.sleep(.001)
-        await show(screen())
         await gw.recv("escalate")
         await gw.recv("turn_done")
         assert len(prompts) == 2 and "Executed 6" in prompts[1]
