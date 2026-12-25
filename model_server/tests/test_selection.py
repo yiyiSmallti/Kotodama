@@ -1,6 +1,5 @@
 """File selection contracts, per-item review and incremental verified delivery."""
 
-import asyncio
 import io
 import json
 import shlex
@@ -149,9 +148,6 @@ def test_partial_approval_and_per_item_reopen(second_fails):
         page = json.dumps(dict(rows=[["in/a", "approved document"]], next=None))
         await gw.send(type="workspace_result", req_id=req["req_id"], result=dict(exit_code=0, stdout=page))
         state = agents[0].state
-        while state.min_frame < 2:
-            await asyncio.sleep(.001)
-        await show(screen())
         for i, k in enumerate("ab"):
             req = await gw.recv("workspace_call")
             assert json.loads(shlex.split(req["args"]["command"])[-1]) == [[k, "in/" + k, "out/" + k]]
@@ -164,10 +160,6 @@ def test_partial_approval_and_per_item_reopen(second_fails):
             if i and second_fails:
                 result = dict(exit_code=1, stdout="")
             await gw.send(type="workspace_result", req_id=req["req_id"], result=result)
-            if not second_fails or i:
-                while agents[0].guide.director.tool is not None:
-                    await asyncio.sleep(.001)
-                await show(screen())
         if second_fails:
             await gw.recv("escalate")
             assert set(state.inspected) == {"a"}

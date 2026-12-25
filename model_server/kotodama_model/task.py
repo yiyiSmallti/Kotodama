@@ -363,6 +363,7 @@ class TaskState:
         self.checked_at = 0
         self.receipts: dict[str, str] = {}
         self.facts: dict[str, str] = {}
+        self.assumptions: list[str] = []
         self.stop = ""
         self.feedback = ""
         self.focus: dict[str, str] = {}
@@ -399,12 +400,16 @@ class TaskState:
         new.failures = self.failures.copy()
         new.inventory, new.inventory_fixed = self.inventory, self.inventory_fixed
         new.selection_rules = self.selection_rules.copy()
+        new.assumptions = self.assumptions.copy()
         new.journal = self.journal
         new.min_frame = self.min_frame
         if new.journal:
             new.journal.begin_review()
             new.journal.question = "Resume after a pause. Verify the current state and replan unfinished work."
         return new
+
+    def assume(self, items: list[str]) -> None:
+        self.assumptions = list(dict.fromkeys([*self.assumptions, *items]))[-16:]
 
     def record_action(self, action: dict, before: int, result: dict) -> None:
         if action["type"] == "wait":

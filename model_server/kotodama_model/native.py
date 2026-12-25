@@ -22,7 +22,8 @@ Preserve original names
 if requested. Do not wait for harder choices. A separate reviewer checks each selection.
 Use precise comparisons against competing versions. Never treat a filename as content proof.
 Prefer targeted documents over custom scripts and repeated listings. Commands run in the client
-workspace, require approval and have 20 seconds. After a command timeout inspect effects first.
+workspace, require approval and have 20 seconds. Keep the arguments of one write or command under 4000
+characters, or a gateway policy may block them and end the task. Divide a long program into modules. After a command timeout inspect effects first.
 Send up to six independent workspace calls together when arguments are known. Other functions
 are single decisions except multiple copy_file calls. Never mix control functions and tools.
 Use delegate_gui only where necessary. Check actual outputs before request_review. Only an
@@ -32,6 +33,7 @@ independent review may finish. If user input is indispensable use report_blocked
 STR = {"type": "string"}
 INT = {"type": "integer"}
 BOOL = {"type": "boolean"}
+PAST_CHARS = 48000  # of earlier exchanges sent along; whole ones only, the newest always
 CLICKS = ("left_click", "right_click", "double_click", "left_click_drag")
 ACTIONS = (*CLICKS, "key", "type", "scroll")
 GUI_REASONS = ("visual_only", "user_required", "missing_capability")
@@ -60,6 +62,7 @@ def functions(d):
                   write=dict(path=STR, content=STR), edit=dict(path=STR, old=STR, new=STR),
                   bash=dict(command=STR), powershell=dict(command=STR))
     opened = bool(d.state.deliverables)
+    assumed = {"assumptions": array(STR)} if d.autonomous else {}
     for name, props in fields.items():
         if d.reserved and d.selection.rows and name in ("ls", "find"):
             continue
@@ -88,7 +91,7 @@ def functions(d):
             "May repeat unchanged roots to add rules after reading criteria. Optional input_paths "
             "recursively indexes named authorized input directories or documents in the same call.",
             dict(outputs=array(obj(dict(id=STR, target=STR, collection=BOOL), ["id", "target"])),
-                 **options), ["outputs"])
+                 **options, **assumed), ["outputs"])
     if opened:
         pending = (d.selection.rules.keys() | d.state.deliverables.keys()) - d.state.inspected.keys()
         pending -= d.state.inventory.collections
@@ -113,7 +116,7 @@ def functions(d):
                 (["item"] if len(items) > 1 else []) + ["reason", "objective", "until", "operations"])
         add("request_review", "Request a final audit after verification. For a non-copy output give its ID "
             "and evidence from current readback. Multiple receipts require exact target | check quotes.",
-            dict(receipts=array(obj(dict(id=STR, content=STR, quote=STR), ["id", "content"]))))
+            dict(receipts=array(obj(dict(id=STR, content=STR, quote=STR), ["id", "content"])), **assumed))
         if d.needs_inspection or d.selection.rules.keys() - d.state.inventory.children.keys():
             result.pop("request_review")
     return result
@@ -159,19 +162,45 @@ class Exchange:
     def __init__(self):
         self.calls = []
         self.results = {}
+        self.past = []  # (calls, results, feedback) of the exchanges before, oldest first
+        self._renamed = 0
 
     def history(self, api, feedback, mask):
-        if not self.calls:
-            return []
+        """This task's calls and results so far. The current exchange joins the past ones."""
+        if self.calls:
+            # Some servers number the calls of each reply from zero.
+            past = {c["id"] for calls, _, _ in self.past for c in calls}
+            own = {c["id"] for c in self.calls}
+            names = {}
+            for name in own:
+                names[name] = name
+                while names[name] in past or names[name] != name and names[name] in own:
+                    self._renamed += 1
+                    names[name] = f"call_{self._renamed}"
+            self.past.append(([dict(c, id=names[c["id"]]) for c in self.calls],
+                              {names[k]: v for k, v in self.results.items()}, feedback))
+            self.calls, self.results = [], {}
+        kept, size = [], 0
+        for exchange in reversed(self.past):
+            messages = self._render(api, exchange, mask)
+            size += len(json.dumps(messages, ensure_ascii=False))
+            if kept and size > PAST_CHARS:
+                break
+            kept.append(messages)
+        del self.past[:len(self.past) - len(kept)]
+        return [m for messages in reversed(kept) for m in messages]
+
+    @staticmethod
+    def _render(api, exchange, mask):
+        made, results, feedback = exchange
         history = []
-        calls = [dict(c, function=dict(c["function"], arguments=mask(c["function"]["arguments"])))
-                 for c in self.calls]
+        calls = [dict(c, function=dict(c["function"], arguments=mask(c["function"]["arguments"]))) for c in made]
         if api == "chat":
             history.append(dict(role="assistant", content=None, tool_calls=calls))
         for c in calls:
             key = c["id"]
-            skipped = "Not executed. Batch stopped or choice withheld." if self.results else feedback
-            result = mask(self.results.get(key) or skipped or "Not executed. Check the current task state.")
+            skipped = "Not executed. Batch stopped or choice withheld." if results else feedback
+            result = mask(results.get(key) or skipped or "Not executed. Check the current task state.")
             if api == "chat":
                 history.append(dict(role="tool", tool_call_id=key, content=result))
             else:
@@ -264,7 +293,7 @@ class Exchange:
                 data["documents"] = dict(paths=a["input_paths"], recursive=True)
             if a.get("rules"):
                 data["rules"] = {k: v["criterion"] for k, v in by_id(a["rules"]).items()}
-            return data
+            return dict(data, assumptions=a["assumptions"]) if a.get("assumptions") else data
         if name == "delegate_gui":
             if "item" not in a:
                 a["item"], = allowed[name]["parameters"]["properties"]["item"]["enum"]
@@ -276,5 +305,6 @@ class Exchange:
                     raise Rejection("receipt_id", "unknown receipt")
                 receipts[key] = dict(target=state.deliverables[key], content=info["content"],
                                      matches=True, check="inspected", quote=info.get("quote"))
-            return dict(decision="review", receipts=receipts)
+            data = dict(decision="review", receipts=receipts)
+            return dict(data, assumptions=a["assumptions"]) if a.get("assumptions") else data
         return dict(decision="blocked", reason=a["reason"])
