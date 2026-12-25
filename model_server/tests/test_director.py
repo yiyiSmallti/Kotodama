@@ -187,6 +187,8 @@ def test_invalid_worker_turn_stops_queued_calls(mode):
         assert (await gw.recv("escalate"))["reason"]=="check focus"
         await gw.recv("turn_done")
         assert len(seen)==2
+        if mode == "facts":
+            assert "unexpected_checkpoint" in seen[-1] and "not visible" in seen[-1]
         assert agents[0]._paused.actions == 0 and not agents[0]._paused.inspected
 
     play(brain,script,make_guide=staticmethod(lambda: Guide(ask,directing=True)))

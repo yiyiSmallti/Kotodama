@@ -10,7 +10,7 @@ from .computer_use import Call, Reply
 from .task import TaskState, _mapping, _text, _PROOF
 from .workspace import instructions
 from .delivery import READ_ONLY, copy_plan, requests
-from .native import CLICKS, GUI_HINT, GUI_REASONS, Exchange
+from .native import CLICKS, GUI_HINT, GUI_REASONS, MAX_GUI_OPERATIONS, Exchange
 from .feedback import Rejection, problem, record
 from .documents import scan_request
 from .selection import Selection
@@ -551,9 +551,12 @@ class Director:
             delegated = "navigation" in data
             raw = data.get("operations", [])
             controls = data.get("navigation", [])
+            limit = 8 if delegated else MAX_GUI_OPERATIONS
             if (not isinstance(controls, list) or len(controls) > 6 or not isinstance(raw, list)
-                    or len(raw) > (8 if delegated else 4) or not (raw or controls or plan)):
-                raise Rejection("operation_count", "supply up to 6 navigation controls and 8 ordered operations")
+                    or len(raw) > limit or not (raw or controls or plan)):
+                hint = ("Supply up to 6 navigation controls and 8 ordered operations, at least one action."
+                        if delegated else f"Supply 1..{limit} ordered operations. Split longer sequences at a checkpoint.")
+                raise Rejection("operation_count", hint)
             navigation = [Operation.parse(c) for c in controls]
             if any(c.action not in ("left_click", "double_click", "scroll") for c in navigation):
                 raise Rejection("unsafe_navigation", "only named clicks and scrolls for navigation")

@@ -35,6 +35,7 @@ BOOL = {"type": "boolean"}
 CLICKS = ("left_click", "right_click", "double_click", "left_click_drag")
 ACTIONS = (*CLICKS, "key", "type", "scroll")
 GUI_REASONS = ("visual_only", "user_required", "missing_capability")
+MAX_GUI_OPERATIONS = 4
 GUI_HINT = ("Use action and target only for " + ", ".join(CLICKS)
             + ". For key add keys (array), for type add text, for scroll add direction and amount (1..20). "
               "No coordinates, waits, app names as actions or unrelated arguments.")
@@ -106,9 +107,9 @@ def functions(d):
                           keys=array(STR), text=STR, direction=dict(type="string", enum=["up", "down", "left", "right"]),
                           amount=INT), ["action", "target"])
             add("delegate_gui", "Only for a necessary visual step. Use the group ID for research. "
-                "Supply 1..8 ordered operations with visible named targets. " + GUI_HINT,
+                f"Supply 1..{MAX_GUI_OPERATIONS} ordered operations with visible named targets. " + GUI_HINT,
                 dict(item=dict(type="string", enum=items), reason=dict(type="string", enum=list(GUI_REASONS)),
-                     objective=STR, until=STR, operations=array(op)),
+                     objective=STR, until=STR, operations=dict(array(op), minItems=1, maxItems=MAX_GUI_OPERATIONS)),
                 (["item"] if len(items) > 1 else []) + ["reason", "objective", "until", "operations"])
         add("request_review", "Request a final audit after verification. For a non-copy output give its ID "
             "and evidence from current readback. Multiple receipts require exact target | check quotes.",

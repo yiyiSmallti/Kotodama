@@ -949,7 +949,9 @@ class VisionAgent(Session):
                     log.info("director checkpoint %s", status)
                     director.report(observation)
                     return False
-                raise ValueError(observation)
+                raise Rejection("unexpected_checkpoint",
+                                "Worker returned an observation instead of the authorized step. "
+                                "Inspect the current frame and revise the target.", observation)
             op, call = director.bind(reply)
             if time.monotonic() - director.issued >= PLAN_LIFETIME:
                 raise Rejection("expired", "Assignment expired. Inspect the latest screen.")

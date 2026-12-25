@@ -234,3 +234,24 @@ def test_gui_exposes_current_targets_and_recovers_without_guessing_actions():
     data = d.exchange.decision([call("fixed", "delegate_gui", **request)], allowed, d)
     assert data["item"] == "reports"
     assert d.decide(data) == "assign" and d.active
+
+
+def test_native_gui_count_matches_contract_and_correction():
+    d = Director(TaskState())
+    d.tools = {"read"}
+    d.decide(dict(decision="declare", deliverables={"out": "report"}))
+    allowed = functions(d)
+    schema = allowed["delegate_gui"]["parameters"]["properties"]["operations"]
+    assert (schema["minItems"], schema["maxItems"]) == (1, 4)
+    assert "1..4" in allowed["delegate_gui"]["description"]
+    for count in (0, 5, 4):
+        req = call("gui", "delegate_gui", reason="visual_only", objective="inspect", until="visible",
+                   operations=[dict(action="left_click", target=f"row {i}") for i in range(count)])
+        data = d.exchange.decision([req], allowed, d)
+        if count == 4:
+            assert d.decide(data) == "assign" and len(d.operations) == 4
+        else:
+            with pytest.raises(ValueError, match=r"1\.\.4") as exc:
+                d.decide(data)
+            d.reject("contract", exc.value)
+            assert "operation_count" in d.feedback and not d.active
