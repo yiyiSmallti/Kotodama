@@ -118,7 +118,7 @@ def direction(tools: set[str]) -> str:
     if tools:
         goal = _GOAL + (_RULES if "bash" in tools else _GROUP)
         return (_ROLE + goal + instructions(tools)
-                + "\nGUI exception only. Add gui to this example.\n" + _GUI + _END)
+                + "\nGUI steps only. Add gui to this example.\n" + _GUI + _END)
     return (_ROLE + "Delegate a complete\nsubtask up to the next real decision or inspection. "
             + _GOAL + _GROUP + _GUI + _DESKTOP + _END)
 

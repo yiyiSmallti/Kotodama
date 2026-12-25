@@ -12,6 +12,17 @@ TOOLS = {
 }
 
 
+# Shared by the JSON and the native function prompts.
+PACE = """
+Explore in bulk, produce early. Combine related lookups into one batch or command, and do not list or
+read again what is already known. Once the evidence suffices, write the actual output and verify it.
+Work with the visual worker. When the task involves a desktop application's interface, browser
+interaction, filling in a form or checking the final visual layout, hand that step over promptly to be
+carried out and checked on screen. Files, computation and text checks stay with tools. A handoff grants no
+new permission: submit or send only what the user asked for.
+"""
+
+
 def instructions(names: set[str]) -> str:
     if not names:
         return ""
@@ -60,12 +71,12 @@ receipts including the active leaf. Include the exact output line as "quote" in 
 Use {"decision":"review","receipts":{...}} when all leaves are covered. Coverage of parent groups
 is checked in the independent final review. Never self-certify.
 
-ONLY for a necessary GUI interaction, replace tool with "gui":{"reason":"visual_only","detail":
+For a step that needs the GUI, replace tool with "gui":{"reason":"visual_only","detail":
 "what cannot be done with the available tools"}, plus operations and optional navigation as below.
 Reasons are visual_only (application state or layout), user_required (explicit UI requirement),
 or missing_capability (no permitted tool can perform this step). Delegate only this bounded GUI
 subtask. Return to tools as soon as possible. No GUI fallback for refused access or approvals.
-""" + ("""
+""" + PACE + ("""
 For document selection START with "documents" on scoped input directories. It builds a persistent
 evidence table across calls, including ZIP members and DOCX body text. Use "recursive":true for
 an authorized input tree. Never scan the entire workspace or home. Reuse the table. Prefer targeted

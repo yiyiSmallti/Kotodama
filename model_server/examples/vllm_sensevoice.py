@@ -232,6 +232,7 @@ class VisionAgent(Session):
     brain: Brain
     asr: Asr | None = None
     max_steps = 50  # per turn; 0: no limit
+    director_steps = 200  # the same with a director: every workspace decision is a step too
     pixel_coords = False
     preroll_ms = 300
     reflex = False
@@ -1648,7 +1649,9 @@ if __name__ == "__main__":
     ap.add_argument("--reasoning-effort", help="passed on to the server; less thinking acts sooner")
     ap.add_argument("--delivery-seconds", type=int, default=600,
                     help="director planning horizon, seconds (0 disables time reserves)")
-    ap.add_argument("--max-steps", type=int, default=VisionAgent.max_steps, help="model calls per turn (default: %(default)s; 0: no limit)")
+    ap.add_argument("--max-steps", type=int,
+                    help=f"steps per turn (default: {VisionAgent.director_steps} with --guide-mode director, "
+                         f"otherwise {VisionAgent.max_steps}; 0: no limit)")
     ap.add_argument("--reflex", action="store_true",
                     help="let the model prepare actions that run by themselves once something happens on the screen")
     ap.add_argument("--reflex-check-tokens", type=int,
@@ -1681,6 +1684,9 @@ if __name__ == "__main__":
         ap.error("--guide-timeout must be positive")
     if a.guide_max_tokens < 1:
         ap.error("--guide-max-tokens must be positive")
+    steps_per_turn = a.max_steps
+    if steps_per_turn is None:  # an explicit 0 means no limit
+        steps_per_turn = VisionAgent.director_steps if a.guide_mode == "director" else VisionAgent.max_steps
     guide_timeout = a.guide_timeout or (DIRECT_S if a.guide_mode == "director" else TIMEOUT_S)
     if a.reflex_check_tokens is not None and a.reflex_check_tokens < 1:
         ap.error("--reflex-check-tokens must be positive")
@@ -1703,7 +1709,7 @@ if __name__ == "__main__":
 
     class Agent(VisionAgent):
         pixel_coords = pixels
-        max_steps = a.max_steps
+        max_steps = steps_per_turn
         reflex = a.reflex
         glance = staticmethod(text_model(a.llm, a.model, api=a.api, reasoning_effort=a.reasoning_effort))
         if a.reflex and a.reflex_check_tokens:

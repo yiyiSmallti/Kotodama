@@ -240,3 +240,13 @@ def test_tool_gui_tool_handoff_keeps_source_with_guide():
         assert len(brain.prompts) == 1 and "private source row" not in brain.prompts[0]
 
     play(brain, script, make_guide=staticmethod(lambda: Guide(ask, directing=True)))
+
+
+def test_both_workspace_prompts_share_the_pace_and_leave_the_desktop_one_alone():
+    from kotodama_model.director import direction
+    from kotodama_model.native import INSTRUCTION
+    from kotodama_model.workspace import PACE
+
+    for prompt in (INSTRUCTION, direction({"read"}), direction({"read", "bash"})):
+        assert prompt.count(PACE) == 1
+    assert PACE not in direction(set())  # there the visual worker does everything already
