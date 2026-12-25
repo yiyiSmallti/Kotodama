@@ -5,7 +5,7 @@ import json
 from .delivery import READ_ONLY
 from .feedback import Rejection
 from .task import _text
-from .workspace import TOOLS
+from .workspace import PACE, TOOLS
 
 
 INSTRUCTION = """Use workspace tools first. Send actual function calls, never calls in text.
@@ -26,9 +26,9 @@ workspace, require approval and have 20 seconds. Keep the arguments of one write
 characters, or a gateway policy may block them and end the task. Divide a long program into modules. After a command timeout inspect effects first.
 Send up to six independent workspace calls together when arguments are known. Other functions
 are single decisions except multiple copy_file calls. Never mix control functions and tools.
-Use delegate_gui only where necessary. Check actual outputs before request_review. Only an
+Use delegate_gui for steps that need the screen, available once outputs are declared. Check actual outputs before request_review. Only an
 independent review may finish. If user input is indispensable use report_blocked.
-"""
+""" + PACE
 
 STR = {"type": "string"}
 INT = {"type": "integer"}
@@ -109,7 +109,7 @@ def functions(d):
             op = obj(dict(action=dict(type="string", enum=list(ACTIONS)), target=STR,
                           keys=array(STR), text=STR, direction=dict(type="string", enum=["up", "down", "left", "right"]),
                           amount=INT), ["action", "target"])
-            add("delegate_gui", "Only for a necessary visual step. Use the group ID for research. "
+            add("delegate_gui", "For a step that needs the screen: application or browser interaction, forms, visual layout checks. Use the group ID for research. "
                 f"Supply 1..{MAX_GUI_OPERATIONS} ordered operations with visible named targets. " + GUI_HINT,
                 dict(item=dict(type="string", enum=items), reason=dict(type="string", enum=list(GUI_REASONS)),
                      objective=STR, until=STR, operations=dict(array(op), minItems=1, maxItems=MAX_GUI_OPERATIONS)),
