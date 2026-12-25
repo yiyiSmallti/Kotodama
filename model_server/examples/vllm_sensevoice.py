@@ -1633,7 +1633,7 @@ if __name__ == "__main__":
                     help="check only_if at native crop size with this token budget (e.g. 4 for a non-thinking model)")
     ap.add_argument("--guide-model", help="a large model for background guidance")
     ap.add_argument("--guide-mode", choices=["plan", "advice", "director"], default="plan",
-                    help="async planning (default), legacy hints or exclusive direction of long tasks")
+                    help="async planning (default), legacy hints or experimental direction of long tasks")
     ap.add_argument("--guide-llm", help="its base URL, if not that of --llm; its key: $KOTODAMA_GUIDE_KEY")
     ap.add_argument("--guide-api", choices=["auto", *APIS], default="auto")
     ap.add_argument("--guide-effort", help="as --reasoning-effort")
