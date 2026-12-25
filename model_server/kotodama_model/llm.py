@@ -160,13 +160,55 @@ class Model:
             if status not in (400, 422) or not self._adapt(message.lower(), body):
                 raise ApiError(status, message)
 
+    async def guide_turn(self, images, prompt, functions=(), history=()):
+        """Text reviews and native OpenAI calls share transport, never the GUI tool parser."""
+        original_api = self.api
+        while True:
+            api = self.api
+            if original_api != api:
+                # A retry after a Chat-to-Responses switch must not send Chat messages as input.
+                raise ValueError("provider switched APIs, refresh workspace context")
+            body = getattr(self, f"_{api}_body")([base64.b64encode(i).decode() for i in images], prompt)
+            if functions:
+                if api == "chat":
+                    body["messages"][:0] = history
+                    body["tools"] = [{"type": "function", "function": f} for f in functions]
+                elif api == "responses":
+                    body["input"][:0] = history
+                    body["tools"] = [dict(type="function", strict=False, **f) for f in functions]
+                else:
+                    raise ValueError("native workspace calls require Chat Completions or Responses")
+                body["tool_choice"] = "required"
+            status, answer = await self._post(self.url, self._headers, body)
+            if status < 300 and isinstance(answer, dict) and not answer.get("error"):
+                if not functions:
+                    text, _, complete = getattr(self, f"_read_{api}")(answer)
+                    return text if complete else ""
+                if api == "chat":
+                    choice = answer["choices"][0]
+                    if choice.get("finish_reason") not in ("stop", "tool_calls", None):
+                        raise ValueError("incomplete tool response")
+                    return choice["message"].get("tool_calls") or []
+                if answer.get("status") != "completed":
+                    raise ValueError("incomplete tool response")
+                if any(c.get("type") == "function_call" and c.get("status", "completed") != "completed"
+                       for c in answer["output"]):
+                    raise ValueError("incomplete function call")
+                return [dict(id=c["call_id"], type="function",
+                             function=dict(name=c["name"], arguments=c["arguments"]))
+                        for c in answer["output"] if c.get("type") == "function_call"]
+            error = answer.get("error", answer) if isinstance(answer, dict) else answer
+            message = str(error.get("message", error) if isinstance(error, dict) else error)[:500]
+            if status not in (400, 422) or not self._adapt(message.lower(), body):
+                raise ApiError(status, message)
+
     def _adapt(self, message: str, body: dict) -> bool:
         """Leaves out what the server refused; false if there is nothing to change."""
         if "max_completion_tokens" in message and "max_tokens" in body:
             self._max_tokens_name = "max_completion_tokens"
         elif "temperature" in message and self._temperature:
             self._temperature = False
-        elif "tool" in message and "reasoning_effort" in message and self.api == "chat" and self._by_api:
+        elif "tool" in message and "reasoning_effort" in message and self.api == "chat" and self._by_api and "tools" in body:
             # OpenAI's newer models do not think and take tools at once in this API.
             log.warning("no tools with reasoning_effort in chat completions; using the responses API")
             self.api = "responses"

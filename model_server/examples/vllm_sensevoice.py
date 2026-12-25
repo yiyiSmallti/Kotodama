@@ -25,8 +25,8 @@ More for things that the model alone is too slow for, or would learn anew each t
 * ``--reflex``: the model says what to do *once* something happens (``when``), and
   this server does it as soon as a frame shows it, without asking again.
 * ``--guide-llm``/``--guide-model``: a large, slow model watches in the background.
-  Its corrections, and what it notes as done and left to do, go into the next
-  prompt; the model that acts never waits for it.
+  Routing stays asynchronous with --reflex. For persistent work the guide can
+  take over failed repairs. Use --guide-mode advice for legacy hints.
 * ``--memory DIR``: lessons from what went wrong, and skills: steps that worked,
   done again without the model once the user approved them. See docs/memory.md.
 
@@ -75,12 +75,16 @@ from kotodama_model.computer_use import (  # noqa: E402
     to_action,
     uses_pixels,
 )
+from kotodama_model.documents import scan_request, next_scan  # noqa: E402
+from kotodama_model.feedback import Rejection, record, workspace_issue  # noqa: E402
+from kotodama_model.delivery import COMMANDS, READ_ONLY, verified_copies  # noqa: E402
 from kotodama_model.guide import PLANS, Guide, text_model  # noqa: E402
 from kotodama_model.llm import APIS, Model  # noqa: E402
 from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
 from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
 from kotodama_model.server import within  # noqa: E402
-from kotodama_model.stuck import LoopBlocked, Tried  # noqa: E402
+from kotodama_model.stuck import LoopBlocked, Tried, visual_change  # noqa: E402
+from kotodama_model.task import HANDOVER_ROUNDS, OPERATOR, PLAN_LIFETIME, REPLAN_AFTER, REVIEW_AFTER, TaskState  # noqa: E402
 
 log = logging.getLogger("vllm_sensevoice")
 
@@ -218,7 +222,7 @@ class Desk:
         return await self.agent.newer_frame(newer_than, timeout)
 
     async def act(self, action: dict, frame: Frame) -> dict:
-        return await self.agent.result_of(await self.agent.act(action, frame_seq=frame.seq))
+        return await self.agent.dispatch(action, frame)
 
 
 class VisionAgent(Session):
@@ -252,14 +256,18 @@ class VisionAgent(Session):
         }.get(self.platform)
         self.guide = self.make_guide() if self.make_guide else None
         if self.guide:
+            if self.guide.planning and self.instructions:
+                self.guide.extra += f"\nStanding instructions: {self.instructions}"
             if self.desktop:
                 self.guide.extra += f"\nTarget OS: {self.desktop}"
-            if self.reflex:
+            if self.reflex and not self.guide.directing:
                 self.guide.extra += PLANS
         self.tried = Tried(self.reflexes.busy)
         self._typed: list[str] = []
         self._cut_short: tuple[str, list[str]] | None = None  # goal and history of a turn that was interrupted
-        self._corrected = False  # by what the user said, not by a stop
+        self.state = TaskState()
+        self._resume: TaskState | None = None
+        self._paused: TaskState | None = None
         self._working: asyncio.Task | None = None
 
     # ---------------------------------------------------------------- input
@@ -288,11 +296,17 @@ class VisionAgent(Session):
         self.start_turn(self.task(text))
 
     async def on_end(self) -> None:
+        self._paused = self._resume = None
         if self.guide:
             self.guide.end()
 
     async def on_interrupt(self, reason: str) -> None:
-        self._corrected = reason in ("barge_in", "new_user_text")
+        self._paused = None
+        active = self._working and not self._working.done()
+        self._resume = self.state if active and reason in ("barge_in", "new_user_text") else None
+        self.reflexes.clear()
+        if self.guide:
+            self.guide.end()
 
     async def on_action_result(self, result: dict) -> None:
         fut = self._results.pop(result["action_id"], None)
@@ -304,6 +318,7 @@ class VisionAgent(Session):
     async def from_speech(self, pcm: bytes) -> None:
         text = (await asyncio.to_thread(self.asr, pcm)).strip()
         if not text:
+            self._resume = None
             await self.turn_done()
             return
         await self.transcript(text)
@@ -320,28 +335,53 @@ class VisionAgent(Session):
         last, self._working = self._working, asyncio.current_task()
         if last and last is not self._working and not last.done():
             await asyncio.wait({last}, timeout=1)  # it was cancelled, and may still be cleaning up
-        history: list[str] = []
-        self._typed: list[str] = []
-        cut_short, self._cut_short = self._cut_short if self._corrected else None, None
+        resume, self._resume = self._resume, None
+        paused, self._paused = self._paused, None
+        continuing = goal.strip() in ("/resume", "继续", "继续上次任务") and paused is not None
+        if goal.strip() == "/resume" and not continuing:
+            await self.say("No paused task in this session.")
+            await self.turn_done()
+            return
+        if goal.startswith("/new "):
+            goal, resume = goal[5:].strip(), None
+        cut_short, self._cut_short = self._cut_short if resume else None, None
+        history = cut_short[1][-6:] if cut_short else []
+        if continuing:
+            self.state = paused.resumed()
+        elif resume:
+            self.state = resume.corrected(goal)
+        else:
+            self.state = TaskState(goal)
+            self._typed = []
         if self.learned:
             await self.learned.turn(True)
         try:
-            await self.work(goal, history)
+            await self.work(self.state.goal, history)
+            if (self._working is asyncio.current_task() and self.state.stop and self.state.journal
+                    and not self.state.timed and not self._resume):
+                self._paused = self.state
+                if self.latest_frame:
+                    self.state.min_frame = max(self.state.min_frame, self.latest_frame.seq + 1)
         except asyncio.CancelledError:
-            if self._working is asyncio.current_task() or self._cut_short is None:
-                self._cut_short = self.masked(goal), [self.masked(h) for h in history]
+            if self._resume is self.state:
+                self._cut_short = self.masked(self.state.goal), [self.masked(h) for h in history]
             raise
         finally:
             if self._working is asyncio.current_task():
                 self.reflexes.clear()
                 if self.guide:
                     self.guide.end()
+                if not self._resume:
+                    self.state = TaskState()
             if self.learned:
                 await self.learned.turn(False)
                 if cut_short:  # only now is it known what must not be kept
                     before, did = self.masked(cut_short[0]), cut_short[1]
                     why, platform = f"the user stepped in and said: {self.masked(goal)}", self.stream.get("platform", "")
                     self.learned.later(lambda: self.learned.note(before, did, None, why, platform, self.session_id))
+
+            if self._working is asyncio.current_task() and not self._resume and not self._paused:
+                self._typed = []
 
     def masked(self, text: str) -> str:
         """Without what was typed: it may be a password, and what the task was is clear without it."""
@@ -373,15 +413,36 @@ class VisionAgent(Session):
         self.reflexes.clear()
         self.tried.clear()
         if self.guide:
-            self.guide.begin(goal)
+            self.guide.begin(goal, self.state, self.masked)
+        state = self.state
+        planning = self.guide and self.guide.planning
+        progress = state.progress
+        reviews = 0
+        recovering = False
+        redirected_at = None
         advised = False
         success = False
         steps = free = pressing = 0
         look_again = True
         while True:
-            if self.reflexes.armed and not look_again:
+            if state.stop:
+                break
+            if planning and len(history) > 256:
+                del history[:-128]  # Older observations are indexed by the session journal.
+            state.expire()
+            if state.reconsider.is_set():
+                self.reflexes.clear()
+                state.reconsider.clear()
+                look_again = True
+            # A one-off watch for a dialog or file load does not make the rest
+            # of a persistent task time-critical. Re-evaluate after firing or expiry.
+            armed = bool(self.reflexes.armed)
+            state.timed = state.inventory.live or armed
+            if armed and not look_again:
                 # Nothing to ask until something happens.
-                outcome = await self.reflexes.wait()
+                outcome = await self.until_replanned(self.reflexes.wait)
+                if not outcome:
+                    continue
                 if outcome.kind not in ("expiring", "elsewhere"):
                     await self.settle(outcome, history)
                 elif free < 100:  # only to look after the plan
@@ -390,13 +451,91 @@ class VisionAgent(Session):
                 look_again = True
                 continue
             if self.max_steps and steps >= self.max_steps:
-                trouble.append("it was not finished within the allowed number of steps")
+                state.stop = "Task unfinished. The step limit was reached."
                 break
+            if steps:
+                state.tick(progress)
+            progress = state.progress
             steps += 1
             frame = await self.wait_frame()
             if frame is None:
                 await self.say("I can't see the screen yet.")
                 break
+            if planning and self.guide.director:
+                if state.idle >= REVIEW_AFTER * 2:
+                    state.stop = ("Task paused. No valid director progress within the idle budget."
+                                  if self.guide.director.failures else
+                                  "Task paused. No new facts or delivery evidence after repeated direction.")
+                    break
+                if await self.directed_step(frame, history):
+                    success = True
+                    await self.say(self.masked(state.feedback))
+                    break
+                continue
+            if planning and (target := state.repair_target):
+                await self.repair_output(target, history)
+                recovering = False
+                look_again = True
+                continue
+            journal = state.journal
+            if (planning and journal and not state.timed and journal.due()
+                    and (state.deliverables or journal.question)):
+                explicit = bool(journal.question)
+                if frame.seq < state.min_frame:
+                    frame = await self.wait_frame(state.min_frame)
+                if not frame or frame.seq < state.min_frame:
+                    state.stop = "Task paused. No fresh screen for reflection."
+                    break
+                accepted = await self.guide.reflect(frame, history)
+                if not accepted and explicit and not state.stop:
+                    state.stop = "Task paused. No valid answer to the planning question."
+                if state.stop:
+                    break
+                if accepted:
+                    redirected_at = len(state.completed)
+                    state.reconsider.clear()  # No in-flight operator decision during a planning pause.
+                    frame = self.latest_frame or frame
+                    history.append("Stage reviewed. Check the current screen against the updated plan before acting.")
+            # New facts and rewritten plans are not evidence of a completed milestone.
+            # Ask for a concrete choice once per stalled stage, not on every action.
+            needs_direction = redirected_at != len(state.completed) and (
+                state.scrolls >= 3 or state.stage_rounds >= REPLAN_AFTER
+            )
+            if planning and not self.reflexes.armed and (state.idle >= REVIEW_AFTER or needs_direction):
+                if recovering:
+                    state.stop = "Task unfinished. No new evidence after recovery."
+                    break
+                redirected_at = len(state.completed)
+                recovering = state.idle >= REVIEW_AFTER
+                if self.reflex:
+                    self.guide.request_route()
+                    if recovering:
+                        state.idle = 0
+                else:
+                    if frame.seq < state.min_frame:
+                        frame = await self.wait_frame(state.min_frame)
+                        if not frame or frame.seq < state.min_frame:
+                            state.stop = "Task unverified. No fresh screen for recovery."
+                            break
+                    verdict = await self.guide.review(
+                        frame, history, "No progress. Check the actual current milestone against this screenshot. "
+                        "Advance with evidence if met. Otherwise choose a different, direct route, giving focus "
+                        "with an exact target, one next action and its expected effect. Avoid further blind scrolling."
+                    )
+                    if verdict == "complete" and frame.seq >= state.min_frame:
+                        success = True
+                        break
+                    if verdict == "unavailable" and not recovering:
+                        # An optional route check timing out does not invalidate the pending task.
+                        history.append("Route check unavailable. Inspect the target and try a different approach.")
+                    elif verdict != "continue":
+                        state.stop = state.stop or "Task unfinished. Recovery could not be verified."
+                        break
+                    if recovering:
+                        state.idle = 0
+                    frame = self.latest_frame or frame
+            elif not state.idle:
+                recovering = False
             useless = await asyncio.to_thread(self.tried.failed, frame.jpeg) if self.tried.suspects() else []
             stuck = [t for t in useless if not t.told]
             for t in stuck:
@@ -408,17 +547,20 @@ class VisionAgent(Session):
                 stuck.append(again)
                 log.info("typed %d times in a row: %s", again.times, self.masked(again.what))
             if self.guide:
-                # A moment later, so that not even sending it gets in the way of the request below.
                 urgent = bool(stuck) or len(trouble) > max(pressing, 1) and not advised
                 pressing = len(trouble)
-                did = [self.masked(h) for h in history]
+                did = [self.masked(h) for h in (history[-12:] if planning else history)]
                 about = [f"did nothing {t.times} times, and is blocked now: {t.what}" for t in useless]
                 if again:
                     about.append(f"typed {again.times} times in a row, and is blocked now: {again.what}")
                 about += [f"plan ready now: {r.label}" for r in self.reflexes.armed]
-                asyncio.get_running_loop().call_later(
-                    0.1, self.poke_for_turn, asyncio.current_task(), frame, did, urgent, [self.masked(a) for a in about]
-                )
+                about = [self.masked(a) for a in about]
+                if planning:
+                    self.guide.poke(frame, did, urgent or state.idle >= REPLAN_AFTER, about)
+                else:
+                    asyncio.get_running_loop().call_later(
+                        0.1, self.poke_for_turn, asyncio.current_task(), frame, did, urgent, about
+                    )
             advice = ""
             if self.guide:
                 outdated = bool(self.guide.screen) and await asyncio.to_thread(
@@ -426,7 +568,16 @@ class VisionAgent(Session):
                 )
                 advice = self.guide.advice(history, outdated)
             prompt = self.prompt(goal, history, notes, skills, useless, advice, again)
+            target = state.priority_issue
+            issue = state.delivery_issues.get(target)
+            current = state.current
             reply = await self.ask_unless_fired("screen", frame, prompt, history)
+            if state.stop:
+                break
+            if state.reconsider.is_set() or (current and not current.same_target(state.current)):
+                self.reflexes.clear()
+                look_again = True
+                continue
             if reply is None:
                 if self._asked_anew:
                     steps -= 1
@@ -435,31 +586,52 @@ class VisionAgent(Session):
             log.debug("replied %r, calls: %s%s", reply.text, "; ".join(map(str, reply.calls)) or "none",
                       f", then {reply.error}" if reply.error else "")
             look_again = False
-            if reply.text:
-                await self.say(reply.text)
             waiting = bool(self.reflexes.armed)
-            over = not reply.calls and not reply.error and bool(reply.text) and not waiting  # a plain answer
+            over = not reply.calls and not reply.error and bool(reply.text) and not waiting
+            ending = over or any(c.action in ("answer", "terminate") for c in reply.calls)
+            message = reply.text if ending else ""
+            if reply.text and not ending and not planning:
+                await self.say(reply.text)
             self._planned = acted = False
             gave_up = ""
             for index, call in enumerate(reply.calls):
+                if state.reconsider.is_set():
+                    break
                 if call.action in ("terminate", "answer"):
                     over = True
                     if call.action == "answer" and call.args.get("text"):
-                        await self.say(str(call.args["text"]))
+                        message = str(call.args["text"])
                     if call.args.get("status") == "failure":
                         gave_up = reply.text or str(call.args.get("text") or "the model gave up")
-                    success = not gave_up
                     break
+                if call.action == "checkpoint":
+                    try:
+                        if "reflect" in call.args and (len(reply.calls) != 1 or self.reflexes.armed):
+                            raise ValueError("request reflection alone and outside real-time watches")
+                        if "step_id" in call.args and (not current or not current.same_target(state.current)):
+                            raise ValueError("check the new milestone first")
+                        state.checkpoint(call.args, frame.seq)
+                        if state.journal and not state.timed and "reflect" not in call.args:
+                            state.journal.add("checkpoint", self.masked(str(call.args)), frame.jpeg)
+                    except ValueError as e:
+                        history.append(f"checkpoint rejected: {e}")
+                        look_again = True
+                        break
+                    if "step_id" in call.args or "reflect" in call.args:
+                        self.reflexes.clear()
+                        look_again = True
+                        break
+                    continue
                 if call.action == "disarm":
                     self.reflexes.clear()
                     continue
                 if call.action == "when" and self.reflex:
-                    self.drop_old_plans()
-                    self._planned = True
                     if not await self.arm(call, frame, history, acted):
+                        self.drop_old_plans()
                         trouble.append(history[-1])
                         look_again = True
                         break
+                    self._planned = True
                     continue
                 if call.action == "wait" and self.reflexes.armed:
                     continue  # for the plans, that is
@@ -467,10 +639,16 @@ class VisionAgent(Session):
                 acted = acted or call.action != "zoom" or bool(clicks_in(call))
                 try:
                     previous = reply.calls[index - 1] if index else None
+                    before = state.actions
                     done = await self.run_call(call, frame, history, previous)
+                    if target and issue and state.actions > before and call.action not in ("scroll", "mouse_move", "wait"):
+                        # Keep the issue the operator saw, even if an audit rephrased it.
+                        state.note_attempt(target, f"{self.masked(str(call))[:90]} (issue shown: {issue[:90]})")
                 except Overtaken:
                     break
                 if not done:
+                    if state.outcome != "failed":
+                        state.failed(call.action)
                     trouble.append(history[-1])
                     break
             else:
@@ -479,23 +657,406 @@ class VisionAgent(Session):
                     look_again = True
             if skills and acted and len(self._trace) >= 2 and not over:
                 await self.compare(skills)
+            if state.stop:
+                break
+            if state.repair_target:
+                continue
+            if over and not gave_up:
+                if frame.seq < state.min_frame:
+                    # This reply cannot have seen the result, even if do() already received it.
+                    after = await self.wait_frame(state.min_frame, timeout=1.5)
+                    if not after or after.seq < state.min_frame:
+                        state.stop = "Task unverified. No fresh screen after the last action."
+                        break
+                    history.append("Verify the last action on this new screen before reporting success.")
+                    look_again = True
+                    continue
+                if self._planned and self.reflexes.armed:
+                    # Arming and finishing in one reply cannot prove the event occurred.
+                    look_again = False
+                    continue
+                # An explicit finish on a later look retires any earlier watches.
+                self.reflexes.clear()
+                if self.guide and self.guide.needs_review:
+                    verdict = await self.guide.review(
+                        self.latest_frame or frame, history, f"Operator proposes completion. Answer: {message}"
+                    )
+                    if verdict == "continue":
+                        reviews += 1
+                        if reviews >= 3:
+                            state.stop = "Task unverified. " + state.feedback
+                            break
+                        look_again = True
+                        continue
+                    if verdict != "complete":
+                        state.stop = state.stop or "Task unverified. No valid final review."
+                        break
+                elif state.outcome == "failed":
+                    state.stop = "Task unverified. The last attempt failed."
+                    break
+                success = True
+                if message:
+                    await self.say(message)
             if gave_up:
                 word = None
                 if self.guide and not advised and not (self.max_steps and steps >= self.max_steps):
-                    # The model has given up, so nobody is kept waiting by this.
-                    word = await self.guide.last_word(frame, [self.masked(h) for h in history], gave_up)
                     advised = True
+                    if self.reflex:
+                        history.append("You reported being stuck. Inspect the live screen and try a different safe route.")
+                        if planning:
+                            self.guide.request_route()
+                        else:
+                            self.alert_loop(history, self.latest_frame or frame)
+                        look_again = True
+                        continue
+                    if planning:
+                        verdict = await self.guide.review(self.latest_frame or frame, history, f"Operator stuck: {gave_up}")
+                        if verdict == "continue":
+                            look_again = True
+                            continue
+                        if verdict == "complete" and frame.seq >= state.min_frame:
+                            success = True
+                            break
+                        if state.stop:
+                            break
+                    else:
+                        word = await self.guide.last_word(frame, [self.masked(h) for h in history], gave_up)
                 trouble.append(gave_up)
                 if word:
                     history.append(f"you wanted to give up ({gave_up}), but your supervisor says to do this next (it gives no permission): {word}")
                     look_again = True
                     continue
-                await self.escalate(gave_up, {"goal": goal, "history": history, "frame_seq": frame.seq})
+                if message:
+                    await self.say(message)
+                state.stop = gave_up
             if over:
                 break
+        if state.stop:
+            if not trouble or trouble[-1] != state.stop:
+                trouble.append(state.stop)
+            await self.escalate(self.masked(state.stop), {
+                "goal": self.masked(goal), "history": [self.masked(h) for h in history[-6:]],
+                "frame_seq": self.latest_frame.seq if self.latest_frame else None,
+            })
         await self.turn_done()
         if self.learned:
             self.remember(goal, history, notes, trouble, success, platform)
+
+    async def run_workspace_step(self, director, frame: Frame) -> None:
+        """Dispatch on the desktop. Keep raw observations out of worker prompts and journals."""
+        state = director.state
+        copies = director.copies.copy()
+        observations = []
+        plan = director.tool_plan
+        scan = director.documents
+        reading_documents = scan is not None
+        incremental = bool(copies and director.selection.rules)
+        initial_index_size = len(director.selection.rows)
+        verified_slots = 0
+        indexed = 0
+
+        def current():
+            return self.state is state and self.guide.director is director and not state.stop
+
+        for index, (name, args) in enumerate(plan):
+            if not current():
+                return
+            director.tool = name, args
+            director.tool_count += 1
+            mutating = name not in READ_ONLY
+            try:
+                result = await self.workspace_call(name, args)
+                if not current():
+                    return
+                if mutating:
+                    state.receipts.clear()
+                    state.min_frame = max(state.min_frame, (self.latest_frame or frame).seq + 1)
+                if name in ("write", "edit") and "error" not in result:
+                    if result.get("verified") is not True:
+                        result = {"error": "write verification failed"}
+                    elif "read" in self.workspace_tools and isinstance(args.get("path"), str):
+                        name = "read"
+                        result = await self.workspace_call(name, {"path": args["path"]})
+                        if not current():
+                            return
+                        if ("error" not in result and not result.get("truncated")
+                                and "content" in args and result.get("text") != args["content"]):
+                            state.stop = record("workspace", Rejection("readback_changed", "Written content changed on readback. Inspect before retrying."))
+                            director.report(state.stop)
+                            return
+            except asyncio.TimeoutError:
+                if current():
+                    state.stop = record("workspace", Rejection("transport_timeout", "Workspace tool timed out. Inspect its effects before retrying."))
+                    director.report(state.stop)
+                return
+            observation = self.masked(json.dumps(dict(tool=name, path=args.get("path"), result=result),
+                                                 ensure_ascii=False))
+            observations.append(observation[:36000])
+            ids = list(copies)[index:index + 1] if incremental else copies
+            if not reading_documents:
+                director.exchange.record(ids, observation[:16000])
+            ok = "error" not in result and (name not in COMMANDS or result.get("exit_code") == 0)
+            if ok and mutating and not reading_documents:
+                director.selection.empty_scans.clear()
+                director.selection.empty_streak = 0
+            if ok and not copies:
+                indexed += director.selection.record(name, args, result, scan, self.masked)
+                if not reading_documents:
+                    director.remember_source(observation)
+            failure = None
+            if not ok or result.get("truncated"):
+                failure = record("workspace", workspace_issue(result, reading_documents))
+            if incremental:
+                key = list(copies)[index]
+                checked = verified_copies({key: copies[key]}, result)
+                if not checked:
+                    break
+                state._accept(key, checked[key])
+                verified_slots += 1
+                log.info("workspace copies verified %d", 1)
+            if not ok or result.get("truncated") or sum(map(len, observations)) > 24000:
+                break
+            if scan and len(plan) < 6 and director.selection.phase()[0] == "explore":
+                scan = next_scan(scan, result)
+                if scan:
+                    following = scan_request(scan, director.tools)
+                    if ("bash", following["args"]["command"]) not in director.timed_out:
+                        plan.append(("bash", following["args"]))
+
+        if reading_documents:
+            if director.selection.empty_streak:
+                log.info("empty document scope %d", director.selection.empty_streak)
+            director.exchange.record([], "\n".join(observations)[-16000:])
+        if len(director.selection.rows) > initial_index_size:
+            state.idle = 0
+        if indexed:
+            log.info("workspace indexed excerpts %d", indexed)
+        if len(plan) > 1:
+            log.info("workspace batch executed %d of %d", len(observations), len(plan))
+            observations.append(f"Executed {len(observations)} of {len(plan)}. Remaining steps discarded.")
+        # Always retain the most recent result. Earlier responses are for context, not receipts.
+        director.observe_tool(name, result, "\n".join(observations)[-36000:])
+        if failure:
+            director.feedback = failure
+        scan_timeout = reading_documents and result.get("error") in (
+            "command timed out", "command interrupted or timed out, inspect effects before retrying")
+        if (mutating and name != "read" and "error" in result
+                and not director.inspect_timeout and not scan_timeout):
+            state.stop = "Workspace request declined or failed. Check before attempting again."
+        if reading_documents:
+            director.needs_inspection = True
+        if incremental and verified_slots != len(copies):
+            director.reject("workspace", Rejection("partial_copy", "Only verified IDs were accepted. Inspect remaining destinations."))
+            director.needs_inspection = True
+            return
+        if copies and not incremental:
+            verified = verified_copies(copies, result)
+            if not verified:
+                director.reject("workspace", Rejection("copy_proof", "Missing matching hashes. Inspect destinations before retrying."))
+                director.needs_inspection = True
+                return
+            for key, evidence in verified.items():
+                state._accept(key, evidence)
+            log.info("workspace copies verified %d", len(verified))
+        if copies:
+            groups = state.inventory.collections
+            director.auto_review = (not (state.deliverables.keys() - groups - state.inspected.keys())
+                                    and not (director.selection.rules.keys() - state.inspected.keys())
+                                    and all(state.inventory.members(k) for k in groups))
+
+    async def directed_step(self, frame: Frame, history: list[str]) -> bool:
+        """Check a handoff or execute one authorized choice on a fresh frame."""
+        state, director = self.state, self.guide.director
+        if frame.seq < state.min_frame:
+            frame = await self.wait_frame(state.min_frame)
+        if not frame or frame.seq < state.min_frame:
+            state.stop = "Task paused. No new screen after the assigned operation."
+            return False
+        if director.delegated and director.done and not director.regrounding:
+            # Acknowledging input can precede the window it opens. Give the
+            # transition up to one second, without relaxing the dispatch check.
+            frame = await self.settled_frame(frame)
+        if director.active and time.monotonic() - director.issued >= PLAN_LIFETIME:
+            director.reject("worker", Rejection("expired", "Assignment expired. Inspect the latest screen before continuing."))
+        if not director.active:
+            stage = "decision"
+            try:
+                director.tools = self.workspace_tools.copy()
+                if director.auto_review:
+                    director.auto_review = False
+                    decision = {"decision": "review"}
+                else:
+                    decision = await self.guide.direct(frame, history)
+                stage = "selection"
+                checks = await self.guide.review_sources(frame, decision)
+                stage = "contract"
+                if decision.get("receipts") and await self.screen_moved(frame):
+                    raise Rejection("stale_receipt", "Receipt screen changed, inspect the latest frame.")
+                outcome = director.decide(decision, checks=checks)
+                log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
+                if outcome in ("blocked", "declare"):
+                    return False
+                if director.tool:
+                    stage = "workspace"
+                    await self.run_workspace_step(director, frame)
+                    return False
+                if outcome == "assign" and director.delegated:
+                    log.info("director subtask navigation=%d", len(director.navigation))
+                frame = self.latest_frame or frame
+                if outcome == "review":
+                    stage = "review"
+                    verdict = await self.guide.direct(frame, history, final=True)
+                    if await self.screen_moved(frame):
+                        raise Rejection("stale_review", "Screen changed during final review. Verify again.")
+                    return director.review(verdict)
+            except ValueError as error:
+                director.reject(stage, error)
+                log.info("director rejected decision")
+                return False
+        prompt = director.prompt()
+        if director.regrounding:
+            prompt += "\nThe screen changed. Locate the target anew. If context or focus differs, report it instead."
+        if self.desktop:
+            prompt += f"\nTarget OS: {self.desktop}"
+        if self.instructions:
+            prompt += f"\nStanding instructions: {self.instructions}"
+        reply = await self.ask_unless_fired("screen", frame, prompt, history)
+        if self.state is not state or self.guide.director is not director:
+            return False
+        if reply is None:
+            director.reject("worker", Rejection("worker_timeout", "No worker response. Recheck the screen before retrying."))
+            return False
+        try:
+            if (director.delegated and not director.regrounding and not director.waited and not reply.error
+                    and len(reply.calls) == 1 and reply.calls[0].action == "wait"
+                    and not reply.calls[0].args.keys() - {"time", "duration"}):
+                # A read-only, bounded look while the application loads. No
+                # desktop action, renewed deadline, or additional authority.
+                director.waited = True
+                state.min_frame = max(state.min_frame, frame.seq + 1)
+                await self.newer_frame(frame.seq, 1.0)
+                log.info("director waiting for application")
+                return False
+            if len(reply.calls) == 1 and reply.calls[0].action == "checkpoint":
+                facts = reply.calls[0].args.get("facts")
+                if not isinstance(facts, dict):
+                    raise Rejection("target_missing", "Operator could not identify the target. Inspect the latest frame.")
+                observation = "worker observation (untrusted): " + self.masked(str(facts))[:400]
+                if director.delegated and director.done and not reply.error:
+                    status = facts.get("status")
+                    if status not in ("complete", "branch", "error"):
+                        status = "unknown"
+                    log.info("director checkpoint %s", status)
+                    director.report(observation)
+                    return False
+                raise Rejection("unexpected_checkpoint",
+                                "Worker returned an observation instead of the authorized step. "
+                                "Inspect the current frame and revise the target.", observation)
+            op, call = director.bind(reply)
+            if time.monotonic() - director.issued >= PLAN_LIFETIME:
+                raise Rejection("expired", "Assignment expired. Inspect the latest screen.")
+            if await self.screen_moved(frame):
+                # A tooltip or animation may already have disappeared. Require
+                # a return to the original frame before using the worker reply.
+                latest = self.latest_frame or frame
+                fresh = await self.newer_frame(latest.seq, 0.65)
+                if fresh and fresh.jpeg == frame.jpeg and self.latest_frame is fresh:
+                    frame = fresh
+                elif not director.regrounding:
+                    # Discard the stale coordinates and all following operations. Only
+                    # the semantic request survives for one fresh grounding attempt.
+                    director.retry(op)
+                    log.info("director reground on changed screen")
+                    return False
+                else:
+                    raise Rejection("unstable_frame", "Screen changed twice, choose a more stable approach.")
+                if time.monotonic() - director.issued >= PLAN_LIFETIME:
+                    raise Rejection("expired", "Assignment expired. Inspect the latest screen.")
+        except ValueError as error:
+            director.reject("worker", error)
+            director.returns += 1
+            log.info("director worker handback")
+            if director.returns >= 4:
+                state.stop = "Task paused. The worker could not ground four consecutive assignments."
+            return False
+        if not await self.run_call(call, frame, history):
+            if director.active:
+                director.reject("worker", Rejection("action_failed", "Operation failed. Inspect the screen and change route."))
+        else:
+            if op.action == "scroll" and director.item in state.inventory.collections:
+                # Preserve one prior page for comparison, never as live proof.
+                director.material = frame.jpeg
+            elif op.action != "scroll":
+                director.material = None
+            director.sent(op, state.outcome or "sent")
+        return False
+
+    async def settled_frame(self, frame: Frame) -> Frame:
+        deadline = time.monotonic() + 1.0
+        while (remaining := deadline - time.monotonic()) > 0:
+            newer = await self.newer_frame(frame.seq, min(0.6, remaining))
+            if newer is None:
+                break
+            changed = await asyncio.to_thread(self.tried.visual_change, frame.jpeg, newer.jpeg)
+            frame = newer
+            if changed is False:
+                break
+        return self.latest_frame or frame
+
+    async def screen_moved(self, frame: Frame) -> bool:
+        latest = self.latest_frame or frame
+        return (latest.seq != frame.seq and
+                await asyncio.to_thread(self.tried.visual_change, frame.jpeg, latest.jpeg) is not False)
+
+    async def repair_output(self, key: str, history: list[str]) -> None:
+        """One bounded supervisor turn. Never fall back to the operator without evidence."""
+        state = self.state
+        state.repair_rounds += 1
+        gathering = key == state.evidence_target
+        log.info("guide %s round %d", "evidence" if gathering else "repair", state.repair_rounds)
+        frame = await self.wait_frame(state.min_frame)
+        if not frame or frame.seq < state.min_frame:
+            state.stop = "Task unverified. No fresh screen for repair."
+            return
+        try:
+            version = state.version
+            units = coordinates(frame.width, frame.height, self.pixel_coords)
+            data = await self.guide.repair(frame, history, units)
+            if not data:
+                state.stop = "Task unverified. Guide unavailable for repair."
+                return
+            latest = self.latest_frame or frame
+            changed = await asyncio.to_thread(visual_change, frame.jpeg, latest.jpeg)
+            state.expire()
+            if (changed is not False or state.version != version or state.reconsider.is_set()
+                    or state is not self.state or state.repair_target != key):
+                history.append("Repair decision discarded because the screen or task changed.")
+            elif data.get("decision") == "blocked":
+                state.stop = str(data.get("reason") or "User input needed for repair.")[:400]
+                return
+            elif gathering and data.get("decision") == "issue":
+                state.resolve_evidence(key, data)
+                history.append(f"Guide inspected {key} and confirmed a defect. Follow its correction.")
+                return
+            elif not gathering and data.get("decision") == "discover" and set(data) == {"decision", "children"}:
+                state.discover_members(key, data)
+            elif data.get("decision") == "verified" and set(data) == {"decision", "receipts"}:
+                state.verify_repair(key, data)
+                log.info("guide repair verified, returning control")
+                history.append(f"Guide verified {key}. Continue with remaining outputs and final review.")
+                return
+            elif (data.get("decision") == "act" and set(data) == {"decision", "call"}
+                  and state.repair_rounds < HANDOVER_ROUNDS):
+                call = repair_call(data["call"], gathering=gathering)
+                self._teachable = False
+                if not await self.run_call(call, frame, history):
+                    state.failed(call.action)
+            else:
+                raise ValueError("invalid repair decision")
+        except (ValueError, TypeError, OverflowError):
+            history.append("Repair rejected. Supply one valid action or current evidence for every repair ID.")
+        if state.repair_rounds >= HANDOVER_ROUNDS:
+            state.stop = "Task unverified. Guide repair budget exhausted."
 
     def remember(self, goal, history, notes, trouble, success, platform) -> None:
         """What there is to learn from a finished turn; in the background."""
@@ -522,6 +1083,14 @@ class VisionAgent(Session):
         prompt += f"User goal: {goal}\n"
         if self.instructions:
             prompt += f"Standing instructions: {self.instructions}\n"
+        if self.guide and self.guide.planning:
+            prompt += OPERATOR
+        else:
+            prompt += "Use checkpoint with facts to remember important observed values for later. Omit secrets.\n"
+        if self.state.facts or self.state.feedback or self.state.prior or (self.guide and self.guide.planning):
+            prompt += self.state.context(compact=True) + "\n"
+        if self.state.journal and not self.state.timed:
+            prompt += self.masked(self.state.journal.render(compact=True)) + "\n"
         if notes:
             prompt += as_prompt(notes) + "\n"
         if skills:
@@ -577,6 +1146,20 @@ class VisionAgent(Session):
                 return f"What you just did are the first {n} steps of {s.name}: run_skill with from_step {n + 1} does the rest."
         return ""
 
+    async def until_replanned(self, work, *args):
+        """Only a conflicting change or stop supersedes work. Ordinary plan prefetch never does."""
+        if not self.guide or not self.guide.planning:
+            return await work(*args)
+        running = asyncio.ensure_future(work(*args))
+        changed = asyncio.create_task(self.state.reconsider.wait())
+        try:
+            await asyncio.wait({running, changed}, return_when=asyncio.FIRST_COMPLETED)
+            if not self.state.reconsider.is_set():
+                return running.result()
+        finally:
+            running.cancel()
+            changed.cancel()
+
     async def ask_unless_fired(self, label: str, image: Frame, prompt: str, history: list[str]) -> Reply | None:
         """The model's reply, or ``None`` if a plan ran while it was thinking, or the rest of the screen changed:
         it had not seen that, and is asked again at once. Not twice in a row for the latter, or a film would
@@ -584,7 +1167,7 @@ class VisionAgent(Session):
         began = time.monotonic()
         if label == "screen":
             self.reflexes.looked(image)
-        asking = asyncio.ensure_future(self.ask(label, image, prompt))
+        asking = asyncio.ensure_future(self.until_replanned(self.ask, label, image, prompt))
         watching = None
         try:
             while self.reflexes.armed:
@@ -670,7 +1253,8 @@ class VisionAgent(Session):
                 only_if=only_if or None,
                 ignore=ignore,
             )
-            self.reflexes.arm(plan)
+            self.reflexes.arm(plan, replace=not self._planned)
+            self.state.timed = True
             if plan.action and plan.action["type"] == "type_text":
                 self._typed.append(plan.action["text"])
         except (ValueError, TypeError) as e:
@@ -842,6 +1426,7 @@ class VisionAgent(Session):
             history.append(f"{call}: " + (f"it shows: {saw}" if saw else "you did not say what it shows")
                            + " (Nothing was clicked: that takes `click` in the `zoom`.)")
             if saw:
+                self.state.observe(text, saw)
                 self.record(look, str(call), before, history)
             return bool(saw)
         reply = await self.ask_unless_fired("zoom", crop.frame, ZOOM.format(target=target), history)
@@ -868,25 +1453,82 @@ class VisionAgent(Session):
         finally:
             self._results.pop(action_id, None)
 
+    async def dispatch(self, action: dict, frame: Frame, crop=None) -> dict:
+        """One observation barrier for ordinary actions, reflexes, synthetic keys and skill replay."""
+        state = self.state
+        state.expire()
+        if state.stop or state.reconsider.is_set() or self._working is not asyncio.current_task():
+            return {"status": "blocked", "error": "task no longer active"}
+        before = self.latest_frame or frame
+        state.dispatching = True
+        try:
+            result = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
+        finally:
+            state.dispatching = False
+        state.record_action(action, before.seq, result)
+        return result
+
+    async def verify_input(self, before: Frame, action: dict, history: list[str]) -> None:
+        """A timed-out sender may still be writing. Never replay or chain Return."""
+        state = self.state
+        director = self.guide.director if self.guide else None
+        self.reflexes.clear()
+        seq = (self.latest_frame or before).seq
+        state.min_frame = max(state.min_frame, seq + 1)
+        frame = await self.newer_frame(seq, 2.0)
+        matched = False
+        if frame and self.guide:
+            frame = await self.settled_frame(frame)
+            if (await asyncio.to_thread(visual_change, before.jpeg, frame.jpeg) is True
+                    and await self.guide.input_matches(frame, action["text"])):
+                latest = self.latest_frame or frame
+                matched = await asyncio.to_thread(visual_change, frame.jpeg, latest.jpeg) is False
+        if self.state is not state:
+            return
+        if matched:
+            result = "Input visible after timeout. Do not retype. No automatic Return. Check focus before continuing."
+        else:
+            result = "Input uncertain after timeout. Check the field before continuing. No automatic retry or Return."
+        history.append(result)
+        if director:
+            director.report(result)
+            if matched:
+                director.confirmed_input = action["text"]
+        if not matched or not director:
+            state.stop = result
+
     async def do(
         self, action: dict, what: str, history: list[str], frame: Frame, crop=None, shown: dict | None = None
     ) -> bool:
         """Acts, and waits for the result and the first frame showing its effect. ``shown`` is the action in
         pixels of the frame, if it is not itself."""
         before = self.latest_frame or frame
-        r = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
+        r = await self.dispatch(action, frame, crop)
+        observed = None
         result = f"{what}: {r['status']}" + (f" ({r['error']})" if r.get("error") else "")
         history.append(result)
         if r["status"] == "done" and r.get("after_frame_seq") is not None:
             after = await self.wait_frame(min_seq=r["after_frame_seq"])
             if after and after.seq >= r["after_frame_seq"] and after.seq > before.seq:
+                observed = after.jpeg
                 change = await asyncio.to_thread(self.tried.visual_change, before.jpeg, after.jpeg)
+                if change is False and action["type"] != "wait":
+                    self.state.outcome = "no_change"
                 if change is not None:
                     history[-1] += " (screen changed)" if change else " (no visual change)"
+        journal = self.state.journal
+        if journal and not self.state.timed and action["type"] != "wait":
+            kind = "action" if r["status"] == "done" else "failure"
+            detail = self.masked(history[-1]) if action["type"] != "type_text" else f"type_text {r['status']}"
+            journal.add(kind, detail, observed)
         if r["status"] == "done" and self.learned:
             from kotodama_model.skills import Done
 
             self._trace.append(Done(shown or action, before.jpeg, self.latest_frame.jpeg if self.latest_frame else None))
+        if action["type"] == "type_text" and r["status"] == "failed":
+            error = str(r.get("error", "")).lower()
+            if any(s in error for s in ("timeout", "timed out", "no result", "input_error")):
+                await self.verify_input(before, action, history)
         return r["status"] == "done"
 
     async def newer_frame(self, seq: int, timeout: float) -> Frame | None:
@@ -904,6 +1546,41 @@ class VisionAgent(Session):
             except asyncio.TimeoutError:
                 break
         return self.latest_frame
+
+
+def repair_call(raw: dict, *, gathering: bool = False) -> Call:
+    """Restrict the text-only supervisor to a single explicit desktop operation."""
+    if not isinstance(raw, dict):
+        raise ValueError("expected one call")
+    args = raw.copy()
+    name = args.pop("action", None)
+    if name == "type":
+        valid = set(args) == {"text"} and isinstance(args["text"], str)
+    elif name == "key":
+        keys = args.get("keys")
+        valid = (set(args) == {"keys"} and isinstance(keys, list) and bool(keys)
+                 and all(isinstance(k, str) and k.strip() for k in keys))
+    elif name in ("left_click", "double_click", "right_click", "scroll"):
+        point = args.get("coordinate")
+        valid = isinstance(point, list) and len(point) == 2 and all(type(v) is int for v in point)
+        if name == "scroll":
+            valid = (valid and set(args) == {"coordinate", "direction", "amount"}
+                     and args["direction"] in ("up", "down", "left", "right") and type(args["amount"]) is int)
+        else:
+            valid = valid and set(args) == {"coordinate"}
+    else:
+        valid = False
+    if not valid:
+        raise ValueError("invalid repair action")
+    if gathering:
+        if name == "key":
+            keys = tuple(k.lower() for k in args["keys"])
+            if keys not in {("tab",), ("shift", "tab"), ("ctrl", "tab"), ("alt", "tab"),
+                            ("pageup",), ("pagedown",), ("home",), ("end",), ("escape",)}:
+                raise ValueError("only navigation shortcuts while collecting evidence")
+        elif name not in ("left_click", "scroll"):
+            raise ValueError("only navigation while collecting evidence")
+    return Call(name, args)
 
 
 def vllm_brain(base_url: str, model: str, max_tokens: int = 4096, tools: str = "auto", **options) -> Brain:
@@ -947,12 +1624,16 @@ if __name__ == "__main__":
                     help="what the model's coordinates are: 0..1000, or pixels of the image; auto: by its name")
     ap.add_argument("--max-tokens", type=int, default=4096, help="per reply, thinking included")
     ap.add_argument("--reasoning-effort", help="passed on to the server; less thinking acts sooner")
+    ap.add_argument("--delivery-seconds", type=int, default=600,
+                    help="director planning horizon, seconds (0 disables time reserves)")
     ap.add_argument("--max-steps", type=int, default=VisionAgent.max_steps, help="model calls per turn (default: %(default)s; 0: no limit)")
     ap.add_argument("--reflex", action="store_true",
                     help="let the model prepare actions that run by themselves once something happens on the screen")
     ap.add_argument("--reflex-check-tokens", type=int,
                     help="check only_if at native crop size with this token budget (e.g. 4 for a non-thinking model)")
-    ap.add_argument("--guide-model", help="a large model that corrects the other in the background and tracks what is left to do; nothing waits for it")
+    ap.add_argument("--guide-model", help="a large model for background guidance")
+    ap.add_argument("--guide-mode", choices=["plan", "advice", "director"], default="plan",
+                    help="async planning (default), legacy hints or experimental direction of long tasks")
     ap.add_argument("--guide-llm", help="its base URL, if not that of --llm; its key: $KOTODAMA_GUIDE_KEY")
     ap.add_argument("--guide-api", choices=["auto", *APIS], default="auto")
     ap.add_argument("--guide-effort", help="as --reasoning-effort")
@@ -961,6 +1642,10 @@ if __name__ == "__main__":
     ap.add_argument("--asr", default="iic/SenseVoiceSmall", help="SenseVoice model id/path; 'none' to disable")
     ap.add_argument("--asr-device", default="cuda:0")
     a = ap.parse_args()
+    if a.delivery_seconds < 0:
+        ap.error("--delivery-seconds cannot be negative")
+    if a.guide_mode == "director" and not a.guide_model:
+        ap.error("--guide-mode director requires --guide-model")
     if a.reflex_check_tokens is not None and a.reflex_check_tokens < 1:
         ap.error("--reflex-check-tokens must be positive")
     if a.verbose:
@@ -977,7 +1662,7 @@ if __name__ == "__main__":
     if a.memory:
         learner = guide_ask or text_model(a.llm, a.model, api=a.api, reasoning_effort=a.reasoning_effort)
         memory = Learned(a.memory, learner, shared=not guide_ask)
-    extras = (*(REFLEX if a.reflex else ()), *(SKILLS if a.memory else ()))
+    extras = (*(REFLEX if a.reflex else ()), *(SKILLS if a.memory else ()), "checkpoint")
 
     class Agent(VisionAgent):
         pixel_coords = pixels
@@ -987,7 +1672,8 @@ if __name__ == "__main__":
         if a.reflex and a.reflex_check_tokens:
             check_condition = staticmethod(text_model(a.llm, a.model, api=a.api, max_tokens=a.reflex_check_tokens,
                                                      reasoning_effort=a.reasoning_effort))
-        make_guide = staticmethod(lambda: Guide(guide_ask)) if guide_ask else None
+        make_guide = staticmethod(lambda: Guide(guide_ask, planning=a.guide_mode == "plan",
+                                              directing=a.guide_mode == "director", delivery_seconds=a.delivery_seconds)) if guide_ask else None
         learned = memory
         brain = staticmethod(
             vllm_brain(a.llm, a.model, a.max_tokens, a.tools, api=a.api,

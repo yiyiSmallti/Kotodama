@@ -103,6 +103,10 @@ pub fn is_modifier(k: &str) -> bool {
 
 /// Low-level input operations, in physical screen pixels.
 pub trait InputDriver {
+    /// Only real desktop input drivers can touch the system clipboard.
+    fn native_text(&self) -> bool {
+        false
+    }
     fn move_to(&mut self, p: Point) -> anyhow::Result<()>;
     /// One position on the way of a gliding pointer.
     fn pass(&mut self, p: Point) -> anyhow::Result<()> {
@@ -346,6 +350,9 @@ mod native {
     }
 
     impl InputDriver for NativeDriver {
+        fn native_text(&self) -> bool {
+            true
+        }
         fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
             let (x, y) = self.to_os(p);
             Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)

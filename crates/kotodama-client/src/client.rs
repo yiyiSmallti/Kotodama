@@ -39,6 +39,7 @@ use crate::watch::{Unwatched, Watch};
 
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
+    pub workspace: Option<crate::workspace::Workspace>,
     pub gateway_url: String,
     /// Stream frames fit in this long edge...
     pub max_edge: u32,
@@ -70,6 +71,7 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
+            workspace: None,
             gateway_url: "ws://127.0.0.1:7878".into(),
             max_edge: 1280,
             max_pixels: 1280 * 800,
@@ -101,6 +103,10 @@ impl ClientConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub enum UserInput {
     Text(String),
+    WorkspaceReply {
+        number: u64,
+        approved: bool,
+    },
     Confirm {
         action_id: String,
         approved: bool,
@@ -398,6 +404,15 @@ pub async fn run(
     sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
 
+    if let Some(workspace) = &cfg.workspace {
+        let tools = ClientMsg::WorkspaceTools {
+            tools: workspace.names(),
+        };
+        sink.send(Message::Text(serde_json::to_string(&tools)?.into()))
+            .await?;
+    }
+    let (tool_tx, mut tool_rx) = mpsc::unbounded_channel();
+    let mut requests = crate::workspace::Requests::default();
     let clock = SessionClock::start();
     let hint = Arc::new(FrameHint::default());
     let stop = Arc::new(AtomicBool::new(false));
@@ -510,6 +525,7 @@ pub async fn run(
                         };
                         match &m {
                             GatewayMsg::Cancel { .. } | GatewayMsg::TurnDone => {
+                                requests.cancel();
                                 takeover.turn(false, clock.now_us());
                                 takeover.ask(false);
                             }
@@ -524,6 +540,13 @@ pub async fn run(
                             _ => {}
                         }
                         match &m {
+                            GatewayMsg::WorkspaceCall { req_id, name, args, .. } => {
+                                if muted.load(Ordering::Relaxed) || !cfg.workspace.as_ref().is_some_and(|w|
+                                    requests.start(w,req_id.clone(),name.clone(),args.clone(),tool_tx.clone())) {
+                                    send_ctl(ClientMsg::WorkspaceResult {req_id:req_id.clone(),result:serde_json::json!({"error":"tool unavailable"})}).await;
+                                }
+                                continue;
+                            }
                             GatewayMsg::Action { action_id, action, frame_seq, crop: None } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
                             GatewayMsg::Action { action_id, action, frame_seq, crop: Some(crop_id) } => {
                                 let info = crops.lock().unwrap().iter().rev().find(|c| &c.req_id == crop_id).cloned();
@@ -609,6 +632,9 @@ pub async fn run(
                     _ => {}
                 }
             }
+            Some((req_id,result)) = tool_rx.recv() => {
+                if requests.finish(&req_id) && !send_ctl(ClientMsg::WorkspaceResult{req_id,result}).await { break Ok(()); }
+            }
             r = res_rx.recv() => {
                 if let Some(r) = r {
                     if !send_ctl(ClientMsg::ActionResult(r)).await { break Ok(()); }
@@ -616,7 +642,9 @@ pub async fn run(
             }
             u = user.recv() => {
                 match u {
+                    Some(UserInput::WorkspaceReply{number,approved})=>requests.answer(number,approved),
                     Some(UserInput::Text(text)) => {
+                        requests.cancel();
                         watch.sent();
                         takeover.addressed(true);
                         takeover.turn(true, clock.now_us());
@@ -630,12 +658,14 @@ pub async fn run(
                     Some(UserInput::Listen(on)) => {
                         muted.store(!on, Ordering::Relaxed);
                         if !on {
+                            requests.cancel();
                             executor.cancel_all();
                             voice.hush();
                             send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some(STOP_MUTED.into()) }).await;
                         }
                     }
                     Some(UserInput::Stop) => {
+                        requests.cancel();
                         executor.cancel_all();
                         voice.hush();
                         send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: None }).await;
@@ -650,6 +680,7 @@ pub async fn run(
                     continue;
                 }
                 warn!(?trip, "user took over: actions stopped");
+                requests.cancel();
                 watch.tripped();
                 voice.hush();
                 send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some("physical_takeover".into()) }).await;
@@ -658,6 +689,7 @@ pub async fn run(
         }
     };
 
+    requests.cancel();
     stop.store(true, Ordering::Relaxed);
     executor.cancel_all();
     voice.hush();

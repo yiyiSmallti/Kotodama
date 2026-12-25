@@ -217,3 +217,29 @@ offset size field
 - 一 decode 出 action 就立刻发，不要攒到一轮结束。网关会统计 `speech_end → 第一个 action` 的延迟（会话结束时写进日志和录制的 `meta.json`）。
 - 帧来得比你处理得快时直接用最新帧，不要排队。
 - 收到 `interrupt` 后立刻停止生成，之后的 action 会被视为新一轮，`after_interrupt` 要换成新的 id。
+
+## 可选的客户端工作目录工具
+
+未在客户端明确指定工作目录时，不发送这些消息。工具由被控端实现，网关负责转发和中断，模型服务器不访问本机文件。客户端发送 hello 后，网关把声明转给模型。开启时三端均需支持这组扩展。
+
+```json
+{"type":"workspace_tools","tools":["read","ls","grep","find"]}
+{"type":"workspace_call","req_id":"tool-1","after_interrupt":0,"name":"read","args":{"path":"summary.txt"}}
+{"type":"workspace_result","req_id":"tool-1","result":{"text":"hello","next_offset":5,"truncated":false}}
+```
+
+请求 ID 在会话中唯一，`after_interrupt` 必须和当前中断序号相同。一次只允许一个请求，操作桌面、审批和工具调用不应交叠。中断撤销未完成请求，丢弃晚到的结果。失败结果带 `error`。Python 端可通过 `session.workspace_tools` 查看已声明的工具，用 `await session.workspace_call(name, args)` 调用。桥接示例只向 director 模式的 Guide 暴露这些工具。
+
+|名称|args|结果|
+|---|---|---|
+|ls|可选的目录 path|目录下的相对路径|
+|find|文件名 glob pattern，可选目录 path|递归匹配的相对路径|
+|grep|字面子串 pattern，可选目录 path|匹配的文件、行号和行片段|
+|read|文件 path，可选 UTF-8 字节 offset|text、next_offset 和 truncated|
+|write|文件 path 和完整 content|原子替换已有文件或新建，返回字节数和写后比对结果|
+|edit|文件 path、唯一匹配的 old 和 new|替换一处，返回字节数和写后比对结果|
+|bash、powershell|command|exit_code、stdout、stderr 和 truncated|
+
+文件工具使用相对路径，拒绝父目录、绝对路径和符号链接。只读 UTF-8 文本，单文件上限 2 MiB。搜索每次最多检查 4096 项和 16 MiB 内容，结果带 skipped 和 truncated，截断或跳过时不能据此认定不存在。读取和命令的每个输出流上限为 16 KiB。网关还会检查写入与命令参数的文本策略。
+
+只对可信工作目录和可信服务开启。文件内容和命令输出会发送到模型，可能含敏感信息。文件路径检查不构成对抗并发文件替换的安全沙箱。命令以客户端用户权限运行，可以访问目录外的文件和网络。执行超时为 20 秒，中断尝试停止进程，不能撤销已发生的修改，也不能保证终止脱离进程组的后台任务。不要在不可信环境启用 shell。

@@ -4,6 +4,8 @@
 pub mod audio;
 pub mod capture;
 pub mod client;
+#[cfg(all(feature = "native", target_os = "linux"))]
+mod clipboard;
 pub mod executor;
 #[cfg(feature = "native")]
 pub mod hand;
@@ -16,3 +18,4 @@ pub mod watch;
 
 pub use client::{run, ClientConfig, ClientIo, DriverFactory, UserInput};
 pub use settings::{ClientSettings, Mouse, Overlay, Screen};
+pub mod workspace;

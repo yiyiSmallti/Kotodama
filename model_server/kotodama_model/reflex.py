@@ -214,8 +214,10 @@ class _Armed:
     last: Image.Image | None = None  # content that was sent to only_if, also remembered after a negative answer
     checked_at: float = -math.inf
 
-    def invalidate(self) -> None:
-        if self.checking is not None:
+    def invalidate(self, *, stop: bool = False) -> None:
+        # Content changed: discard the verdict, but let the request finish. Cancelling
+        # HTTP on each frame does not necessarily stop inference at the provider.
+        if stop and self.checking is not None:
             self.checking.cancel()
             self.checking = None
         self.last = None
@@ -259,11 +261,9 @@ class Reflexes:
         self._expire()
         return [a.reflex for a in self._all]
 
-    def arm(self, r: Reflex) -> None:
+    def arm(self, r: Reflex, *, replace: bool = False) -> None:
         """Raises ``ValueError``, in words for the model, if the condition makes no sense."""
         self._expire()
-        if len(self._all) >= self.MAX:
-            raise ValueError(f"{self.MAX} conditions are set already, which is the most; disarm them first")
         if r.event not in EVENTS:
             raise ValueError(f"unknown event {r.event!r}; use one of: {', '.join(EVENTS)}")
         region = _inside(r.region, r.before)
@@ -290,9 +290,28 @@ class Reflexes:
             raise ValueError("hold_ms must be between 0 and 1000 milliseconds")
         if not math.isfinite(r.expires_s) or r.expires_s <= 0:
             raise ValueError("expires_s has to be more than 0")
+        # A renewed conditional watch can keep its baseline, negative result and
+        # pending check. A different guard, target or action starts a new watch.
+        same = next((a for a in self._all if r.only_if and self._matches(a.reflex, r)), None)
+        if replace:
+            self._drop(*(a for a in self._all if a is not same))
+        if same is None and len(self._all) >= self.MAX:
+            raise ValueError(f"{self.MAX} conditions are set already, which is the most; disarm them first")
         self._ended.clear()
-        self._all.append(_Armed(r, time.monotonic() + r.expires_s))
+        if same is None:
+            self._all.append(_Armed(r, time.monotonic() + r.expires_s))
+        elif replace:
+            same.ends = time.monotonic() + r.expires_s
+            same.warned = False
         self._touched.set()
+
+    @staticmethod
+    def _matches(old: Reflex, new: Reflex) -> bool:
+        return (old.region == new.region and old.event == new.event and old.color == new.color
+                and old.action == new.action and old.only_if == new.only_if and old.unless == new.unless
+                and old.hold_ms == new.hold_ms and old.ignore == new.ignore
+                and old.expires_s == new.expires_s and old.before.size == new.before.size
+                and (not old.unless or not _changed(old.before, new.before, old.unless, old.ignore)))
 
     def saw(self, frame: Frame) -> None:
         """Every frame, also while nothing is armed: to know what is always changing."""
@@ -336,7 +355,7 @@ class Reflexes:
     def _drop(self, *gone: _Armed) -> None:
         for a in gone:
             self._all.remove(a)
-            a.invalidate()
+            a.invalidate(stop=True)
 
     async def wait(self) -> Outcome:
         """The next thing that happens to a condition. Can be cancelled and called again: nothing is lost."""
@@ -414,13 +433,18 @@ class Reflexes:
             if a.checking is not None and a.checking.done():
                 task, a.checking = a.checking, None
                 answer = None if task.cancelled() else task.result()
+                if a.last is None:
+                    # The signal disappeared or changed while checking. Recheck only
+                    # the latest eligible frame below, even if the old answer was yes.
+                    log.debug("discarded superseded only_if result")
+                    continue
                 if answer:
                     return self._fired(a, a.frame)
                 if answer is None:
                     self._drop(a)
                     return Outcome("unsure", a.reflex, a.frame)
         for a in self._all:
-            if a.since is not None and now >= self._due(a):
+            if a.since is not None and a.checking is None and now >= self._due(a):
                 if not a.reflex.only_if:
                     return self._fired(a, a.frame)
                 self._check(a)
@@ -480,7 +504,7 @@ class Reflexes:
         due = []
         for a in self._all:
             due.append(a.ends)
-            if a.since is not None:
+            if a.since is not None and a.checking is None:
                 due.append(self._due(a))
             elif not a.checking and not a.warned:
                 due.append(a.ends - self._early(a))

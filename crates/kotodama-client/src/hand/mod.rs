@@ -990,6 +990,9 @@ impl<S: Seat> Borrow<S> {
 }
 
 impl<S: Seat> InputDriver for Borrow<S> {
+    fn native_text(&self) -> bool {
+        true
+    }
     fn move_to(&mut self, p: Point) -> Result<()> {
         self.at = p;
         match self.loan {

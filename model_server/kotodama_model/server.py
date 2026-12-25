@@ -33,6 +33,7 @@ from typing import Any, Awaitable
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
+from .workspace import TOOLS
 from .protocol import Audio, Frame, Kind, ProtocolError, decode, encode
 
 log = logging.getLogger("kotodama_model")
@@ -94,6 +95,8 @@ class Session:
         self._crop_meta: dict[int, dict] = {}
         self._send_lock = asyncio.Lock()
         self._last_interrupt = 0
+        self.workspace_tools: set[str] = set()
+        self._workspace_waiters: dict[str, asyncio.Future] = {}
 
     # ------------------------------------------------------------ hooks
 
@@ -192,6 +195,20 @@ class Session:
         await self.send(msg)
         return action_id
 
+    async def workspace_call(self, name: str, args: dict) -> dict:
+        """Request an advertised tool on the connected desktop, scoped to this turn."""
+        if name not in self.workspace_tools or self._workspace_waiters:
+            raise ValueError("workspace tool unavailable or busy")
+        req_id = f"tool-{next(self._ids)}"
+        future = asyncio.get_running_loop().create_future()
+        self._workspace_waiters[req_id] = future
+        try:
+            await self.send(dict(type="workspace_call", req_id=req_id, name=name, args=args,
+                                 after_interrupt=self._last_interrupt))
+            return await within(future, 60)
+        finally:
+            self._workspace_waiters.pop(req_id, None)
+
     async def request_crop(
         self, x: int, y: int, w: int, h: int, *, timeout: float = 2.0
     ) -> Crop:
@@ -265,6 +282,13 @@ class Session:
             await self.on_speech_start(m["ts_us"])
         elif t == "speech_end":
             await self.on_speech_end(m["ts_us"])
+        elif t == "workspace_tools":
+            self.workspace_tools = {name for name in m["tools"] if isinstance(name, str) and name in TOOLS}
+        elif t == "workspace_result":
+            future = self._workspace_waiters.get(m.get("req_id"))
+            if future and not future.done():
+                data = m.get("result")
+                future.set_result(data if isinstance(data, dict) else {"error": "invalid result"})
         elif t == "action_result":
             await self.on_action_result(m)
         elif t == "interrupt":

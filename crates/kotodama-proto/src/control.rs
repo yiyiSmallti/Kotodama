@@ -125,6 +125,14 @@ pub const STOP_MUTED: &str = "muted";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// Optional desktop-local file and command capabilities, disabled by default.
+    WorkspaceTools {
+        tools: Vec<String>,
+    },
+    WorkspaceResult {
+        req_id: String,
+        result: serde_json::Value,
+    },
     Hello {
         protocol: u32,
         stream: StreamConfig,
@@ -165,6 +173,13 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GatewayMsg {
+    /// Independent of desktop actions. Never execute on the gateway or model host.
+    WorkspaceCall {
+        req_id: String,
+        name: String,
+        args: serde_json::Value,
+        after_interrupt: u64,
+    },
     Welcome {
         session_id: String,
         protocol: u32,
@@ -238,6 +253,14 @@ pub enum GatewayMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelInput {
+    /// Optional desktop-local file and command capabilities, disabled by default.
+    WorkspaceTools {
+        tools: Vec<String>,
+    },
+    WorkspaceResult {
+        req_id: String,
+        result: serde_json::Value,
+    },
     SessionStart {
         session_id: String,
         protocol: u32,
@@ -283,6 +306,13 @@ pub enum ModelInput {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelOutput {
+    /// Independent of desktop actions. Never execute on the gateway or model host.
+    WorkspaceCall {
+        req_id: String,
+        name: String,
+        args: serde_json::Value,
+        after_interrupt: u64,
+    },
     /// A desktop action. `action_id` must be unique within the session.
     Action {
         action_id: String,
