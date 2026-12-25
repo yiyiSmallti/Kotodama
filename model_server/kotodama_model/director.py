@@ -11,6 +11,7 @@ from .task import TaskState, _mapping, _text, _PROOF
 from .workspace import instructions
 from .delivery import READ_ONLY, copy_plan, requests
 from .native import Exchange
+from .feedback import Rejection, problem, record
 from .documents import scan_request
 from .selection import Selection
 
@@ -124,7 +125,7 @@ class Operation:
     @classmethod
     def parse(cls, value: dict) -> Operation:
         if not isinstance(value, dict):
-            raise ValueError("expected one operation object")
+            raise Rejection("operation_object", "expected one operation object")
         args = value.copy()
         action = args.pop("action", None)
         target = _text(args.pop("target", None), 400, "operation target")
@@ -132,17 +133,17 @@ class Operation:
             keys = args.get("keys")
             if (set(args) != {"keys"} or not isinstance(keys, list) or not 1 <= len(keys) <= 8
                     or not all(isinstance(k, str) and k.strip() and len(k) <= 40 for k in keys)):
-                raise ValueError("expected one exact key combination")
+                raise Rejection("key_combination", "expected one exact key combination")
         elif action == "type":
             text = args.get("text")
             if set(args) != {"text"} or not isinstance(text, str) or not 1 <= len(text) <= 12000:
-                raise ValueError("expected exact text")
+                raise Rejection("typed_text", "expected exact text")
         elif action == "scroll":
             if (set(args) != {"direction", "amount"} or args["direction"] not in ("up", "down", "left", "right")
                     or type(args["amount"]) is not int or not 1 <= args["amount"] <= 20):
-                raise ValueError("expected scroll direction and amount")
+                raise Rejection("scroll_arguments", "expected scroll direction and amount")
         elif args or action not in ("left_click", "right_click", "double_click", "left_click_drag"):
-            raise ValueError("use a supported action without coordinates")
+            raise Rejection("gui_action", "use a supported action without coordinates")
         return cls(action, target, args)
 
     def visible(self) -> dict:
@@ -154,7 +155,7 @@ class Operation:
 
     def bind(self, reply: Reply) -> Call:
         if reply.error or len(reply.calls) != 1 or reply.calls[0].action != self.action:
-            raise ValueError("expected only the assigned operation")
+            raise Rejection("gui_call", "expected only the assigned operation")
         args = reply.calls[0].args.copy()
         points = {}
         names = ("start_coordinate", "coordinate") if self.action == "left_click_drag" else ("coordinate",)
@@ -162,11 +163,11 @@ class Operation:
             for name in names:
                 p = args.pop(name, None)
                 if not isinstance(p, list) or len(p) != 2 or any(type(n) is not int for n in p):
-                    raise ValueError("missing or invalid target location")
+                    raise Rejection("coordinates", "missing or invalid target location")
                 points[name] = p
         expected = {"text": "@prepared"} if self.action == "type" else self.args
         if args != expected or (self.action == "scroll" and type(args.get("amount")) is not int):
-            raise ValueError("worker changed the assigned arguments")
+            raise Rejection("changed_arguments", "worker changed the assigned arguments")
         return Call(self.action, {**self.args, **points})
 
 
@@ -200,6 +201,7 @@ class Director:
         self.done: list[str] = []
         self.feedback = ""
         self.failures = 0
+        self.refusals = []
         self.reviews = 0
         self.returns = 0
         self.attempts = 0
@@ -231,6 +233,7 @@ class Director:
     def context(self) -> str:
         return json.dumps(dict(active_item=self.item or None, previous_objective=self.objective,
                                expected=self.until, feedback=self.feedback, accepted=self.state.inspected,
+                               recent_refusals=self.refusals,
                                assignments_without_delivery=self.attempts),
                           ensure_ascii=False)
 
@@ -255,7 +258,7 @@ class Director:
             except ValueError:
                 continue
         if not self.operations:
-            raise ValueError("expected only an authorized navigation action or checkpoint")
+            raise Rejection("unauthorized_step", "expected only an authorized navigation action or checkpoint")
         op = self.operations[0]
         return op, op.bind(reply)
 
@@ -280,6 +283,15 @@ class Director:
             self.report("Assigned inputs sent. Check their effect and verify the requested output.")
         elif len(self.done) >= 12:
             self.report("Subtask action limit reached. Check progress on the current screen.")
+
+    def reject(self, stage, error):
+        """Discard pending work but retain observations, verified outputs and recovery hints."""
+        issue = problem(stage, error)
+        self.refusals = (self.refusals + [issue.code])[-6:]
+        self.failures += 1
+        self.report("Decision rejected: " + record(stage, issue))
+        if self.failures >= 3:
+            self.feedback += " Change approach. Use one targeted inspection or a different pending output."
 
     def report(self, reason: str) -> None:
         self.tool = None
@@ -331,14 +343,14 @@ class Director:
         receipts = data["receipts"]
         if (not self.batch_lines or self.item not in receipts or receipts.keys() & groups
                 or receipts.keys() - targets.keys()):
-            raise ValueError("batch receipts require current command output for the active and other known leaves")
+            raise Rejection("receipt_batch", "batch receipts require current command output for the active and other known leaves")
         used = set()
         for key, receipt in receipts.items():
             line = receipt.get("quote") if isinstance(receipt, dict) else None
             target = targets[key]
             if (not isinstance(line, str) or line not in self.batch_lines or line in used
                     or not line.startswith(target + " | ") or not line[len(target) + 3:].strip()):
-                raise ValueError("quote one unique current line per leaf in the format: exact target | comparison")
+                raise Rejection("receipt_quote", "quote one unique current line per leaf in the format: exact target | comparison")
             used.add(line)
 
     def remember_source(self, observation: str) -> None:
@@ -348,116 +360,148 @@ class Director:
             self.source_evidence.pop(1)
 
     def proposals(self, data: dict) -> dict:
-        if not self.tools or data.get("decision") != "assign":
+        if (not self.tools or data.get("decision") != "assign"
+                or not (data.keys() & {"copies", "children"})):
             return {}
         outputs = self.state._outputs(data)
         pending = outputs.children.keys() - self.state.inventory.children.keys()
         rules = self.selection.validate(data, outputs)
         if rules:
             if not self.selection.rules and (outputs.children or "copies" in data):
-                raise ValueError("freeze rules during inspection before selecting any member")
+                raise Rejection("rules_first", "freeze rules during inspection before selecting any member")
             copies = data.get("copies", {})
             if not isinstance(copies, dict) or pending - rules.keys() or pending - copies.keys():
-                raise ValueError("new children must have declared rules and matching copies")
+                raise Rejection("slot_mismatch", "new children must have declared rules and matching copies")
             if copies.keys() & self.state.inspected.keys():
-                raise ValueError("do not repeat verified slots")
+                raise Rejection("already_verified", "do not repeat verified slots")
         proposed = {k: dict(target=outputs.targets[k], basis=outputs.children[k]["source"])
                     for k in sorted(pending)}
         if "copies" in data:
-            copy_plan(data, outputs, self.tools)
+            copy_plan(data, outputs, self.tools, split=bool(rules))
             for key, src in data["copies"].items():
                 proposed.setdefault(key, dict(target=outputs.targets[key]))["source_path"] = src
         return proposed
+
+    @property
+    def reserved(self):
+        return bool(self.selection.rules and self.selection.phase()[0] != "explore" and not self.inspect_timeout)
+
+    def _workspace_plan(self, data, outputs, rules):
+        spec = data
+        if "copies" in data:
+            request = copy_plan(data, outputs, self.tools, split=bool(rules))
+            if rules:
+                # Validate every command and all cross-file conflicts before dispatching any.
+                return [requests({"tool": req}, self.tools, self.timed_out, self.inspect_timeout)[0]
+                        for req in request]
+            spec = {"tool": request}
+        if "documents" in data:
+            spec = {"tool": scan_request(data["documents"], self.tools)}
+            self.selection.check_scan(data["documents"])
+        plan = requests(spec, self.tools, self.timed_out, self.inspect_timeout)
+        if self.reserved:
+            if data.get("documents", {}).get("recursive"):
+                raise Rejection("reserve_recursive", "Delivery reserve: inspect a specific file without recursion.")
+            if self.selection.rows and any(n in ("find", "ls") for n, _ in plan):
+                raise Rejection("reserve_listing", "Delivery reserve: reuse the index or read specific content.")
+        return plan
+
+    def _queue(self, data, plan):
+        if self.tool_result:
+            self.tool_history = (self.tool_history + [self.tool_result[:4000]])[-3:]
+        self.batch_lines.clear()
+        self.tool_plan = plan
+        self.tool, self.tool_result = plan[0] if plan else None, ""
+        self.copies = dict(data.get("copies", {}))
+        self.documents = data.get("documents")
+        self.feedback = ""
+        self.failures = 0
+        self.needs_inspection = bool(plan)
+
+    def _inspect(self, data, plan):
+        """Plain tool calls change evidence only. No synthetic assignment or item switch."""
+        state = self.state
+        if not state.deliverables and "documents" not in data and any(n not in READ_ONLY for n, _ in plan):
+            raise Rejection("missing_contract", "Call declare_outputs before writes or general commands.")
+        if not self.item or self.item in state.inspected:
+            pending = [k for k in state.deliverables if k not in state.inspected]
+            self.item = next((k for k in pending if k not in state.inventory.collections),
+                             next(iter(pending), self.item))
+        self._queue(data, plan)
+        self.attempts += 1
+        return "assign"
+
+    def _declare(self, data):
+        state = self.state
+        if (not self.tools or data.keys() - {"decision", "deliverables", "collections", "rules", "documents"}
+                or not data.get("deliverables") or state.inventory.children):
+            raise Rejection("invalid_declaration", "Declare nonempty roots before producing any members.")
+        outputs = state._outputs(data)
+        rules = self.selection.validate(data, outputs)
+        if rules and "bash" not in self.tools:
+            raise Rejection("no_copy_tool", "Copies require the client bash capability.")
+        if state.inventory_fixed and (outputs.collections != state.inventory.collections
+                or data["deliverables"] != state.deliverables or not rules or self.selection.rules):
+            raise Rejection("fixed_declaration", "Only add criteria to unchanged roots. Reuse registered IDs.")
+        plan = self._workspace_plan(data, outputs, rules) if "documents" in data else []
+        state._commit_outputs(data, outputs)
+        state.selection_rules = rules.copy()
+        self.selection.rules = rules
+        self.failures = 0
+        self.report("Registered output requirements. Continue with evidence or delivery.")
+        return self._inspect(data, plan) if plan else "declare"
 
     def decide(self, data: dict, *, checks=None) -> str:
         """Validate the entire transition before changing the checklist or accepting evidence."""
         state = self.state
         decision = data.get("decision")
         modes = data.keys() & {"tool", "batch", "copies", "documents"}
+        if self.inspect_timeout and not modes and decision != "blocked":
+            raise Rejection("timeout_inspection", "After command timeout inspect actual effects with a file tool first")
+        if decision == "declare":
+            return self._declare(data)
+        if decision == "assign" and len(modes) == 1 and "copies" not in modes and len(data) == 2:
+            plan = self._workspace_plan(data, state.inventory, self.selection.rules)
+            return self._inspect(data, plan)
         if (len(modes) > 1 or modes and (decision != "assign" or data.keys() & {"operations", "navigation", "gui"})
                 or "gui" in data and decision != "assign"):
-            raise ValueError("use one tool, batch, copies, documents or GUI assignment")
+            raise Rejection("mixed_modes", "use one tool, batch, copies, documents or GUI assignment")
         if decision == "blocked":
             state.stop = _text(data.get("reason"), 400)
             return "blocked"
-        if self.inspect_timeout and not modes:
-            raise ValueError("after command timeout inspect actual effects with a file tool first")
         if self.tools and decision == "assign" and not modes:
             gui = data.get("gui")
             if not isinstance(gui, dict) or gui.get("reason") not in (
                     "visual_only", "user_required", "missing_capability"):
-                raise ValueError("use a workspace tool or specify the required GUI reason and detail")
+                raise Rejection("gui_reason", "use a workspace tool or specify the required GUI reason and detail")
             _text(gui.get("detail"), 400, "GUI necessity")
-        if decision == "declare":
-            if (not self.tools or data.keys() - {"decision", "deliverables", "collections", "rules"}
-                    or not data.get("deliverables") or state.inventory.children):
-                raise ValueError("declare outputs separately before production")
-            outputs = state._outputs(data)
-            rules = self.selection.validate(data, outputs)
-            if rules and "bash" not in self.tools:
-                raise ValueError("copies require bash")
-            if state.inventory_fixed and (outputs.collections != state.inventory.collections
-                    or data["deliverables"] != state.deliverables or not rules or self.selection.rules):
-                raise ValueError("only add criteria to unchanged roots")
-            state._commit_outputs(data, outputs)
-            state.selection_rules = rules.copy()
-            self.selection.rules = rules
-            self.failures = 0
-            self.report("Registered output requirements. Continue with evidence or delivery.")
-            return decision
         if self.needs_inspection and (decision == "review" or data.get("receipts")):
-            raise ValueError("inspect actual content with a read or desktop action before accepting")
+            raise Rejection("inspection_required", "inspect actual content with a read or desktop action before accepting")
         if decision not in ("assign", "review"):
-            raise ValueError("return assign, review or blocked")
+            raise Rejection("decision_type", "return assign, review or blocked")
         outputs = state._outputs(data)
         rules = self.selection.validate(data, outputs)
         if rules and "bash" not in self.tools:
-            raise ValueError("file selection requires the workspace bash capability")
-        plan = []
-        if modes:
-            spec = data
-            if "copies" in data:
-                spec = {"tool": copy_plan(data, outputs, self.tools)}
-            if "documents" in data:
-                spec = {"tool": scan_request(data["documents"], self.tools)}
-                self.selection.check_scan(data["documents"])
-            plan = requests(spec, self.tools, self.timed_out, self.inspect_timeout)
-            if rules and "copies" in data:
-                plan = []
-                for key, source in data["copies"].items():
-                    single = dict(item=key, copies={key: source})
-                    request = copy_plan(single, outputs, self.tools)
-                    plan.extend(requests({"tool": request}, self.tools, self.timed_out, self.inspect_timeout))
-            if rules and self.selection.phase()[0] != "explore" and not self.inspect_timeout:
-                if "documents" in data and data["documents"].get("recursive"):
-                    raise ValueError("delivery reserve: select a verified slot or a specific source, no recursive scan")
-                if any(n in ("find", "ls") for n, _ in plan) and self.selection.rows:
-                    raise ValueError("delivery reserve: reuse index, submit a ready slot or inspect specific content")
+            raise Rejection("no_copy_tool", "file selection requires the workspace bash capability")
+        plan = self._workspace_plan(data, outputs, rules) if modes else []
         proposed = self.proposals(data)
         checks = _mapping(checks or {})
         if checks.keys() != proposed.keys():
-            raise ValueError("independent source check required for every proposed item")
+            raise Rejection("audit_coverage", "independent source check required for every proposed item")
         if not outputs.targets and not outputs.live and plan and (
                 "documents" in data or all(name in READ_ONLY for name, _ in plan)):
             if any(data.get(k) for k in ("rules", "children", "collections", "receipts")):
-                raise ValueError("defer selection and receipts until outputs are declared")
+                raise Rejection("premature_receipts", "defer selection and receipts until outputs are declared")
             facts = _mapping(data.get("facts", {}))
             state._learn(facts)
-            if self.tool_result:
-                self.tool_history = (self.tool_history + [self.tool_result[:4000]])[-3:]
-            self.tool_plan, self.tool = plan, plan[0]
-            self.documents = data.get("documents")
-            self.tool_result, self.feedback = "", ""
-            self.failures = 0
-            self.needs_inspection = True
-            return decision
+            return self._inspect(data, plan)
         if not outputs.targets or outputs.live:
-            raise ValueError("inspect first with read, ls, find, grep or documents. Declare outputs before writing")
+            raise Rejection("no_outputs", "inspect first with read, ls, find, grep or documents. Declare outputs before writing")
         added = outputs.children.keys() - state.inventory.children.keys()
         if state.inventory_fixed and outputs.collections != state.inventory.collections:
-            raise ValueError("cannot change output kinds after opening")
+            raise Rejection("fixed_kinds", "cannot change output kinds after opening")
         if not rules and any(state.inventory.members(outputs.children[k]["parent"]) for k in added):
-            raise ValueError("members already fixed for this group")
+            raise Rejection("fixed_members", "members already fixed for this group")
         facts = _mapping(data.get("facts", {}))
         allowed = {self.item: outputs.targets[self.item]} if self.item else {}
         receipts = data.get("receipts")
@@ -466,7 +510,7 @@ class Director:
             allowed = state.deliverables
         checked = state._check_outputs(data, allowed)
         if len(checked) != len(data.get("receipts", {})):
-            raise ValueError("need visible evidence for the active destination and contents")
+            raise Rejection("receipt_evidence", "need visible evidence for the active destination and contents")
         accepted = state.inspected.keys() | checked.keys()
         groups = outputs.collections
         leaves = outputs.targets.keys() - groups
@@ -475,19 +519,19 @@ class Director:
         if rules.keys() - outputs.children.keys():
             unresolved.update(groups)
         if self.item in groups and checked and (self.item in unresolved or remaining.intersection(outputs.members(self.item))):
-            raise ValueError("verify all members before group coverage")
+            raise Rejection("group_before_members", "verify all members before group coverage")
         if decision == "review":
             if remaining or unresolved or not leaves or data.get("operations") or data.get("navigation"):
-                raise ValueError("review requires verified leaves and enumerated groups")
+                raise Rejection("incomplete_review", "review requires verified leaves and enumerated groups")
         else:
             item = _text(data.get("item"), 48, "item")
             if item not in remaining | unresolved and not (item in groups and not remaining and not unresolved):
-                raise ValueError("select an unfinished leaf, unresolved collection or final coverage")
+                raise Rejection("inactive_output", "select an unfinished leaf, unresolved collection or final coverage")
             if (self.item in remaining | unresolved and item != self.item
-                    and not (rules and self.item in groups and item in rules)):
-                raise ValueError("finish the active item before switching outputs")
+                    and not (rules and item in rules and "copies" in data)):
+                raise Rejection("active_item", "finish the active item before switching outputs")
             if self.item in groups and added and item not in outputs.members(self.item):
-                raise ValueError("start with a member of the active collection")
+                raise Rejection("first_member", "start with a member of the active collection")
             objective = _text(data.get("objective"), 600, "objective")
             until = _text(data.get("until"), 400, "until")
             delegated = "navigation" in data
@@ -495,21 +539,21 @@ class Director:
             controls = data.get("navigation", [])
             if (not isinstance(controls, list) or len(controls) > 6 or not isinstance(raw, list)
                     or len(raw) > (8 if delegated else 4) or not (raw or controls or plan)):
-                raise ValueError("supply up to 6 navigation controls and 8 ordered operations")
+                raise Rejection("operation_count", "supply up to 6 navigation controls and 8 ordered operations")
             navigation = [Operation.parse(c) for c in controls]
             if any(c.action not in ("left_click", "double_click", "scroll") for c in navigation):
-                raise ValueError("only named clicks and scrolls for navigation")
+                raise Rejection("unsafe_navigation", "only named clicks and scrolls for navigation")
             ops = [Operation.parse(op) for op in raw]
             if self.confirmed_input is not None and any(
                 op.action == "type" and op.args["text"].rstrip("\r\n") == self.confirmed_input for op in ops
             ):
-                raise ValueError("input already seen in the field, do not type it again")
+                raise Rejection("repeated_input", "input already seen in the field, do not type it again")
             if any(c.action == op.action and c.args == op.args for c in navigation for op in ops):
-                raise ValueError("ambiguous action: keep overlapping gestures in operations only")
+                raise Rejection("ambiguous_gesture", "ambiguous action: keep overlapping gestures in operations only")
             for first, second in zip(ops, ops[1:]):
                 if (first.action == "type" and first.args["text"].endswith("\n") and second.action == "key"
                         and [k.lower() for k in second.args["keys"]] in (["enter"], ["return"], ["kp_enter"])):
-                    raise ValueError("trailing newline already submits the input")
+                    raise Rejection("duplicate_return", "trailing newline already submits the input")
         state._commit_outputs(data, outputs)
         state._learn(facts)
         for key, evidence in checked.items():
@@ -519,22 +563,12 @@ class Director:
         self.ready = decision == "review"
         if decision == "assign":
             self.attempts = 1 if item != self.item else self.attempts + 1
-            if self.tool_result:
-                # Keep raw observations private to this task's Guide. Prior results are context only.
-                self.tool_history = (self.tool_history + [self.tool_result[:4000]])[-3:]
-            self.batch_lines.clear()
-            self.tool_plan = plan
-            self.tool, self.tool_result = plan[0] if plan else None, ""
-            self.copies = dict(data.get("copies", {}))
-            self.documents = data.get("documents")
+            self._queue(data, plan)
             self.selection.rules = rules
             state.selection_rules = rules.copy()
             for key in checks:
                 self.selection.gaps.pop(key, None)
             self.source_checks.update(checks)
-            # A write acknowledgement or a failed tool is not an observation.
-            # The next desktop assignment itself also needs a new observation.
-            self.needs_inspection = bool(plan)
             self.waited = False
             self.issued = time.monotonic()
             self.delegated, self.navigation = delegated, navigation
@@ -551,7 +585,7 @@ class Director:
         """Fresh, complete coverage is required even after all leaf handoffs."""
         state = self.state
         if not self.ready:
-            raise ValueError("no pending independent review")
+            raise Rejection("review_missing", "no pending independent review")
         self.ready = False
         decision = data.get("decision")
         if decision == "blocked":
@@ -559,7 +593,7 @@ class Director:
             return False
         forbidden = {"deliverables", "children", "steps", "operations", "navigation", "tool", "gui", "batch", "copies", "documents"}
         if decision not in ("complete", "continue") or data.keys() & forbidden:
-            raise ValueError("expected an independent final review")
+            raise Rejection("review_decision", "expected an independent final review")
         if decision == "complete":
             if state.review(json.dumps(data, ensure_ascii=False), time.monotonic()) == "complete":
                 return True
@@ -570,11 +604,11 @@ class Director:
             reason = _text(data.get("reason"), 500)
             item = _text(data.get("item"), 48, "item to recheck")
             if item not in state.deliverables:
-                raise ValueError("unknown item to recheck")
+                raise Rejection("review_item", "unknown item to recheck")
         self.reviews += 1
         self.item = item
         state.inspected.pop(item, None)
-        self.report(reason)
+        self.reject("review", Rejection("review_incomplete", "Recheck outstanding evidence.", reason))
         if self.reviews >= 3:
             state.stop = "Task unverified. " + reason
         return False

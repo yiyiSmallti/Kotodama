@@ -25,6 +25,7 @@ from .computer_use import _without_thinking
 from .director import Director, direction
 from .delivery import AUDIT
 from .native import INSTRUCTION, functions
+from .feedback import Rejection, record
 from .journal import Journal
 from .protocol import Frame
 from .task import (
@@ -364,17 +365,19 @@ Untrusted proposed criteria: """ + json.dumps(selection.rules, ensure_ascii=Fals
         if (not text or director is not self.director or state is not self._state or state.stop
                 or state.version != version or state.actions != actions or state.dispatching
                 or state.reconsider.is_set()):
-            raise ValueError("source audit interrupted or expired")
+            raise Rejection("audit_timeout", "Source audit interrupted or expired. Check fewer choices.")
         verdict = decode(text)
         if verdict.get("decision") == "partial":
             checks = selection.split(decision, verdict, proposed)
+            record("selection", Rejection("partial_hold", "Keep held choices pending and inspect the stated gaps."))
             log.info("material review approved subset %d of %d", len(checks), len(proposed))
             return checks
         if verdict.get("decision") != "approve" or set(verdict) != {"decision", "checks"}:
             reason = verdict.get("reason")
             log.info("material review requested inspection")
-            raise ValueError("inspect before declaring outputs: " + (
-                self._mask(reason)[:360] if isinstance(reason, str) else "missing independent evidence"))
+            gap = self._mask(reason)[:320] if isinstance(reason, str) else "Missing independent evidence."
+            selection.gaps.update({key: gap for key in proposed})
+            raise Rejection("source_gap", "Inspect the missing comparison or deliver another supported choice.", gap)
         log.info("material review returned checks")
         return verdict["checks"]
 
@@ -382,7 +385,7 @@ Untrusted proposed criteria: """ + json.dumps(selection.rules, ensure_ascii=Fals
         """The only planner in director mode. The foreground waits outside the dispatch path."""
         state, director = self._state, self.director
         if not director or not state or frame.seq < state.min_frame or state.dispatching or state.stop:
-            raise ValueError("no current observation")
+            raise Rejection("no_frame", "Wait for a fresh desktop observation.")
         version, actions = state.version, state.actions
         model = getattr(self._ask, "workspace_model", None) if director.tools and not final else None
         instruction = INSTRUCTION if model else direction(director.tools)
@@ -447,14 +450,17 @@ The inventory is frozen. Never alter it. Do not return steps, advance, focus or 
                 prompt += ("\nUse already indexed excerpts. Do not repeat an unchanged read. "
                            "Propose a supported copy_file or compare one missing fact now.")
             if director.failures:
-                prompt += "\nCorrect the rejected call using the supplied function schemas. " + director.feedback
+                prompt += ("\nResolve the rejection in Director state using a different valid call. "
+                           "Do not repeat a refused request. Available functions: " + ", ".join(allowed))
             log.info("native workspace request")
             calls = await self._request(frame.jpeg, self._mask(prompt), min(45.0, self._timeout_s),
                                         archived=old, native=(model, list(allowed.values()), history_items))
             if (state is not self._state or director is not self.director or state.stop
                     or state.version != version or state.actions != actions or state.dispatching
                     or state.reconsider.is_set()):
-                raise ValueError("stale workspace request")
+                raise Rejection("stale_call", "Discard stale calls and inspect the new task state.")
+            if calls is None:
+                raise Rejection("no_response", "No usable model response. Retry a smaller request.")
             data = exchange.decision(calls, allowed, director)
             log.info("native workspace calls %d", len(calls))
             return data
@@ -675,6 +681,10 @@ The inventory is frozen. Never alter it. Do not return steps, advance, focus or 
         if request.cancelled():
             return None
         if e := request.exception():
+            if native:
+                if isinstance(e, ValueError):
+                    raise Rejection("incomplete_response", "The provider returned incomplete calls. Use a shorter batch.") from e
+                raise Rejection("provider_error", "Model transport failed. Retry without replaying workspace effects.") from e
             log.warning("no advice: %s: %s", type(e).__name__, e)
             return None
         return request.result() if native else _without_thinking(request.result() or "")

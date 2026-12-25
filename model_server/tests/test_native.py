@@ -136,3 +136,79 @@ def test_empty_scope_feedback_and_declaration_recovery():
     assert "documents" in functions(d)
     assert d.decide(dict(decision="assign", item="group", objective="inspect", until="indexed",
                          documents=dict(paths=["in"], recursive=True))) == "assign"
+
+def test_refusal_has_guidance_without_private_content(caplog):
+    from kotodama_model.feedback import Rejection
+    d = Director(TaskState())
+    with caplog.at_level("INFO"):
+        d.reject("selection", Rejection("source_gap", "Inspect the conflicting dates.", "private client A"))
+        assert "private client A" in d.context()
+        assert "source_gap" in d.context()
+        assert "source_gap" in caplog.text and "Inspect the conflicting dates." in caplog.text
+        assert "private client A" not in caplog.text
+
+
+def test_declared_inspection_and_batched_choices():
+    d = Director(TaskState())
+    d.tools = {"bash", "ls", "read", "find"}
+    register = call("reg", "declare_outputs", outputs=[dict(id="group", target="reports", collection=True)],
+                    rules=[dict(id=k, criterion=k + " authorized") for k in ("a", "b")], input_paths=["input"])
+    assert d.decide(d.exchange.decision([register], functions(d), d)) == "assign"
+    assert d.documents == dict(paths=["input"], recursive=True)
+    d.observe_tool("bash", {"exit_code": 0, "stdout": "observed"}, "observed")
+    assert "request_review" not in functions(d)
+    proposal = call("p", "copy_files", files=[
+        dict(id=k, target="out/" + k, basis="approved", source="input/" + k) for k in ("a", "b")])
+    decision = d.exchange.decision([proposal], functions(d), d)
+    proposed = d.proposals(decision)
+    assert set(proposed) == {"a", "b"}
+    assert d.decide(decision, checks={"a": "approved a", "b": "approved b"}) == "assign"
+    assert len(d.tool_plan) == 2
+    d.exchange.record(["a"], "one verified")
+    d.exchange.record(["b"], "two verified")
+    assert "two verified" in d.exchange.history("chat", "", str)[1]["content"]
+    d.observe_tool("bash", {"exit_code": 0, "stdout": "matched"}, "matched")
+    d.state._accept("a", "verified")
+    d.selection.rows["in"] = []
+    d.selection.started -= 400
+    names = functions(d)
+    assert not {"ls", "find", "copy_files"} & names.keys()
+    assert names["copy_file"]["parameters"]["properties"]["id"]["enum"] == ["b"]
+    data = d.exchange.decision([call("r", "read", path="input/b")], names, d)
+    assert data == {"decision": "assign", "tool": {"name": "read", "args": {"path": "input/b"}}}
+    assert d.decide(data) == "assign" and d.item == "b"
+
+
+def test_combined_scan_preflight_is_atomic_and_timeout_cannot_be_bypassed():
+    d = Director(TaskState())
+    d.tools = {"bash", "read"}
+    with pytest.raises(ValueError):
+        d.decide(dict(decision="declare", deliverables={"doc": "out"}, documents={"paths": ["../other"]}))
+    assert not d.state.inventory_fixed and not d.tool_plan
+    with pytest.raises(ValueError):
+        d.decide(dict(decision="assign", tool={"name": "bash", "args": {"command": "false"}}))
+    d.inspect_timeout = True
+    with pytest.raises(ValueError):
+        d.decide(dict(decision="declare", deliverables={"doc": "out"}, documents={"paths": ["in"]}))
+    assert not d.state.inventory_fixed
+
+
+def test_bad_argument_reports_exact_field_to_the_next_call(caplog):
+    d = Director(TaskState())
+    d.tools = {"read"}
+    with caplog.at_level("INFO"):
+        with pytest.raises(ValueError) as exc:
+            d.exchange.decision([call("bad", "read", path="private source", offset="oops")], functions(d), d)
+        d.reject("decision", exc.value)
+    assert "read.offset" in d.feedback and "integer" in d.feedback
+    assert "argument_type" in caplog.text and "private source" not in caplog.text
+    assert not d.tool_plan
+
+
+def test_native_tool_selection_does_not_unlock_mixed_arguments():
+    d = Director(TaskState())
+    d.tools = {"read", "bash"}
+    with pytest.raises(ValueError):
+        d.decide(dict(decision="assign", tool={"name": "read", "args": {"path": "notes"}},
+                      operations=[{"action": "key", "keys": ["a"]}]))
+    assert not d.active and not d.tool_plan

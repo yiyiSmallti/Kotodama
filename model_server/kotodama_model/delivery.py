@@ -7,6 +7,7 @@ import re
 import shlex
 from pathlib import PurePosixPath
 
+from .feedback import Rejection
 from .task import _text
 
 READ_ONLY = {"read", "ls", "grep", "find"}
@@ -20,20 +21,20 @@ def requests(data, available, timed_out, inspecting):
     """Preflight the whole batch. Executing a request still requires the normal client checks."""
     batch = data.get("batch", [data.get("tool")])
     if not isinstance(batch, list) or not (2 if "batch" in data else 1) <= len(batch) <= 6:
-        raise ValueError("expected 2..6 requests in batch")
+        raise Rejection("batch_size", "expected 2..6 requests in batch")
     plan = []
     for req in batch:
         if (not isinstance(req, dict) or set(req) != {"name", "args"}
                 or not isinstance(req["name"], str) or req["name"] not in available
                 or not isinstance(req["args"], dict)):
-            raise ValueError("expected one available workspace tool for each request")
+            raise Rejection("unavailable_request", "expected one available workspace tool for each request")
         name, args = req["name"], req["args"]
         if inspecting and name not in READ_ONLY:
-            raise ValueError("after command timeout inspect actual effects with a file tool first")
+            raise Rejection("timeout_inspection", "after command timeout inspect actual effects with a file tool first")
         if name in COMMANDS:
             cmd = args.get("command", "")
             if not isinstance(cmd, str) or (name, cmd) in timed_out:
-                raise ValueError("do not replay a timed-out command")
+                raise Rejection("command_replay", "do not replay a timed-out command")
         if "batch" in data:
             allowed = set(_REQUIRED[name])
             allowed.update({"path"} if name in READ_ONLY else ())
@@ -43,7 +44,7 @@ def requests(data, available, timed_out, inspecting):
                     or any(not isinstance(v, str) or "\x00" in v for k, v in args.items() if k != "offset")
                     or "offset" in args and (type(args["offset"]) is not int or args["offset"] < 0)
                     or name in COMMANDS and not cmd.strip()):
-                raise ValueError("invalid arguments in workspace batch")
+                raise Rejection("batch_arguments", "invalid arguments in workspace batch")
         plan.append((name, args))
     return plan
 
@@ -88,12 +89,12 @@ for key,source,target in json.loads(sys.argv[1]):
 """
 
 
-def copy_plan(data, outputs, tools):
+def copy_plan(data, outputs, tools, *, split=False):
     copies = data.get("copies")
     if ("bash" not in tools or not isinstance(copies, dict) or not 1 <= len(copies) <= 16
             or data.get("item") not in list(copies) or copies.keys() - outputs.targets.keys()
             or copies.keys() & outputs.collections):
-        raise ValueError("copies requires bash and 1..16 declared leaves including the active item")
+        raise Rejection("copy_contract", "copies requires bash and 1..16 declared leaves including the active item")
     rows = []
     for key, src in copies.items():
         dst = outputs.targets[key]
@@ -102,17 +103,23 @@ def copy_plan(data, outputs, tools):
             if (not path or path in (".", "..") or path != str(PurePosixPath(path))
                     or path.startswith(("/", "~")) or ".." in PurePosixPath(path).parts
                     or any(ord(c) < 32 for c in path) or "\\" in path):
-                raise ValueError("use normalized workspace-relative copy paths")
+                raise Rejection("relative_path", "use normalized workspace-relative copy paths")
         if ("::" in dst or src.endswith("::") or src == dst or ":" in dst
                 or any(ord(c) < 32 for c in src)):
-            raise ValueError("invalid copy source or destination")
+            raise Rejection("invalid_source", "invalid copy source or destination")
         rows.append((key, src, dst))
     targets = {d for _, _, d in rows}
     if len(targets) != len(rows) or any(src.split("::", 1)[0] in targets for _, src, _ in rows):
-        raise ValueError("copy destinations must be distinct from all inputs")
+        raise Rejection("destination_conflict", "copy destinations must be distinct from all inputs")
+    if split:
+        return [_command([row]) for row in rows]
+    return _command(rows)
+
+
+def _command(rows):
     command = shlex.join(["python3", "-I", "-c", _COPY, json.dumps(rows, ensure_ascii=False)])
     if len(json.dumps({"command": command}, ensure_ascii=False)) > 4000:
-        raise ValueError("copy request too long, select a smaller group")
+        raise Rejection("copy_length", "copy request too long, select a smaller group")
     return {"name": "bash", "args": {"command": command}}
 
 

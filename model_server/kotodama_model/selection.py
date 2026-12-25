@@ -4,6 +4,7 @@ import json
 import re
 import time
 
+from .feedback import Rejection
 from .task import MAX_FACTS, _mapping
 
 
@@ -33,9 +34,9 @@ class Selection:
                 + len(rules) > MAX_FACTS or data.get("decision") not in ("assign", "declare")
                 or any(not re.fullmatch(r"[\w.-]{1,48}", k) for k in rules)
                 or rules.keys() & (outputs.targets.keys() - outputs.children.keys())):
-            raise ValueError("rules require distinct future child IDs and one collection")
+            raise Rejection("invalid_rules", "rules require distinct future child IDs and one collection")
         if self.rules and rules != self.rules:
-            raise ValueError("selection rules already fixed")
+            raise Rejection("fixed_rules", "selection rules already fixed")
         return rules
 
     def record(self, name, args, result, scan, mask):
@@ -85,7 +86,7 @@ class Selection:
     def check_scan(self, spec):
         scope = (tuple(sorted(spec["paths"])), spec.get("recursive", False))
         if scope in self.empty_scans:
-            raise ValueError("no supported files in this scope. Use a different path, inspect the "
+            raise Rejection("empty_scope", "no supported files in this scope. Use a different path, inspect the "
                              "directory, or set recursive=true for an authorized input tree")
 
     def guidance(self):
@@ -132,7 +133,7 @@ class Selection:
                 or proposed.keys() != checks.keys() | gaps.keys()
                 or proposed.keys() - self.rules.keys() or children.keys() - copies.keys()
                 or data.get("item") not in list(copies) or data.get("receipts")):
-            raise ValueError("incomplete source decision")
+            raise Rejection("partial_review", "incomplete source decision")
         data["copies"] = {k: v for k, v in copies.items() if k in checks}
         data["children"] = {k: v for k, v in children.items() if k in checks}
         data["item"] = next(iter(data["copies"]))

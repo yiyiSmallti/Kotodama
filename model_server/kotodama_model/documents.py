@@ -4,6 +4,8 @@ import json
 import shlex
 from pathlib import PurePosixPath
 
+from .feedback import Rejection
+
 # A single fixed program for all chunks. Arguments are data, including query strings.
 # No archive extraction to disk. Each invocation has the usual local approval and deadline.
 _SCAN = r"""
@@ -39,7 +41,7 @@ for s in a['paths']:
     for n in sorted(z.namelist()):
      if n.lower().endswith(ext) and (not sep or member==n):
       files.append((str(f),n))
-  elif f.suffix.lower() in ('.pdf','.txt','.md') and not sep:files.append((str(f),''))
+  elif f.suffix.lower() in ext and not sep:files.append((str(f),''))
   if len(files)>2048:raise ValueError('narrow the directory')
 def extract(pair):
  p,n=pair
@@ -85,30 +87,32 @@ print(json.dumps(dict(total=len(files),offset=a['offset'],rows=rows,next=i if i<
 
 def scan_request(spec, tools):
     if not isinstance(spec, dict) or "bash" not in tools:
-        raise ValueError("documents requires bash and an object")
+        raise Rejection("documents_capability", "documents requires bash and an object")
     args = dict(offset=0, first=1, last=2, chars=280, terms=[], recursive=False)
     if spec.keys() - args.keys() - {"paths"}:
-        raise ValueError("unknown documents parameter")
+        raise Rejection("documents_fields", "unknown documents parameter")
     args.update(spec)
+    if "first" in spec and "last" not in spec:
+        args["last"] = args["first"]
     paths = args.get("paths")
     if not isinstance(paths, list) or not 1 <= len(paths) <= 16:
-        raise ValueError("specify 1..16 document paths")
+        raise Rejection("documents_count", "specify 1..16 document paths")
     for path in paths:
         if not isinstance(path, str) or not path.partition("::")[0] or "\x00" in path:
-            raise ValueError("invalid document path")
+            raise Rejection("documents_path", "invalid document path")
         p = PurePosixPath(path.partition("::")[0])
         if (p.is_absolute() or ".." in p.parts or path.startswith("~")
                 or args["recursive"] and not p.parts):
-            raise ValueError("workspace-relative document paths required")
+            raise Rejection("document_scope", "workspace-relative document paths required")
     if (type(args["recursive"]) is not bool or not isinstance(args["terms"], list) or len(args["terms"]) > 10
             or any(not isinstance(t, str) or not t or len(t) > 100 for t in args["terms"])
             or any(type(args[k]) is not int for k in ("offset", "first", "last", "chars"))
             or not 0 <= args["offset"] <= 2048 or not 1 <= args["first"] <= args["last"] <= 5000
             or args["last"] - args["first"] >= 20 or not 40 <= args["chars"] <= 1200):
-        raise ValueError("invalid document range or search terms")
-    cmd = shlex.join(["python3", "-I", "-c", _SCAN, json.dumps(args, ensure_ascii=False)])
+        raise Rejection("document_range", "Use 1..20 pages starting at 1 or later, 40..1200 chars and up to 10 literal terms.")
+    cmd = shlex.join(["python3", "-I", "-c", _SCAN, json.dumps(args, ensure_ascii=False, separators=(",", ":"))])
     if len(json.dumps({"command": cmd}, ensure_ascii=False)) > 4000:
-        raise ValueError("document request too long, use fewer paths")
+        raise Rejection("document_length", "document request too long, use fewer paths")
     return {"name": "bash", "args": {"command": cmd}}
 
 

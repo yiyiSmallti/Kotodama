@@ -76,6 +76,7 @@ from kotodama_model.computer_use import (  # noqa: E402
     uses_pixels,
 )
 from kotodama_model.documents import scan_request, next_scan  # noqa: E402
+from kotodama_model.feedback import Rejection, record, workspace_issue  # noqa: E402
 from kotodama_model.delivery import COMMANDS, READ_ONLY, verified_copies  # noqa: E402
 from kotodama_model.guide import PLANS, Guide, text_model  # noqa: E402
 from kotodama_model.llm import APIS, Model  # noqa: E402
@@ -780,12 +781,12 @@ class VisionAgent(Session):
                             return
                         if ("error" not in result and not result.get("truncated")
                                 and "content" in args and result.get("text") != args["content"]):
-                            state.stop = "Written content changed on readback. Inspect before retrying."
+                            state.stop = record("workspace", Rejection("readback_changed", "Written content changed on readback. Inspect before retrying."))
                             director.report(state.stop)
                             return
             except asyncio.TimeoutError:
                 if current():
-                    state.stop = "Workspace tool timed out. Inspect its effects before retrying."
+                    state.stop = record("workspace", Rejection("transport_timeout", "Workspace tool timed out. Inspect its effects before retrying."))
                     director.report(state.stop)
                 return
             observation = self.masked(json.dumps(dict(tool=name, path=args.get("path"), result=result),
@@ -802,6 +803,9 @@ class VisionAgent(Session):
                 indexed += director.selection.record(name, args, result, scan, self.masked)
                 if not reading_documents:
                     director.remember_source(observation)
+            failure = None
+            if not ok or result.get("truncated"):
+                failure = record("workspace", workspace_issue(result, reading_documents))
             if incremental:
                 key = list(copies)[index]
                 checked = verified_copies({key: copies[key]}, result)
@@ -832,6 +836,8 @@ class VisionAgent(Session):
             observations.append(f"Executed {len(observations)} of {len(plan)}. Remaining steps discarded.")
         # Always retain the most recent result. Earlier responses are for context, not receipts.
         director.observe_tool(name, result, "\n".join(observations)[-36000:])
+        if failure:
+            director.feedback = failure
         scan_timeout = reading_documents and result.get("error") in (
             "command timed out", "command interrupted or timed out, inspect effects before retrying")
         if (mutating and name != "read" and "error" in result
@@ -840,11 +846,13 @@ class VisionAgent(Session):
         if reading_documents:
             director.needs_inspection = True
         if incremental and verified_slots != len(copies):
+            director.reject("workspace", Rejection("partial_copy", "Only verified IDs were accepted. Inspect remaining destinations."))
             director.needs_inspection = True
             return
         if copies and not incremental:
             verified = verified_copies(copies, result)
             if not verified:
+                director.reject("workspace", Rejection("copy_proof", "Missing matching hashes. Inspect destinations before retrying."))
                 director.needs_inspection = True
                 return
             for key, evidence in verified.items():
@@ -869,8 +877,9 @@ class VisionAgent(Session):
             # transition up to one second, without relaxing the dispatch check.
             frame = await self.settled_frame(frame)
         if director.active and time.monotonic() - director.issued >= PLAN_LIFETIME:
-            director.report("Assignment expired. Inspect the latest screen before continuing.")
+            director.reject("worker", Rejection("expired", "Assignment expired. Inspect the latest screen before continuing."))
         if not director.active:
+            stage = "decision"
             try:
                 director.tools = self.workspace_tools.copy()
                 if director.auto_review:
@@ -878,30 +887,31 @@ class VisionAgent(Session):
                     decision = {"decision": "review"}
                 else:
                     decision = await self.guide.direct(frame, history)
+                stage = "selection"
                 checks = await self.guide.review_sources(frame, decision)
+                stage = "contract"
                 if decision.get("receipts") and await self.screen_moved(frame):
-                    raise ValueError("receipt screen changed, inspect the latest frame")
+                    raise Rejection("stale_receipt", "Receipt screen changed, inspect the latest frame.")
                 outcome = director.decide(decision, checks=checks)
                 log.info("director %s accepted=%d operations=%d", outcome, len(state.inspected), len(director.operations))
                 if outcome in ("blocked", "declare"):
                     return False
                 if director.tool:
+                    stage = "workspace"
                     await self.run_workspace_step(director, frame)
                     return False
                 if outcome == "assign" and director.delegated:
                     log.info("director subtask navigation=%d", len(director.navigation))
                 frame = self.latest_frame or frame
                 if outcome == "review":
+                    stage = "review"
                     verdict = await self.guide.direct(frame, history, final=True)
                     if await self.screen_moved(frame):
-                        raise ValueError("screen changed during final review")
+                        raise Rejection("stale_review", "Screen changed during final review. Verify again.")
                     return director.review(verdict)
             except ValueError as error:
-                director.failures += 1
-                director.report(f"Decision rejected: {error}. Send a corrected decision.")
+                director.reject(stage, error)
                 log.info("director rejected decision")
-                if director.failures >= 3:
-                    director.feedback += " Simplify: one valid call, no explanation. Inspect before any change."
                 return False
         prompt = director.prompt()
         if director.regrounding:
@@ -914,7 +924,7 @@ class VisionAgent(Session):
         if self.state is not state or self.guide.director is not director:
             return False
         if reply is None:
-            director.report("No worker response. Recheck the screen before retrying.")
+            director.reject("worker", Rejection("worker_timeout", "No worker response. Recheck the screen before retrying."))
             return False
         try:
             if (director.delegated and not director.regrounding and not director.waited and not reply.error
@@ -930,7 +940,7 @@ class VisionAgent(Session):
             if len(reply.calls) == 1 and reply.calls[0].action == "checkpoint":
                 facts = reply.calls[0].args.get("facts")
                 if not isinstance(facts, dict):
-                    raise ValueError("operator could not identify the target")
+                    raise Rejection("target_missing", "Operator could not identify the target. Inspect the latest frame.")
                 observation = "worker observation (untrusted): " + self.masked(str(facts))[:400]
                 if director.delegated and director.done and not reply.error:
                     status = facts.get("status")
@@ -942,7 +952,7 @@ class VisionAgent(Session):
                 raise ValueError(observation)
             op, call = director.bind(reply)
             if time.monotonic() - director.issued >= PLAN_LIFETIME:
-                raise ValueError("assignment expired")
+                raise Rejection("expired", "Assignment expired. Inspect the latest screen.")
             if await self.screen_moved(frame):
                 # A tooltip or animation may already have disappeared. Require
                 # a return to the original frame before using the worker reply.
@@ -957,11 +967,11 @@ class VisionAgent(Session):
                     log.info("director reground on changed screen")
                     return False
                 else:
-                    raise ValueError("screen changed twice, choose a more stable approach")
+                    raise Rejection("unstable_frame", "Screen changed twice, choose a more stable approach.")
                 if time.monotonic() - director.issued >= PLAN_LIFETIME:
-                    raise ValueError("assignment expired")
+                    raise Rejection("expired", "Assignment expired. Inspect the latest screen.")
         except ValueError as error:
-            director.report(str(error))
+            director.reject("worker", error)
             director.returns += 1
             log.info("director worker handback")
             if director.returns >= 4:
@@ -969,7 +979,7 @@ class VisionAgent(Session):
             return False
         if not await self.run_call(call, frame, history):
             if director.active:
-                director.report("Operation failed. Inspect the screen and choose a different route.")
+                director.reject("worker", Rejection("action_failed", "Operation failed. Inspect the screen and change route."))
         else:
             if op.action == "scroll" and director.item in state.inventory.collections:
                 # Preserve one prior page for comparison, never as live proof.
