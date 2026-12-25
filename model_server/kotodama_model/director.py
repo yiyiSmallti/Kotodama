@@ -10,7 +10,7 @@ from .computer_use import Call, Reply
 from .task import TaskState, _mapping, _text, _PROOF
 from .workspace import instructions
 from .delivery import READ_ONLY, copy_plan, requests
-from .native import Exchange
+from .native import CLICKS, GUI_HINT, GUI_REASONS, Exchange
 from .feedback import Rejection, problem, record
 from .documents import scan_request
 from .selection import Selection
@@ -142,8 +142,8 @@ class Operation:
             if (set(args) != {"direction", "amount"} or args["direction"] not in ("up", "down", "left", "right")
                     or type(args["amount"]) is not int or not 1 <= args["amount"] <= 20):
                 raise Rejection("scroll_arguments", "expected scroll direction and amount")
-        elif args or action not in ("left_click", "right_click", "double_click", "left_click_drag"):
-            raise Rejection("gui_action", "use a supported action without coordinates")
+        elif args or action not in CLICKS:
+            raise Rejection("gui_arguments" if action in CLICKS else "gui_action", GUI_HINT)
         return cls(action, target, args)
 
     def visible(self) -> dict:
@@ -386,6 +386,24 @@ class Director:
     def reserved(self):
         return bool(self.selection.rules and self.selection.phase()[0] != "explore" and not self.inspect_timeout)
 
+    @staticmethod
+    def pending(outputs, accepted, rules):
+        groups = outputs.collections
+        remaining = outputs.targets.keys() - groups - accepted
+        unresolved = {k for k in groups if not outputs.members(k)}
+        if rules.keys() - outputs.children.keys():
+            unresolved.update(groups)
+        return remaining, unresolved
+
+    def gui_items(self):
+        """Expose exactly the targets the assignment validator can currently accept."""
+        state = self.state
+        leaves, groups = self.pending(state.inventory, state.inspected.keys(), self.selection.rules)
+        available = leaves | groups
+        if self.item in available:
+            return {self.item}
+        return available or state.inventory.collections
+
     def _workspace_plan(self, data, outputs, rules):
         spec = data
         if "copies" in data:
@@ -471,8 +489,7 @@ class Director:
             return "blocked"
         if self.tools and decision == "assign" and not modes:
             gui = data.get("gui")
-            if not isinstance(gui, dict) or gui.get("reason") not in (
-                    "visual_only", "user_required", "missing_capability"):
+            if not isinstance(gui, dict) or gui.get("reason") not in GUI_REASONS:
                 raise Rejection("gui_reason", "use a workspace tool or specify the required GUI reason and detail")
             _text(gui.get("detail"), 400, "GUI necessity")
         if self.needs_inspection and (decision == "review" or data.get("receipts")):
@@ -514,10 +531,7 @@ class Director:
         accepted = state.inspected.keys() | checked.keys()
         groups = outputs.collections
         leaves = outputs.targets.keys() - groups
-        remaining = leaves - accepted
-        unresolved = {k for k in groups if not outputs.members(k)}
-        if rules.keys() - outputs.children.keys():
-            unresolved.update(groups)
+        remaining, unresolved = self.pending(outputs, accepted, rules)
         if self.item in groups and checked and (self.item in unresolved or remaining.intersection(outputs.members(self.item))):
             raise Rejection("group_before_members", "verify all members before group coverage")
         if decision == "review":

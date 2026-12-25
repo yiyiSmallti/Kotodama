@@ -32,6 +32,12 @@ independent review may finish. If user input is indispensable use report_blocked
 STR = {"type": "string"}
 INT = {"type": "integer"}
 BOOL = {"type": "boolean"}
+CLICKS = ("left_click", "right_click", "double_click", "left_click_drag")
+ACTIONS = (*CLICKS, "key", "type", "scroll")
+GUI_REASONS = ("visual_only", "user_required", "missing_capability")
+GUI_HINT = ("Use action and target only for " + ", ".join(CLICKS)
+            + ". For key add keys (array), for type add text, for scroll add direction and amount (1..20). "
+              "No coordinates, waits, app names as actions or unrelated arguments.")
 
 
 def array(item):
@@ -94,12 +100,16 @@ def functions(d):
             add("copy_file", "Choose one unchanged source. For a collection use a rule ID, parent group ID, "
                 "exact destination and distinguishing basis. Source may be ZIP::member. Reopens and verifies.",
                 fields, ["id", "source"])
-        op = obj(dict(action=STR, target=STR, keys=array(STR), text=STR, direction=STR, amount=INT),
-                 ["action", "target"])
-        add("delegate_gui", "Only for visual_only, user_required or missing_capability. Up to 8 ordered "
-            "operations with precise named targets and arguments, no coordinates. No permission prompts.",
-            dict(item=STR, reason=STR, objective=STR, until=STR, operations=array(op)),
-            ["item", "reason", "objective", "until", "operations"])
+        items = sorted(d.gui_items())
+        if items:
+            op = obj(dict(action=dict(type="string", enum=list(ACTIONS)), target=STR,
+                          keys=array(STR), text=STR, direction=dict(type="string", enum=["up", "down", "left", "right"]),
+                          amount=INT), ["action", "target"])
+            add("delegate_gui", "Only for a necessary visual step. Use the group ID for research. "
+                "Supply 1..8 ordered operations with visible named targets. " + GUI_HINT,
+                dict(item=dict(type="string", enum=items), reason=dict(type="string", enum=list(GUI_REASONS)),
+                     objective=STR, until=STR, operations=array(op)),
+                (["item"] if len(items) > 1 else []) + ["reason", "objective", "until", "operations"])
         add("request_review", "Request a final audit after verification. For a non-copy output give its ID "
             "and evidence from current readback. Multiple receipts require exact target | check quotes.",
             dict(receipts=array(obj(dict(id=STR, content=STR, quote=STR), ["id", "content"]))))
@@ -122,7 +132,11 @@ def validate(value, schema, field="arguments"):
     if type(value) is not {"string": str, "integer": int, "boolean": bool, "array": list, "object": dict}[kind]:
         raise Rejection("argument_type", "Expected " + kind + " for " + field + ".")
     if "enum" in schema and value not in schema["enum"]:
-        raise Rejection("inactive_id", "Select a pending ID from the current tool schema.")
+        if field.endswith(".action"):
+            raise Rejection("gui_action", GUI_HINT)
+        if field.endswith(".direction") or field.endswith(".reason"):
+            raise Rejection("gui_option", "Use one of " + ", ".join(schema["enum"]) + " for " + field)
+        raise Rejection("inactive_id", "Select a pending ID from the tool schema.", "Allowed: " + ", ".join(schema["enum"]))
     if kind == "object":
         props = schema["properties"]
         if value.keys() - props.keys() or set(schema["required"]) - value.keys():
@@ -251,6 +265,8 @@ class Exchange:
                 data["rules"] = {k: v["criterion"] for k, v in by_id(a["rules"]).items()}
             return data
         if name == "delegate_gui":
+            if "item" not in a:
+                a["item"], = allowed[name]["parameters"]["properties"]["item"]["enum"]
             return dict(decision="assign", gui=dict(reason=a.pop("reason"), detail=a["objective"]), **a)
         if name == "request_review":
             receipts = {}

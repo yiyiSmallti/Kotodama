@@ -212,3 +212,25 @@ def test_native_tool_selection_does_not_unlock_mixed_arguments():
         d.decide(dict(decision="assign", tool={"name": "read", "args": {"path": "notes"}},
                       operations=[{"action": "key", "keys": ["a"]}]))
     assert not d.active and not d.tool_plan
+
+
+def test_gui_exposes_current_targets_and_recovers_without_guessing_actions():
+    d = Director(TaskState())
+    d.tools = {"read", "bash"}
+    d.decide(dict(decision="declare", deliverables={"reports": "selected files"}, collections=["reports"],
+                  rules={"first": "earliest", "last": "latest"}))
+    allowed = functions(d)
+    props = allowed["delegate_gui"]["parameters"]["properties"]
+    assert props["item"]["enum"] == ["reports"]
+    actions = props["operations"]["items"]["properties"]["action"]["enum"]
+    assert "left_click" in actions and "click" not in actions
+    request = dict(reason="visual_only", objective="inspect", until="visible",
+                   operations=[{"action": "click", "target": "first row"}])
+    with pytest.raises(ValueError, match="left_click") as exc:
+        d.exchange.decision([call("gui", "delegate_gui", **request)], allowed, d)
+    d.reject("decision", exc.value)
+    assert "gui_action" in d.feedback and "left_click" in d.feedback
+    request["operations"][0]["action"] = "left_click"
+    data = d.exchange.decision([call("fixed", "delegate_gui", **request)], allowed, d)
+    assert data["item"] == "reports"
+    assert d.decide(data) == "assign" and d.active
