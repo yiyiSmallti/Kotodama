@@ -50,6 +50,7 @@ cargo run --locked -- --config "$dir/kotodama.toml"
 Windows 和 Linux 在 App 可执行文件所在目录下的 `nsh/assets/bin/` 找。客户端需要支持 `--keep-off-pid` 才能启动会话。
 配置路径也可用 `KOTODAMA_CONFIG` 指定，默认用用户配置目录里的 `kotodama.toml`。
 同目录的 `app.toml` 中可设 `hotkey = "Ctrl+Option+K"`（其他系统用 `Ctrl+Alt+K`）。
+用远程桌面时看不到 App 的窗口，可设 `show_in_capture = true`，或在托盘菜单里打开。
 在 `app/` 下单独运行 `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、
 `cargo test --locked --workspace` 和 `cargo build --locked --workspace`。
 

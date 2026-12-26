@@ -41,7 +41,7 @@ Real-time desktop computer use: your model watches the screen, listens, and work
 
 ### 窗口 App
 
-在 [Releases](https://github.com/yiyiSmallti/Kotodama/releases/latest) 选 `kotodama-app-v…` 开头的安装包。App 已带客户端和网关，打开 Kotodama 后从托盘或主窗口开始会话。第一次建议用内置的 mock 模型和演练模式。
+在 [Releases](https://github.com/yiyiSmallti/Kotodama/releases/latest) 选 `kotodama-app-v…` 开头的安装包。App 已带客户端和网关，打开 Kotodama 后在灵动岛下的输入框里说一句话，或从托盘开始会话。第一次建议用内置的 mock 模型和演练模式。
 
 | 系统 | 安装 |
 |---|---|

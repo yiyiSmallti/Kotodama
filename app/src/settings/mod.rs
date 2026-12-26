@@ -33,7 +33,7 @@ enum Warning {
 #[derive(Clone, Default, PartialEq)]
 struct Draft {
     hotkey: String,
-    show_main: bool,
+    show_input: bool,
     overlay: Overlay,
     border: f32,
     glide: bool,
@@ -85,7 +85,7 @@ impl Files {
         let g = self.shared.gateway();
         Draft {
             hotkey: p.hotkey.clone(),
-            show_main: p.show_main,
+            show_input: p.show_input,
             overlay: c.overlay,
             border: c.look.border,
             glide: c.look.glide,
@@ -183,8 +183,8 @@ impl Draft {
         if self.hotkey != old.hotkey {
             edits.push(("hotkey", self.hotkey.clone().into()));
         }
-        if self.show_main != old.show_main {
-            edits.push(("show_main", self.show_main.into()));
+        if self.show_input != old.show_input {
+            edits.push(("show_input", self.show_input.into()));
         }
         edits
     }
@@ -198,7 +198,7 @@ impl Draft {
         }
         keep!(
             hotkey,
-            show_main,
+            show_input,
             overlay,
             border,
             glide,
@@ -261,6 +261,20 @@ impl Form {
         self.draft.with(|d| self.saved.with(|s| s != d))
     }
 
+    /// Takes effect at once, and stays if the file can be written.
+    pub fn show_in_capture(self, ui: Ui, on: bool) {
+        ui.visible.set(on);
+        let saved = AppSettings::load(&ui.config.get())
+            .and_then(|mut app| app.save(&[("show_in_capture", on.into())]));
+        if let Err(e) = saved {
+            ui.error
+                .set(Some(format!("无法保存窗口设置 · {}", describe(&e))));
+        } else if self.files.with(|f| f.is_some()) {
+            // The open form should not take this for a conflict.
+            self.load(ui, true);
+        }
+    }
+
     fn load(self, ui: Ui, reload: bool) {
         if self.busy.get() && self.files.with(|f| f.is_some()) || !reload && self.dirty() {
             return;
@@ -281,6 +295,7 @@ impl Form {
         self.warning.set(None);
         self.saved.set(saved);
         self.draft.set(next);
+        ui.visible.set(files.app.preferences().show_in_capture);
         ui.prefs.replace(files.app.preferences().clone());
         ui.safety.set(Safety::from_file(&files.shared));
         ui.confirm.set(None);
@@ -448,14 +463,13 @@ pub fn show(ui: Ui, page: Page) {
     f.page.set(page);
     f.warning.set(None);
     f.load(ui, false);
-    let mut a = crate::private();
-    a.min_size = Some(Some(size(px(560.), px(480.))));
     desktop::open_window(
         desktop::window()
             .id("settings")
             .title("Kotodama · 设置")
-            .default_size(size(px(560.), px(552.)))
-            .attributes(a)
+            .default_size(size(px(680.), px(560.)))
+            .attributes(crate::frame((640., 480.)))
+            .attributes(move || crate::capture(ui.visible.get()))
             .on_open_change(move |_| f.warning.set(None))
             .content(move || pages::window(ui)),
     );
@@ -477,7 +491,7 @@ mod tests {
         let old = files.draft();
         assert!(old.app_edits(&old).is_empty() && old.shared_edits(&old).is_empty());
         let mut next = old.clone();
-        next.show_main = false;
+        next.show_input = false;
         next.glide = false;
         next.live = true;
         files.save(&next).unwrap();
@@ -486,7 +500,11 @@ mod tests {
         assert!(text.contains("look.glide = false") && text.contains("live = true"));
         assert!(!text.contains("mic") && !text.contains("unsafe_allow_all"));
         assert!(fs::read_to_string(&app).unwrap().starts_with("hotkey=''\n"));
+        let mut saved = Files::load(&path).unwrap();
+        assert!(!saved.app.preferences().show_in_capture);
+        saved.app.save(&[("show_in_capture", true.into())]).unwrap();
         let saved = Files::load(&path).unwrap();
+        assert!(saved.app.preferences().show_in_capture);
         assert!(saved.draft() == next);
         assert!(Safety::from_file(&saved.shared).live);
     }
@@ -558,7 +576,7 @@ mod tests {
         let mut files = Files::load(&path).unwrap();
         let mut edited = files.draft();
         edited.mic = true;
-        edited.show_main = false;
+        edited.show_input = false;
         fs::write(dir.path().join("app.toml"), "# changed").unwrap();
         assert!(matches!(files.save(&edited), Err(Error::Conflict)));
         assert!(!path.exists());
