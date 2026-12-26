@@ -113,6 +113,10 @@ impl ClientConfig {
 pub enum UserInput {
     ContinueBudget,
     Text(String),
+    Submit {
+        text: String,
+        receipt: u64,
+    },
     WorkspaceReply {
         number: u64,
         approved: bool,
@@ -123,6 +127,10 @@ pub enum UserInput {
     },
     /// Whether to listen to the microphone. Muting also silences the model.
     Listen(bool),
+    /// Like Stop or Listen(false), but initiated outside the host app.
+    IslandStop {
+        muted: bool,
+    },
     Stop,
     Quit,
 }
@@ -650,6 +658,10 @@ pub async fn run(
     // A user mute interrupts the current turn. Keep refusing late tool calls
     // until they address the model again. A budget pause does not set this.
     let mut muted_turn = false;
+    let mut notify_after_local_stop = false;
+    // Cancel clears the island's thinking/stop affordance. A follow-up
+    // already sent over the wire belongs after the final stop receipt.
+    let mut show_after_cancel = false;
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     let result: anyhow::Result<()> = loop {
         let budget_paused = media.active().is_none();
@@ -697,6 +709,7 @@ pub async fn run(
                         }
                         match &m {
                             GatewayMsg::Usage { paused: true, .. } if !budget_paused => {
+                                show_after_cancel = false;
                                 media.transition();
                                 video.try_take();
                                 raw.lock().unwrap().take();
@@ -844,6 +857,17 @@ pub async fn run(
                         if !matches!(m, GatewayMsg::Action { .. }) {
                             watch.told(&m);
                         }
+                        if let GatewayMsg::Cancel { action_ids, reason } = &m {
+                            // Each typed correction cuts the previous turn and immediately
+                            // starts another. A mode_change only acknowledges a preference.
+                            // Let the island clear the old turn before showing the new one.
+                            if action_ids.is_empty() && (show_after_cancel || reason == "new_user_text")
+                                && !budget_paused && !muted_turn && !takeover.awaiting_cancel() {
+                                show_after_cancel = false;
+                                watch.sent();
+                                takeover.turn(true, clock.now_us());
+                            }
+                        }
                         let _ = events.send(m);
                     }
                     Message::Binary(b) if !budget_paused && !muted_turn && !takeover.awaiting_cancel() => match MediaPacket::decode(&b) {
@@ -883,6 +907,13 @@ pub async fn run(
                 }
             }
             u = user.recv() => {
+                // A tracked draft has the same input, stop and media-epoch
+                // rules as ordinary text. Only the gateway can acknowledge it.
+                let (u, receipt) = match u {
+                    Some(UserInput::Submit { text, receipt }) =>
+                        (Some(UserInput::Text(text)), Some(receipt)),
+                    other => (other, None),
+                };
                 let u = match u {
                     Some(UserInput::Text(text)) if budget_paused && kotodama_proto::stop_request(&text) => Some(UserInput::Stop),
                     other => other,
@@ -901,12 +932,21 @@ pub async fn run(
                         if text.trim() != "/clear" {
                             requests.cancel();
                             muted_turn = false;
-                            watch.sent();
+                            show_after_cancel = takeover.awaiting_cancel();
+                            if !show_after_cancel {
+                                watch.sent();
+                            }
+                            if std::mem::take(&mut notify_after_local_stop) && receipt.is_none() {
+                                watch.text_after_stop();
+                            }
                             takeover.addressed(true);
                             takeover.turn(true, clock.now_us());
                         }
-                        send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await;
+                        if !send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us(), receipt }).await {
+                            break Ok(());
+                        }
                     }
+                    Some(UserInput::Submit { .. }) => unreachable!("normalized above"),
                     Some(UserInput::Confirm { action_id, approved }) => {
                         // Both the island and stdin feed this queue.
                         if !pending.settle(&action_id) {
@@ -916,29 +956,29 @@ pub async fn run(
                         takeover.answered(clock.now_us());
                         send_ctl(ClientMsg::ConfirmReply { action_id, approved }).await;
                     }
-                    Some(UserInput::Listen(on)) => {
-                        muted_turn = !on;
-                        mic.listen(on, watch.as_ref());
-                        if !on {
-                            takeover.stopping(STOP_MUTED);
-                            executor.cancel_all();
-                            dismiss();
-                            requests.cancel();
-                            takeover.turn(false, clock.now_us());
-                            voice.hush();
-                            if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some(STOP_MUTED.into()) }).await {
-                                break Ok(());
-                            }
-                        }
+                    Some(UserInput::Listen(true)) => {
+                        muted_turn = false;
+                        mic.listen(true, watch.as_ref());
                     }
-                    Some(UserInput::Stop) => {
-                        takeover.stopping("user_stop");
+                    Some(input @ (UserInput::Listen(false) | UserInput::Stop | UserInput::IslandStop { .. })) => {
+                        let mute = matches!(input, UserInput::Listen(false) | UserInput::IslandStop { muted: true });
+                        show_after_cancel = false;
+                        if matches!(input, UserInput::IslandStop { .. }) {
+                            notify_after_local_stop = true;
+                            watch.island_stop(mute);
+                        }
+                        if mute {
+                            muted_turn = true;
+                            mic.listen(false, watch.as_ref());
+                        }
+                        let reason = mute.then_some(STOP_MUTED);
+                        takeover.stopping(reason.unwrap_or("user_stop"));
                         executor.cancel_all();
                         dismiss();
                         requests.cancel();
                         takeover.turn(false, clock.now_us());
                         voice.hush();
-                        if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: None }).await {
+                        if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: reason.map(String::from) }).await {
                             break Ok(());
                         }
                     }
@@ -956,6 +996,8 @@ pub async fn run(
                 requests.cancel();
                 dismiss();
                 watch.tripped(trip);
+                notify_after_local_stop = true;
+                show_after_cancel = false;
                 voice.hush();
                 if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some(PHYSICAL_TAKEOVER.into()) }).await {
                     break Ok(());

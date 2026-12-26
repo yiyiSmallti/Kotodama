@@ -60,6 +60,11 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    // Completed and interrupted actions advance step, even without a milestone.
+    pub(super) fn has_action_attempt(&self) -> bool {
+        self.pending.is_some() || self.step != 0
+    }
+
     // Fingerprint the image selected for inference, not the latest frame at
     // dispatch. Frame sequence and timestamps can change on an idle desktop.
     pub(super) fn observe(&mut self, image: &VideoFrame) {

@@ -155,19 +155,7 @@ fn at_least(seq: u32, minimum: u32) -> bool {
 }
 
 pub(crate) use context::follow_up;
-pub(crate) use kotodama_proto::stop_request;
-
-/// The session's semantic guard and the planner must agree on which user
-/// commands can resume the previous task after an incomplete response.
-pub(crate) fn resume_request(text: &str) -> bool {
-    matches!(
-        text.trim()
-            .trim_end_matches(['。', '！', '!', '.'])
-            .to_ascii_lowercase()
-            .as_str(),
-        "继续" | "继续执行" | "继续任务" | "重试" | "resume" | "continue" | "retry"
-    )
-}
+pub(crate) use kotodama_proto::{resume_request, stop_request};
 
 impl Session {
     fn new(start: ModelInput, speech: Speech) -> anyhow::Result<Self> {
@@ -270,8 +258,11 @@ impl Session {
                     self.teaching || self.dialogue.guidance,
                     self.speed,
                 );
-                if self.correcting_reply {
-                    if let Request::Vision { system, .. } = &mut request {
+                if let Request::Vision { system, .. } = &mut request {
+                    if self.flash {
+                        dialogue::add_hint(system, "\nEven for 'only the code or receipt', return one JSON object. Put the answer in \"text\" as a JSON string, never bare text or a number. Keep all review and verification requirements.");
+                    }
+                    if self.correcting_reply {
                         dialogue::add_hint(system, "\nYour previous proposal was discarded. Its intent was null, a mark was incomplete or the format was invalid. No input was sent. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent.");
                     }
                 }
@@ -555,10 +546,11 @@ impl Session {
             return Ok(());
         };
         let reply = match Reply::parse(&text, self.size, self.teaching || self.dialogue.guidance) {
-            Err(dialogue::BAD_REPLY) if self.flash && self.steps == 0 => self
-                .dialogue
-                .numeric_answer(&text)
-                .ok_or(dialogue::BAD_REPLY)?,
+            Err(dialogue::BAD_REPLY) if self.flash && self.steps == 0 && !self.correcting_reply => {
+                self.dialogue
+                    .bare_answer(&text)
+                    .ok_or(dialogue::BAD_REPLY)?
+            }
             Err(error) if self.can_recheck(error) => {
                 // Drop the entire rejected proposal. No text, point, action,
                 // intent or approval is carried into this new observation.

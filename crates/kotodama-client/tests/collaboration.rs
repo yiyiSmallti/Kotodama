@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,11 +99,16 @@ struct Display {
     marks: Mutex<Vec<Annotation>>,
     listening: Mutex<Vec<bool>>,
     sent: AtomicUsize,
+    thinking: AtomicBool,
+    island: Mutex<Vec<&'static str>>,
     working: Mutex<Vec<bool>>,
 }
 
 impl Watch for Display {
     fn told(&self, msg: &GatewayMsg) {
+        if matches!(msg, GatewayMsg::Cancel { .. } | GatewayMsg::TurnDone) {
+            self.thinking.store(false, Ordering::SeqCst);
+        }
         if let GatewayMsg::Annotation { annotation } = msg {
             self.marks.lock().unwrap().push(annotation.clone());
         }
@@ -114,7 +119,19 @@ impl Watch for Display {
     }
 
     fn sent(&self) {
+        self.thinking.store(true, Ordering::SeqCst);
         self.sent.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn island_stop(&self, muted: bool) {
+        self.island
+            .lock()
+            .unwrap()
+            .push(if muted { "muted" } else { "stopped" });
+    }
+
+    fn text_after_stop(&self) {
+        self.island.lock().unwrap().push("followup");
     }
 
     fn working(&self, on: bool) {
@@ -263,12 +280,24 @@ impl Client {
         assert_eq!(self.event().await, msg);
     }
 
-    async fn clear(&mut self, text: &str) {
-        let working = self.display.working.lock().unwrap().clone();
-        let sent = self.display.sent.load(Ordering::SeqCst);
+    async fn text(&mut self, text: &str) {
         self.user.send(UserInput::Text(text.into())).await.unwrap();
         assert!(matches!(control(&mut self.ws).await,
             ClientMsg::UserText {text: got, ..} if got == text));
+    }
+
+    async fn cancel(&mut self, reason: &str) {
+        self.deliver(GatewayMsg::Cancel {
+            action_ids: vec![],
+            reason: reason.into(),
+        })
+        .await;
+    }
+
+    async fn clear(&mut self, text: &str) {
+        let working = self.display.working.lock().unwrap().clone();
+        let sent = self.display.sent.load(Ordering::SeqCst);
+        self.text(text).await;
         self.deliver(GatewayMsg::Annotation {
             annotation: Annotation::default(),
         })
@@ -431,6 +460,99 @@ async fn budget_resume_keeps_workspace_available_without_enabling_the_microphone
         }
         c.quit().await;
     }
+}
+
+#[tokio::test]
+async fn island_input_marks_the_first_typed_turn_even_before_cancel_arrives() {
+    for muted in [true, false] {
+        let mut c = Client::with(true, None).await;
+        c.user.send(UserInput::IslandStop { muted }).await.unwrap();
+        let ClientMsg::Stop { reason, .. } = control(&mut c.ws).await else {
+            panic!("missing stop");
+        };
+        assert_eq!(reason.as_deref(), muted.then_some(STOP_MUTED));
+        let cause = if muted { "muted" } else { "stopped" };
+        c.clear("/clear").await;
+        assert_eq!(*c.display.island.lock().unwrap(), [cause]);
+        check_audio(&mut c, if muted { 0 } else { 1234 }).await;
+        for prompt in ["new question", "correction"] {
+            c.text(prompt).await;
+            assert_eq!(*c.display.island.lock().unwrap(), [cause, "followup"]);
+        }
+        c.cancel(reason.as_deref().unwrap_or("user_stop")).await;
+        assert!(
+            c.display.thinking.load(Ordering::SeqCst),
+            "the old cancel hid the new turn's stop control"
+        );
+        // The first question made the gateway busy. It interrupts that turn
+        // before starting the correction, even with no model output yet.
+        c.cancel("new_user_text").await;
+        assert!(
+            c.display.thinking.load(Ordering::SeqCst),
+            "the correction lost its thinking indicator and stop control"
+        );
+        check_audio(&mut c, if muted { 0 } else { 1234 }).await;
+        c.deliver(GatewayMsg::TurnDone).await;
+        assert!(!c.display.thinking.load(Ordering::SeqCst));
+        c.deliver(usage(true)).await;
+        c.resume().await;
+        assert_eq!(*c.display.island.lock().unwrap(), [cause, "followup"]);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_second_stop_or_pause_disarms_the_deferred_thinking_indicator() {
+    for reason in ["user_stop", STOP_MUTED, "budget"] {
+        let mut c = Client::with(true, None).await;
+        c.user.send(UserInput::Stop).await.unwrap();
+        assert!(matches!(control(&mut c.ws).await, ClientMsg::Stop { .. }));
+        c.text("question").await;
+        c.text("correction").await;
+        if reason == "budget" {
+            c.cancel("budget").await;
+            c.deliver(usage(true)).await;
+        } else {
+            c.user
+                .send(UserInput::IslandStop {
+                    muted: reason == STOP_MUTED,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(control(&mut c.ws).await, ClientMsg::Stop { .. }));
+        }
+        c.cancel("user_stop").await;
+        assert!(!c.display.thinking.load(Ordering::SeqCst));
+        if reason == "budget" {
+            c.resume().await;
+            assert!(c.display.island.lock().unwrap().is_empty());
+        } else {
+            c.cancel("new_user_text").await;
+            assert!(!c.display.thinking.load(Ordering::SeqCst));
+            c.deliver(action(
+                "late",
+                Action::MouseMove {
+                    to: Point::new(1, 1),
+                },
+            ))
+            .await;
+            assert!(matches!(control(&mut c.ws).await,
+                ClientMsg::ActionResult(r) if r.action_id == "late" && r.status == ActionStatus::Cancelled));
+            c.cancel(reason).await;
+            assert!(!c.display.thinking.load(Ordering::SeqCst));
+        }
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn changing_preferences_does_not_start_a_replacement_turn() {
+    let mut c = Client::start().await;
+    c.text("question").await;
+    c.text("/teach").await;
+    c.cancel("mode_change").await;
+    assert!(!c.display.thinking.load(Ordering::SeqCst));
+    c.quit().await;
 }
 
 #[tokio::test]
@@ -667,28 +789,54 @@ async fn budget_pause_silences_audio_and_waits_for_the_gateway_to_resume_video()
     c.quit().await;
 }
 
-struct HeldEscape(Arc<Notify>);
+#[derive(Clone, Default)]
+struct EscapeProbe {
+    down: Arc<AtomicBool>,
+    polled: Arc<Notify>,
+}
 
-impl InputProbe for HeldEscape {
+impl InputProbe for EscapeProbe {
     fn sample(&mut self) -> Option<InputSample> {
         let mut sample = InputSample::default();
-        sample.theirs.escape = true;
-        self.0.notify_one();
+        sample.theirs.escape = self.down.load(Ordering::SeqCst);
+        self.polled.notify_one();
         Some(sample)
     }
 }
 
+impl EscapeProbe {
+    async fn start(&self) -> Client {
+        let probe = self.clone();
+        Client::session(
+            false,
+            None,
+            None,
+            Some(Box::new(move || Ok(Box::new(probe)))),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn escape_stops_a_correction_before_the_first_reply() {
+    let probe = EscapeProbe::default();
+    let mut c = probe.start().await;
+    c.text("first question").await;
+    c.text("correction").await;
+    c.cancel("new_user_text").await;
+    probe.down.store(true, Ordering::SeqCst);
+    assert!(matches!(control(&mut c.ws).await,
+        ClientMsg::Stop { reason: Some(reason), .. } if reason == "physical_takeover"));
+    c.cancel("physical_takeover").await;
+    assert!(!c.display.thinking.load(Ordering::SeqCst));
+    c.quit().await;
+}
+
 #[tokio::test]
 async fn paused_final_text_reaches_the_client_without_rearming_takeover() {
-    let polled = Arc::new(Notify::new());
-    let probe = HeldEscape(polled.clone());
-    let mut c = Client::session(
-        false,
-        None,
-        None,
-        Some(Box::new(move || Ok(Box::new(probe)))),
-    )
-    .await;
+    let probe = EscapeProbe::default();
+    probe.down.store(true, Ordering::SeqCst);
+    let mut c = probe.start().await;
     c.deliver(usage(true)).await;
     let reply = GatewayMsg::AssistantText {
         text: "已完成".into(),
@@ -703,7 +851,7 @@ async fn paused_final_text_reaches_the_client_without_rearming_takeover() {
     // Give the real detector a full poll with Esc held before TurnDone could
     // hide an erroneously opened turn. One notification may already be pending.
     for _ in 0..3 {
-        timeout(WAIT, polled.notified()).await.unwrap();
+        timeout(WAIT, probe.polled.notified()).await.unwrap();
     }
     assert!(
         timeout(Duration::from_millis(100), control(&mut c.ws))
@@ -866,6 +1014,26 @@ impl JsonApp {
         );
         assert!(self.child.wait().unwrap().success());
     }
+}
+
+#[tokio::test]
+async fn desktop_submission_is_acknowledged_only_by_the_gateway() {
+    let (mut app, mut ws) = JsonApp::start().await;
+    app.command(json!({"type":"submit","text":"look only","receipt":71}));
+    assert!(
+        matches!(control(&mut ws).await, ClientMsg::UserText { text, receipt:Some(71), .. } if text == "look only")
+    );
+    send(&mut ws, &GatewayMsg::TextAccepted { receipt: 71 }).await;
+    assert_eq!(app.event(), json!({"type":"text_accepted","receipt":71}));
+    send(&mut ws, &usage(true)).await;
+    assert_eq!(app.event()["type"], "mic");
+    assert_eq!(app.event()["type"], "usage");
+    app.command(json!({"type":"submit","text":"blocked","receipt":72}));
+    app.command(json!({"type":"continue_budget"}));
+    assert_eq!(control(&mut ws).await, ClientMsg::ContinueBudget);
+    send(&mut ws, &usage(false)).await;
+    assert_eq!(app.event()["type"], "usage");
+    app.quit();
 }
 
 #[tokio::test]

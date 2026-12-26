@@ -134,6 +134,18 @@ pub fn direct_pause_summary(message: &str) -> Option<&str> {
     message.lines().next()
 }
 
+/// Only a whole-message retry asks to continue existing work. The desktop
+/// and direct planner must agree even when a pause overtakes this input.
+pub fn resume_request(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['。', '！', '!', '.'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "继续" | "继续执行" | "继续任务" | "重试" | "resume" | "continue" | "retry"
+    )
+}
+
 /// A complete stop utterance is a local control. A substring could be the
 /// name of a button, quoted text, or part of a negated request.
 pub fn stop_request(text: &str) -> bool {
@@ -182,6 +194,10 @@ pub enum ClientMsg {
     UserText {
         text: String,
         ts_us: u64,
+        /// Ask for a gateway delivery receipt, distinct from model output.
+        /// The desktop app opts in only with matching helpers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<u64>,
     },
     ActionResult(ActionResult),
     /// Answer to [`GatewayMsg::ConfirmAction`].
@@ -211,6 +227,11 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GatewayMsg {
+    /// Accepted for processing before the budget boundary. Does not
+    /// indicate that a task is complete or authorize any action.
+    TextAccepted {
+        receipt: u64,
+    },
     /// Only applies to normal subtitles. Never modifies a permission surface.
     CaptionStyle {
         text_color: Option<[u8; 3]>,

@@ -139,6 +139,9 @@ pub struct State {
     // Each local Stop gets one Cancel on the ordered client event pipe.
     // A new Say can be written before those echoes have reached the app.
     pending_stops: Vec<&'static str>,
+    // A client-side stop can be reported after said() has recorded a
+    // follow-up. Only the ordered dispatch receipt can resolve that race.
+    typed_since_app_stop: bool,
     /// Preferences requested in this session, independent of any unsaved settings.
     pub teaching: bool,
     pub model_speed: ModelSpeed,
@@ -149,9 +152,15 @@ pub struct State {
     pub speaking: bool,
     pub confirmations: Vec<Confirmation>,
     pub tools: Vec<ToolConfirmation>,
-    /// Say commands written to the client. Unlike the transcript, this
-    /// survives restarts and cannot be advanced by speech recognition.
+    /// Delivered drafts. With older helpers only a local write is known.
+    /// Survives restarts and cannot be advanced by speech recognition.
     pub sent: u64,
+    /// Last delivery confirmed by the gateway, even if a pause followed
+    /// before the UI observed the change.
+    pub confirmed_sent: u64,
+    next_receipt: u64,
+    pending_text: VecDeque<(u64, String)>,
+    pub(crate) stop_before_resume: bool,
     pub conversation: VecDeque<Line>,
     pub actions: VecDeque<ActionEntry>,
     /// Acknowledged interaction steps for this connection. Not a claim that
@@ -253,6 +262,8 @@ impl State {
             retry,
             resume_id: self.resume_id,
             sent: self.sent,
+            confirmed_sent: self.confirmed_sent,
+            next_receipt: self.next_receipt,
             conversation: std::mem::take(&mut self.conversation),
             actions: std::mem::take(&mut self.actions),
             logs: std::mem::take(&mut self.logs),
@@ -271,6 +282,9 @@ impl State {
         self.error = error;
         self.session_id = None;
         self.pending_stops.clear();
+        self.pending_text.clear();
+        self.stop_before_resume = false;
+        self.typed_since_app_stop = false;
         self.continuing = false;
         self.cancel_mic_resume();
         self.mic_available = false;
@@ -288,6 +302,63 @@ impl State {
         push(&mut self.logs, line);
     }
 
+    fn has_receipts(&self) -> bool {
+        let version = Some(env!("CARGO_PKG_VERSION"));
+        self.client_version.as_deref() == version && self.gateway_version.as_deref() == version
+    }
+
+    pub(crate) fn track(&self, command: Command) -> Command {
+        match command {
+            Command::Say { text } if self.has_receipts() => Command::Submit {
+                text,
+                receipt: self.next_receipt + 1,
+            },
+            other => other,
+        }
+    }
+
+    pub(crate) fn missed_draft(&mut self) {
+        if self.has_receipts() && self.budget_paused() && !self.continuing {
+            self.stop_before_resume = true;
+            self.interrupt(Turn::Stopped);
+        }
+    }
+
+    pub(crate) fn changes_task(text: &str) -> bool {
+        // Retrying an existing task or changing only the caption is not a
+        // replacement instruction. Use the same grammar as the gateway.
+        text.trim() != "/clear"
+            && !kotodama_proto::resume_request(text)
+            && kotodama_proto::captions::parse(text).is_none()
+    }
+
+    pub(crate) fn submitted(&mut self, receipt: u64, text: String) {
+        self.next_receipt = receipt;
+        self.pending_text.push_back((receipt, text));
+    }
+
+    // The gateway serializes these with pause, Cancel and turn output.
+    // A receipt ahead of a local stop echo belongs to the interrupted turn.
+    fn accepted(&mut self, receipt: u64) {
+        if self
+            .pending_text
+            .front()
+            .is_none_or(|(id, _)| *id != receipt)
+        {
+            return;
+        }
+        let (_, text) = self.pending_text.pop_front().unwrap();
+        if text.trim() == "/clear" {
+            self.sent += 1;
+        } else if self.pending_stops.is_empty() {
+            self.said(text);
+        } else {
+            self.sent += 1;
+            self.record_text(text);
+        }
+        self.confirmed_sent = self.sent;
+    }
+
     pub(crate) fn said(&mut self, text: String) {
         // A write to the client can race a budget pause. Only a gateway
         // acknowledgement changes the mode shown by the UI.
@@ -300,10 +371,15 @@ impl State {
             "/teach" | "/act" | "/speed fast" | "/speed balanced" | "/speed thorough"
         );
         if cmd != "/clear" && !(preference && self.has_retry_notice()) {
+            self.typed_since_app_stop = true;
             self.conversation.retain(|line| line.is_final);
             self.error = None;
             self.turn = Turn::Waiting;
         }
+        self.record_text(text);
+    }
+
+    fn record_text(&mut self, text: String) {
         push(
             &mut self.conversation,
             Line {
@@ -315,6 +391,12 @@ impl State {
     }
 
     pub(crate) fn stop_turn(&mut self, reason: &'static str) {
+        self.typed_since_app_stop = false;
+        self.expect_cancel(reason);
+    }
+
+    fn expect_cancel(&mut self, reason: &'static str) {
+        self.stop_before_resume = false;
         self.pending_stops.push(reason);
         self.confirmations.clear();
         self.tools.clear();
@@ -349,12 +431,17 @@ impl State {
         }
     }
 
+    // Service diagnostics are independent of the client's stop receipts.
+    pub(crate) fn service_error(&mut self, message: String) {
+        self.apply_event(Event::Error { message });
+    }
+
     pub(crate) fn event(&mut self, event: Event) {
         if !self.pending_stops.is_empty() {
             // The user may already have submitted a new task. Everything
             // before the matching Cancel still belongs to the old one.
             // Keep session state, budget readings and action receipts live.
-            match &event {
+            match event {
                 Event::Cancelled { reason } => {
                     if let Some(i) = self.pending_stops.iter().position(|r| *r == reason) {
                         self.pending_stops.swap_remove(i);
@@ -368,15 +455,19 @@ impl State {
                 | Event::ToolConfirm { .. }
                 | Event::Escalated { .. }
                 | Event::TurnDone => return,
-                Event::Error { message } | Event::ModelFailed { message }
-                    if kotodama_proto::direct_pause_summary(message).is_some() =>
-                {
-                    self.log(message.clone());
+                // The worker routes session failures separately. Like text,
+                // a turn error on this pipe precedes the matching Cancel.
+                Event::Error { message } | Event::ModelFailed { message, .. } => {
+                    self.log(message);
                     return;
                 }
                 _ => {}
             }
         }
+        self.apply_event(event);
+    }
+
+    fn apply_event(&mut self, event: Event) {
         if matches!(
             event,
             Event::Error { .. } | Event::ModelFailed { .. } | Event::TurnDone
@@ -396,6 +487,7 @@ impl State {
             self.cancel_mic_resume();
         }
         match event {
+            Event::TextAccepted { receipt } => self.accepted(receipt),
             Event::Preferences {
                 teaching,
                 model_speed,
@@ -438,6 +530,16 @@ impl State {
                 });
                 self.continuing = false;
                 if paused {
+                    // No receipt before this boundary means the command did
+                    // not reach the gateway. Never resume behind a lost edit.
+                    if self
+                        .pending_text
+                        .iter()
+                        .any(|(_, text)| Self::changes_task(text))
+                    {
+                        self.missed_draft();
+                    }
+                    self.pending_text.clear();
                     self.conversation.retain(|line| line.is_final);
                     self.confirmations.clear();
                     self.tools.clear();
@@ -567,8 +669,20 @@ impl State {
                 }
             },
             Event::Stopped { by } => {
-                self.stop_turn("physical_takeover");
+                self.expect_cancel("physical_takeover");
                 self.log(format!("stopped by {by:?}"));
+            }
+            Event::IslandStop { muted } => {
+                self.expect_cancel(if muted {
+                    kotodama_proto::STOP_MUTED
+                } else {
+                    "user_stop"
+                });
+            }
+            Event::TextDispatched if self.turn == Turn::Stopped && self.typed_since_app_stop => {
+                // Do not pop pending_stops: older text/confirmations must
+                // still be ignored through the corresponding Cancel.
+                self.turn = Turn::Waiting;
             }
             Event::EscapeOnce => self.log("Press Esc again to stop".into()),
             Event::Cancelled { reason } => {
@@ -593,7 +707,7 @@ impl State {
                 }
                 self.log(format!("escalated: {reason}"));
             }
-            Event::Error { message } | Event::ModelFailed { message } => {
+            Event::Error { message } | Event::ModelFailed { message, .. } => {
                 // A late direct pause cannot re-arm stopped work or reject
                 // a subsequent request to resume just the session.
                 if self.turn == Turn::Stopped
@@ -735,6 +849,7 @@ mod tests {
         assert!(!s.can_retry_task());
         s.event(Event::ModelFailed {
             message: pause.clone(),
+            turn: true,
         });
         s.event(Event::TurnDone);
         assert!(s.can_retry_task());
@@ -761,7 +876,10 @@ mod tests {
         });
         assert!(!s.can_retry_task());
         assert!(s.error.is_none());
-        s.event(Event::ModelFailed { message: pause });
+        s.event(Event::ModelFailed {
+            message: pause,
+            turn: true,
+        });
         assert!(!s.can_retry_task() && s.error.is_none());
         s.said("新任务".into());
         assert_eq!(s.turn, Turn::Waiting);
@@ -980,6 +1098,39 @@ mod tests {
         s.starting(Mode::DryRun, 1);
         s.event(question("reconnected"));
         assert_eq!(s.confirmations[0].action_id, "reconnected");
+    }
+
+    #[test]
+    fn physical_stop_fences_old_errors_until_cancel_even_after_clear_and_typing() {
+        for failure in [
+            Event::Error {
+                message: "busy".into(),
+            },
+            Event::ModelFailed {
+                message: "busy".into(),
+                turn: true,
+            },
+        ] {
+            let mut s = State::default();
+            s.said("old".into());
+            s.event(cancel("interrupted"));
+            assert_eq!(s.turn, Turn::Interrupted);
+            s.event(Event::Stopped {
+                by: kotodama_proto::app::StopBy::Mouse,
+            });
+            s.said(" /clear ".into());
+            assert_eq!(s.turn, Turn::Stopped);
+            s.said("next".into());
+            s.event(Event::TextDispatched);
+            s.event(failure.clone());
+            assert_eq!(s.turn, Turn::Waiting);
+            assert!(s.error.is_none());
+            assert_eq!(s.logs.back().unwrap(), "busy");
+            s.event(cancel("physical_takeover"));
+            s.event(failure);
+            assert_eq!(s.turn, Turn::Failed);
+            assert_eq!(s.error.as_deref(), Some("busy"));
+        }
     }
 
     #[test]

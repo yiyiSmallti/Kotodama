@@ -607,6 +607,7 @@ async fn disabled_transcription_never_uploads_and_typing_still_works() {
         ClientMsg::UserText {
             text: goal.into(),
             ts_us: 200_000,
+            receipt: None,
         },
     )
     .await;

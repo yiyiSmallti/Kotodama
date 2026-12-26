@@ -109,6 +109,38 @@ def green(frame):
     return box and {"x": (box[0] + box[2]) // 2, "y": (box[1] + box[3]) // 2}
 
 
+def test_a_frame_being_encoded_during_a_click_is_not_a_post_click_observation(monkeypatch):
+    bench = FakeBench(Buttons())
+    bench.started = 0.0
+    times = iter([2.0, 2.1, 2.2, 2.3])
+    monkeypatch.setattr(bench, "now", lambda: next(times))
+    bench.capture()
+    bench.look()
+    assert bench.given == {1: 2.0}
+    bench.actions["one"] = {"action": "click", "frame": 1, "x": 300, "y": 200}
+    save = Image.Image.save
+
+    def finish_click(image, *args, **kwargs):
+        # Force the race without depending on CPU load or real-time sleeps.
+        monkeypatch.setattr(Image.Image, "save", save)
+        with bench.news:
+            bench.game.do(2.15, bench.actions["one"])
+            bench.settle("one", "applied")
+            result, _, _ = bench.look(newer_than=1)
+            assert "Result of action one" in result
+        return save(image, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", finish_click)
+    bench.capture()
+    bench.look()
+    if len(bench.given) == 1:
+        bench.capture()
+        bench.look()
+    assert bench.game.log == [(2.15, "hit")]
+    assert bench.given[2] > 2.15
+    assert Image.open(io.BytesIO(bench.newest[1])).getpixel((300, 200)) == (90, 90, 90)
+
+
 def test_wins_a_game_over_many_turns():
     async def model(g):
         while True:

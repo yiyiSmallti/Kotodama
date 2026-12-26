@@ -720,7 +720,7 @@ fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()
     });
     if let Some(stage) = stage {
         let act = |input: UserInput| {
-            let _ = user.blocking_send(input);
+            let _ = user.blocking_send(app::island_input(input));
         };
         let reposition = |position: &'static str| {
             events.send(Event::Dock {

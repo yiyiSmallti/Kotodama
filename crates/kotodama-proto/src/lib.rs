@@ -9,6 +9,7 @@ pub mod action;
 pub mod collaboration;
 pub use collaboration::{ActionSpeed, Annotation, AnnotationKind, ModelSpeed};
 pub mod app;
+pub mod captions;
 pub mod config_file;
 pub mod control;
 pub mod geometry;

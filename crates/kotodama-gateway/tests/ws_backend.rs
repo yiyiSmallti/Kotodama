@@ -232,6 +232,7 @@ async fn external_model_roundtrip() {
         serde_json::to_string(&ClientMsg::UserText {
             text: "hi".into(),
             ts_us: 0,
+            receipt: None,
         })
         .unwrap()
         .into(),
@@ -567,6 +568,7 @@ async fn a_thinking_model_is_interrupted(by: By) {
                 let text = ClientMsg::UserText {
                     text: what.into(),
                     ts_us: 0,
+                    receipt: None,
                 };
                 client
                     .send(Message::Text(serde_json::to_string(&text).unwrap().into()))
@@ -1109,6 +1111,69 @@ async fn natural_language_guidance_blocks_uncooperative_workspace_writes_and_cli
         next_client(&mut client).await,
         Ok(GatewayMsg::WorkspaceCall { req_id, name, .. }) if req_id == "ordinary" && name == "write"
     ));
+    client.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_delivery_receipts_are_ordered_before_pause_and_exclude_dropped_text() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut client = collaboration_client(url, 0, 200, false).await;
+    let submitted =
+        |text: &str, id: u64| wire(json!({"type":"user_text","text":text,"ts_us":0,"receipt":id}));
+    let accepted = |id: u64| json!({"type":"text_accepted","receipt":id});
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::TokenUsage { .. })
+    ));
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage { paused: false, .. })
+    ));
+    client.send(submitted("/clear", 11)).await.unwrap();
+    client
+        .send(submitted("look at the new sheet", 12))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(next_client(&mut client).await.unwrap()).unwrap(),
+        accepted(11)
+    );
+    assert!(
+        matches!(next_client(&mut client).await, Ok(GatewayMsg::Annotation { annotation }) if annotation.kind==AnnotationKind::Clear)
+    );
+    // An idle clear must not close the stop controls for the queued question.
+    assert_eq!(
+        serde_json::to_value(next_client(&mut client).await.unwrap()).unwrap(),
+        accepted(12)
+    );
+    next_seen(
+        &mut seen,
+        |s| matches!(s,Seen::Text(t) if t=="look at the new sheet"),
+    )
+    .await;
+    say.send(wire(json!({"type":"token_usage","tokens":200})))
+        .unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::TokenUsage { tokens: 200, .. })
+    ));
+    assert!(
+        matches!(next_client(&mut client).await, Ok(GatewayMsg::Cancel{reason,..}) if reason=="budget")
+    );
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage { paused: true, .. })
+    ));
+    client.send(submitted("different sheet", 13)).await.unwrap();
+    client
+        .send(wire(json!({"type":"ping","ts_us":81})))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Pong { ts_us: 81 })
+    );
     client.close(None).await.unwrap();
 }
 

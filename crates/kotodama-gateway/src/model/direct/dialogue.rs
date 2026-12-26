@@ -85,23 +85,32 @@ impl Dialogue {
         !self.private && !self.goal.is_empty()
     }
 
-    // Flash may interpret "reply in digits" literally. This exception is
-    // only for a read-only question, never a step, coordinate or approval.
-    pub fn numeric_answer(&self, raw: &str) -> Option<Reply> {
-        let digits = raw.trim();
-        let request = self.corrections.back().unwrap_or(&self.goal);
+    // Resume adds history and resets Session.steps even for a simple question.
+    // Only task progress can tell us whether an action was actually attempted.
+    pub fn bare_answer(&self, raw: &str) -> Option<Reply> {
+        let value = raw.trim();
         if !self.guidance
             || !self.can_resume()
-            || !(1..=32).contains(&digits.len())
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-            || !["数字", "号码", "编号", "单号", "回执号", "digits", "number"]
-                .iter()
-                .any(|word| request.contains(word))
+            || self.progress.has_action_attempt()
+            || !self.corrections.is_empty()
+            || !self.earlier.is_empty()
+            || !(1..=32).contains(&value.len())
         {
             return None;
         }
-        Some(Reply {
-            text: digits.to_owned(),
+        let asks = |terms: &[&str]| terms.iter().any(|term| self.goal.contains(term));
+        let identifier = context::identifier_question(&self.goal);
+        let accepted = if value.bytes().all(|b| b.is_ascii_digit()) {
+            // Ordinary numeric questions need no particular sentence format.
+            asks(&["数字", "号码", "编号", "单号", "回执号", "digits", "number"])
+                && !context::explicit_action_request(&self.goal)
+                && !asks(&["权限", "提交", "点击后", "操作后", "执行后"])
+                && (!asks(&["工单", "回执", "单号", "代号"]) || identifier)
+        } else {
+            identifier && short_identifier(value)
+        };
+        accepted.then(|| Reply {
+            text: value.to_owned(),
             ..Default::default()
         })
     }
@@ -302,6 +311,34 @@ impl Dialogue {
                         .any(|s| super::readback::requested(s))),
         }
     }
+}
+
+fn short_identifier(value: &str) -> bool {
+    // A leading letter excludes numbers and scientific notation.
+    if !(4..=16).contains(&value.len())
+        || !value.as_bytes()[0].is_ascii_uppercase()
+        || !value.bytes().any(|b| b.is_ascii_digit())
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        || value.ends_with('-')
+        || value.matches('-').count() > 1
+        || context::private(value)
+    {
+        return false;
+    }
+    // A suffix or separator must not hide an approval or credential label.
+    let safe_groups = |s: &str| {
+        s.split(|c: char| !c.is_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .all(|word| {
+                word.len() <= 3
+                    && !context::private(word)
+                    && !context::acknowledgement(word)
+                    && !matches!(word, "API" | "KEY" | "ACK" | "GO" | "PAY" | "RUN")
+            })
+    };
+    safe_groups(value) && (!value.contains('-') || safe_groups(&value.replace('-', "")))
 }
 
 #[derive(Deserialize, Default)]
