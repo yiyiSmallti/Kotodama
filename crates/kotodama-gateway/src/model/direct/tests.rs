@@ -463,6 +463,59 @@ fn flash_reassesses_a_one_point_circle_but_does_not_reuse_or_approve_it() {
 }
 
 #[test]
+fn flash_rechecks_bad_format_only_after_completed_ordinary_clicks() {
+    const SELECT: &str =
+        r#"{"action":{"type":"click","at":{"x":20,"y":40}},"intent":"select_item"}"#;
+    const BAD: &str = r#"{"text":"discarded","extra":"ignored?","action":{"type":"click","at":{"x":300,"y":90}},"intent":"navigate"}"#;
+    for (first, goal, can_recheck) in [
+        ("", "整理清单", false),
+        (CLICK, "提交表单", false),
+        (SELECT, "输入验证码", false),
+        (SELECT, "整理清单", true),
+    ] {
+        let mut s = session();
+        s.flash = true;
+        let mut out = Vec::new();
+        s.frame(frame(1));
+        s.control(input(goal), &mut out).unwrap();
+        prompt(&mut s);
+        if !first.is_empty() {
+            s.complete(first.into(), &mut out).unwrap();
+            let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+                panic!("missing first click")
+            };
+            out.clear();
+            s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+                .unwrap();
+            s.frame(frame(2));
+            prompt(&mut s);
+        }
+        let result = s.complete(BAD.into(), &mut out);
+        assert!(out.is_empty() && s.request().is_none());
+        if !can_recheck {
+            assert_eq!(result, Err(dialogue::BAD_REPLY), "{goal}");
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(s.steps, 1);
+        s.frame(frame(2));
+        assert!(s.request().is_none());
+        s.frame(frame(3));
+        let (system, user, seq) = prompt(&mut s);
+        assert_eq!(seq, 3);
+        assert!(system.contains("one valid JSON object"));
+        assert!(!user.to_string().contains("discarded"));
+        assert_eq!(user["milestones"]["click"]["done"], 1);
+        assert_eq!(s.complete(BAD.into(), &mut out), Err(dialogue::BAD_REPLY));
+        assert!(out.is_empty());
+        s.fail(dialogue::BAD_REPLY, &mut out);
+        assert!(s.resumable);
+        s.frame(frame(4));
+        assert!(s.request().is_none());
+    }
+}
+
+#[test]
 fn null_intent_does_not_authorize_actions_or_skip_validation() {
     let size = Size::new(800, 600);
     for bad in [

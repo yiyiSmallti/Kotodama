@@ -110,6 +110,19 @@ impl Progress {
 }
 
 impl Dialogue {
+    // A general format error is eligible for a fresh observation only on
+    // a run of ordinary, acknowledged clicks. Unknown outcomes, a different
+    // input kind or a classified submission all break this condition.
+    pub fn only_completed_clicks(&self) -> bool {
+        let progress = &self.progress;
+        progress.step > 0
+            && progress.pending.is_none()
+            && progress
+                .milestones
+                .get("click")
+                .is_some_and(|entry| entry.done == progress.step && entry.unknown == 0)
+    }
+
     /// After validation, before emitting any part of an actionable reply.
     pub fn before_action(&mut self, action: &Action, intent: &str) -> Result<(), &'static str> {
         let click = match action {

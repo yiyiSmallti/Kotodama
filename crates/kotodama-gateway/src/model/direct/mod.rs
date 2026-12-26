@@ -271,7 +271,7 @@ impl Session {
                 );
                 if self.correcting_reply {
                     if let Request::Vision { system, .. } = &mut request {
-                        dialogue::add_hint(system, "\nYour last proposal was discarded because the intent was null or a mark was incomplete. No input was sent. Reassess this new image. For an action, omit annotations and provide a specific non-null string intent.");
+                        dialogue::add_hint(system, "\nYour previous proposal was discarded. Its intent was null, a mark was incomplete or the format was invalid. No input was sent. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent.");
                     }
                 }
                 Some(request)
@@ -515,6 +515,24 @@ impl Session {
         Ok(())
     }
 
+    fn can_recheck(&self, error: &str) -> bool {
+        self.flash
+            && !self.correcting_reply
+            && self.steps < MAX_STEPS
+            && self.dialogue.can_resume()
+            && match error {
+                dialogue::NULL_INTENT | dialogue::PARTIAL_MARK => true,
+                dialogue::BAD_REPLY => {
+                    self.steps > 0
+                        && self.stale == 0
+                        && !self.teaching
+                        && !self.dialogue.guidance
+                        && self.dialogue.only_completed_clicks()
+                }
+                _ => false,
+            }
+    }
+
     fn complete(&mut self, text: String, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         if matches!(self.phase, Phase::Transcribing) {
             out.push(ModelOutput::UserTranscript {
@@ -528,12 +546,7 @@ impl Session {
             return Ok(());
         };
         let reply = match Reply::parse(&text, self.size, self.teaching || self.dialogue.guidance) {
-            Err(dialogue::NULL_INTENT | dialogue::PARTIAL_MARK)
-                if self.flash
-                    && !self.correcting_reply
-                    && self.steps < MAX_STEPS
-                    && self.dialogue.can_resume() =>
-            {
+            Err(error) if self.can_recheck(error) => {
                 // Drop the entire rejected proposal. No text, point, action,
                 // intent or approval is carried into this new observation.
                 self.correcting_reply = true;
