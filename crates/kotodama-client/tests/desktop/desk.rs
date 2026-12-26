@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use kotodama_client::capture::{NativeScreen, ScreenSource};
 use kotodama_client::executor::{Executor, FrameHint, Rig};
 use kotodama_client::hand::{self, Realm};
-use kotodama_client::input::InputDriver;
+use kotodama_client::input::{InputDriver, NativeDriver};
+use kotodama_client::keep_off::KeepOff;
 use kotodama_client::takeover::{spawn_poller, Takeover, TakeoverConfig, Trip};
 use kotodama_client::watch::{Unwatched, Watch};
 use kotodama_media::{encode_jpeg, RawFrame, SessionClock};
@@ -43,6 +44,7 @@ pub const TESTS: &[(&str, Test)] = &[
     ("a watcher presses Esc", a_watcher_stops_it),
     ("a writer presses Esc", a_writer_goes_on),
     ("the user has a menu open", the_user_has_a_menu),
+    ("windows to keep off", windows_to_keep_off),
 ];
 
 pub fn main() {
@@ -278,6 +280,58 @@ fn the_user_has_a_menu(d: &mut Desk) {
     d.page.expect("pressed");
 }
 
+/// Nothing gets into a protected window, whichever mouse the model has, and all else still works.
+fn windows_to_keep_off(d: &mut Desk) {
+    for real in [false, true] {
+        println!("  {} mouse", if real { "the user's" } else { "its own" });
+        d.guard(d.page.program.id(), real);
+        let (page, note) = (d.page.at(BLANK), d.note.at(BLANK));
+        d.refused(click(d.page.at(BUTTON), MouseButton::Left, 1, &[]));
+        d.refused(click(page, MouseButton::Right, 1, &[]));
+        d.refused(Action::Scroll {
+            at: Some(page),
+            direction: ScrollDirection::Down,
+            amount: 1,
+        });
+        d.refused(Action::Drag {
+            from: note,
+            to: page,
+            modifiers: vec![],
+        });
+        rest(300);
+        let news = |l: &String| !l.starts_with("clear") && !l.starts_with("text");
+        let heard: Vec<_> = d.page.heard().into_iter().filter(news).collect();
+        check(heard.is_empty(), &format!("Page hears nothing: {heard:?}"));
+        d.act(click(note, MouseButton::Left, 1, &[]));
+        d.note.expect(&format!("down {} {}", BLANK.0, BLANK.1));
+
+        // Now the keyboard is in the protected window: the user is there.
+        let at = d.note.on(FIELD);
+        d.hands(&format!("move {} {}; click", at.0, at.1));
+        d.join();
+        d.page.clear();
+        d.note.clear();
+        d.guard(d.note.program.id(), real);
+        d.refused(text("no"));
+        d.refused(Action::Key {
+            combo: "return".into(),
+            repeat: 1,
+        });
+        // With a window of its own it can write, though the user stays there.
+        d.click(FIELD);
+        d.write("yes");
+        d.page.reads("yes");
+        d.act(click(page, MouseButton::Left, 2, &[]));
+        d.page.expect(&format!("double {} {}", BLANK.0, BLANK.1));
+        check(d.note.text().is_empty(), "nothing is written in Note");
+        let at = d.note.on(FIELD);
+        d.hands(&format!("move {} {}; click", at.0, at.1));
+        d.join();
+        d.page.clear();
+        d.note.clear();
+    }
+}
+
 /// Where letters become words.
 pub const CHINESE: &[(&str, Test)] = &[
     ("the model writes among words", the_model_among_words),
@@ -463,7 +517,12 @@ impl Desk {
         self.join();
         self.page.clear();
         self.note.clear();
-        self.model = Some(Model::new(self.watch.clone(), self.glide));
+        self.model = Some(Model::new(
+            self.watch.clone(),
+            self.glide,
+            KeepOff::default(),
+            false,
+        ));
     }
 
     pub fn end(&mut self) {
@@ -474,6 +533,22 @@ impl Desk {
         if !held.is_empty() {
             check(false, &format!("the keys {held:x?} are still down"));
         }
+    }
+
+    /// Another model, which has to keep off this program.
+    fn guard(&mut self, pid: u32, real: bool) {
+        self.model = None;
+        // What the user has just done would hold it up.
+        rest(2000);
+        let keep_off = KeepOff::new(vec![pid]);
+        self.model = Some(Model::new(self.watch.clone(), self.glide, keep_off, real));
+    }
+
+    fn refused(&mut self, a: Action) {
+        let what = format!("{a:?}");
+        let r = self.model().act(a);
+        let right = matches!(&r, Err(e) if e.contains("protected"));
+        check(right, &format!("refused: {what}: {r:?}"));
     }
 
     fn model(&mut self) -> &mut Model {
@@ -673,7 +748,7 @@ struct Model {
 }
 
 impl Model {
-    fn new(watch: Arc<dyn Watch>, glide: bool) -> Self {
+    fn new(watch: Arc<dyn Watch>, glide: bool, keep_off: KeepOff, real: bool) -> Self {
         let clock = SessionClock::start();
         let takeover = Arc::new(Takeover::new(true));
         let size = Size::new(4096, 4096);
@@ -684,16 +759,24 @@ impl Model {
             takeover: takeover.clone(),
             watch,
             glide,
-            keep_off: Default::default(),
+            keep_off,
         };
         let (tx, done) = unbounded_channel();
-        let hand = hand::open(Realm {
-            origin: (0, 0),
-            scale: 1.0,
-            start: Point::new(640, 40),
+        let hand = (!real).then(|| {
+            hand::open(Realm {
+                origin: (0, 0),
+                scale: 1.0,
+                start: Point::new(640, 40),
+            })
+            .unwrap()
         });
-        let hand: Box<dyn InputDriver + Send> = hand.unwrap();
-        let executor = Executor::spawn(move || Ok(hand as _), rig, tx).unwrap();
+        let make = move || -> anyhow::Result<Box<dyn InputDriver>> {
+            match hand {
+                Some(hand) => Ok(hand),
+                None => Ok(Box::new(NativeDriver::new((0, 0), 1.0)?)),
+            }
+        };
+        let executor = Executor::spawn(make, rig, tx).unwrap();
         let (trip, trips) = unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         spawn_poller(
