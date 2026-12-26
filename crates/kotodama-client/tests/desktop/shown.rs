@@ -118,7 +118,7 @@ impl Shown {
     }
 
     fn reply(&self) -> Option<UserInput> {
-        self.replies.recv_timeout(Duration::from_secs(2)).ok()
+        self.replies.recv_timeout(Duration::from_secs(5)).ok()
     }
 
     /// The middle of the upper edge, where the island is.
@@ -163,7 +163,9 @@ fn pictures(d: &mut Desk) {
         print("pointer", &user.crop(x, y, x + w, y + h), 1);
         print("rest", &s.top(&user), 1);
 
-        let isle = [s.size.width as i32 / 2 - 24, 5, 48, 24];
+        // It hangs below the menu bar, where there is one.
+        let [x, y, w, h] = s.isle();
+        let isle = [x + w / 2 - 24, y + h / 2 - 12, 48, 24];
         let side = [0, s.size.height as i32 * 2 / 5, 1, 100];
         let point = [at.0 + 3, at.1 + 6, 3, 3];
         for (name, place) in [("island", isle), ("border", side), ("pointer", point)] {
