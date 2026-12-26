@@ -11,6 +11,6 @@ pub mod settings;
 
 pub use model::{mock::MockConfig, BackendConfig};
 pub use safety::{SafetyMonitor, SafetyPolicy};
-pub use server::serve;
+pub use server::{serve, serve_until};
 pub use session::{run_session, SessionConfig};
 pub use settings::GatewaySettings;

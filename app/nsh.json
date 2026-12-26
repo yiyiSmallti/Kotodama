@@ -1,0 +1,25 @@
+{
+  "name": "Kotodama",
+  "id": "dev.kotodama.app",
+  "version": "0.1.13",
+  "build": 2,
+  "nsh": "=0.11.0",
+  "icon": "icon.svg",
+  "rust": ".",
+  "root": "App",
+  "singleInstance": true,
+  "windows": { "assets": ["bin/kotodama.exe", "bin/kotodama-gateway.exe"] },
+  "linux": { "assets": ["bin/kotodama", "bin/kotodama-gateway"] },
+  "macos": {
+    "activationPolicy": "accessory",
+    "infoPlist": {
+      "LSMinimumSystemVersion": "14.0",
+      "NSMicrophoneUsageDescription": "Kotodama 使用麦克风将你的语音发送给所选模型。"
+    },
+    "infoPlistStrings": {
+      "zh-Hans": { "NSMicrophoneUsageDescription": "Kotodama 使用麦克风将你的语音发送给所选模型。" },
+      "en": { "NSMicrophoneUsageDescription": "Kotodama uses the microphone to send your voice to the selected model." }
+    },
+    "entitlements": { "com.apple.security.device.audio-input": true }
+  }
+}

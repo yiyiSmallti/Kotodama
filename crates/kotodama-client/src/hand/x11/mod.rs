@@ -43,6 +43,7 @@ use super::set::Set;
 use super::{
     minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, BUSY, MENU, SLOW_MENU,
 };
+use crate::keep_off::KeepOff;
 use keys::{keysym, named, Keys};
 use shield::{Did, Shield};
 use stray::{Away, Stray};
@@ -52,6 +53,9 @@ mod keys;
 mod probe;
 mod shield;
 mod stray;
+mod windows;
+
+pub(crate) use windows::System;
 
 pub use probe::Probe;
 
@@ -89,6 +93,7 @@ const SORT: Duration = Duration::from_millis(20);
 const WRITES: Duration = Duration::from_millis(12);
 
 pub struct Desk {
+    keep_off: KeepOff,
     conn: RustConnection,
     root: Window,
     /// The property that names the active window, if there is a window manager to set it.
@@ -271,6 +276,7 @@ impl Desk {
         );
         conn.create_window(0, unseen, root, 0, 0, 1, 1, 0, kind_of, 0, &aux)?;
         let mut desk = Self {
+            keep_off: KeepOff::default(),
             root,
             conn,
             active,
@@ -971,6 +977,10 @@ impl Desk {
     fn write_now(&mut self, keys: &[(Keycode, bool)]) -> Result<bool> {
         self.hear()?;
         let taps = keys.iter().any(|k| k.1);
+        if taps && self.keep_off.enabled() {
+            // We have grabbed the server. Its other connections cannot answer.
+            self.keep_off.owner(windows::focused(&self.conn)?)?;
+        }
         if taps && (self.stop.is_some() || !self.stays()?) {
             return Ok(false);
         }
@@ -1247,6 +1257,10 @@ impl Seat for Desk {
     // One that comes up later takes the keyboard back.
     const OPENS: Duration = MENU;
 
+    fn protect(&mut self, keep_off: KeepOff) {
+        self.keep_off = keep_off;
+    }
+
     fn cursor(&mut self) -> Result<Way> {
         self.at()
     }
@@ -1264,6 +1278,7 @@ impl Seat for Desk {
     fn act(&mut self, what: &[Act], with: &[Keycode]) -> Result<Way> {
         let (mut way, mut back) = ((0, 0), false);
         self.hear()?;
+        super::check_mouse(what, &self.keep_off)?;
         let first = self.away.is_none() && matches!(what, [Act::Go(_), ..]);
         if first {
             self.set_out()?;
@@ -1293,8 +1308,16 @@ impl Seat for Desk {
             MouseButton::Middle => real(2),
             MouseButton::Right => real(3),
         };
+        let mut allowed = Ok(());
         for a in what {
             self.up = None;
+            if self.keep_off.enabled() && matches!(a, Act::Down(_) | Act::Wheel(..)) {
+                // Moving may have taken several attempts. Check the actual cursor.
+                allowed = self.at().and_then(|at| self.keep_off.mouse(at));
+                if allowed.is_err() {
+                    break;
+                }
+            }
             match *a {
                 Act::Go(to) => way = plus(way, self.go(to)?),
                 Act::Back(so_far) => {
@@ -1333,6 +1356,12 @@ impl Seat for Desk {
                 self.conn.xinput_xi_ungrab_device(CURRENT_TIME, keyboard)?;
             }
         }
+        if allowed.is_err() && first {
+            self.turn_back()?;
+            self.bring_back(self.at()?, way)?;
+            self.press_again()?;
+        }
+        allowed?;
         if first && self.is_beaten()? {
             if !back {
                 for a in what {

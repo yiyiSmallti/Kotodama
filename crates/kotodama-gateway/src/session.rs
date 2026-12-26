@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use kotodama_media::{SessionClock, Vad, VadConfig, VadEvent};
+use kotodama_proto::app::{Event, Events};
 use kotodama_proto::record::{LatencySummary, Percentiles, RecordEvent, SessionMeta, Verdict};
 use kotodama_proto::{
     Action, ActionResult, ActionStatus, ClientMsg, CropInfo, GatewayMsg, MediaPacket, ModelInput,
@@ -38,6 +39,7 @@ use crate::safety::{SafetyMonitor, SafetyPolicy};
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
+    pub events: Events,
     pub backend: BackendConfig,
     pub policy: SafetyPolicy,
     pub vad: VadConfig,
@@ -55,6 +57,7 @@ pub struct SessionConfig {
 impl SessionConfig {
     pub fn new(backend: BackendConfig) -> Self {
         Self {
+            events: Events::default(),
             backend,
             policy: SafetyPolicy::default(),
             vad: VadConfig::default(),
@@ -106,6 +109,7 @@ struct Held {
 }
 
 struct State {
+    events: Events,
     session_id: String,
     clock: SessionClock,
     safety: SafetyMonitor,
@@ -215,9 +219,11 @@ where
     let link = match cfg.backend.open(start).await {
         Ok(l) => l,
         Err(e) => {
-            let msg = GatewayMsg::Error {
-                message: format!("model backend unavailable: {e}"),
-            };
+            let message = format!("model backend unavailable: {e}");
+            cfg.events.send(Event::ModelFailed {
+                message: message.clone(),
+            });
+            let msg = GatewayMsg::Error { message };
             let _ = sink
                 .send(Message::Text(serde_json::to_string(&msg)?.into()))
                 .await;
@@ -281,6 +287,7 @@ where
     let mut safety = SafetyMonitor::new(cfg.policy.clone());
     safety.set_geometry(stream_cfg.geometry);
     let mut st = State {
+        events: cfg.events,
         session_id: session_id.clone(),
         clock: SessionClock::start(),
         safety,
@@ -390,10 +397,14 @@ where
                     }
                     Some(ModelEvent::Closed(reason)) => {
                         let message = reason.unwrap_or_else(|| "model session ended".into());
+                        st.events.send(Event::ModelFailed { message: message.clone() });
                         let _ = out.send(Out::Json(GatewayMsg::Error { message: message.clone() })).await;
                         anyhow::bail!(message);
                     }
-                    None => anyhow::bail!("model session ended"),
+                    None => {
+                        st.events.send(Event::ModelFailed { message: "model session ended".into() });
+                        anyhow::bail!("model session ended");
+                    }
                 }
             }
         }
@@ -1053,6 +1064,9 @@ async fn on_model(
         }
         ModelOutput::Error { message } => {
             warn!(session = %st.session_id, "model error: {message}");
+            st.events.send(Event::ModelFailed {
+                message: message.clone(),
+            });
             let _ = out.send(Out::Json(GatewayMsg::Error { message })).await;
         }
     }

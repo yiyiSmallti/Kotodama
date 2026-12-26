@@ -1,0 +1,599 @@
+use std::env;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command as Program};
+use tokio::sync::mpsc::{self as channel, UnboundedReceiver, UnboundedSender};
+use tokio::time::{sleep_until, timeout, Instant};
+
+use crate::settings::Settings;
+use crate::{Command, Event, Mode, State};
+
+const START: Duration = Duration::from_secs(10);
+const STOP: Duration = Duration::from_secs(6);
+const RETRIES: usize = 3;
+const GATEWAY: &str = "gateway";
+const CLIENT: &str = "client";
+
+pub struct Programs {
+    pub gateway: PathBuf,
+    pub client: PathBuf,
+}
+
+impl Programs {
+    pub fn beside_app() -> io::Result<Self> {
+        // On a case-insensitive volume a sibling named kotodama would be the app itself.
+        let mut dir = env::current_exe()?;
+        dir.pop();
+        if cfg!(target_os = "macos") {
+            dir.pop(); // Contents/MacOS
+            dir.push("Helpers");
+        } else {
+            dir.push("nsh/assets/bin");
+        }
+        let program = |name: &str| dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+        Ok(Self {
+            gateway: program("kotodama-gateway"),
+            client: program("kotodama"),
+        })
+    }
+}
+
+enum Request {
+    Start(Mode),
+    Send(Command),
+}
+
+/// The last handle closes the command channel, including during startup or backoff.
+/// The worker owns both processes until they have been reaped.
+#[derive(Clone)]
+pub struct Session {
+    requests: UnboundedSender<Request>,
+    state: Arc<Mutex<Arc<State>>>,
+}
+
+impl Session {
+    /// Notifications coalesce. Read a fresh snapshot on each notification.
+    pub fn new(programs: Programs, config: PathBuf) -> io::Result<(Self, mpsc::Receiver<()>)> {
+        let (requests, input) = channel::unbounded_channel();
+        let (changed, notifications) = mpsc::sync_channel(1);
+        let state = Arc::new(Mutex::new(Arc::new(State::default())));
+        let worker = Worker {
+            programs,
+            config,
+            input,
+            changed,
+            state: state.clone(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        std::thread::Builder::new()
+            .name("kotodama-session".into())
+            .spawn(move || {
+                runtime.block_on(worker.run());
+            })?;
+        Ok((Self { requests, state }, notifications))
+    }
+
+    pub fn snapshot(&self) -> Arc<State> {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn start(&self, mode: Mode) {
+        let _ = self.requests.send(Request::Start(mode));
+    }
+
+    /// End the whole session. Command::Stop only interrupts the current action.
+    pub fn stop(&self) {
+        self.send(Command::Quit);
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.requests.send(Request::Send(command));
+    }
+}
+
+struct Worker {
+    programs: Programs,
+    config: PathBuf,
+    input: UnboundedReceiver<Request>,
+    changed: mpsc::SyncSender<()>,
+    state: Arc<Mutex<Arc<State>>>,
+}
+
+enum Failure {
+    Fatal(String),
+    Lost(String),
+}
+
+impl Worker {
+    fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        let value = f(Arc::make_mut(&mut self.state.lock().unwrap()));
+        let _ = self.changed.try_send(());
+        value
+    }
+
+    async fn run(mut self) {
+        while let Some(request) = self.input.recv().await {
+            match request {
+                Request::Start(mode) => self.supervise(mode).await,
+                Request::Send(Command::Quit) => self.update(|s| s.end(None)),
+                _ => {}
+            }
+        }
+    }
+
+    async fn supervise(&mut self, requested: Mode) {
+        let mut retry = 0;
+        let mut mode = self.update(|s| s.starting(requested, retry));
+        loop {
+            let mut connected = None;
+            let failure = self.attempt(mode, &mut connected).await;
+            if connected.is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+                retry = 0;
+            }
+            let reason = match failure {
+                Ok(()) => {
+                    self.update(|s| s.end(None));
+                    return;
+                }
+                Err(Failure::Lost(reason))
+                    if retry < RETRIES && (connected.is_some() || retry > 0) =>
+                {
+                    reason
+                }
+                Err(Failure::Fatal(message) | Failure::Lost(message)) => {
+                    self.update(|s| s.end(Some(message)));
+                    return;
+                }
+            };
+            retry += 1;
+            mode = self.update(|s| {
+                let mode = s.starting(requested, retry);
+                s.log(format!("{reason}. Retrying in dry run ({retry}/{RETRIES})"));
+                mode
+            });
+            // Discard commands addressed to the old session, especially approvals.
+            let until = Instant::now() + Duration::from_millis(250 << (retry - 1));
+            loop {
+                tokio::select! {
+                    _ = sleep_until(until) => break,
+                    request = self.input.recv() => {
+                        if matches!(request, None | Some(Request::Send(Command::Quit))) {
+                            self.update(|s| s.end(None));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn attempt(
+        &mut self,
+        mode: Mode,
+        connected: &mut Option<Instant>,
+    ) -> Result<(), Failure> {
+        let settings = Settings::for_session(&self.config)
+            .map_err(|e| Failure::Fatal(format!("configuration: {e}")))?;
+        let secrets = Secrets::new(&settings)?;
+        let (tx, mut rx) = channel::channel(64);
+        let mut gateway = Program::new(&self.programs.gateway);
+        gateway.args(["--listen", "127.0.0.1:0"]);
+        let mut gateway = spawn(gateway, GATEWAY, &self.config, &secrets, &tx)?;
+        let mut client = None;
+        let result = self
+            .drive(mode, connected, &mut client, &secrets, &tx, &mut rx)
+            .await;
+
+        drop(tx);
+        let close = async {
+            let client_status = if let Some(mut child) = client {
+                shutdown(&mut child, true).await
+            } else {
+                None
+            };
+            let gateway_status = shutdown(&mut gateway, false).await;
+            (client_status, gateway_status)
+        };
+        let drain = async {
+            while let Some((who, output)) = rx.recv().await {
+                self.apply(who, output);
+            }
+        };
+        // Keep reading through shutdown, including the last action results.
+        // Don't wait forever if a grandchild holds a copy of an output pipe.
+        let ((client, gateway), _) =
+            tokio::join!(close, timeout(2 * STOP + Duration::from_secs(2), drain));
+        if let Some(who) = result? {
+            let status = if who == CLIENT { client } else { gateway };
+            let mut message = format!("{who} closed stdout");
+            if let Some(status) = status {
+                message.push_str(&format!(" ({status})"));
+            }
+            let state = self.state.lock().unwrap();
+            for line in state
+                .logs
+                .iter()
+                .rev()
+                .filter(|l| l.starts_with(who))
+                .take(3)
+            {
+                message.push('\n');
+                message.push_str(line);
+            }
+            return Err(Failure::Lost(message));
+        }
+        Ok(())
+    }
+
+    // None on stop, or the name of the child that closed its pipe without an ended event.
+    async fn drive(
+        &mut self,
+        mode: Mode,
+        connected: &mut Option<Instant>,
+        client: &mut Option<Child>,
+        secrets: &Arc<Secrets>,
+        tx: &Sender,
+        rx: &mut channel::Receiver<(&'static str, Output)>,
+    ) -> Result<Option<&'static str>, Failure> {
+        let mut deadline = Instant::now() + START;
+        let mut pending = Vec::new();
+        loop {
+            let (who, output) = tokio::select! {
+                _ = sleep_until(deadline), if connected.is_none() => {
+                    let who = if client.is_some() { CLIENT } else { GATEWAY };
+                    return Err(Failure::Lost(format!("{who} timed out during startup")));
+                }
+                request = self.input.recv() => {
+                    match request {
+                        None | Some(Request::Send(Command::Quit)) => return Ok(None),
+                        Some(Request::Start(_)) => {}
+                        Some(Request::Send(cmd)) if connected.is_some() => self.write(client.as_mut().unwrap(), cmd).await?,
+                        Some(Request::Send(cmd @ Command::Say { .. })) => pending.push(cmd),
+                        _ => {}
+                    }
+                    continue;
+                }
+                Some(item) = rx.recv() => item,
+            };
+            match output {
+                Output::Protocol(message) => {
+                    return Err(Failure::Fatal(format!("{who}: {message}")))
+                }
+                Output::Eof => return Ok(Some(who)),
+                Output::Event(Event::Ended { error }) => {
+                    let message = error.unwrap_or_else(|| "ended unexpectedly".into());
+                    return Err(Failure::Lost(format!("{who}: {message}")));
+                }
+                Output::Event(Event::Listening { addr }) if who == GATEWAY && client.is_none() => {
+                    let addr = addr
+                        .parse::<SocketAddr>()
+                        .ok()
+                        .filter(|a| a.ip().is_loopback() && a.port() != 0)
+                        .ok_or_else(|| {
+                            Failure::Fatal("gateway reported an invalid address".into())
+                        })?;
+                    let mut cmd = Program::new(&self.programs.client);
+                    cmd.arg("--keep-off-pid")
+                        .arg(std::process::id().to_string())
+                        .arg("--gateway")
+                        .arg(format!("ws://{addr}"))
+                        .arg(match mode {
+                            Mode::DryRun => "--dry-run",
+                            Mode::Live => "--live",
+                        });
+                    *client = Some(spawn(cmd, CLIENT, &self.config, secrets, tx)?);
+                    deadline = Instant::now() + START;
+                }
+                Output::Event(e @ Event::Connected { .. }) if who == CLIENT => {
+                    *connected = Some(Instant::now());
+                    self.update(|s| s.event(e));
+                    for request in pending.drain(..) {
+                        self.write(client.as_mut().unwrap(), request).await?;
+                    }
+                }
+                Output::Event(Event::Error { message } | Event::ModelFailed { message })
+                    if connected.is_none() =>
+                {
+                    return Err(Failure::Lost(format!("{who}: {message}")));
+                }
+                other => self.apply(who, other),
+            }
+        }
+    }
+
+    fn apply(&self, who: &str, output: Output) {
+        self.update(|s| match output {
+            Output::Log(line) => s.log(format!("{who}: {line}")),
+            Output::Event(Event::Hello { version, .. }) if who == CLIENT => {
+                s.client_version = Some(version);
+            }
+            Output::Event(Event::Hello { version, .. }) => s.gateway_version = Some(version),
+            Output::Event(Event::Ended { .. }) => {}
+            Output::Event(e)
+                if who == CLIENT
+                    || matches!(e, Event::Error { .. } | Event::ModelFailed { .. }) =>
+            {
+                s.event(e)
+            }
+            _ => {}
+        });
+    }
+
+    async fn write(&self, child: &mut Child, command: Command) -> Result<(), Failure> {
+        let mut line = serde_json::to_vec(&command).unwrap();
+        line.push(b'\n');
+        let input = child.stdin.as_mut().unwrap();
+        timeout(Duration::from_secs(1), input.write_all(&line))
+            .await
+            .map_err(|_| Failure::Lost("client isn't reading commands".into()))?
+            .map_err(|e| Failure::Lost(format!("writing to client: {e}")))?;
+        if let Command::Say { text } = command {
+            self.update(|s| s.said(text));
+        }
+        Ok(())
+    }
+}
+
+async fn shutdown(child: &mut Child, quit: bool) -> Option<ExitStatus> {
+    if quit {
+        let input = child.stdin.as_mut().unwrap();
+        let _ = timeout(
+            Duration::from_secs(1),
+            input.write_all(b"{\"type\":\"quit\"}\n"),
+        )
+        .await;
+    }
+    drop(child.stdin.take());
+    if let Ok(Ok(status)) = timeout(STOP, child.wait()).await {
+        return Some(status);
+    }
+    let _ = child.start_kill();
+    child.wait().await.ok()
+}
+
+struct Secrets {
+    token: String,
+    redact: Vec<String>,
+}
+
+impl Secrets {
+    fn new(settings: &Settings) -> Result<Arc<Self>, Failure> {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| Failure::Fatal(format!("OS random source: {e}")))?;
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let (mut redact, mut passwords) = (Vec::new(), Vec::new());
+        // There is no separate API key field. URLs can contain credentials.
+        for address in [&settings.gateway().model, &settings.client().gateway] {
+            if let Ok(url) = url::Url::parse(address) {
+                redact.push(address.clone());
+                redact.push(url.as_str().into());
+                redact.push(url.username().into());
+                if url.path() != "/" {
+                    redact.push(url.path().into());
+                }
+                redact.extend(url.query().map(String::from));
+                redact.extend(url.query_pairs().map(|(_, value)| value.into_owned()));
+                // Hiding every "1" or "/ws" would only spoil the log. A password always goes.
+                redact.retain(|part| part.len() >= 6);
+                passwords.extend(url.password().map(String::from));
+            }
+        }
+        redact.append(&mut passwords);
+        redact.retain(|part| !part.is_empty());
+        redact.sort_by_key(|part| std::cmp::Reverse(part.len()));
+        redact.dedup();
+        Ok(Arc::new(Self { token, redact }))
+    }
+
+    fn clean(&self, line: &str) -> String {
+        let mut line = line.replace(&self.token, "[redacted]");
+        for secret in &self.redact {
+            line = line.replace(secret, "[redacted]");
+        }
+        line
+    }
+}
+
+enum Output {
+    Log(String),
+    Event(Event),
+    Protocol(String),
+    Eof,
+}
+
+type Sender = channel::Sender<(&'static str, Output)>;
+
+fn spawn(
+    mut cmd: Program,
+    who: &'static str,
+    config: &Path,
+    secrets: &Arc<Secrets>,
+    tx: &Sender,
+) -> Result<Child, Failure> {
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+    // Stdio::piped keeps the parent's write handle non-inheritable.
+    let mut child = cmd
+        .args(["--json", "--quit-on-eof", "--config"])
+        .arg(config)
+        .env("KOTODAMA_TOKEN", &secrets.token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| Failure::Fatal(format!("starting {who}: {e}")))?;
+    tokio::spawn(read(
+        child.stderr.take().unwrap(),
+        who,
+        false,
+        secrets.clone(),
+        tx.clone(),
+    ));
+    tokio::spawn(read(
+        child.stdout.take().unwrap(),
+        who,
+        true,
+        secrets.clone(),
+        tx.clone(),
+    ));
+    Ok(child)
+}
+
+async fn read(
+    pipe: impl AsyncRead + Unpin,
+    who: &'static str,
+    stdout: bool,
+    secrets: Arc<Secrets>,
+    tx: Sender,
+) {
+    let mut lines = BufReader::new(pipe).split(b'\n');
+    let mut hello = false;
+    while let Ok(Some(bytes)) = lines.next_segment().await {
+        let line = String::from_utf8_lossy(&bytes);
+        let output = if !stdout {
+            Output::Log(secrets.clean(&line))
+        } else {
+            let line = line.replace(&secrets.token, "[redacted]");
+            if !hello {
+                match serde_json::from_str::<Event>(&line) {
+                    Ok(Event::Hello { v, version }) if v == kotodama_proto::app::VERSION => {
+                        hello = true;
+                        Output::Event(Event::Hello { v, version })
+                    }
+                    Ok(Event::Hello { v, .. }) => {
+                        Output::Protocol(format!("unsupported protocol version {v}"))
+                    }
+                    _ => Output::Protocol("expected hello".into()),
+                }
+            } else {
+                match serde_json::from_str(&line) {
+                    Ok(Event::Unknown) => continue,
+                    Ok(mut event) => {
+                        match &mut event {
+                            Event::Error { message }
+                            | Event::Cancelled { reason: message }
+                            | Event::Escalated { reason: message }
+                            | Event::ModelFailed { message }
+                            | Event::Ended {
+                                error: Some(message),
+                            }
+                            | Event::ActionResult {
+                                error: Some(message),
+                                ..
+                            } => *message = secrets.clean(message),
+                            _ => {}
+                        }
+                        Output::Event(event)
+                    }
+                    Err(_) => Output::Log("invalid JSON event".into()),
+                }
+            }
+        };
+        if tx.send((who, output)).await.is_err() {
+            return;
+        }
+    }
+    if stdout {
+        let _ = tx.send((who, Output::Eof)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_programs_have_their_own_directory() {
+        let programs = Programs::beside_app().unwrap();
+        let app = env::current_exe().unwrap();
+        let dir = app.parent().unwrap();
+        #[cfg(target_os = "macos")]
+        let bin = dir.parent().unwrap().join("Helpers");
+        #[cfg(not(target_os = "macos"))]
+        let bin = dir.join("nsh/assets/bin");
+        let suffix = env::consts::EXE_SUFFIX;
+        assert_eq!(programs.client, bin.join(format!("kotodama{suffix}")));
+        assert_eq!(
+            programs.gateway,
+            bin.join(format!("kotodama-gateway{suffix}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_tokens_and_no_credentials_in_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        std::fs::write(
+            &path,
+            "[gateway]\nmodel='wss://user:private-key@localhost/?key=other-key'",
+        )
+        .unwrap();
+        let settings = Settings::load(&path).unwrap();
+        let secrets = Secrets::new(&settings).ok().unwrap();
+        assert!(
+            secrets.token.len() == 64
+                && secrets.token != Secrets::new(&settings).ok().unwrap().token
+        );
+        let message = format!("{} private-key other-key", secrets.token);
+        let (tx, mut rx) = channel::channel(8);
+        read(
+            message.as_bytes(),
+            GATEWAY,
+            false,
+            secrets.clone(),
+            tx.clone(),
+        )
+        .await;
+        let events = format!(
+            r#"{{"type":"hello","v":1,"version":"test"}}
+{{"type":"ended","error":"{message}"}}"#
+        );
+        read(events.as_bytes(), CLIENT, true, secrets.clone(), tx).await;
+        let Output::Log(log) = rx.recv().await.unwrap().1 else {
+            panic!("missing log")
+        };
+        assert!(!log.contains(&secrets.token) && !log.contains("-key"));
+        assert!(matches!(
+            rx.recv().await.unwrap().1,
+            Output::Event(Event::Hello { .. })
+        ));
+        let Output::Event(Event::Ended { error }) = rx.recv().await.unwrap().1 else {
+            panic!("missing ended event")
+        };
+        assert_eq!(error, Some(log));
+    }
+
+    #[test]
+    fn address_parts_are_private_but_not_every_short_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        std::fs::write(
+            &path,
+            "[gateway]\nmodel='wss://someone:xyz@example.org/private?key=foobar&v=1'",
+        )
+        .unwrap();
+        let settings = Settings::load(&path).unwrap();
+        let secrets = Secrets::new(&settings).ok().unwrap();
+        for fragment in [
+            "someone",
+            "xyz",
+            "/private",
+            "foobar",
+            &settings.gateway().model,
+        ] {
+            assert_eq!(secrets.clean(fragment), "[redacted]");
+        }
+        assert_eq!(secrets.clean("took 11 ms"), "took 11 ms");
+    }
+}

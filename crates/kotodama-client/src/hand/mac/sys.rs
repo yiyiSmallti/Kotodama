@@ -36,6 +36,7 @@ unsafe extern "C-unwind" {
     fn AXIsProcessTrustedWithOptions(options: Option<&CFDictionary>) -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> Option<NonNull<Part>>;
     fn AXUIElementCreateSystemWide() -> Option<NonNull<Part>>;
+    fn AXUIElementGetPid(of: &Part, to: *mut i32) -> i32;
     fn AXUIElementSetMessagingTimeout(of: &Part, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(
         of: &Part,
@@ -120,6 +121,20 @@ fn get(of: &Part, name: &'static str) -> Option<CFRetained<CFType>> {
     let r = unsafe { AXUIElementCopyAttributeValue(of, &name, &mut v) };
     let v = v.filter(|_| r == 0)?;
     Some(unsafe { CFRetained::from_raw(v) })
+}
+
+/// The program in front and, if it tells, whoever has the element with the keyboard: a panel can
+/// have it while a different program is in front.
+pub fn keyboard() -> Option<(u32, Option<u32>)> {
+    let all = unsafe { CFRetained::from_raw(AXUIElementCreateSystemWide()?) };
+    let owner = |name| {
+        let part = get(&all, name)?;
+        let mut pid = 0;
+        let ok = unsafe { AXUIElementGetPid(&part, &mut pid) } == 0;
+        (ok && pid > 0).then_some(pid as u32)
+    };
+    let app = owner("AXFocusedApplication").or_else(|| front()?.try_into().ok())?;
+    Some((app, owner("AXFocusedUIElement")))
 }
 
 fn number(window: &Part) -> Option<u32> {

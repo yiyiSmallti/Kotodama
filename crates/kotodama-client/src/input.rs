@@ -103,6 +103,13 @@ pub fn is_modifier(k: &str) -> bool {
 
 /// Low-level input operations, in physical screen pixels.
 pub trait InputDriver {
+    /// Drivers that wait or send several events check again just before sending.
+    fn protect(&mut self, _keep_off: crate::keep_off::KeepOff) {}
+    /// Whether it does so before every single click, too. Two clicks are a double click only if
+    /// they are quick, so whoever checks between them must not take long.
+    fn checks_clicks(&self) -> bool {
+        false
+    }
     /// Only real desktop input drivers can touch the system clipboard.
     fn native_text(&self) -> bool {
         false
@@ -266,12 +273,18 @@ pub use native::NativeDriver;
 mod native {
     use super::*;
     use anyhow::Context;
+    use std::time::{Duration, Instant};
+
     use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
     /// Real input via enigo. Maps physical capture pixels to the OS input space
     /// (`origin` offset for multi-monitor, `/ scale` for macOS logical points).
+    /// A move of the mouse takes no longer than this, unless the user moves it too.
+    const ON_ITS_WAY: Duration = Duration::from_millis(100);
+
     pub struct NativeDriver {
         enigo: Enigo,
+        keep_off: crate::keep_off::KeepOff,
         origin: (i32, i32),
         input_scale: f32,
     }
@@ -288,6 +301,7 @@ mod native {
                 Enigo::new(&settings).context("initialising input (accessibility permission?)")?;
             Ok(Self {
                 enigo,
+                keep_off: Default::default(),
                 origin,
                 input_scale: input_scale.max(0.1),
             })
@@ -350,12 +364,30 @@ mod native {
     }
 
     impl InputDriver for NativeDriver {
+        fn protect(&mut self, keep_off: crate::keep_off::KeepOff) {
+            self.keep_off = keep_off;
+        }
         fn native_text(&self) -> bool {
             true
         }
         fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
             let (x, y) = self.to_os(p);
-            Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)
+            // Enigo maps absolute positions to the primary display on Windows.
+            #[cfg(windows)]
+            if self.keep_off.enabled() {
+                return crate::hand::move_to((x, y));
+            }
+            self.enigo.move_mouse(x, y, Coordinate::Abs)?;
+            // macOS goes on telling the old place for a moment, and the guard would look there.
+            let start = Instant::now();
+            while self.keep_off.enabled() && start.elapsed() < ON_ITS_WAY {
+                let at = self.enigo.location()?;
+                if at.0.abs_diff(x) <= 1 && at.1.abs_diff(y) <= 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
         }
         fn to_os(&self, p: Point) -> (i32, i32) {
             (
@@ -381,10 +413,16 @@ mod native {
             Ok(())
         }
         fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()> {
+            if dir != Dir::Release {
+                self.keep_off.keyboard()?;
+            }
             Ok(self.enigo.key(Self::map_key(key)?, Self::dir(dir))?)
         }
         fn text(&mut self, s: &str) -> anyhow::Result<usize> {
             self.enigo.text(s)?;
+            // Enigo writes with key 0 and never lets go of it.
+            #[cfg(target_os = "macos")]
+            self.enigo.raw(0, Direction::Release)?;
             Ok(s.chars().count())
         }
         fn cursor(&mut self) -> anyhow::Result<Option<Point>> {

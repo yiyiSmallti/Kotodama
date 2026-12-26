@@ -10,6 +10,7 @@ pub mod executor;
 #[cfg(feature = "native")]
 pub mod hand;
 pub mod input;
+pub mod keep_off;
 pub mod playback;
 pub mod settings;
 pub mod takeover;

@@ -1,16 +1,18 @@
 [workspace]
 resolver = "2"
+exclude = ["app"]
 members = [
     "crates/kotodama-proto",
     "crates/kotodama-media",
     "crates/kotodama-gateway",
     "crates/kotodama-overlay",
     "crates/kotodama-client",
+    "crates/kotodama-app-core",
     "crates/kotodama-train",
 ]
 
 [workspace.package]
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"

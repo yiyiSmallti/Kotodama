@@ -26,6 +26,8 @@ use kotodama_proto::{
     PROTOCOL_VERSION, STOP_MUTED,
 };
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
@@ -35,11 +37,13 @@ use crate::executor::{Executor, FrameHint, Rig};
 use crate::input::InputDriver;
 use crate::playback::Player;
 use crate::takeover::{spawn_poller, ProbeFactory, Takeover, TakeoverConfig, Trip};
+use crate::ui::Pending;
 use crate::watch::{Unwatched, Watch};
 
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub workspace: Option<crate::workspace::Workspace>,
+    pub keep_off_pid: Vec<u32>,
     pub gateway_url: String,
     /// Stream frames fit in this long edge...
     pub max_edge: u32,
@@ -72,6 +76,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             workspace: None,
+            keep_off_pid: Vec::new(),
             gateway_url: "ws://127.0.0.1:7878".into(),
             max_edge: 1280,
             max_pixels: 1280 * 800,
@@ -120,10 +125,14 @@ pub enum UserInput {
 pub type DriverFactory = Box<dyn FnOnce() -> anyhow::Result<Box<dyn InputDriver>> + Send>;
 
 pub struct ClientIo {
+    /// Used only for the opening handshake, never part of the settings.
+    pub token: Option<String>,
     pub audio: Option<mpsc::Receiver<Vec<i16>>>,
     /// Plays the model's voice; `None`: nobody hears it.
     pub player: Option<Player>,
     pub user: mpsc::Receiver<UserInput>,
+    /// The terminal needs the id to put on a bare yes or no.
+    pub pending: Arc<Pending>,
     /// Everything the gateway says, for the UI.
     pub events: mpsc::UnboundedSender<GatewayMsg>,
     /// Sees what the user does with mouse and keyboard, for the local kill
@@ -139,9 +148,11 @@ impl ClientIo {
     /// Only the gateway and the user, without sound or a kill switch.
     pub fn new(user: mpsc::Receiver<UserInput>, events: mpsc::UnboundedSender<GatewayMsg>) -> Self {
         Self {
+            token: None,
             audio: None,
             player: None,
             user,
+            pending: Arc::default(),
             events,
             takeover_probe: None,
             takeovers: None,
@@ -365,9 +376,11 @@ pub async fn run(
     io: ClientIo,
 ) -> anyhow::Result<()> {
     let ClientIo {
+        token,
         audio,
         player,
         mut user,
+        pending,
         events,
         takeover_probe,
         takeovers,
@@ -382,9 +395,14 @@ pub async fn run(
 
     // For wss://. Fails if there is a provider already, which is as good.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut request = cfg.gateway_url.as_str().into_client_request()?;
+    if let Some(token) = token {
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        value.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, value);
+    }
     // No Nagle, with or without TLS: latency matters more than throughput.
-    let (ws, _) =
-        tokio_tungstenite::connect_async_with_config(&cfg.gateway_url, None, true).await?;
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true).await?;
     let (mut sink, mut stream) = ws.split();
 
     let hello = ClientMsg::Hello {
@@ -427,6 +445,7 @@ pub async fn run(
         takeover: takeover.clone(),
         watch: watch.clone(),
         glide: cfg.glide,
+        keep_off: crate::keep_off::KeepOff::new(cfg.keep_off_pid.clone()),
     };
     let executor = Executor::spawn(make_driver, rig, res_tx)?;
     let mut voice = Voice {
@@ -511,6 +530,12 @@ pub async fn run(
         }
     };
 
+    let dismiss = || {
+        if let Some(id) = pending.take() {
+            takeover.ask(false);
+            watch.answered(&id);
+        }
+    };
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     let result: anyhow::Result<()> = loop {
         tokio::select! {
@@ -529,7 +554,10 @@ pub async fn run(
                                 takeover.turn(false, clock.now_us());
                                 takeover.ask(false);
                             }
-                            GatewayMsg::ConfirmAction { .. } => {
+                            GatewayMsg::ConfirmAction { action_id, .. } => {
+                                if let Some(old) = pending.set(Some(action_id.clone())) {
+                                    watch.answered(&old);
+                                }
                                 takeover.turn(true, clock.now_us());
                                 takeover.ask(true);
                             }
@@ -538,6 +566,10 @@ pub async fn run(
                             | GatewayMsg::Vad { speaking: false, .. } => takeover.turn(true, clock.now_us()),
                             GatewayMsg::Vad { speaking: true, .. } => takeover.addressed(false),
                             _ => {}
+                        }
+                        // Submitting can immediately report work and a result.
+                        if matches!(m, GatewayMsg::Action { .. }) {
+                            watch.told(&m);
                         }
                         match &m {
                             GatewayMsg::WorkspaceCall { req_id, name, args, .. } => {
@@ -560,6 +592,7 @@ pub async fn run(
                                             ts_us: clock.now_us(),
                                             after_frame_seq: None,
                                         };
+                                        watch.result(&r);
                                         send_ctl(ClientMsg::ActionResult(r)).await;
                                     }
                                 }
@@ -616,11 +649,15 @@ pub async fn run(
                                 debug!(n = action_ids.len(), "cancel: {reason}");
                                 executor.cancel_all();
                                 voice.hush();
+                                // A turn can finish with a question still open. Only a cancel drops it.
+                                dismiss();
                             }
                             GatewayMsg::Pong { ts_us } => debug!(rtt_ms = (clock.now_us().saturating_sub(*ts_us)) as f64 / 1000.0, "pong"),
                             _ => {}
                         }
-                        watch.told(&m);
+                        if !matches!(m, GatewayMsg::Action { .. }) {
+                            watch.told(&m);
+                        }
                         let _ = events.send(m);
                     }
                     Message::Binary(b) => match MediaPacket::decode(&b) {
@@ -651,13 +688,19 @@ pub async fn run(
                         send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await;
                     }
                     Some(UserInput::Confirm { action_id, approved }) => {
+                        // Both the island and stdin feed this queue.
+                        if !pending.settle(&action_id) {
+                            continue;
+                        }
                         watch.answered(&action_id);
                         takeover.answered(clock.now_us());
                         send_ctl(ClientMsg::ConfirmReply { action_id, approved }).await;
                     }
                     Some(UserInput::Listen(on)) => {
                         muted.store(!on, Ordering::Relaxed);
+                        watch.listening(on);
                         if !on {
+                            dismiss();
                             requests.cancel();
                             executor.cancel_all();
                             voice.hush();
@@ -665,6 +708,7 @@ pub async fn run(
                         }
                     }
                     Some(UserInput::Stop) => {
+                        dismiss();
                         requests.cancel();
                         executor.cancel_all();
                         voice.hush();
@@ -681,7 +725,8 @@ pub async fn run(
                 }
                 warn!(?trip, "user took over: actions stopped");
                 requests.cancel();
-                watch.tripped();
+                dismiss();
+                watch.tripped(trip);
                 voice.hush();
                 send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some("physical_takeover".into()) }).await;
             }
@@ -689,6 +734,7 @@ pub async fn run(
         }
     };
 
+    dismiss();
     requests.cancel();
     stop.store(true, Ordering::Relaxed);
     executor.cancel_all();

@@ -29,6 +29,7 @@ use kotodama_proto::{MouseButton, Point};
 use tracing::{debug, warn};
 
 use crate::input::{Dir, InputDriver, User};
+use crate::keep_off::KeepOff;
 use crate::takeover::{InputProbe, NativeProbe};
 use set::{Held, Set};
 
@@ -39,6 +40,13 @@ mod set;
 mod win;
 #[cfg(target_os = "linux")]
 mod x11;
+
+#[cfg(target_os = "macos")]
+pub(crate) use mac::System;
+#[cfg(windows)]
+pub(crate) use win::{move_to, System};
+#[cfg(target_os = "linux")]
+pub(crate) use x11::System;
 
 /// What we press bears this mark, where a system has room for one, and what we press for the user
 /// the other.
@@ -120,6 +128,16 @@ enum Act {
     Wheel(i32, i32),
 }
 
+/// Check the destination of the batch, not the borrowed cursor. A lone up is
+/// cleanup: the executor has already chosen where to release.
+fn check_mouse(what: &[Act], keep_off: &KeepOff) -> Result<()> {
+    match what {
+        [Act::Go(_), Act::Up(_)] => Ok(()),
+        [Act::Go(to), ..] => keep_off.mouse(*to),
+        _ => Ok(()),
+    }
+}
+
 /// What the guard has caught.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Caught {
@@ -144,6 +162,7 @@ trait Seat {
     /// So long a menu may take to come up after a key, if it has to be waited for.
     const OPENS: Duration = Duration::ZERO;
 
+    fn protect(&mut self, keep_off: KeepOff);
     fn cursor(&mut self) -> Result<Way>;
     /// Whether a button of the mouse is down, whoever holds it.
     fn holding(&mut self) -> Result<bool>;
@@ -506,8 +525,9 @@ impl<S: Seat> Borrow<S> {
 
     fn down(&mut self, b: MouseButton) -> Result<()> {
         self.ready()?;
+        self.act(&[Act::Down(b)])?;
         self.buttons += 1;
-        self.act(&[Act::Down(b)])
+        Ok(())
     }
 
     fn up(&mut self, b: MouseButton) -> Result<()> {
@@ -990,6 +1010,14 @@ impl<S: Seat> Borrow<S> {
 }
 
 impl<S: Seat> InputDriver for Borrow<S> {
+    fn protect(&mut self, keep_off: KeepOff) {
+        self.seat.protect(keep_off);
+    }
+
+    fn checks_clicks(&self) -> bool {
+        true
+    }
+
     fn native_text(&self) -> bool {
         true
     }
@@ -1160,6 +1188,7 @@ mod tests {
     /// Windows have numbers. 0 is none.
     #[derive(Default)]
     struct World {
+        keep_off: KeepOff,
         log: Vec<String>,
         cursor: (i32, i32),
         down: bool,
@@ -1197,6 +1226,9 @@ mod tests {
     impl Seat for Fake {
         type Window = u32;
         type Key = char;
+        fn protect(&mut self, keep_off: KeepOff) {
+            self.0.borrow_mut().keep_off = keep_off;
+        }
         fn cursor(&mut self) -> Result<Way> {
             Ok(self.0.borrow().cursor)
         }
@@ -1214,6 +1246,7 @@ mod tests {
         }
         fn act(&mut self, what: &[Act], with: &[char]) -> Result<Way> {
             let mut w = self.0.borrow_mut();
+            check_mouse(what, &w.keep_off)?;
             let mut way = (0, 0);
             let mut all: Vec<_> = with.iter().map(|k| format!("with {k}")).collect();
             for a in what {
@@ -1441,6 +1474,30 @@ mod tests {
         let tap = "go 1020 30, down, up";
         let back = "back to 500 500";
         assert_eq!(seat.log(), [tap, tap, back, tap, back]);
+    }
+
+    #[test]
+    fn checks_the_destination_of_the_virtual_mouse() {
+        struct Windows;
+        impl crate::keep_off::Windows for Windows {
+            fn at(&self, at: Way) -> Result<Vec<u32>> {
+                Ok(vec![if at == (1050, 5) { 2 } else { 1 }])
+            }
+            fn focused(&self) -> Result<Vec<u32>> {
+                Ok(vec![1])
+            }
+        }
+
+        let (mut d, seat) = driver();
+        d.protect(KeepOff::fake(&[2], Windows));
+        assert!(click(&mut d).is_err());
+        assert!(d.scroll(0, 1).is_err());
+        assert!(d.button(MouseButton::Left, Dir::Press).is_err());
+        assert_eq!(d.buttons, 0);
+        assert!(seat.log().is_empty());
+        d.move_to(Point::new(40, 60)).unwrap();
+        click(&mut d).unwrap();
+        assert_eq!(seat.log(), ["go 1020 30, down, up, back to 500 500"]);
     }
 
     #[test]

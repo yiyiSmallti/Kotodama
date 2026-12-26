@@ -20,6 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::set::Set;
 use super::{minus, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, SETTLE};
+use crate::keep_off::{KeepOff, Windows};
 use guard::Guard;
 use keys::{is_chord, is_modifier, is_shift, named, scan, shifted, writes};
 use probe::PLACED;
@@ -41,6 +42,7 @@ const REPEATS: Duration = Duration::from_millis(33);
 const STAYS: Duration = Duration::from_secs(6);
 
 pub struct Desk {
+    keep_off: KeepOff,
     guard: Guard,
     /// The window that had the keyboard when we last looked.
     front: Option<Hwnd>,
@@ -187,6 +189,49 @@ impl Hwnd {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct System;
+
+fn owner(w: HWND) -> Result<u32> {
+    ensure!(!w.is_null(), "no window");
+    let (thread, pid) = Hwnd(w as isize).thread();
+    ensure!(thread != 0 && pid != 0, "unknown window owner");
+    Ok(pid)
+}
+
+impl Windows for System {
+    fn at(&self, (x, y): Way) -> Result<Vec<u32>> {
+        let p = POINT { x, y };
+        let w = unsafe { WindowFromPoint(p) };
+        let pid = owner(w)?;
+        if pid != std::process::id() {
+            return Ok(vec![pid]);
+        }
+        // Look through our own layered overlay, even on another UI thread.
+        let skip = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
+        let below = unsafe { ChildWindowFromPointEx(GetDesktopWindow(), p, skip) };
+        let pid = owner(below)?;
+        ensure!(pid != std::process::id(), "overlay in the way");
+        Ok(vec![pid])
+    }
+
+    fn focused(&self) -> Result<Vec<u32>> {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..GUITHREADINFO::default()
+        };
+        ensure!(
+            unsafe { GetGUIThreadInfo(0, &mut info) } != 0,
+            "no foreground thread"
+        );
+        let mut owners = vec![owner(info.hwndFocus)?];
+        if !info.hwndMenuOwner.is_null() {
+            owners.push(owner(info.hwndMenuOwner)?);
+        }
+        Ok(owners)
+    }
+}
+
 /// The window that has the keyboard.
 fn front() -> Option<Hwnd> {
     Hwnd::of(unsafe { GetForegroundWindow() })
@@ -287,6 +332,10 @@ fn go((x, y): Way) -> INPUT {
     mouse(flags, 0, to)
 }
 
+pub(crate) fn move_to(at: Way) -> Result<()> {
+    send(&[go(at)])
+}
+
 fn button(b: MouseButton, down: bool) -> INPUT {
     // The system takes this for the button itself, and lefties have the two the other way round.
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 };
@@ -303,6 +352,7 @@ fn button(b: MouseButton, down: bool) -> INPUT {
 impl Desk {
     pub fn open() -> Result<Self> {
         Ok(Self {
+            keep_off: KeepOff::default(),
             guard: Guard::new(),
             front: None,
             before: Vec::new(),
@@ -325,6 +375,9 @@ impl Desk {
         let Some(w) = to.map_or(Ok(None), |to| self.under(to))? else {
             return Ok(());
         };
+        if self.keep_off.enabled() {
+            self.keep_off.owner(owner(w.raw())?)?;
+        }
         if front() != Some(w) {
             self.activate(w, false)?;
             let start = Instant::now();
@@ -339,6 +392,10 @@ impl Desk {
 impl Seat for Desk {
     type Window = Hwnd;
     type Key = Key;
+
+    fn protect(&mut self, keep_off: KeepOff) {
+        self.keep_off = keep_off;
+    }
 
     fn cursor(&mut self) -> Result<Way> {
         let mut at = POINT::default();
@@ -365,6 +422,15 @@ impl Seat for Desk {
         if what.iter().any(|a| matches!(a, Act::Down(_))) {
             self.before = shown();
             self.came.clear();
+        }
+        let mut with = with;
+        if !with.is_empty() {
+            if let Err(e) = self.keep_off.keyboard() {
+                if !matches!(what, [Act::Go(_), Act::Up(_)]) {
+                    return Err(e);
+                }
+                with = &[];
+            }
         }
         let keys = |down| {
             with.iter().filter_map(move |k| match k {
@@ -400,6 +466,7 @@ impl Seat for Desk {
             }
         }
         all.extend(keys(false));
+        super::check_mouse(what, &self.keep_off)?;
         send(&all)?;
         Ok(way)
     }
@@ -498,6 +565,9 @@ impl Seat for Desk {
         // An input method makes words of keys, but not of characters.
         let writes = keys.iter().any(|k| k.1 && k.0.character().is_some());
         let words = writes && !chord && ime::is_on();
+        if taps {
+            self.keep_off.keyboard()?;
+        }
         let mut out = Vec::new();
         for &(key, down) in keys {
             let mut now = key;
@@ -537,6 +607,7 @@ impl Seat for Desk {
     fn repeat(&mut self) -> Result<()> {
         let due = self.due.is_some_and(|t| t <= Instant::now());
         if let (true, Some((_, key))) = (due, self.held.last()) {
+            self.keep_off.keyboard()?;
             send(&[match *key {
                 Key::Char(unit) => stroke(0, unit, false, true, OURS),
                 Key::Code { vk, .. } => press(vk, true),

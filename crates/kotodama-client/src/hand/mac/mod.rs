@@ -22,6 +22,7 @@ use tracing::debug;
 
 use super::set::Set;
 use super::{minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, SETTLE};
+use crate::keep_off::{KeepOff, Windows};
 use guard::Guard;
 use keys::{kind, layout, modifier, named, shifted, IDLE, RETURN, TAB};
 
@@ -92,6 +93,7 @@ struct Source(CFRetained<CGEventSource>);
 unsafe impl Send for Source {}
 
 pub struct Desk {
+    keep_off: KeepOff,
     source: Source,
     guard: Guard,
     /// The window that had the keyboard when we last looked, and when that was.
@@ -139,28 +141,26 @@ fn button_down() -> bool {
 
 type Entry = CFDictionary<CFString, CFType>;
 
-/// What can be seen, from the front to the back. Our own windows are only pictures.
-fn shown() -> Vec<Seen> {
-    let which = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let Some(all) = CGWindowListCopyWindowInfo(which, kCGNullWindowID) else {
-        return Vec::new();
+fn entries(which: CGWindowListOption) -> Option<CFRetained<CFArray<Entry>>> {
+    let all = CGWindowListCopyWindowInfo(which, kCGNullWindowID)?;
+    Some(unsafe { CFRetained::cast_unchecked(all) })
+}
+
+fn entry(w: CFRetained<Entry>) -> Option<(Seen, f64)> {
+    let number = |name: &CFString| w.get(name)?.downcast::<CFNumber>().ok()?.as_f64();
+    let (pid, id, level, alpha, bounds) = unsafe {
+        (
+            number(kCGWindowOwnerPID)? as i32,
+            number(kCGWindowNumber)? as u32,
+            number(kCGWindowLayer)? as i32,
+            number(kCGWindowAlpha)?,
+            w.get(kCGWindowBounds)?.downcast::<CFDictionary>().ok()?,
+        )
     };
-    let all: CFRetained<CFArray<Entry>> = unsafe { CFRetained::cast_unchecked(all) };
-    let me = std::process::id() as i32;
-    let one = |w: CFRetained<Entry>| {
-        let number = |name: &CFString| w.get(name)?.downcast::<CFNumber>().ok()?.as_f64();
-        let (pid, id, level, alpha, bounds) = unsafe {
-            (
-                number(kCGWindowOwnerPID)? as i32,
-                number(kCGWindowNumber)? as u32,
-                number(kCGWindowLayer)? as i32,
-                number(kCGWindowAlpha)?,
-                w.get(kCGWindowBounds)?.downcast::<CFDictionary>().ok()?,
-            )
-        };
-        let mut r = CGRect::default();
-        let known = unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut r) };
-        (known && alpha > 0.0 && pid != me).then_some(Seen {
+    let mut r = CGRect::default();
+    let known = unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut r) };
+    known.then_some((
+        Seen {
             win: Win { pid, id },
             level,
             rect: Rect {
@@ -169,9 +169,70 @@ fn shown() -> Vec<Seen> {
                 w: r.size.width as i32,
                 h: r.size.height as i32,
             },
-        })
+        },
+        alpha,
+    ))
+}
+
+/// What can be seen, from the front to the back. Our own windows are only pictures.
+fn shown() -> Vec<Seen> {
+    let which = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(all) = entries(which) else {
+        return Vec::new();
     };
-    all.iter().filter_map(one).collect()
+    let me = std::process::id() as i32;
+    all.iter()
+        .filter_map(entry)
+        .filter_map(|(w, alpha)| (alpha > 0.0 && w.win.pid != me).then_some(w))
+        .collect()
+}
+
+#[derive(Default)]
+pub(crate) struct System;
+
+/// Everybody from the front to the first ordinary window. Those above it may let the mouse through,
+/// and nothing here says so: the Dock always covers the whole screen, and some programs draw on it.
+fn targets(all: impl Iterator<Item = Option<(Seen, f64)>>, (x, y): Way) -> Result<Vec<u32>> {
+    let me = std::process::id() as i32;
+    let mut pids = Vec::new();
+    for item in all {
+        let (w, alpha) = item.context("incomplete window information")?;
+        let r = w.rect;
+        if w.win.pid != me
+            && alpha > 0.0
+            && (r.x..r.x + r.w).contains(&x)
+            && (r.y..r.y + r.h).contains(&y)
+        {
+            pids.push(w.win.pid.try_into()?);
+            if w.level == 0 {
+                break;
+            }
+        }
+    }
+    Ok(pids)
+}
+
+impl Windows for System {
+    fn at(&self, at: Way) -> Result<Vec<u32>> {
+        let all = entries(CGWindowListOption::OptionOnScreenOnly).context("no window list")?;
+        targets(all.iter().map(entry), at)
+    }
+
+    fn focused(&self) -> Result<Vec<u32>> {
+        let (app, element) = sys::keyboard().context("no focused application")?;
+        let mut pids = vec![app];
+        match element {
+            Some(pid) => pids.push(pid),
+            // Many programs do not tell. Then a panel may have the keyboard, and those float.
+            None => pids.extend(
+                shown()
+                    .iter()
+                    .filter(|w| w.level > 0 && !MENU_BAR.contains(&w.level))
+                    .map(|w| w.win.pid as u32),
+            ),
+        }
+        Ok(pids)
+    }
 }
 
 /// The window that has the keyboard.
@@ -222,6 +283,7 @@ impl Desk {
             );
         }
         Ok(Self {
+            keep_off: KeepOff::default(),
             source: Source(source),
             guard: Guard::new(),
             front: None,
@@ -304,6 +366,7 @@ impl Desk {
         let Some(w) = self.under(to)? else {
             return Ok(());
         };
+        self.keep_off.owner(w.pid as u32)?;
         if self.focus()? != Some(w) {
             self.activate(w, false)?;
             let start = Instant::now();
@@ -357,6 +420,10 @@ impl Seat for Desk {
     type Window = Win;
     type Key = Key;
 
+    fn protect(&mut self, keep_off: KeepOff) {
+        self.keep_off = keep_off;
+    }
+
     fn cursor(&mut self) -> Result<Way> {
         cursor().context("there is no cursor; is the screen locked?")
     }
@@ -378,10 +445,13 @@ impl Seat for Desk {
             });
             self.before = menus();
             self.came.clear();
+            self.keep_off.mouse(to.unwrap_or(at))?;
             self.go_ahead(to.unwrap_or(at))?;
             // That took a moment.
             at = self.cursor()?;
         }
+        // Activation can take a while and may itself uncover a different window.
+        super::check_mouse(what, &self.keep_off)?;
         let mut way = (0, 0);
         for a in what {
             match *a {
@@ -461,7 +531,19 @@ impl Seat for Desk {
                 return Ok(false);
             }
         }
+        let held = self.held.len();
         for &(key, down) in keys {
+            if down {
+                if let Err(e) = self.keep_off.keyboard() {
+                    // Part of a chord may already be down.
+                    while self.held.len() > held {
+                        let k = self.held.pop().unwrap();
+                        let _ = self.press(k, false, false);
+                    }
+                    self.guard.pass();
+                    return Err(e);
+                }
+            }
             self.press(key, down, false)?;
             self.held.retain(|k| *k != key);
             if down {
@@ -477,6 +559,7 @@ impl Seat for Desk {
     fn repeat(&mut self) -> Result<()> {
         let due = self.due.is_some_and(|t| t <= Instant::now());
         if let (true, Some(key)) = (due, self.held.last().copied()) {
+            self.keep_off.keyboard()?;
             self.press(key, true, true)?;
             self.due = Some(Instant::now() + REPEATS);
         }
@@ -556,5 +639,57 @@ impl Seat for Desk {
 
     fn tidy(&mut self) -> Result<bool> {
         Ok(self.guard.rest())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whatever_floats_may_let_the_mouse_through() {
+        let me = std::process::id() as i32;
+        let window = |pid, level, alpha| {
+            let rect = Rect {
+                x: -20,
+                y: 0,
+                w: 40,
+                h: 30,
+            };
+            let win = Win { pid, id: 1 };
+            Some((Seen { win, level, rect }, alpha))
+        };
+        let (dock, app, other) = (me + 1, me + 2, me + 3);
+        let at = |all: &[Option<(Seen, f64)>], at| {
+            targets(
+                all.iter()
+                    .map(|w| w.as_ref().map(|(w, a)| (Seen { ..*w }, *a))),
+                at,
+            )
+        };
+        let all = [
+            window(me, 200, 1.0),
+            window(other, 120, 0.0),
+            window(dock, SYSTEM, 1.0),
+            window(app, 0, 1.0),
+            window(other, 0, 1.0),
+        ];
+        assert_eq!(at(&all, (-10, 10)).unwrap(), [dock as u32, app as u32]);
+        assert!(at(&all, (30, 10)).unwrap().is_empty());
+        // An ordinary window does cover what is behind it.
+        let all = [
+            window(dock, SYSTEM, 1.0),
+            window(other, 0, 1.0),
+            window(app, 0, 1.0),
+        ];
+        assert_eq!(at(&all, (0, 0)).unwrap(), [dock as u32, other as u32]);
+        assert!(at(&[None], (0, 0)).is_err());
+    }
+
+    #[test]
+    fn reading_the_window_list_needs_no_desktop() {
+        if let Ok(pids) = System.at((0, 0)) {
+            assert!(!pids.contains(&std::process::id()));
+        }
     }
 }

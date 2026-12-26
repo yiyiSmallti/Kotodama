@@ -57,12 +57,13 @@ kotodama-overlay = { workspace = true, optional = true }
 device_query = { version = "4", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", features = ["xinput", "xkb", "xtest"], optional = true }
+x11rb = { version = "0.13", features = ["res", "shape", "xinput", "xkb", "xtest"], optional = true }
 # Speaks to input methods. The screen capture needs it for the portals of Wayland anyway.
 zbus = { version = "6", default-features = false, features = ["default-rt", "ibus"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2", optional = true }
+objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "CFArray",
@@ -98,12 +99,12 @@ windows-sys = { version = "0.61", features = [
 ], optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 kotodama-gateway.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSApplication",
