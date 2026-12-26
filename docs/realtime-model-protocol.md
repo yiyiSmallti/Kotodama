@@ -99,8 +99,8 @@ offset size field
 ```
 
 `interrupt` 的几种原因：`barge_in` 用户开口插话；`user_stop` 用户输入了 `/stop`；`new_user_text` 用户打了新的一句；
-`physical_takeover` 用户按了 Esc（或者动了和模型共用的鼠标）；`muted` 用户关了麦克风，如果当时话说到一半，
-前面会先有一条 `speech_end`，那半句话不用回答。`mode_change` 表示切换协作偏好，`budget` 表示预算用尽或触发了可选的半程暂停。
+`physical_takeover` 表示用户按了 Esc 或动了和模型共用的鼠标。`muted` 表示用户关了麦克风。话说到一半时，网关丢弃未完成的语音，不会向模型补发 `speech_end`。直连仅在上一轮正常结束后保留经过筛选的追问参照。切换为键入不会保留待执行动作或授权。
+`mode_change` 表示切换协作偏好，`budget` 表示预算用尽或触发了可选的半程暂停。
 模型发过 `turn_done` 之后也可能收到 `interrupt`，此时语音可能还在播放。
 
 从用户说完（`speech_end` 或 `user_text`）到模型发出 `turn_done`，都算模型的这一轮，哪怕它还在想、什么都没输出。

@@ -116,6 +116,8 @@ packaging/build-speech.sh target/debug/kotodama-speech
 codesign --force --sign - target/debug/kotodama-speech
 target/debug/kotodama-speech --check zh-CN
 python packaging/test_mac_speech.py --gateway target/debug/kotodama-gateway --require-language
+# 同进程换一张合成图，延迟首帧，验证说完前高亮正确按钮且结束后清除
+python packaging/test_mac_speech.py --gateway target/debug/kotodama-gateway --require-preview
 ```
 
 脚本会检查句中临时字幕、完整转写、只请求一次模型、本机识别停手以及没有向模型上传音频。运行正式包验收时，可将 `--gateway` 指向 `Kotodama.app/Contents/Helpers/kotodama-gateway`。

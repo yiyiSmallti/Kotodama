@@ -373,6 +373,42 @@ async fn direct_continue_after_bad_json_keeps_submission_review_for_navigation()
     next(&mut client, "pong").await;
 }
 
+#[tokio::test]
+async fn direct_guide_then_mute_keeps_the_reference_and_its_review_not_permission() {
+    for (follow, refers) in [
+        ("现在请帮我点刚才那个按钮", true),
+        ("新任务，打开日历", false),
+    ] {
+        let (mut client, api) = direct_session(0).await;
+        let goal = "请告诉我提交申请按钮在哪里，不要点击";
+        frame(&mut client, 1).await;
+        send(&mut client, typed(goal)).await;
+        direct_reply(&api, r#"{"text":"在左下角。"}"#, 0).await;
+        next(&mut client, "assistant_text").await;
+        next(&mut client, "turn_done").await;
+        send(
+            &mut client,
+            json!({"type":"stop","reason":STOP_MUTED,"ts_us":1}),
+        )
+        .await;
+        assert_eq!(next(&mut client, "cancel").await["reason"], STOP_MUTED);
+        send(&mut client, typed(follow)).await;
+        frame(&mut client, 2).await;
+        let proposal = json!({"intent":"navigate","action":click(56)});
+        let prompt = direct_reply(&api, &proposal.to_string(), 0).await;
+        assert_eq!(prompt["goal"], follow.trim_start_matches("新任务，"));
+        if refers {
+            assert_eq!(prompt["previous_turn_for_reference_only"]["request"], goal);
+            let review = next(&mut client, "confirm_action").await;
+            assert_eq!(review["action"], proposal["action"]);
+            assert_eq!(review["reason"], "may submit a form");
+        } else {
+            assert!(prompt["previous_turn_for_reference_only"].is_null());
+            assert_eq!(next(&mut client, "action").await["frame_seq"], 2);
+        }
+    }
+}
+
 fn chunk(seq: u32, level: i16) -> AudioChunk {
     AudioChunk {
         seq,

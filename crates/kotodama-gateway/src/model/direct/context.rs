@@ -49,6 +49,36 @@ fn question(text: &str) -> bool {
     )
 }
 
+// In "帮我点击保存，然后只告诉我结果", 只 limits the report, not the
+// preceding explicit delegation. Keep ambiguous or qualified requests read-only.
+fn explanation_only(text: &str) -> bool {
+    let phrases = ["只告诉", "只要告诉"];
+    if !any(text, &phrases) {
+        return false;
+    }
+    let Some((task, report)) = text.split_once("然后") else {
+        return true;
+    };
+    if any(task, &phrases) || !explicit_action_request(text) || !explicit_action_request(task) {
+        return true;
+    }
+    let report = report.trim().trim_end_matches(['。', '.', '!', '！']);
+    let Some(result) = report
+        .strip_prefix("只告诉我")
+        .or_else(|| report.strip_prefix("只要告诉我"))
+    else {
+        return true;
+    };
+    let result = result
+        .strip_prefix("屏幕上的")
+        .or_else(|| result.strip_prefix("页面上的"))
+        .unwrap_or(result);
+    !matches!(
+        result,
+        "结果" | "最终结果" | "状态" | "回执" | "编号" | "号码" | "回执号" | "回执号码" | "代号"
+    )
+}
+
 pub(super) fn guidance(text: &str) -> bool {
     let lower = text.to_ascii_lowercase().replace('’', "'");
     question(&lower)
@@ -107,10 +137,8 @@ pub(super) fn guidance(text: &str) -> bool {
                 "do not touch",
             ],
         )
-        || any(
-            text,
-            &["教我", "只教", "只要告诉", "只告诉", "先别动", "先别操作"],
-        )
+        || any(text, &["教我", "只教", "先别动", "先别操作"])
+        || explanation_only(text)
         || any(
             text,
             &[
@@ -200,7 +228,7 @@ pub(super) fn action_on_hold(text: &str) -> bool {
         )
 }
 
-// Only used to leave read-only mode during a correction. Reject qualifications
+// Require a direct delegation before leaving guidance. Reject qualifications
 // anywhere in the request before looking for a direct, leading instruction.
 pub(super) fn explicit_action_request(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase().replace('’', "'");
@@ -311,7 +339,7 @@ pub(super) fn explicit_action_request(text: &str) -> bool {
             .is_some_and(|verb| english.contains(&verb))
 }
 
-pub(super) fn follow_up(text: &str) -> bool {
+pub(crate) fn follow_up(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if [
         "new task",

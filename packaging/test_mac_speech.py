@@ -3,6 +3,7 @@
 
 From the repository root, with Pillow and websockets >= 13 installed:
 python -B packaging/test_mac_speech.py --gateway PATH/TO/kotodama-gateway --require-language
+Add --require-preview to require a live Vision highlight and its removal on a warm second pass.
 The adjacent kotodama-speech must use an already installed language. No audio is played.
 """
 
@@ -25,6 +26,8 @@ from test_collaboration import HOST, check, launch
 
 LANGUAGE = "zh-CN"
 QUESTION = "请告诉我，保存草稿的按钮在哪里？用圈标出来，不要点击。"
+WARM_QUESTION = "请找到保存草稿的按钮，告诉我它在屏幕上的具体位置。"
+PREVIEW_ID = "kotodama-speech-preview"
 STOP = "停手。"
 ANSWER = "保存草稿按钮在左边。"
 CHAT = "/v1/chat/completions"
@@ -77,7 +80,7 @@ def synthesize(directory, env, name, text):
 
 
 class Chat(BaseHTTPRequestHandler):
-    """Only the completed question may make one request. Retain no audio payloads."""
+    """Allow one loopback chat per question and none for stop or transcription."""
 
     timeout = 5
 
@@ -86,7 +89,7 @@ class Chat(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.paths.append(self.path)
-        if self.server.paths != [CHAT] or "Authorization" in self.headers:
+        if self.server.paths != self.server.expected_paths or "Authorization" in self.headers:
             print(f"Unexpected model request: {self.server.paths}", file=sys.stderr, flush=True)
             self.send_error(400)
             return
@@ -103,7 +106,7 @@ class Chat(BaseHTTPRequestHandler):
 
 
 def check_request(http, final, jpeg):
-    check(http.paths == [CHAT], f"Expected one local chat and no transcription HTTP, got {http.paths}")
+    check(http.paths == http.expected_paths, f"Expected one local chat per question, got {http.paths}")
     body = http.request_body
     check(body["model"] == "synthetic" and not body["stream"], "Unexpected model request")
     parts = body["messages"][-1]["content"]
@@ -114,7 +117,7 @@ def check_request(http, final, jpeg):
     check(parts[1]["image_url"]["url"] == expected, "Chat did not receive the synthetic frame")
 
 
-async def stream(client, jpeg, pcm):
+async def stream(client, jpeg, pcm, wait_for_vad):
     from test_live_bridge import Frame, Kind, encode
     from test_local_ocr import SIZE
 
@@ -122,38 +125,72 @@ async def stream(client, jpeg, pcm):
     start = loop.time()
     for i, offset in enumerate(range(0, len(pcm), CHUNK)):
         await asyncio.sleep(max(0, start + i * 0.020 - loop.time()))
-        if i % 50 == 0:
+        # On the warm pass, start video at the first idle tick after speech onset.
+        if i % 50 == 0 and (wait_for_vad is None or wait_for_vad.is_set()):
             frame = Frame(client.seq + 1, client.seq * 20_000, SIZE["width"], SIZE["height"], jpeg)
             await client.ws.send(encode(Kind.VIDEO, frame))
         await client.audio(pcm[offset:offset + CHUNK], 1)
 
 
-async def listen(client, phrase):
-    started = ended = False
+def check_highlight(mark, target):
+    check(mark["kind"] == "highlight" and mark["ttl_ms"] > 0 and not mark.get("text")
+          and len(mark.get("points", [])) == 2, f"Invalid temporary highlight: {mark}")
+    a, b = mark["points"]
+    x, y = target
+    # Allow 20 px of Vision padding around the 236 x 112 synthetic button.
+    check(x - 138 <= a["x"] < x < b["x"] <= x + 138 and y - 76 <= a["y"] < y < b["y"] <= y + 76,
+          f"Highlight missed the button at {target}: {mark}")
+
+
+async def listen(client, phrase, target, started):
+    ended = False
     final = answer = None
-    partials = live = marks = 0
+    partials = live = highlights = clears = 0
+    visible = False
+    latest = ""
     while True:
         event = await client.receive(f"local speech for {phrase!r}")
         kind = event["type"]
         if kind == "vad":
             if event["speaking"]:
-                check(not started, f"Speech split into multiple segments: {phrase}")
-                started = True
+                check(not started.is_set(), f"Speech split into multiple segments: {phrase}")
+                started.set()
             else:
-                check(started and not ended, f"Unmatched VAD end: {event}")
+                check(started.is_set() and not ended, f"Unmatched VAD end: {event}")
                 ended = True
+                if phrase == WARM_QUESTION:
+                    check("保存草稿" in latest and visible,
+                          f"Missing warm preview at VAD end: partial={latest!r}, highlights={highlights}, clears={clears}")
         elif kind == "annotation":
-            marks += 1  # Optional local Vision hints and their clear events.
+            mark = event["annotation"]
+            if phrase == STOP:
+                # The local stop command clears all overlays after its final transcript.
+                check(final and answer is None and mark == {"kind": "clear", "ttl_ms": 0},
+                      f"Unexpected stop annotation: {mark}")
+                continue
+            check(started.is_set() and final is None and mark.get("id") == PREVIEW_ID,
+                  f"Unexpected speech annotation: {mark}")
+            if mark["kind"] == "clear":
+                check(visible and mark == {"kind": "clear", "id": PREVIEW_ID, "ttl_ms": 0},
+                      f"Invalid or unmatched preview clear: {mark}")
+                visible = False
+                clears += 1
+            else:
+                check(not ended, f"Late speech preview: {mark}")
+                check_highlight(mark, target)
+                visible = True  # Same-ID refreshes replace the current highlight.
+                highlights += 1
         elif kind == "user_transcript":
             text = event["text"].strip()
-            check(started and text and final is None, f"Out-of-order transcript: {event}")
+            check(started.is_set() and text and final is None, f"Out-of-order transcript: {event}")
+            words = "".join(text.split())
             if event["is_final"]:
                 print(f"{phrase!r}: final={text!r}, partials={partials}, live={live}, "
-                      f"annotations_before_final={marks}", flush=True)
+                      f"highlights={highlights}, clears={clears}", flush=True)
                 check(ended and partials, "Final must follow a partial and VAD end")
+                check(not visible, "Speech preview was not cleared before the final transcript")
                 final = text
-                words = "".join(text.split())
-                if phrase == QUESTION:
+                if phrase != STOP:
                     check(live > 0, "No partial arrived while the question was being spoken")
                     check("保存草稿" in words, f"Missing target in transcript: {text}")
                 elif words.rstrip("。！!.,，") != "停手":
@@ -162,10 +199,14 @@ async def listen(client, phrase):
             else:
                 partials += 1
                 live += int(not ended)
+                latest = words
+                # With cached OCR the replacement mark can precede its caption.
+                if visible:
+                    check("保存草稿" in words and "不要" not in words, f"Stale preview for partial: {text!r}")
         elif kind == "assistant_text":
             check(final and answer is None and event["is_final"], f"Unexpected reply: {event}")
             answer = event["text"]
-            expected = ANSWER if phrase == QUESTION else "已停手。"
+            expected = "已停手。" if phrase == STOP else ANSWER
             check(answer == expected, f"Transcript {final!r}: expected {expected!r}, got {answer!r}")
         elif kind == "turn_done":
             check(answer, f"Turn finished before the answer to {phrase!r}, final={final!r}")
@@ -175,10 +216,18 @@ async def listen(client, phrase):
             raise AssertionError(f"Unexpected event during {phrase!r}: {event}")
 
 
-async def exercise(client, http, jpeg, clips):
+async def exercise(client, http, target, clips):
+    from test_local_ocr import sheet
+
+    jpeg = sheet([(*target, "保存草稿"), (710, 230, "取消")])
     for phrase, pcm in clips:
+        if phrase != STOP:
+            http.expected_paths.append(CHAT)
         # Receive concurrently so a live partial cannot be mistaken for a post-VAD result.
-        tasks = [asyncio.create_task(stream(client, jpeg, pcm)), asyncio.create_task(listen(client, phrase))]
+        started = asyncio.Event()
+        wait_for_vad = started if phrase == WARM_QUESTION else None
+        tasks = [asyncio.create_task(stream(client, jpeg, pcm, wait_for_vad)),
+                 asyncio.create_task(listen(client, phrase, target, started))]
         try:
             _, final = await asyncio.wait_for(asyncio.gather(*tasks), len(pcm) / (RATE * 2) + 20)
         finally:
@@ -188,18 +237,17 @@ async def exercise(client, http, jpeg, clips):
         # Include any late action or duplicate transcript queued before the last silence.
         await client.send("ping", ts_us=client.seq * 20_000)
         await client.expect("pong", ts_us=client.seq * 20_000)
-        if phrase == QUESTION:
+        if phrase != STOP:
             check_request(http, final, jpeg)
         else:
-            check(http.paths == [CHAT], f"Stop {final!r} reached the model: {http.paths}")
+            check(http.paths == http.expected_paths, f"Stop {final!r} reached the model: {http.paths}")
 
 
-async def smoke(binary, directory, env, http, clips):
+async def smoke(binary, directory, env, http, rounds):
     from websockets.asyncio.client import connect
     from test_live_bridge import Client, PROTOCOL_VERSION
-    from test_local_ocr import SIZE, sheet
+    from test_local_ocr import SIZE
 
-    jpeg = sheet([(260, 230, "保存草稿"), (710, 230, "取消")])
     token = secrets.token_urlsafe(32)
     (directory / "smoke.toml").write_text("[gateway]\n", encoding="utf-8")
     options = {"proxy": None} if "proxy" in inspect.signature(connect).parameters else {}
@@ -209,17 +257,19 @@ async def smoke(binary, directory, env, http, clips):
                 "--vad-end-ms", str(VAD_END_MS)) as gateway:
         host, port = gateway.expect("listening")["addr"].rsplit(":", 1)
         check(host == HOST, "Expected an IPv4 loopback gateway")
-        async with connect(f"ws://{HOST}:{int(port)}", compression=None, **options,
-                           additional_headers={"Authorization": f"Bearer {token}"}) as ws:
-            client = Client(ws, timeout=15)
-            await client.send("hello", protocol=PROTOCOL_VERSION, stream={
-                "geometry": {"screen": SIZE, "stream": SIZE}, "platform": "macos",
-                "max_fps": 10, "idle_fps": 1, "audio": {"sample_rate": RATE, "channels": 1},
-            })
-            session = (await client.expect("welcome", protocol=PROTOCOL_VERSION))["session_id"]
-            gateway.expect("session_started", session_id=session)
-            await exercise(client, http, jpeg, clips)
-        await asyncio.to_thread(gateway.expect, "session_ended", session_id=session)
+        # Keep Vision warm in the same process, but start with no previous frame.
+        for target, clips in rounds:
+            async with connect(f"ws://{HOST}:{int(port)}", compression=None, **options,
+                               additional_headers={"Authorization": f"Bearer {token}"}) as ws:
+                client = Client(ws, timeout=15)
+                await client.send("hello", protocol=PROTOCOL_VERSION, stream={
+                    "geometry": {"screen": SIZE, "stream": SIZE}, "platform": "macos",
+                    "max_fps": 10, "idle_fps": 1, "audio": {"sample_rate": RATE, "channels": 1},
+                })
+                session = (await client.expect("welcome", protocol=PROTOCOL_VERSION))["session_id"]
+                gateway.expect("session_started", session_id=session)
+                await exercise(client, http, target, clips)
+            await asyncio.to_thread(gateway.expect, "session_ended", session_id=session)
 
 
 def main():
@@ -227,6 +277,8 @@ def main():
     parser.add_argument("--gateway", type=Path, required=True)
     parser.add_argument("--require-language", action="store_true",
                         help="fail instead of skipping when installed zh-CN dictation is unavailable")
+    parser.add_argument("--require-preview", action="store_true",
+                        help="require installed zh-CN and a warm Vision highlight cleared at speech end")
     args = parser.parse_args()
     binary = args.gateway.resolve()
     with tempfile.TemporaryDirectory(prefix="kotodama-speech-") as temp:
@@ -234,23 +286,29 @@ def main():
         env = dict(PATH="/usr/bin:/bin", HOME=temp, TMPDIR=temp, XDG_CONFIG_HOME=temp)
         unavailable = preflight(binary, directory, env)
         if unavailable:
-            if args.require_language:
+            if args.require_language or args.require_preview:
                 raise SystemExit(f"FAIL: {unavailable}")
             print(f"SKIP: {unavailable}")
             return
         clips = [(text, synthesize(directory, env, name, text))
                  for name, text in (("question", QUESTION), ("stop", STOP))]
+        rounds = [((260, 230), clips)]
+        if args.require_preview:
+            warm = synthesize(directory, env, "warm", WARM_QUESTION)
+            rounds.append(((260, 390), [(WARM_QUESTION, warm)]))
         with HTTPServer((HOST, 0), Chat) as http:
             http.paths = []
+            http.expected_paths = []
             worker = threading.Thread(target=http.serve_forever, daemon=True)
             worker.start()
             try:
-                asyncio.run(smoke(binary, directory, env, http, clips))
+                asyncio.run(smoke(binary, directory, env, http, rounds))
             finally:
                 http.shutdown()
                 worker.join()
-            check(http.paths == [CHAT], f"Unexpected HTTP requests: {http.paths}")
-    print("PASS: local zh-CN partials and finals, one chat, local stop, no audio upload or actions")
+            check(http.paths == [CHAT] * len(rounds), f"Unexpected HTTP requests: {http.paths}")
+    chats = "two chats, warm Vision preview and clear" if args.require_preview else "one chat"
+    print(f"PASS: local zh-CN partials and finals, {chats}, local stop, no audio upload or actions")
 
 
 if __name__ == "__main__":

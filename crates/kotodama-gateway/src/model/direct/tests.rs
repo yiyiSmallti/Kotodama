@@ -9,7 +9,7 @@ const CLICK: &str = r#"{"action":{"type":"click","at":{"x":1,"y":2}},"intent":"s
 const ANSWER: &str = r#"{"text":"Under the profile menu"}"#;
 const LIMIT: Duration = Duration::from_secs(3);
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let size = Size::new(800, 600);
     Session::new(
         ModelInput::SessionStart {
@@ -29,7 +29,7 @@ fn session() -> Session {
     .unwrap()
 }
 
-fn frame(seq: u32) -> VideoFrame {
+pub(super) fn frame(seq: u32) -> VideoFrame {
     VideoFrame {
         seq,
         width: 800,
@@ -220,6 +220,88 @@ fn context_is_scoped_to_followups_and_never_confers_authority() {
             assert_eq!(old["answer"], answer);
         }
         assert!(!user.to_string().contains("Use the staging desktop only"));
+    }
+}
+
+#[test]
+fn muting_after_a_finished_turn_preserves_only_a_safe_reference_on_a_fresh_screen() {
+    let question = "请圈出保存草稿按钮，不要点击";
+    for (reason, answer, follow, keep, guide) in [
+        ("muted", "左下角", "现在帮我点刚才那个按钮", true, false),
+        ("muted", "左下角", "继续", true, true),
+        (
+            "muted",
+            "验证码是 1234",
+            "刚才那个按钮在哪里？",
+            false,
+            true,
+        ),
+        ("muted", "左下角", "打开日历", false, false),
+        ("user_stop", "左下角", "刚才那个按钮在哪里？", false, true),
+        (
+            "physical_takeover",
+            "左下角",
+            "刚才那个按钮在哪里？",
+            false,
+            true,
+        ),
+    ] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input(question), &mut out).unwrap();
+        prompt(&mut state);
+        state
+            .complete(json!({"text":answer}).to_string(), &mut out)
+            .unwrap();
+        out.clear();
+        state.control(interrupt(1, reason), &mut out).unwrap();
+        assert!(!state.continuing && !state.resumable);
+        assert!(out.is_empty());
+        state.control(input(follow), &mut out).unwrap();
+        assert!(state.request().is_none());
+        state.frame(frame(2));
+        let (system, user, seq) = prompt(&mut state);
+        assert_eq!(seq, 2);
+        assert_eq!(user["goal"], follow);
+        assert_eq!(system.contains("Teaching only"), guide, "{follow}");
+        let prev = &user["previous_turn_for_reference_only"];
+        assert_eq!(!prev.is_null(), keep, "{reason} {answer} {follow}");
+        if keep {
+            assert_eq!(prev["request"], question);
+            assert_eq!(prev["answer"], answer);
+        }
+        assert!(!user.to_string().contains("1234"));
+    }
+}
+
+#[test]
+fn mute_during_a_task_or_a_retry_never_keeps_the_task_or_its_old_reference() {
+    for failed in [false, true] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state
+            .control(input("请圈出保存草稿按钮"), &mut out)
+            .unwrap();
+        prompt(&mut state);
+        state.complete(ANSWER.into(), &mut out).unwrap();
+        state
+            .control(input("现在帮我点刚才那个按钮"), &mut out)
+            .unwrap();
+        prompt(&mut state);
+        if failed {
+            state.fail(dialogue::BAD_REPLY, &mut out);
+            assert!(state.resumable);
+        }
+        state.control(interrupt(2, "muted"), &mut out).unwrap();
+        assert!(!state.continuing && !state.resumable);
+        state.control(input("继续"), &mut out).unwrap();
+        state.frame(frame(2));
+        let (_, user, _) = prompt(&mut state);
+        assert_eq!(user["goal"], "继续");
+        assert!(user["previous_turn_for_reference_only"].is_null());
+        assert!(!user.to_string().contains("保存草稿"));
     }
 }
 

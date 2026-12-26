@@ -571,7 +571,7 @@ impl Form {
         let old = self.active.get();
         if key.is_empty()
             || same_key(&old, key)
-            || desktop::register_global_shortcut(key, move || crate::quick(ui)).await
+            || desktop::register_global_shortcut(key, move || crate::quick_shortcut(ui)).await
         {
             return true;
         }

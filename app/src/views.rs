@@ -303,11 +303,7 @@ fn ready_to_resume(s: &State) -> bool {
 }
 
 fn resume_action(s: &State) -> &'static str {
-    if words::checkpoint(s) {
-        "继续任务"
-    } else {
-        "追加额度并继续"
-    }
+    words::resume_label(s, false)
 }
 
 // Keep what Return does and what the editor advertises in sync.
@@ -577,20 +573,15 @@ fn mic(ui: Ui) -> impl IntoElement {
         (
             s.mic_on,
             ui.controls.get().paused,
-            words::checkpoint(&s),
+            words::resume_label(&s, true),
             can_resume(ui),
             ui.ending.get(),
         )
     });
     dynamic(move || {
-        let (on, paused, checkpoint, can_resume, ending) = state.get();
+        let (on, paused, resume_voice, can_resume, ending) = state.get();
         let (name, path, color) = if paused {
-            let title = if checkpoint {
-                "继续任务并打开麦克风"
-            } else {
-                "追加额度并继续，同时打开麦克风"
-            };
-            (title, icon::MIC, tone(WARM))
+            (resume_voice, icon::MIC, tone(WARM))
         } else if on {
             ("关闭麦克风并打断本轮", icon::MIC, tone(WARM))
         } else {
@@ -1562,6 +1553,10 @@ mod tests {
             budget_tokens: 100,
         });
         assert_eq!(resume_action(&state), "追加额度并继续");
+        state.turn = kotodama_app_core::Turn::Stopped;
+        assert_eq!(resume_action(&state), "追加额度并恢复会话");
+        assert!(words::extension(&state).contains("等待新指令"));
+        assert!(ready_to_resume(&state));
         state.tools.push(tool());
         assert!(!ready_to_resume(&state));
         state.tools.clear();

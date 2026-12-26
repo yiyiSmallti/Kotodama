@@ -884,6 +884,21 @@ async fn interrupt(
     out: &mpsc::Sender<Out>,
 ) {
     let now = st.clock.now_us();
+    // A direct worker can finish before the gateway observes TurnDone.
+    // Keep a completed reference across mute only after both sides agree.
+    // The client, recording and external backends still see the real reason.
+    let model_reason = if st.direct
+        && reason == STOP_MUTED
+        && (st.busy(now)
+            || st.hearing()
+            || st.awaiting_transcript
+            || st.workspace_pending.is_some()
+            || st.usage.paused())
+    {
+        "user_stop"
+    } else {
+        reason
+    };
     st.lat.interrupts += 1;
     st.awaiting_transcript = false;
     st.waiting_for_input = true;
@@ -939,7 +954,7 @@ async fn interrupt(
         model_in,
         ModelIn::Control(ModelInput::Interrupt {
             ts_us: now,
-            reason: reason.into(),
+            reason: model_reason.into(),
             interrupt_id,
         }),
     )
@@ -1124,7 +1139,9 @@ async fn on_client(
                 crate::model::direct::guidance_after(cmd, previous)
             };
             if let Some(guard) = &mut st.semantic {
-                if correction || retry {
+                // A completed tutorial can still supply the target of "click
+                // that one". Carry review categories, never a permission.
+                if correction || retry || st.direct && crate::model::direct::follow_up(cmd) {
                     guard.correction(&text);
                 } else {
                     guard.user_text(&text);
@@ -1614,7 +1631,9 @@ async fn on_model(
                 };
                 st.spoken_follow_up = false;
                 if let Some(guard) = &mut st.semantic {
-                    if st.direct && !correction {
+                    if st.direct && !correction && crate::model::direct::follow_up(text.trim()) {
+                        guard.correction(&text);
+                    } else if st.direct && !correction {
                         guard.user_text(&text);
                     } else {
                         // Unversioned external transcripts can add risk but

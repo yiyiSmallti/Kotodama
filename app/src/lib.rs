@@ -131,6 +131,16 @@ fn quick(ui: Ui) {
     }
 }
 
+// NSH 0.11 on macOS subscribes to Carbon's kEventHotKeyPressed only.
+// Raw key repeats have a separate event. Keep two quick presses distinct.
+fn quick_shortcut(ui: Ui) {
+    if cfg!(target_os = "macos") && !ui.uninvited.get() && ui.popup.with(|w| w.is_some()) {
+        ui.close_quick();
+    } else {
+        quick(ui);
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 enum Attention {
     Immediate,
@@ -261,7 +271,7 @@ struct TrayState {
     entry: session::VoiceEntry,
     confirming: bool,
     resume: bool,
-    checkpoint: bool,
+    resume_voice: &'static str,
 }
 
 fn menu(ui: Ui) {
@@ -281,7 +291,7 @@ fn menu(ui: Ui) {
             entry: ui.safety.get().voice_entry(),
             confirming: ui.confirm.get().is_some(),
             resume: views::can_resume(ui),
-            checkpoint: words::checkpoint(&s),
+            resume_voice: words::resume_label(&s, true),
         }
     });
     let icon = ImageSrc::svg_markup(
@@ -301,7 +311,7 @@ fn menu(ui: Ui) {
             resume,
             activity,
             review,
-            checkpoint,
+            resume_voice,
             speaking,
         } = items.get();
         let status = if ending {
@@ -320,13 +330,9 @@ fn menu(ui: Ui) {
                 .disabled(ending || confirming)
                 .on_select(move || ui.voice_entry(Editor::Quick, entry))
         } else if c.paused {
-            MenuItem::new(if checkpoint {
-                "继续任务并打开麦克风"
-            } else {
-                "追加额度并继续，同时打开麦克风"
-            })
-            .disabled(!resume || !mic)
-            .on_select(move || ui.resume_listening())
+            MenuItem::new(resume_voice)
+                .disabled(!resume || !mic)
+                .on_select(move || ui.resume_listening())
         } else {
             MenuItem::new(if speaking && mic {
                 "麦克风 · 正在收音"
@@ -428,6 +434,51 @@ mod tests {
     use kotodama_app_core::settings::Preferences;
     use nsh_core::desktop::DisplayId;
 
+    #[cfg(target_os = "macos")]
+    #[component]
+    fn QuickShortcutProbe() -> impl IntoElement {
+        let ui = Ui::fixture();
+        let draft = ui.draft(Editor::Quick);
+        draft.set("未发送".into());
+
+        quick_shortcut(ui);
+        assert!(ui.popup.get().is_some());
+        quick(ui); // Tray and reopen still focus an open editor.
+        assert!(ui.popup.get().is_some());
+        quick_shortcut(ui);
+        assert!(ui.popup.get().is_none());
+
+        ui.state.set(awaiting_review().into());
+        ui.uninvited.set(true);
+        open_quick(ui, false);
+        let reminder = ui.popup.get().unwrap();
+        quick_shortcut(ui);
+        assert_eq!(ui.popup.get(), Some(reminder));
+        assert!(!ui.uninvited.get());
+        quick_shortcut(ui);
+        assert!(ui.popup.get().is_none());
+        assert_eq!(ui.state.get().status(), Status::WaitingForConfirmation);
+        text(draft.get())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shortcut_toggles_the_editor_but_visits_a_reminder_first() {
+        use nsh_core::element::{Environment, Root};
+        use nsh_core::{ApproxTextEngine, Core, MountItem, platform::Os};
+
+        let mut core = Core::new(ApproxTextEngine, size(px(380.), px(400.)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<QuickShortcutProbe>());
+        let batch = core.commit().unwrap();
+        assert!(batch.items.iter().any(|item| {
+            matches!(item, MountItem::Text { text, .. } if text.text == "未发送")
+        }));
+    }
+
     #[test]
     fn a_private_popup_under_the_island_not_the_center_of_the_work_area() {
         assert_eq!(
@@ -484,8 +535,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn island_fallback_is_bound_to_the_unanswered_question_and_connection() {
+    fn awaiting_review() -> State {
         let mut s = State::default();
         s.session_id = Some("A".into());
         s.confirmations.push(Confirmation {
@@ -496,6 +546,12 @@ mod tests {
             yes: "是".into(),
             no: "否".into(),
         });
+        s
+    }
+
+    #[test]
+    fn island_fallback_is_bound_to_the_unanswered_question_and_connection() {
+        let mut s = awaiting_review();
         assert_eq!(attention(&s, false, false), Some(Attention::Immediate));
         let timer = attention(&s, true, false);
         assert!(matches!(timer, Some(Attention::Review(..))));
