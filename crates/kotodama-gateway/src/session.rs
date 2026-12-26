@@ -290,6 +290,7 @@ where
             let message = format!("model backend unavailable: {e}");
             cfg.events.send(Event::ModelFailed {
                 message: message.clone(),
+                turn: false,
             });
             let msg = GatewayMsg::Error { message };
             let _ = sink
@@ -470,6 +471,7 @@ where
                 "Model control queue unavailable. Reconnect before continuing.".to_string();
             st.events.send(Event::ModelFailed {
                 message: message.clone(),
+                turn: false,
             });
             let _ = out
                 .send(Out::Json(GatewayMsg::Cancel {
@@ -639,12 +641,12 @@ where
                     }
                     Some(ModelEvent::Closed(reason)) => {
                         let message = reason.unwrap_or_else(|| "model session ended".into());
-                        st.events.send(Event::ModelFailed { message: message.clone() });
+                        st.events.send(Event::ModelFailed { message: message.clone(), turn: false });
                         let _ = out.send(Out::Json(GatewayMsg::Error { message: message.clone() })).await;
                         anyhow::bail!(message);
                     }
                     None => {
-                        st.events.send(Event::ModelFailed { message: "model session ended".into() });
+                        st.events.send(Event::ModelFailed { message: "model session ended".into(), turn: false });
                         anyhow::bail!("model session ended");
                     }
                 }
@@ -1060,7 +1062,14 @@ async fn on_client(
             }
         }
         ClientMsg::Hello { .. } => warn!("duplicate hello ignored"),
-        ClientMsg::UserText { text, ts_us: _ } => {
+        ClientMsg::UserText { text, receipt, .. } => {
+            // This is ordered with budget pauses on the same output pipe.
+            // Dropped writes never get a receipt, including at the deadline.
+            if let Some(receipt) = receipt {
+                let _ = out
+                    .send(Out::Json(GatewayMsg::TextAccepted { receipt }))
+                    .await;
+            }
             let cmd = text.trim();
             if let Some(style) = captions::parse(cmd) {
                 caption_command(st, style, out).await;
@@ -1072,7 +1081,9 @@ async fn on_client(
                         annotation: Annotation::default(),
                     }))
                     .await;
-                if !st.busy(now) {
+                // Keep the legacy JSON/CLI completion. A tracked clear is
+                // already acknowledged and must not end a later typed turn.
+                if receipt.is_none() && !st.busy(now) {
                     let _ = out.send(Out::Json(GatewayMsg::TurnDone)).await;
                 }
                 return;
@@ -1688,6 +1699,7 @@ async fn on_model(
             warn!(session = %st.session_id, "model error: {message}");
             st.events.send(Event::ModelFailed {
                 message: message.clone(),
+                turn: true,
             });
             let _ = out.send(Out::Json(GatewayMsg::Error { message })).await;
         }

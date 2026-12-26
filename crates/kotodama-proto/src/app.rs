@@ -34,6 +34,11 @@ pub enum Command {
     Say {
         text: String,
     },
+    /// A desktop draft. Leave it in the editor until TextAccepted.
+    Submit {
+        text: String,
+        receipt: u64,
+    },
     Confirm {
         action_id: String,
         approved: bool,
@@ -159,6 +164,9 @@ pub enum Event {
     /// The client dispatched a new typed turn after an overlay stop or
     /// physical takeover. Never echo the user's text on this pipe.
     TextDispatched,
+    TextAccepted {
+        receipt: u64,
+    },
     EscapeOnce,
     Mic {
         available: bool,
@@ -182,6 +190,9 @@ pub enum Event {
     },
     ModelFailed {
         message: String,
+        /// Non-terminal diagnostics also travel on the ordered client pipe.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        turn: bool,
     },
     Error {
         message: String,
@@ -273,6 +284,7 @@ mod tests {
     #[test]
     fn commands() {
         for line in [
+            r#"{"type":"submit","text":"new draft","receipt":9}"#,
             r#"{"type":"confirm","action_id":"a","approved":false}"#,
             r#"{"type":"tool_reply","number":1,"approved":true}"#,
             r#"{"type":"stop"}"#,

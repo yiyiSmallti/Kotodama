@@ -113,6 +113,10 @@ impl ClientConfig {
 pub enum UserInput {
     ContinueBudget,
     Text(String),
+    Submit {
+        text: String,
+        receipt: u64,
+    },
     WorkspaceReply {
         number: u64,
         approved: bool,
@@ -853,11 +857,16 @@ pub async fn run(
                         if !matches!(m, GatewayMsg::Action { .. }) {
                             watch.told(&m);
                         }
-                        if show_after_cancel && matches!(m, GatewayMsg::Cancel { .. })
-                            && !takeover.awaiting_cancel() {
-                            show_after_cancel = false;
-                            watch.sent();
-                            takeover.turn(true, clock.now_us());
+                        if let GatewayMsg::Cancel { action_ids, reason } = &m {
+                            // Each typed correction cuts the previous turn and immediately
+                            // starts another. A mode_change only acknowledges a preference.
+                            // Let the island clear the old turn before showing the new one.
+                            if action_ids.is_empty() && (show_after_cancel || reason == "new_user_text")
+                                && !budget_paused && !muted_turn && !takeover.awaiting_cancel() {
+                                show_after_cancel = false;
+                                watch.sent();
+                                takeover.turn(true, clock.now_us());
+                            }
                         }
                         let _ = events.send(m);
                     }
@@ -898,6 +907,13 @@ pub async fn run(
                 }
             }
             u = user.recv() => {
+                // A tracked draft has the same input, stop and media-epoch
+                // rules as ordinary text. Only the gateway can acknowledge it.
+                let (u, receipt) = match u {
+                    Some(UserInput::Submit { text, receipt }) =>
+                        (Some(UserInput::Text(text)), Some(receipt)),
+                    other => (other, None),
+                };
                 let u = match u {
                     Some(UserInput::Text(text)) if budget_paused && kotodama_proto::stop_request(&text) => Some(UserInput::Stop),
                     other => other,
@@ -920,14 +936,17 @@ pub async fn run(
                             if !show_after_cancel {
                                 watch.sent();
                             }
-                            if std::mem::take(&mut notify_after_local_stop) {
+                            if std::mem::take(&mut notify_after_local_stop) && receipt.is_none() {
                                 watch.text_after_stop();
                             }
                             takeover.addressed(true);
                             takeover.turn(true, clock.now_us());
                         }
-                        send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await;
+                        if !send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us(), receipt }).await {
+                            break Ok(());
+                        }
                     }
+                    Some(UserInput::Submit { .. }) => unreachable!("normalized above"),
                     Some(UserInput::Confirm { action_id, approved }) => {
                         // Both the island and stdin feed this queue.
                         if !pending.settle(&action_id) {

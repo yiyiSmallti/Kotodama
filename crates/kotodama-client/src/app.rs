@@ -46,6 +46,7 @@ pub fn input(line: &[u8]) -> anyhow::Result<Option<UserInput>> {
     anyhow::ensure!(line.trim_start().starts_with('{'), "expected a JSON object");
     Ok(Some(match serde_json::from_str(line)? {
         Command::Say { text } => UserInput::Text(text),
+        Command::Submit { text, receipt } => UserInput::Submit { text, receipt },
         Command::Confirm {
             action_id,
             approved,
@@ -73,6 +74,7 @@ impl Watch for App {
     fn told(&self, msg: &GatewayMsg) {
         self.island.told(msg);
         self.events.send(match msg {
+            GatewayMsg::TextAccepted { receipt } => Event::TextAccepted { receipt: *receipt },
             GatewayMsg::BudgetNotice { tokens, percent } => Event::BudgetNotice {
                 tokens: *tokens,
                 percent: *percent,

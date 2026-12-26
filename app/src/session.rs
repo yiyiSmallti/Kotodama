@@ -412,11 +412,20 @@ enum Delivery {
 }
 
 impl Pending {
-    fn delivery(&self, sent: u64, retry: usize, status: Status, draft: &str) -> Delivery {
+    fn delivery(
+        &self,
+        sent: u64,
+        retry: usize,
+        status: Status,
+        draft: &str,
+        confirmed: u64,
+    ) -> Delivery {
         let stopped = matches!(status, Status::Failed | Status::NotRunning);
         // The worker resets its retry count after a minute of stable service.
         let reconnecting = status == Status::Starting && retry > 0;
-        if status == Status::Paused {
+        // Coalesced notifications can contain both acceptance and pause.
+        // A local write to an older helper still cannot prove delivery.
+        if status == Status::Paused && confirmed <= self.sent {
             Delivery::Interrupted
         } else if sent != self.sent {
             if draft == self.text {
@@ -663,13 +672,24 @@ impl Ui {
         let stopped = matches!(s.status(), Status::Failed | Status::NotRunning);
         if let Some(p) = self.pending.get() {
             let draft = p.editor.map(|editor| self.draft(editor).get());
-            match p.delivery(s.sent, s.retry, s.status(), draft.as_deref().unwrap_or("")) {
+            match p.delivery(
+                s.sent,
+                s.retry,
+                s.status(),
+                draft.as_deref().unwrap_or(""),
+                s.confirmed_sent,
+            ) {
                 Delivery::Waiting => return,
-                Delivery::Interrupted => self.error.set(Some(if p.editor.is_some() {
-                    "发送中断，已保留草稿".into()
-                } else {
-                    "会话指令未送达".into()
-                })),
+                Delivery::Interrupted => {
+                    self.error
+                        .set(Some(if p.editor.is_some() && s.budget_paused() {
+                            "未送达，草稿已保留。恢复会话后请确认再发送。".into()
+                        } else if p.editor.is_some() {
+                            "发送中断，已保留草稿".into()
+                        } else {
+                            "会话指令未送达".into()
+                        }))
+                }
                 Delivery::Edited => {}
                 Delivery::Clear => {
                     if let Some(editor) = p.editor {
@@ -1116,7 +1136,10 @@ mod tests {
                 sent: 4,
                 retry: 0,
             };
-            assert_eq!(pending.delivery(5, 0, Status::Idle, ""), Delivery::Edited);
+            assert_eq!(
+                pending.delivery(5, 0, Status::Idle, "", 0),
+                Delivery::Edited
+            );
         }
     }
 
@@ -1289,24 +1312,35 @@ mod tests {
             retry: 0,
         };
         use Status::{Failed, Idle, Starting};
-        assert_eq!(pending.delivery(2, 0, Starting, "好"), Delivery::Waiting);
-        assert_eq!(pending.delivery(2, 1, Idle, "好"), Delivery::Interrupted);
-        assert_eq!(pending.delivery(2, 0, Failed, "好"), Delivery::Interrupted);
+        assert_eq!(pending.delivery(2, 0, Starting, "好", 0), Delivery::Waiting);
+        assert_eq!(pending.delivery(2, 1, Idle, "好", 0), Delivery::Interrupted);
+        assert_eq!(
+            pending.delivery(2, 0, Failed, "好", 0),
+            Delivery::Interrupted
+        );
         for sent in [2, 3] {
             assert_eq!(
-                pending.delivery(sent, 0, Status::Paused, "好"),
+                pending.delivery(sent, 0, Status::Paused, "好", 0),
                 Delivery::Interrupted
             );
         }
-        assert_eq!(pending.delivery(3, 0, Idle, "好"), Delivery::Clear);
-        assert_eq!(pending.delivery(3, 0, Idle, "好的"), Delivery::Edited);
+        assert_eq!(
+            pending.delivery(3, 0, Status::Paused, "好", 3),
+            Delivery::Clear
+        );
+        assert_eq!(
+            pending.delivery(3, 0, Status::Paused, "好的", 3),
+            Delivery::Edited
+        );
+        assert_eq!(pending.delivery(3, 0, Idle, "好", 0), Delivery::Clear);
+        assert_eq!(pending.delivery(3, 0, Idle, "好的", 0), Delivery::Edited);
         let pending = Pending {
             retry: 1,
             ..pending
         };
-        assert_eq!(pending.delivery(2, 1, Idle, "好"), Delivery::Waiting);
+        assert_eq!(pending.delivery(2, 1, Idle, "好", 0), Delivery::Waiting);
         assert_eq!(
-            pending.delivery(2, 1, Starting, "好"),
+            pending.delivery(2, 1, Starting, "好", 0),
             Delivery::Interrupted
         );
     }
