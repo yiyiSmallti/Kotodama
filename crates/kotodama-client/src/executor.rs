@@ -158,6 +158,8 @@ pub struct Executor {
 
 /// So much text is typed at once: enough not to be slow, and little enough to stop soon.
 const TEXT_CHUNK: usize = 32;
+/// A window that was clicked has the keyboard after this time at the latest.
+const SETTLE: Duration = Duration::from_millis(500);
 /// Time between two positions of a moving pointer.
 const STEP: Duration = Duration::from_millis(8);
 
@@ -430,7 +432,15 @@ impl Ctx<'_> {
 
     fn keyboard(&mut self) -> anyhow::Result<()> {
         self.my_turn()?;
-        self.driver.face()
+        self.driver.face()?;
+        // After a click the keyboard may still be on its way from one window to the other. This
+        // only waits: every key is checked again.
+        let start = Instant::now();
+        while self.rig.keep_off.keyboard().is_err() && start.elapsed() < SETTLE {
+            self.check()?;
+            self.wait(LOOK);
+        }
+        Ok(())
     }
 
     /// Waits until the user does not need the mouse.
@@ -449,6 +459,10 @@ impl Ctx<'_> {
                 c.rig.watch.pressed(p);
             }
             if !c.rig.keep_off.enabled() {
+                return c.driver.click(b, count);
+            }
+            if c.driver.checks_clicks() {
+                c.pointer()?;
                 return c.driver.click(b, count);
             }
             for _ in 0..count {
@@ -769,6 +783,9 @@ impl Marked {
 }
 
 impl InputDriver for Marked {
+    fn checks_clicks(&self) -> bool {
+        self.inner.checks_clicks()
+    }
     fn native_text(&self) -> bool {
         self.inner.native_text()
     }
@@ -1286,6 +1303,23 @@ mod tests {
                 assert_eq!(rx.recv().await.unwrap().status, status);
             }
             assert_eq!(log.lock().unwrap().log.len(), 6);
+        }
+
+        #[tokio::test]
+        async fn waits_for_the_keyboard_after_a_click() {
+            for unknown in [false, true] {
+                let asked = AtomicU64::new(0);
+                let (ex, log, mut rx, _) = desk(&[7], false, move |_, _| {
+                    match asked.fetch_add(1, Ordering::SeqCst) {
+                        0..5 if unknown => anyhow::bail!("no window"),
+                        0..5 => Ok(vec![7]),
+                        _ => Ok(vec![2]),
+                    }
+                });
+                ex.submit("a".into(), Action::TypeText { text: "x".into() }, None);
+                assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+                assert_eq!(log.lock().unwrap().log, ["text x"]);
+            }
         }
 
         #[tokio::test]

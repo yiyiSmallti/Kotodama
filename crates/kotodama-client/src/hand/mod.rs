@@ -1014,6 +1014,10 @@ impl<S: Seat> InputDriver for Borrow<S> {
         self.seat.protect(keep_off);
     }
 
+    fn checks_clicks(&self) -> bool {
+        true
+    }
+
     fn native_text(&self) -> bool {
         true
     }
