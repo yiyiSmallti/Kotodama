@@ -38,6 +38,7 @@ App → 客户端：
 | `say` | `text` | 对模型说一句话，可以有换行。**从来不算对确认的回答** |
 | `confirm` | `action_id`, `approved` | 回答一个待确认的操作；已经有答案的忽略 |
 | `stop` | | 停手 |
+| `tool_reply` | `number`, `approved` | 回答一个待批准的工作区工具；已经有答案或过期的忽略 |
 | `listen` | `on` | 开关麦克风 |
 | `quit` | | 结束会话并退出 |
 
@@ -53,6 +54,8 @@ App → 客户端：
 | `action_result` | `action_id`, `status`, `error` |
 | `confirm` | `action_id`, `action`, `reason`, `question`, `yes`, `no`（后三个是给人看的文字，和灵动岛一致） |
 | `settled` | `action_id`；这个确认已有答案，不论在哪里回答，或已作废 |
+| `tool_confirm` | `number`, `name`, `args`, `root`, `timeout_s`；工作区工具要批准，和终端里的 `/allow-tool` 是同一个问题 |
+| `tool_settled` | `number`；已回答、过期或作废 |
 | `cancelled` | `reason` |
 | `turn_done` | |
 | `stopped` | `by`：`escape` / `mouse` |
