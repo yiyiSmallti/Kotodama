@@ -155,19 +155,7 @@ fn at_least(seq: u32, minimum: u32) -> bool {
 }
 
 pub(crate) use context::follow_up;
-pub(crate) use kotodama_proto::stop_request;
-
-/// The session's semantic guard and the planner must agree on which user
-/// commands can resume the previous task after an incomplete response.
-pub(crate) fn resume_request(text: &str) -> bool {
-    matches!(
-        text.trim()
-            .trim_end_matches(['。', '！', '!', '.'])
-            .to_ascii_lowercase()
-            .as_str(),
-        "继续" | "继续执行" | "继续任务" | "重试" | "resume" | "continue" | "retry"
-    )
-}
+pub(crate) use kotodama_proto::{resume_request, stop_request};
 
 impl Session {
     fn new(start: ModelInput, speech: Speech) -> anyhow::Result<Self> {

@@ -115,13 +115,17 @@ impl Session {
                 Arc::make_mut(&mut state).cancel_mic_resume();
             }
             let _ = self.requests.send(Request::Send(command));
-        } else if state.budget_paused()
-            && matches!(command, Command::Say { ref text } if text.trim() != "/clear")
-        {
-            // The pause reached the worker between the editor's last
-            // snapshot and this call. Do not queue the rejected text.
+        } else if let Command::Say { text } = command {
+            self.missed_draft(&state, &text);
+        }
+    }
+
+    /// The budget pause won a race with Send. Only disarm the exact pause
+    /// observed by this editor, without ever queuing the draft itself.
+    pub fn missed_draft(&self, paused: &State, text: &str) {
+        if paused.budget_paused() && !text.trim().is_empty() && State::changes_task(text) {
             let _ = self.requests.send(Request::MissedDraft {
-                id: state.resume_id,
+                id: paused.resume_id,
             });
         }
     }
@@ -511,7 +515,7 @@ impl Worker {
             let s = self.state.lock().unwrap();
             if !s.accepts(&command) {
                 drop(s);
-                if matches!(command, Command::Say { ref text } if text.trim() != "/clear") {
+                if matches!(command, Command::Say { ref text } if State::changes_task(text)) {
                     self.update(State::missed_draft);
                 }
                 return Ok(());
@@ -798,6 +802,82 @@ mod tests {
             );
         }
         (worker, session)
+    }
+
+    #[tokio::test]
+    async fn missed_retry_and_caption_controls_do_not_cancel_retained_tasks() {
+        for (text, retry) in [
+            ("继续执行", true),
+            ("  retry! ", true),
+            ("/clear", false),
+            ("/caption reset", false),
+            ("把字幕背景改成蓝色", false),
+        ] {
+            for timing in 0..3 {
+                let (mut worker, session) = with_receipts();
+                worker.update(|s| s.said("check the draft".into()));
+                if retry {
+                    worker.apply(
+                        CLIENT,
+                        Output::Event(Event::Error {
+                            message: format!(
+                                "{}请检查后继续。",
+                                kotodama_proto::DIRECT_TASK_PAUSED
+                            ),
+                        }),
+                    );
+                    assert!(session.snapshot().can_retry_task());
+                }
+                let post = || session.send(Command::Say { text: text.into() });
+                if timing < 2 {
+                    post();
+                }
+                if timing == 0 {
+                    assert!(matches!(
+                        &flush(&mut worker).await[..],
+                        [Command::Submit { .. }]
+                    ));
+                }
+                worker.apply(CLIENT, usage(true));
+                if timing == 2 {
+                    post();
+                }
+                assert!(flush(&mut worker).await.is_empty());
+                let paused = session.snapshot();
+                assert_ne!(paused.turn, crate::Turn::Stopped, "{text} at {timing}");
+                session.continue_budget(&paused, false);
+                assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+                worker.apply(CLIENT, usage(false));
+                assert_eq!(session.snapshot().can_retry_task(), retry);
+                assert_eq!(session.snapshot().sent, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_send_button_can_only_disarm_the_pause_it_observed() {
+        for stale in [false, true] {
+            let (mut worker, session) = with_receipts();
+            worker.update(|s| s.said("first".into()));
+            worker.apply(CLIENT, usage(true));
+            let observed = session.snapshot();
+            if stale {
+                worker.apply(CLIENT, usage(false));
+                worker.apply(CLIENT, usage(true));
+            }
+            session.missed_draft(&observed, "继续执行，但不要保存");
+            assert!(flush(&mut worker).await.is_empty());
+            let now = session.snapshot();
+            assert_eq!(now.sent, 1);
+            assert_eq!(now.turn == crate::Turn::Stopped, !stale);
+            session.continue_budget(&now, false);
+            let commands = flush(&mut worker).await;
+            if stale {
+                assert_eq!(commands, [Command::ContinueBudget]);
+            } else {
+                assert_eq!(commands, [Command::Stop, Command::ContinueBudget]);
+            }
+        }
     }
 
     #[tokio::test]

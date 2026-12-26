@@ -134,6 +134,18 @@ pub fn direct_pause_summary(message: &str) -> Option<&str> {
     message.lines().next()
 }
 
+/// Only a whole-message retry asks to continue existing work. The desktop
+/// and direct planner must agree even when a pause overtakes this input.
+pub fn resume_request(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['。', '！', '!', '.'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "继续" | "继续执行" | "继续任务" | "重试" | "resume" | "continue" | "retry"
+    )
+}
+
 /// A complete stop utterance is a local control. A substring could be the
 /// name of a button, quoted text, or part of a negated request.
 pub fn stop_request(text: &str) -> bool {

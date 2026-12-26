@@ -411,6 +411,12 @@ enum Delivery {
     Interrupted,
 }
 
+const PAUSED_DRAFT: &str = "未送达，草稿已保留。恢复会话后请确认再发送。";
+
+fn send_overtaken_by_pause(shown: Controls, current: Controls, text: &str) -> bool {
+    current.paused && shown.can_send(text, false)
+}
+
 impl Pending {
     fn delivery(
         &self,
@@ -683,7 +689,7 @@ impl Ui {
                 Delivery::Interrupted => {
                     self.error
                         .set(Some(if p.editor.is_some() && s.budget_paused() {
-                            "未送达，草稿已保留。恢复会话后请确认再发送。".into()
+                            PAUSED_DRAFT.into()
                         } else if p.editor.is_some() {
                             "发送中断，已保留草稿".into()
                         } else {
@@ -869,7 +875,15 @@ impl Ui {
             Start::Session(_) | Start::Speak(_) => None,
             Start::Send(editor) => {
                 let text = self.draft(editor).get();
-                if self.pending.with(Option::is_some) || !controls.can_send(&text, false) {
+                if self.pending.with(Option::is_some) {
+                    return;
+                }
+                if send_overtaken_by_pause(self.controls.get(), controls, &text) {
+                    session.missed_draft(&s, &text);
+                    self.error.set(Some(PAUSED_DRAFT.into()));
+                    return;
+                }
+                if !controls.can_send(&text, false) {
                     return;
                 }
                 Some((editor, text))
@@ -1301,6 +1315,16 @@ mod tests {
         }
         assert_eq!(example("direct", "native", "auto"), None);
         assert_eq!(example("wss://example.test", "native", "on"), None);
+    }
+
+    #[test]
+    fn a_visible_send_button_cannot_silently_drop_a_correction_at_a_pause() {
+        let active = Controls::new(Status::Working, 0);
+        let paused = Controls::new(Status::Paused, 0);
+        assert!(send_overtaken_by_pause(active, paused, "只读，不要保存"));
+        assert!(!send_overtaken_by_pause(paused, paused, "保留草稿"));
+        assert!(!send_overtaken_by_pause(active, paused, "  "));
+        assert!(!send_overtaken_by_pause(active, active, "继续执行"));
     }
 
     #[test]

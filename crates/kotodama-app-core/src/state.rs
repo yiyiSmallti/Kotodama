@@ -324,6 +324,14 @@ impl State {
         }
     }
 
+    pub(crate) fn changes_task(text: &str) -> bool {
+        // Retrying an existing task or changing only the caption is not a
+        // replacement instruction. Use the same grammar as the gateway.
+        text.trim() != "/clear"
+            && !kotodama_proto::resume_request(text)
+            && kotodama_proto::captions::parse(text).is_none()
+    }
+
     pub(crate) fn submitted(&mut self, receipt: u64, text: String) {
         self.next_receipt = receipt;
         self.pending_text.push_back((receipt, text));
@@ -527,7 +535,7 @@ impl State {
                     if self
                         .pending_text
                         .iter()
-                        .any(|(_, text)| text.trim() != "/clear")
+                        .any(|(_, text)| Self::changes_task(text))
                     {
                         self.missed_draft();
                     }
