@@ -125,6 +125,10 @@ impl Desk {
         } else {
             0.0
         };
+        // The menu bar, unless it hides itself: what is in it is the user's, to see and to click.
+        let (whole, free) = (screen.frame(), screen.visibleFrame());
+        let bar = whole.origin.y + whole.size.height - free.origin.y - free.size.height;
+        let taken = notch.max(bar as f32);
         let density = f64::from(place.w) / screen.frame().size.width;
 
         let mut wins = Vec::new();
@@ -157,7 +161,7 @@ impl Desk {
             place,
             density,
             high,
-            top: if notch > 0.0 { notch + 6.0 } else { 5.0 },
+            top: if taken > 0.0 { taken + 6.0 } else { 5.0 },
             caught: None,
             over: false,
             mark,
@@ -173,7 +177,7 @@ impl Desk {
         desk.lay(&isle.panel, isle.frame);
         // Clicks count where nothing can be seen only if this is said.
         desk.pad.setIgnoresMouseEvents(false);
-        debug!(density, notch, "overlay windows ready");
+        debug!(density, notch, bar, "overlay windows ready");
         Ok(desk)
     }
 
