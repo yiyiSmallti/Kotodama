@@ -66,6 +66,7 @@ pub enum Page {
 #[derive(Clone, PartialEq)]
 pub struct Row {
     pub index: usize,
+    pub mine: bool,
     pub caption: String,
     pub text: String,
 }
@@ -73,9 +74,10 @@ pub struct Row {
 impl Page {
     pub fn rows(self, s: &State, note: Option<String>) -> Vec<Row> {
         let mut rows = Vec::new();
-        let mut add = |caption, text| {
+        let mut add = |mine, caption, text| {
             rows.push(Row {
                 index: rows.len(),
+                mine,
                 caption,
                 text,
             })
@@ -93,20 +95,20 @@ impl Page {
                     } else {
                         format!("{who} · 输入中")
                     };
-                    add(caption, line.text.clone());
+                    add(line.speaker == Speaker::User, caption, line.text.clone());
                 }
             }
             Self::Actions => {
                 for a in &s.actions {
-                    add(outcome(a), action(&a.action));
+                    add(false, outcome(a), action(&a.action));
                 }
             }
             Self::Logs => {
                 for line in &s.logs {
-                    add(String::new(), line.clone());
+                    add(false, String::new(), line.clone());
                 }
                 if let Some(message) = note {
-                    add("应用".into(), message);
+                    add(false, "应用".into(), message);
                 }
             }
         }

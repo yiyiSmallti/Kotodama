@@ -5,7 +5,10 @@ use nsh_base::{input, switch};
 use super::*;
 use crate::permissions;
 use crate::session::destination;
-use crate::views::{BACK, BLUE, INK, MUTED, PAPER, RULE, WARN, control, label, row};
+use crate::views::{
+    BACK, BAR, FILL, INK, MUTED, PAPER, RULE, WARM, WARN, choice, control, glyph, icon, label,
+    press, primary, row, trough,
+};
 use crate::words::{DRY, UNSAFE};
 
 fn hint(s: impl IntoReactive<SharedString>) -> Text {
@@ -17,12 +20,13 @@ fn hint(s: impl IntoReactive<SharedString>) -> Text {
 
 fn group() -> View {
     view()
-        .rounded_lg()
+        .rounded(px(14.))
         .bg(PAPER)
         .border_1()
         .border_color(RULE)
-        .p_3()
-        .gap_3()
+        .px(px(16.))
+        .py(px(13.))
+        .gap(px(13.))
 }
 
 fn heading(s: &'static str) -> Text {
@@ -54,28 +58,15 @@ fn toggle(
             .accessibility_label(title)
             .checked(checked)
             .on_change(move |yes: &bool| set(*yes))
-            .track_class("w-8 h-5 p-0.5 rounded-full bg-neutral-400 checked:bg-blue-600")
-            .thumb_class("w-4 h-4 rounded-full bg-white checked:translate-x-3")
-            .rounded_md()
-            .focus_visible(|s| s.outline(px(2.)).outline_color(BLUE)),
+            .track_class("w-9 h-5 p-0.5 rounded-full bg-neutral-300 dark:bg-neutral-600 checked:bg-[#df8038]")
+            .thumb_class("w-4 h-4 rounded-full bg-white shadow-sm checked:translate-x-4")
+            .rounded_full()
+            .focus_visible(|s| s.outline(px(2.)).outline_color(WARM)),
     )
 }
 
-fn choice(
-    title: &'static str,
-    selected: impl Fn() -> bool + Copy + 'static,
-    press: impl Fn() + 'static,
-) -> nsh_base::ButtonElement {
-    control(title, press)
-        .selected(selected)
-        .bg(move || {
-            if selected() {
-                BLUE.opacity(0.13)
-            } else {
-                PAPER
-            }
-        })
-        .border_color(move || if selected() { BLUE } else { RULE })
+fn rule() -> View {
+    view().h(px(1.)).bg(RULE)
 }
 
 fn field(
@@ -89,13 +80,13 @@ fn field(
         .on_change(move |v: &str| change(v.to_owned()))
         .auto_capitalize(AutoCapitalize::None)
         .auto_correct(false)
-        .h(px(32.))
-        .px_2()
+        .h(px(34.))
+        .px(px(10.))
         .bg(BACK)
-        .rounded_md()
+        .rounded(px(9.))
         .border_1()
         .border_color(RULE)
-        .focus(|s| s.border_color(BLUE))
+        .focus(|s| s.border_color(WARM))
         .text_size(px(13.))
         .text_color(INK)
 }
@@ -130,12 +121,14 @@ fn general(f: Form) -> View {
                     Some(e) => hint(e).text_color(WARN),
                     None => hint("例如 Ctrl+Alt+K。留空可关闭快捷键，保存后立即生效。"),
                 }))
+                .child(rule())
                 .child(toggle(
-                    "启动时打开主窗口",
+                    "启动时显示输入框",
                     "",
-                    move || d.get().show_main,
-                    move |v| d.update(|s| s.show_main = v),
+                    move || d.get().show_input,
+                    move |v| d.update(|s| s.show_input = v),
                 ))
+                .child(rule())
                 .child(dynamic(move || match f.login.get() {
                     Some(on) => toggle(
                         "登录时启动",
@@ -156,8 +149,7 @@ fn general(f: Form) -> View {
                 .child(line(
                     "显示灵动岛",
                     "自动模式仅在支持的真实屏幕上显示。",
-                    row()
-                        .gap_1()
+                    trough()
                         .child(overlay("自动", Overlay::Auto))
                         .child(overlay("开", Overlay::On))
                         .child(overlay("关", Overlay::Off)),
@@ -166,6 +158,7 @@ fn general(f: Form) -> View {
                     move || d.get().overlay == Overlay::On && d.get().screen == Screen::Synthetic,
                     || hint("测试画面无法打开灵动岛，请选「自动」或「关」。").text_color(WARN),
                 ))
+                .child(rule())
                 .child(toggle(
                     "屏幕边缘发光",
                     "",
@@ -183,12 +176,14 @@ fn general(f: Form) -> View {
                         });
                     },
                 ))
+                .child(rule())
                 .child(toggle(
                     "指针平滑移动",
                     "",
                     move || d.get().glide,
                     move |v| d.update(|s| s.glide = v),
                 ))
+                .child(rule())
                 .child(toggle(
                     "减少动态效果",
                     "",
@@ -249,8 +244,7 @@ fn devices(f: Form) -> View {
                 .child(line(
                     "画面来源",
                     "测试画面不会录制你的桌面。",
-                    row()
-                        .gap_1()
+                    trough()
                         .child(source("测试画面", Screen::Synthetic))
                         .child(source("真实屏幕", Screen::Native)),
                 ))
@@ -271,12 +265,14 @@ fn devices(f: Form) -> View {
                 .child(audio_file.then(|| {
                     hint("配置文件已指定音频文件，优先使用文件，麦克风不会开启。").text_color(WARN)
                 }))
+                .child(rule())
                 .child(toggle(
                     "扬声器",
                     "播放模型的语音。",
                     move || d.get().speaker,
                     move |v| d.update(|s| s.speaker = v),
                 ))
+                .child(rule())
                 .child(toggle(
                     "说话打断模型",
                     "检测到你开口时，模型停止回答。",
@@ -293,7 +289,7 @@ fn warning(f: Form, ask: Warning, message: &'static str, yes: &'static str) -> i
             view().gap_2().child(label(message).text_color(WARN)).child(
                 row()
                     .child(control("取消", move || f.warning.set(None)))
-                    .child(control(yes, move || {
+                    .child(primary(yes, move || {
                         f.draft.update(|s| match ask {
                             Warning::Live => s.live = true,
                             Warning::KillSwitch => s.kill_switch = false,
@@ -310,7 +306,7 @@ fn control_page(f: Form) -> View {
     view().gap_3()
         .child(permissions::wayland().then(|| label(permissions::WAYLAND).text_color(WARN)))
         .child(group()
-            .child(line("操作模式", "", row().gap_1()
+            .child(line("操作模式", "", trough()
                 .child(choice("演练", move || !d.get().live, move || {
                     f.warning.set(None);
                     d.update(|s| s.live = false);
@@ -323,9 +319,10 @@ fn control_page(f: Form) -> View {
             } else { hint(DRY) }))
             .child(warning(f, Warning::Live, "模型能点击、打字、用终端修改文件或关闭程序。窗口保护只能拦截直接操作本 App 的动作。确定开启吗？", "确认开启真实操作")))
         .child(group()
-            .child(line("模型使用的鼠标", "独立指针不可用时会改用你的鼠标。", row().gap_1()
+            .child(line("模型使用的鼠标", "独立指针不可用时会改用你的鼠标。", trough()
                 .child(choice("独立指针", move || d.get().mouse == Mouse::Virtual, move || d.update(|s| s.mouse = Mouse::Virtual)))
                 .child(choice("我的鼠标", move || d.get().mouse == Mouse::Real, move || d.update(|s| s.mouse = Mouse::Real)))))
+            .child(rule())
             .child(toggle("紧急停手", "在真实屏幕上按 Esc 停手，刚打过字时连按两次。", move || d.get().kill_switch,
                 move |v| if v { d.update(|s| s.kill_switch = true); } else { f.warning.set(Some(Warning::KillSwitch)); }))
             .child(warning(f, Warning::KillSwitch, "关闭后不能再按 Esc 紧急停手，模型使用你的鼠标时也不能靠移动鼠标叫停。", "确认关闭紧急停手"))
@@ -386,7 +383,7 @@ fn permission_page(ui: Ui) -> View {
         };
         items = items.child(group()
             .child(row().child(heading(name)).child(label(move || if granted() { "已允许" } else { "未允许" })
-                .text_color(move || if granted() { BLUE } else if needed() { WARN } else { MUTED }))
+                .text_color(move || if granted() { WARM } else if needed() { WARN } else { MUTED }))
                 .child(when(move || !needed(), || hint("暂不需要")))
                 .child(view().flex_1())
                 .child(control("申请", move || {
@@ -482,7 +479,11 @@ fn advanced(ui: Ui) -> View {
         )
         .child(
             group()
-                .child(heading(concat!("Kotodama ", env!("CARGO_PKG_VERSION"))))
+                .child(
+                    row()
+                        .child(heading(concat!("Kotodama ", env!("CARGO_PKG_VERSION"))).flex_1())
+                        .child(control("退出 Kotodama", move || ui.quit())),
+                )
                 .child(hint(move || {
                     let s = ui.state.get();
                     format!(
@@ -518,30 +519,66 @@ pub fn window(ui: Ui) -> View {
             f.read_login();
         }
     });
-    let mut tabs = row().gap_1().justify_between();
-    for (page, title) in [
-        (Page::General, "通用"),
-        (Page::Model, "模型"),
-        (Page::Devices, "屏幕与声音"),
-        (Page::Control, "控制与安全"),
-        (Page::Permissions, "权限"),
-        (Page::Advanced, "高级"),
+    let mut nav = view()
+        .w(px(168.))
+        .h_full()
+        .px(px(10.))
+        .pt(px(BAR))
+        .gap(px(2.))
+        .bg(FILL.opacity(0.55))
+        .border_r_1()
+        .border_color(RULE)
+        .window_drag(true);
+    for (page, path, title) in [
+        (Page::General, icon::GEAR, "通用"),
+        (Page::Model, icon::SPARK, "模型"),
+        (Page::Devices, icon::SCREEN, "屏幕与声音"),
+        (Page::Control, icon::POINTER, "控制与安全"),
+        (Page::Permissions, icon::LOCK, "权限"),
+        (Page::Advanced, icon::FILE, "高级"),
     ] {
-        tabs = tabs.child(choice(
-            title,
-            move || f.page.get() == page,
-            move || {
+        let selected = move || f.page.get() == page;
+        nav = nav.child(
+            press(move || {
                 f.warning.set(None);
                 f.page.set(page);
-            },
-        ));
+            })
+            .selected(selected)
+            .justify_start()
+            .gap(px(9.))
+            .h(px(34.))
+            .px(px(10.))
+            .rounded(px(9.))
+            .bg(move || if selected() { PAPER } else { PAPER.opacity(0.) })
+            .child(glyph(path, move || if selected() { WARM } else { MUTED }))
+            .child(
+                label(title)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || if selected() { INK } else { MUTED }),
+            ),
+        );
     }
-    view()
+    let title = move || match f.page.get() {
+        Page::General => "通用",
+        Page::Model => "模型",
+        Page::Devices => "屏幕与声音",
+        Page::Control => "控制与安全",
+        Page::Permissions => "权限",
+        Page::Advanced => "高级",
+    };
+    let body = view()
         .flex_1()
-        .p_4()
-        .gap_3()
-        .bg(BACK)
-        .child(tabs)
+        .min_w_0()
+        .px(px(20.))
+        .pb(px(16.))
+        .gap(px(12.))
+        .child(
+            row().h(px(BAR)).window_drag(true).child(
+                label(title)
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD),
+            ),
+        )
         .child(when(
             move || ui.unsafe_all(),
             || label(UNSAFE).text_color(WARN),
@@ -583,35 +620,37 @@ pub fn window(ui: Ui) -> View {
                     .child(control("重新加载", move || f.load(ui, true)))
             })
         }))
-        .child(
-            row()
-                .child(when(
-                    move || ui.restart_needed.get(),
-                    move || {
-                        row().child(hint("重启会话后生效")).child(
-                            control("重启会话", move || ui.restart())
-                                .disabled(move || ui.ending.get() || f.dirty() || f.busy.get()),
-                        )
-                    },
-                ))
-                .child(view().flex_1())
-                .child(when(
-                    move || f.dirty(),
-                    move || {
-                        control("还原", move || {
-                            f.draft.set(f.saved.get());
-                            f.key_error.set(None);
-                            f.warning.set(None);
-                            f.message.set(None);
-                        })
-                        .disabled(move || f.busy.get())
-                    },
-                ))
-                .child(
-                    control("保存", move || f.save(ui))
-                        .bg(BLUE.opacity(0.12))
-                        .border_color(BLUE.opacity(0.36))
-                        .disabled(move || !f.can_save()),
-                ),
-        )
+        .child(when(
+            move || f.dirty() || f.busy.get() || ui.restart_needed.get(),
+            move || footer(ui),
+        ));
+    view().flex_1().flex_row().bg(BACK).child(nav).child(body)
+}
+
+fn footer(ui: Ui) -> View {
+    let f = ui.settings;
+    row()
+        .child(when(
+            move || ui.restart_needed.get(),
+            move || {
+                row().child(hint("重启会话后生效")).child(
+                    control("重启会话", move || ui.restart())
+                        .disabled(move || ui.ending.get() || f.dirty() || f.busy.get()),
+                )
+            },
+        ))
+        .child(view().flex_1())
+        .child(when(
+            move || f.dirty(),
+            move || {
+                control("还原", move || {
+                    f.draft.set(f.saved.get());
+                    f.key_error.set(None);
+                    f.warning.set(None);
+                    f.message.set(None);
+                })
+                .disabled(move || f.busy.get())
+            },
+        ))
+        .child(primary("保存", move || f.save(ui)).disabled(move || !f.can_save()))
 }

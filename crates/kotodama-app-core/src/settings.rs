@@ -278,7 +278,9 @@ impl Settings {
 pub struct Preferences {
     pub hotkey: String,
     pub launch_at_login: bool,
-    pub show_main: bool,
+    pub show_input: bool,
+    /// Screenshots and remote desktops show the app's windows, too.
+    pub show_in_capture: bool,
     pub window_size: Option<[u32; 2]>,
 }
 
@@ -292,7 +294,8 @@ impl Default for Preferences {
             }
             .into(),
             launch_at_login: false,
-            show_main: true,
+            show_input: true,
+            show_in_capture: false,
             window_size: None,
         }
     }
@@ -344,7 +347,7 @@ impl AppSettings {
         for (key, value) in edits {
             if !matches!(
                 *key,
-                "hotkey" | "launch_at_login" | "show_main" | "window_size"
+                "hotkey" | "launch_at_login" | "show_input" | "show_in_capture" | "window_size"
             ) {
                 return Err(Error::Settings("unknown app preference"));
             }
