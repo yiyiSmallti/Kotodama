@@ -1365,6 +1365,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kotodama-app-core"
+version = "0.1.12"
+dependencies = [
+ "getrandom 0.4.4",
+ "kotodama-client",
+ "kotodama-gateway",
+ "kotodama-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.8.23",
+ "toml_edit 0.22.27",
+ "url",
+]
+
+[[package]]
 name = "kotodama-client"
 version = "0.1.12"
 dependencies = [

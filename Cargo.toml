@@ -6,6 +6,7 @@ members = [
     "crates/kotodama-gateway",
     "crates/kotodama-overlay",
     "crates/kotodama-client",
+    "crates/kotodama-app-core",
     "crates/kotodama-train",
 ]
 
