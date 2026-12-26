@@ -245,7 +245,9 @@ class Model:
         while True:
             api = self.api
             by_api = self._by_api
-            text = prompt if by_api or self._tools == "none" else f"{tool_prompt(self._tool)}\n\n{prompt}"
+            text = prompt
+            if not by_api and self._tools != "none":
+                text = f"{tool_prompt(self._tool, self.model)}\n\n{prompt}"
             body = getattr(self, f"_{api}_body")([base64.b64encode(i).decode() for i in images], text)
             if by_api:
                 body["tools"] = self._tool_param()

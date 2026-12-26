@@ -256,8 +256,19 @@ def coordinates(width: int, height: int, pixel_coords: bool = False) -> str:
     )
 
 
-def tool_prompt(tool: dict) -> str:
-    """For servers that cannot take ``tools``: the prompt Qwen's own template writes."""
+def tool_prompt(tool: dict, model: str = "") -> str:
+    """Describe the same function when native tools are unavailable or disabled."""
+    # A GLM gateway may consume XML tool tags even when the API request
+    # declares no tools, leaving the caller with an empty response.
+    if model.rsplit("/", 1)[-1].lower() == "glm-5.3-flash":
+        return f"""# Computer use
+Function schema:
+{json.dumps(tool)}
+You may answer in plain text. For a function call, write one JSON object on its own line:
+{{"name":"{TOOL_NAME}","arguments":{{}}}}
+Fill the arguments with valid values from the schema. Put any explanation before the JSON.
+Do not use XML tags or Markdown fences."""
+
     return f"""# Tools
 
 You may call one or more functions to assist with the user query.

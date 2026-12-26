@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 
 import pytest
 
@@ -109,6 +110,27 @@ def test_falls_back_to_the_prompt_and_remembers():
     assert "<tools>" in asked[1][2]["messages"][0]["content"][1]["text"]
     with pytest.raises(ApiError):
         ask(Model("http://x/v1", "m", tools="api", post=post))
+
+
+@pytest.mark.parametrize("name", ["glm/glm-5.3-flash", "GLM-5.3-Flash"])
+def test_glm_flash_prompt_requests_bare_json_for_explicit_and_fallback_calls(name):
+    written = '{"name":"computer_use","arguments":' + JSON + "}"
+    refusal = 400, {"error": {"message": "Unsupported parameter: tools"}}
+    for mode in ("auto", "prompt"):
+        post, asked = server(*([refusal] if mode == "auto" else []), chat("Save\n" + written),
+                             chat(written, finish="length"))
+        reply, cut = ask(Model("http://x/v1", name, tools=mode, post=post), 2)
+        assert reply.text == "Save" and [call.action for call in reply.calls] == ["left_click"]
+        assert cut.error and not cut.calls
+        if mode == "auto":
+            native = asked[0][2]
+            assert native["tools"] and native["messages"][0]["content"][1]["text"] == "go"
+        for _, _, body in asked[-2:]:
+            text = body["messages"][0]["content"][1]["text"]
+            assert "tools" not in body and "<tool" not in text
+            assert "JSON" in text and "computer_use" in text and "annotate" in text and text.endswith("go")
+            example = next(line for line in text.splitlines() if line.startswith('{"name":'))
+            assert json.loads(example) == {"name": "computer_use", "arguments": {}}
 
 
 def test_without_tools_the_text_comes_back_as_it_is():
