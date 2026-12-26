@@ -9,6 +9,37 @@ use kotodama_client::UserInput;
 use kotodama_proto::app::{Command, Event, Events, StopBy};
 use kotodama_proto::{ActionResult, GatewayMsg, Point};
 
+/// Preserve the island origin through the same FIFO as typed commands.
+/// Reporting it on the overlay's UI thread would race the stdin reader.
+pub fn island_input(input: UserInput) -> UserInput {
+    match input {
+        UserInput::Stop => UserInput::IslandStop { muted: false },
+        UserInput::Listen(false) => UserInput::IslandStop { muted: true },
+        other => other,
+    }
+}
+
+#[test]
+fn only_island_interrupts_get_an_origin_marker() {
+    assert_eq!(
+        island_input(UserInput::Stop),
+        UserInput::IslandStop { muted: false }
+    );
+    assert_eq!(
+        island_input(UserInput::Listen(false)),
+        UserInput::IslandStop { muted: true }
+    );
+    assert_eq!(
+        island_input(UserInput::Listen(true)),
+        UserInput::Listen(true)
+    );
+    assert_eq!(input(br#"{"type":"stop"}"#).unwrap(), Some(UserInput::Stop));
+    assert_eq!(
+        input(br#"{"type":"listen","on":false}"#).unwrap(),
+        Some(UserInput::Listen(false))
+    );
+}
+
 pub fn input(line: &[u8]) -> anyhow::Result<Option<UserInput>> {
     // Serde also accepts a sequence such as ["quit"] for a tagged enum.
     let line = std::str::from_utf8(line)?;
@@ -188,6 +219,12 @@ impl Watch for App {
     }
     fn sent(&self) {
         self.island.sent();
+    }
+    fn island_stop(&self, muted: bool) {
+        self.events.send(Event::IslandStop { muted });
+    }
+    fn text_after_stop(&self) {
+        self.events.send(Event::TextDispatched);
     }
     fn ended(&self) {
         self.island.ended();

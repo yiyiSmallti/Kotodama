@@ -749,6 +749,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn island_stop_or_mute_cannot_consume_a_follow_up_or_disarm_its_checkpoint() {
+        for (muted, reason) in [(false, "user_stop"), (true, kotodama_proto::STOP_MUTED)] {
+            for late_notice in [false, true] {
+                let (mut worker, session) = connected();
+                worker.update(|s| s.said("旧任务".into()));
+                let notice = || {
+                    Output::Event(
+                        serde_json::from_value(serde_json::json!({
+                            "type": "island_stop", "muted": muted
+                        }))
+                        .unwrap(),
+                    )
+                };
+                if !late_notice {
+                    worker.apply(CLIENT, notice());
+                    assert_eq!(session.snapshot().turn, crate::Turn::Stopped);
+                }
+                let next = Command::Say {
+                    text: "新任务".into(),
+                };
+                session.send(next.clone());
+                assert_eq!(flush(&mut worker).await, [next]);
+                if late_notice {
+                    worker.apply(CLIENT, notice());
+                }
+                worker.apply(
+                    CLIENT,
+                    Output::Event(serde_json::from_str(r#"{"type":"text_dispatched"}"#).unwrap()),
+                );
+                worker.apply(
+                    CLIENT,
+                    Output::Event(Event::ModelText {
+                        text: "过期字幕".into(),
+                        is_final: true,
+                    }),
+                );
+                worker.apply(CLIENT, Output::Event(Event::TurnDone));
+                worker.apply(
+                    CLIENT,
+                    Output::Event(Event::Cancelled {
+                        reason: reason.into(),
+                    }),
+                );
+                let s = session.snapshot();
+                assert_eq!(s.conversation.back().unwrap().text, "新任务");
+                assert_eq!(s.turn, crate::Turn::Waiting);
+                worker.apply(CLIENT, usage(true));
+                let paused = session.snapshot();
+                assert!(paused.budget_paused());
+                assert_eq!(paused.turn, crate::Turn::Waiting);
+                session.continue_budget(&paused, false);
+                assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+                worker.apply(CLIENT, usage(false));
+                worker.apply(
+                    CLIENT,
+                    Output::Event(Event::ModelText {
+                        text: "新答案".into(),
+                        is_final: true,
+                    }),
+                );
+                worker.apply(CLIENT, Output::Event(Event::TurnDone));
+                let s = session.snapshot();
+                assert_eq!(s.turn, crate::Turn::Ended);
+                assert_eq!(s.conversation.back().unwrap().text, "新答案");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_dispatch_receipt_cannot_rearm_an_app_stop() {
+        let (mut worker, session) = connected();
+        session.send(Command::Say {
+            text: "旧任务".into(),
+        });
+        session.send(Command::Stop);
+        assert_eq!(flush(&mut worker).await.len(), 2);
+        worker.apply(
+            CLIENT,
+            Output::Event(serde_json::from_str(r#"{"type":"text_dispatched"}"#).unwrap()),
+        );
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Cancelled {
+                reason: "user_stop".into(),
+            }),
+        );
+        worker.apply(CLIENT, usage(true));
+        assert_eq!(session.snapshot().turn, crate::Turn::Stopped);
+    }
+
+    #[tokio::test]
     async fn a_stop_echo_cannot_swallow_a_fast_typed_follow_up() {
         for (stop, reason) in [
             (Command::Stop, "user_stop"),

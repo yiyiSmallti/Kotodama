@@ -139,6 +139,9 @@ pub struct State {
     // Each local Stop gets one Cancel on the ordered client event pipe.
     // A new Say can be written before those echoes have reached the app.
     pending_stops: Vec<&'static str>,
+    // A client-side stop can be reported after said() has recorded a
+    // follow-up. Only the ordered dispatch receipt can resolve that race.
+    typed_since_app_stop: bool,
     /// Preferences requested in this session, independent of any unsaved settings.
     pub teaching: bool,
     pub model_speed: ModelSpeed,
@@ -271,6 +274,7 @@ impl State {
         self.error = error;
         self.session_id = None;
         self.pending_stops.clear();
+        self.typed_since_app_stop = false;
         self.continuing = false;
         self.cancel_mic_resume();
         self.mic_available = false;
@@ -300,6 +304,7 @@ impl State {
             "/teach" | "/act" | "/speed fast" | "/speed balanced" | "/speed thorough"
         );
         if cmd != "/clear" && !(preference && self.has_retry_notice()) {
+            self.typed_since_app_stop = true;
             self.conversation.retain(|line| line.is_final);
             self.error = None;
             self.turn = Turn::Waiting;
@@ -315,6 +320,11 @@ impl State {
     }
 
     pub(crate) fn stop_turn(&mut self, reason: &'static str) {
+        self.typed_since_app_stop = false;
+        self.expect_cancel(reason);
+    }
+
+    fn expect_cancel(&mut self, reason: &'static str) {
         self.pending_stops.push(reason);
         self.confirmations.clear();
         self.tools.clear();
@@ -567,8 +577,20 @@ impl State {
                 }
             },
             Event::Stopped { by } => {
-                self.stop_turn("physical_takeover");
+                self.expect_cancel("physical_takeover");
                 self.log(format!("stopped by {by:?}"));
+            }
+            Event::IslandStop { muted } => {
+                self.expect_cancel(if muted {
+                    kotodama_proto::STOP_MUTED
+                } else {
+                    "user_stop"
+                });
+            }
+            Event::TextDispatched if self.turn == Turn::Stopped && self.typed_since_app_stop => {
+                // Do not pop pending_stops: older text/confirmations must
+                // still be ignored through the corresponding Cancel.
+                self.turn = Turn::Waiting;
             }
             Event::EscapeOnce => self.log("Press Esc again to stop".into()),
             Event::Cancelled { reason } => {

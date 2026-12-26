@@ -38,6 +38,10 @@ pub trait Watch: Send + Sync {
     fn told(&self, _m: &GatewayMsg) {}
     /// The user typed something for the model.
     fn sent(&self) {}
+    /// A stop or mute arrived through the island, not the app's command pipe.
+    fn island_stop(&self, _muted: bool) {}
+    /// First typed input processed after an island stop or physical takeover.
+    fn text_after_stop(&self) {}
     /// This question no longer needs an answer.
     fn answered(&self, _action_id: &str) {}
     /// The user stopped it with the kill switch.

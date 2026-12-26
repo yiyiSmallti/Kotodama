@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,11 +99,16 @@ struct Display {
     marks: Mutex<Vec<Annotation>>,
     listening: Mutex<Vec<bool>>,
     sent: AtomicUsize,
+    thinking: AtomicBool,
+    island: Mutex<Vec<&'static str>>,
     working: Mutex<Vec<bool>>,
 }
 
 impl Watch for Display {
     fn told(&self, msg: &GatewayMsg) {
+        if matches!(msg, GatewayMsg::Cancel { .. } | GatewayMsg::TurnDone) {
+            self.thinking.store(false, Ordering::SeqCst);
+        }
         if let GatewayMsg::Annotation { annotation } = msg {
             self.marks.lock().unwrap().push(annotation.clone());
         }
@@ -114,7 +119,19 @@ impl Watch for Display {
     }
 
     fn sent(&self) {
+        self.thinking.store(true, Ordering::SeqCst);
         self.sent.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn island_stop(&self, muted: bool) {
+        self.island
+            .lock()
+            .unwrap()
+            .push(if muted { "muted" } else { "stopped" });
+    }
+
+    fn text_after_stop(&self) {
+        self.island.lock().unwrap().push("followup");
     }
 
     fn working(&self, on: bool) {
@@ -428,6 +445,82 @@ async fn budget_resume_keeps_workspace_available_without_enabling_the_microphone
         );
         if mic {
             check_audio(&mut c, 0).await;
+        }
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn island_input_marks_the_first_typed_turn_even_before_cancel_arrives() {
+    for muted in [true, false] {
+        let mut c = Client::with(true, None).await;
+        c.user.send(UserInput::IslandStop { muted }).await.unwrap();
+        let ClientMsg::Stop { reason, .. } = control(&mut c.ws).await else {
+            panic!("missing stop");
+        };
+        assert_eq!(reason.as_deref(), muted.then_some(STOP_MUTED));
+        let cause = if muted { "muted" } else { "stopped" };
+        c.clear("/clear").await;
+        assert_eq!(*c.display.island.lock().unwrap(), [cause]);
+        check_audio(&mut c, if muted { 0 } else { 1234 }).await;
+        for prompt in ["new question", "correction"] {
+            c.user.send(UserInput::Text(prompt.into())).await.unwrap();
+            assert!(matches!(control(&mut c.ws).await,
+                ClientMsg::UserText { text, .. } if text == prompt));
+            assert_eq!(*c.display.island.lock().unwrap(), [cause, "followup"]);
+        }
+        c.deliver(GatewayMsg::Cancel {
+            action_ids: vec![],
+            reason: reason.unwrap_or_else(|| "user_stop".into()),
+        })
+        .await;
+        assert!(
+            c.display.thinking.load(Ordering::SeqCst),
+            "the old cancel hid the new turn's stop control"
+        );
+        c.deliver(GatewayMsg::TurnDone).await;
+        assert!(!c.display.thinking.load(Ordering::SeqCst));
+        c.deliver(usage(true)).await;
+        c.resume().await;
+        assert_eq!(*c.display.island.lock().unwrap(), [cause, "followup"]);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_second_stop_or_pause_disarms_the_deferred_thinking_indicator() {
+    for pause in [false, true] {
+        let mut c = Client::with(true, None).await;
+        c.user.send(UserInput::Stop).await.unwrap();
+        assert!(matches!(control(&mut c.ws).await, ClientMsg::Stop { .. }));
+        c.user
+            .send(UserInput::Text("question".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            control(&mut c.ws).await,
+            ClientMsg::UserText { .. }
+        ));
+        if pause {
+            c.deliver(usage(true)).await;
+        } else {
+            c.user
+                .send(UserInput::IslandStop { muted: true })
+                .await
+                .unwrap();
+            assert!(matches!(control(&mut c.ws).await, ClientMsg::Stop { .. }));
+        }
+        for reason in ["user_stop", if pause { "budget" } else { STOP_MUTED }] {
+            c.deliver(GatewayMsg::Cancel {
+                action_ids: vec![],
+                reason: reason.into(),
+            })
+            .await;
+            assert!(!c.display.thinking.load(Ordering::SeqCst));
+        }
+        if pause {
+            c.resume().await;
+            assert!(c.display.island.lock().unwrap().is_empty());
         }
         c.quit().await;
     }

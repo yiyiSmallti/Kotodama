@@ -151,6 +151,14 @@ pub enum Event {
     Stopped {
         by: StopBy,
     },
+    /// User input from the overlay, ordered with client output. Budget
+    /// muting only changes Mic and must never generate a stop.
+    IslandStop {
+        muted: bool,
+    },
+    /// The client dispatched a new typed turn after an overlay stop or
+    /// physical takeover. Never echo the user's text on this pipe.
+    TextDispatched,
     EscapeOnce,
     Mic {
         available: bool,
