@@ -85,6 +85,27 @@ impl Dialogue {
         !self.private && !self.goal.is_empty()
     }
 
+    // Flash may interpret "reply in digits" literally. This exception is
+    // only for a read-only question, never a step, coordinate or approval.
+    pub fn numeric_answer(&self, raw: &str) -> Option<Reply> {
+        let digits = raw.trim();
+        let request = self.corrections.back().unwrap_or(&self.goal);
+        if !self.guidance
+            || !self.can_resume()
+            || !(1..=32).contains(&digits.len())
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || !["数字", "号码", "编号", "单号", "回执号", "digits", "number"]
+                .iter()
+                .any(|word| request.contains(word))
+        {
+            return None;
+        }
+        Some(Reply {
+            text: digits.to_owned(),
+            ..Default::default()
+        })
+    }
+
     pub fn clear(&mut self) {
         self.goal.clear();
         self.previous = None;

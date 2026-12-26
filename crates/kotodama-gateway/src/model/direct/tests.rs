@@ -556,6 +556,55 @@ fn flash_reassesses_a_one_point_circle_but_does_not_reuse_or_approve_it() {
 }
 
 #[test]
+fn flash_may_give_a_bare_number_only_for_an_explicit_read_only_numeric_answer() {
+    const QUESTION: &str = "只用文字答复\n请计算七加五，回复阿拉伯数字。禁止任何操作。";
+    for (flash, goal, raw, accepted) in [
+        (true, QUESTION, "12", true),
+        (
+            true,
+            "请只用文字回答，数一下有几个，回复数字",
+            " 007 ",
+            true,
+        ),
+        (true, "只告诉我屏幕上的号码", "003821", true),
+        (false, QUESTION, "12", false),
+        (true, "点击按钮后回复数字", "12", false),
+        (true, "只告诉我位置", "12", false),
+        (true, "只告诉我验证码，回复数字", "12", false),
+        (true, QUESTION, "", false),
+        (true, QUESTION, "123456789012345678901234567890123", false),
+        (true, QUESTION, "12e3", false),
+        (true, QUESTION, "[12, 30]", false),
+        (
+            true,
+            QUESTION,
+            "12\n{\"action\":{\"type\":\"click\"}}",
+            false,
+        ),
+    ] {
+        let mut s = session();
+        s.flash = flash;
+        let mut out = vec![];
+        s.frame(frame(1));
+        s.control(input(goal), &mut out).unwrap();
+        let (system, _, _) = prompt(&mut s);
+        let result = s.complete(raw.into(), &mut out);
+        if accepted {
+            result.unwrap();
+            assert!(system.contains("Teaching only"));
+            assert!(matches!(&out[..], [
+                ModelOutput::Text { text, is_final: true }, ModelOutput::TurnDone { .. }
+            ] if text == raw.trim()));
+        } else {
+            assert_eq!(result, Err(dialogue::BAD_REPLY), "{goal} {raw}");
+            assert!(out.is_empty());
+        }
+        assert_eq!(s.steps, 0);
+        assert!(s.request().is_none());
+    }
+}
+
+#[test]
 fn flash_rechecks_bad_format_only_after_completed_ordinary_clicks() {
     const SELECT: &str =
         r#"{"action":{"type":"click","at":{"x":20,"y":40}},"intent":"select_item"}"#;

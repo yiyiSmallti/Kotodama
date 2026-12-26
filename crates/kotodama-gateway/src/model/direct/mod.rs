@@ -555,6 +555,10 @@ impl Session {
             return Ok(());
         };
         let reply = match Reply::parse(&text, self.size, self.teaching || self.dialogue.guidance) {
+            Err(dialogue::BAD_REPLY) if self.flash && self.steps == 0 => self
+                .dialogue
+                .numeric_answer(&text)
+                .ok_or(dialogue::BAD_REPLY)?,
             Err(error) if self.can_recheck(error) => {
                 // Drop the entire rejected proposal. No text, point, action,
                 // intent or approval is carried into this new observation.

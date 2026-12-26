@@ -81,7 +81,10 @@ fn explanation_only(text: &str) -> bool {
 
 pub(super) fn guidance(text: &str) -> bool {
     let lower = text.to_ascii_lowercase().replace('’', "'");
+    let request = text.strip_prefix('请').unwrap_or(text);
     question(&lower)
+        || request.starts_with("只用文字答复")
+        || request.starts_with("只用文字回答")
         || any(
             text,
             &[
@@ -121,6 +124,10 @@ pub(super) fn guidance(text: &str) -> bool {
                 "不要替我",
                 "不许操作",
                 "禁止操作",
+                "禁止任何操作",
+                "不要做任何操作",
+                "不要进行任何操作",
+                "不要实际操作",
             ],
         )
         || any(
