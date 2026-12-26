@@ -308,6 +308,90 @@ fn teaching_and_natural_guidance_only_point_even_if_model_tries_to_act() {
     }
 }
 
+#[test]
+fn null_intent_keeps_read_only_annotations_and_follow_up_context() {
+    // A direct vision model can return null for both unused fields.
+    let raw = json!({
+        "text":"已圈出保存草稿。",
+        "annotations":[{"kind":"circle","points":[{"x":120,"y":50},{"x":300,"y":110}],
+                        "id":"a","text":"","color":"#3399FF","ttl_ms":5000}],
+        "intent":null, "action":null
+    })
+    .to_string();
+    for goal in ["圈出保存草稿", "Find Save"] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input(goal), &mut out).unwrap();
+        prompt(&mut state);
+        state.complete(raw.clone(), &mut out).unwrap();
+        assert!(matches!(&out[..], [
+            ModelOutput::Annotation { annotation, .. },
+            ModelOutput::Text { text, is_final: true },
+            ModelOutput::TurnDone { .. }
+        ] if annotation.kind == AnnotationKind::Circle && text == "已圈出保存草稿。"));
+        state.frame(frame(2));
+        state
+            .control(input("刚才那个按钮移到哪里了？"), &mut out)
+            .unwrap();
+        let (_, next, seq) = prompt(&mut state);
+        assert_eq!(seq, 2);
+        assert_eq!(next["previous_turn_for_reference_only"]["request"], goal);
+        assert_eq!(
+            next["previous_turn_for_reference_only"]["answer"],
+            "已圈出保存草稿。"
+        );
+    }
+}
+
+#[test]
+fn teaching_labels_are_visible_in_chat_without_duplicate_explanations() {
+    let size = Size::new(800, 600);
+    let circle = json!({"kind":"circle","points":[{"x":10,"y":10},{"x":50,"y":30}],
+                        "text":" 工单代号：AB23CD "});
+    let mut raw =
+        json!({"annotations":[{"kind":"clear","text":"stale"},circle,circle],"intent":null});
+    let parse = |v: &Value| Reply::parse(&v.to_string(), size, true).unwrap();
+    assert_eq!(parse(&raw).text, "工单代号：AB23CD");
+    raw["text"] = json!("在中间");
+    assert_eq!(parse(&raw).text, "在中间");
+    for too_long in ["x".repeat(8193), " ".repeat(8193)] {
+        raw["text"] = json!(too_long);
+        assert!(Reply::parse(&raw.to_string(), size, true).is_err());
+    }
+}
+
+#[test]
+fn null_intent_does_not_authorize_actions_or_skip_validation() {
+    let size = Size::new(800, 600);
+    for bad in [
+        r#"{"intent":null,"action":{"type":"click","at":{"x":1,"y":2}}}"#,
+        r#"{"intent":null,"action":{"type":"key","combo":"return"}}"#,
+        r#"{"intent":null,"text":"help","annotation":{"kind":"circle","points":[]}}"#,
+        r#"{"intent":null,"annotation":{"kind":"point","points":[{"x":800,"y":0}]}}"#,
+        r#"{"intent":null,"action":null}"#,
+        r#"{"intent":{},"text":"help"}"#,
+        r#"{"intent":null,"intent":"navigate","text":"help"}"#,
+        r#"{"intent":null,"text":"help","extra":true}"#,
+    ] {
+        assert!(Reply::parse(bad, size, false).is_err(), "{bad}");
+    }
+    let mut state = session();
+    let mut out = vec![];
+    state.frame(frame(1));
+    state.control(input("Click Save"), &mut out).unwrap();
+    prompt(&mut state);
+    state
+        .complete(
+            r#"{"action":{"type":"click","at":{"x":1,"y":2}}}"#.into(),
+            &mut out,
+        )
+        .unwrap();
+    assert!(
+        matches!(&out[..], [ModelOutput::Intent { intent, .. }, ModelOutput::Action { .. }] if intent == "click")
+    );
+}
+
 async fn send(link: &ModelLink, msg: ModelInput) {
     link.input.send(ModelIn::Control(msg)).await.unwrap();
 }

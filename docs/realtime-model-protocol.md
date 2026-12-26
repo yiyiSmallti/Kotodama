@@ -191,6 +191,7 @@ offset size field
 ```
 
 - **教学模式**下只讲解和标注。网关拦截桌面动作，返回 `action_result.status = "blocked"`，工作目录调用也会收到带错误的 `workspace_result`。即使只发了标注，结束本轮时也要发 `turn_done`。
+- 直连 Chat Completions 的单步 JSON 在没有动作时可省略 `intent` 或返回 `"intent": null`。有可执行动作时，显式的空值会使本步被拒绝。直连和配套 Python 桥接在教学时优先使用正文，正文留空时会提取经过校验的标注文字，忽略清除指令并去掉重复内容。
 - **模型速度**可选 `fast`（快速）、`balanced`（均衡）、`thorough`（深入）。Python 桥接分别尝试低推理强度、保留原配置、尝试高推理强度。具体效果取决于后端。鼠标和键盘的操作节奏由客户端的 `action_speed` 单独控制。
 
 用户可单独输入 `/teach` 开启教学，输入 `/act` 退出教学并沿用当前权限，或用 `/speed fast`、`/speed balanced`、`/speed thorough` 调整速度。

@@ -419,8 +419,9 @@ impl Session {
             return Ok(());
         };
         let reply = Reply::parse(&text, self.size, self.teaching || self.dialogue.guidance)?;
+        let intent = reply.intent.unwrap_or_default();
         if self.dialogue.quotes_instructions(&reply.text)
-            || self.dialogue.quotes_instructions(&reply.intent)
+            || self.dialogue.quotes_instructions(&intent)
             || reply.annotations.iter().any(|mark| {
                 self.dialogue.quotes_instructions(&mark.id)
                     || self.dialogue.quotes_instructions(&mark.text)
@@ -431,7 +432,7 @@ impl Session {
         }
         if reply.action.is_none() {
             self.dialogue.answered(&reply.text);
-        } else if reply.intent == "sensitive_input"
+        } else if intent == "sensitive_input"
             || matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }))
             || context::private(&reply.text)
         {
@@ -465,7 +466,7 @@ impl Session {
                 frame,
             };
             out.push(ModelOutput::Intent {
-                intent: reply.intent,
+                intent,
                 after_interrupt,
             });
             out.push(ModelOutput::Action {

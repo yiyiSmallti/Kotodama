@@ -33,7 +33,7 @@ MARKS = """Use computer_use action "annotate" with annotation={kind,points:[[x,y
 to guide the user without touching the desktop. Kinds: point or note (one point, note needs text),
 circle or highlight (opposite corners), arrow (start and end), draw (2-128 points), clear (no points).
 An id replaces an earlier mark; clear with no id clears all. Use current image coordinates only.
-Color is optional #RRGGBB. A short explanation should make sense even if the overlay is unavailable."""
+Color is optional #RRGGBB. Put the answer in the reply text so it makes sense even without the overlay."""
 
 
 # An explicit walkthrough is the only case that keeps calling the model
@@ -81,6 +81,11 @@ def _read_hint(agent, frame, reply):
             marks.append(to_annotation(call, lambda x, y: agent.to_px(x, y, frame.width, frame.height)))
         except (TypeError, ValueError, OverflowError):
             return None
+    if not explanation.strip():
+        # A vision model may put the entire answer in a circle's label.
+        # Only notes paint their text, and chat may have no overlay at all.
+        labels = (m["text"].strip() for m in marks if m["kind"] != "clear")
+        explanation = "\n".join(dict.fromkeys(label for label in labels if label))
     return (marks, explanation, done) if marks or explanation else None
 
 

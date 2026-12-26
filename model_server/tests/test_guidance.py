@@ -107,6 +107,30 @@ def test_clear_and_mark_are_not_input_or_a_reason_to_loop():
     play(brain, scenario)
 
 
+def test_annotation_label_becomes_a_visible_answer_only_when_needed():
+    label = "工单代号：AB23CD"
+    circle = Call("annotate", {"annotation": {
+        "kind": "circle", "points": [[210, 280], [550, 610]], "text": label,
+    }})
+    clear = Call("annotate", {"annotation": {"kind": "clear", "text": "stale"}})
+    brain = Script(Reply(calls=[clear, circle, circle]), Reply("在中间", [circle]))
+
+    async def scenario(show, gw, _):
+        await show(screen())
+        await gw.send(type="preferences", teaching=True, model_speed="balanced")
+        await gw.send(type="user_text", text="请读出工单代号")
+        first = await through_done(gw)
+        assert [e["type"] for e in first] == ["annotation", "annotation", "annotation", "text"]
+        assert first[-1]["text"] == label and first[-1]["is_final"]
+        await gw.send(type="user_text", text="刚才那个代号在哪里？")
+        mark, answer = await through_done(gw)
+        assert label in brain.prompts[-1]
+        assert mark["annotation"]["kind"] == "circle"
+        assert answer["text"] == "在中间"
+
+    play(brain, scenario)
+
+
 def test_budget_continue_waits_for_fresh_frame_and_preserves_goal():
     brain = Script((60, DONE), Reply("done"))
 
