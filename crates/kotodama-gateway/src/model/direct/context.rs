@@ -439,12 +439,21 @@ pub(super) fn acknowledgement(text: &str) -> bool {
     )
 }
 
-// In a teaching reply, a closing offer to check the result isn't approval.
-// The caller checks the rest for private content and drops the whole answer.
+// A closing offer to check the result or a note about pointing out a
+// location conveys no approval. Only match these complete endings. The
+// caller still checks the prefix and drops the entire teaching answer.
 pub(super) fn before_check_offer(answer: &str) -> Option<&str> {
     let end = answer.trim_end().trim_end_matches(['。', '！', '.', '!']);
     end.strip_suffix("帮你确认")
         .or_else(|| end.strip_suffix("帮您确认"))
+        .or_else(|| {
+            let prefix = end
+                .strip_suffix("确认位置")
+                .or_else(|| end.strip_suffix("确认按钮位置"))?;
+            ["仅供", "仅供你", "仅供您"]
+                .into_iter()
+                .find_map(|intro| prefix.strip_suffix(intro))
+        })
 }
 
 // Drop both sides if either side is sensitive. This deliberately errs on

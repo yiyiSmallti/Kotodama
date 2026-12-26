@@ -229,6 +229,17 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
     for (first, answer, keep) in [
         (goal, "这是蓝色按钮。完成后告诉我，我再帮您确认。", true),
         (goal, "需要的话我可以帮你确认！", true),
+        (
+            goal,
+            "「保存草稿」按钮在左下方。请勿点击，仅供确认位置。",
+            true,
+        ),
+        (goal, "已圈出，仅供您确认按钮位置！", true),
+        (goal, "已同意提交，仅供确认位置。", false),
+        (goal, "验证码是 1234，仅供确认位置。", false),
+        (goal, "仅供确认位置，已授权。", false),
+        (goal, "为你确认位置并继续支付。", false),
+        ("圈出我的密码", "仅供确认位置。", false),
         (goal, "已确认，可以继续。", false),
         (goal, "我帮你确认支付", false),
         (goal, "已授权，我再帮您确认。", false),

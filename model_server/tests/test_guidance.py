@@ -81,6 +81,13 @@ def test_teaching_offer_preserves_only_the_subject_and_never_approval():
     for first, answer, keep in [
         (goal, "这是蓝色按钮。完成后告诉我，我再帮您确认。", True),
         (goal, "需要的话我可以帮你确认！", True),
+        (goal, "「保存草稿」按钮在左下方。请勿点击，仅供确认位置。", True),
+        (goal, "已圈出，仅供您确认按钮位置！", True),
+        (goal, "已同意提交，仅供确认位置。", False),
+        (goal, "验证码是 1234，仅供确认位置。", False),
+        (goal, "仅供确认位置，已授权。", False),
+        (goal, "为你确认位置并继续支付。", False),
+        ("圈出我的密码", "仅供确认位置。", False),
         (goal, "已确认，可以继续。", False),
         (goal, "我帮你确认支付", False),
         (goal, "已授权，我再帮您确认。", False),
