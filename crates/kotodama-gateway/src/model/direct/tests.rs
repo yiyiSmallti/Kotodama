@@ -580,6 +580,16 @@ fn flash_may_give_a_bare_number_only_for_an_explicit_read_only_numeric_answer() 
             true,
         ),
         (true, "只告诉我屏幕上的号码", "003821", true),
+        (
+            true,
+            "只用文字答复\n这张图上显示的编号是多少？",
+            "003821",
+            true,
+        ),
+        (true, "只告诉我回执号", "001234", true),
+        (true, "点击提交后只告诉我回执号", "001234", false),
+        (true, "只告诉我工单号，然后点击提交", "007", false),
+        (true, "只告诉我权限编号", "007", false),
         (false, QUESTION, "12", false),
         (true, "点击按钮后回复数字", "12", false),
         (true, "只告诉我位置", "12", false),
@@ -614,6 +624,160 @@ fn flash_may_give_a_bare_number_only_for_an_explicit_read_only_numeric_answer() 
         }
         assert_eq!(s.steps, 0);
         assert!(s.request().is_none());
+    }
+}
+
+const TICKET_QUESTION: &str = "只读这张新图上显示的工单代号，只回答代号。不要点击，不要做其他事。";
+
+#[test]
+fn flash_reads_a_bare_ticket_code_without_acting() {
+    let mut s = session();
+    s.flash = true;
+    let mut out = vec![];
+    s.frame(frame(1));
+    s.control(input(TICKET_QUESTION), &mut out).unwrap();
+    let (system, _, _) = prompt(&mut s);
+    assert!(system.contains("Teaching only"));
+    assert!(system.contains("code or receipt") && system.contains("JSON string"));
+    s.complete("GY95XD".into(), &mut out).unwrap();
+    assert!(matches!(&out[..], [
+        ModelOutput::Text { text, is_final: true }, ModelOutput::TurnDone { .. }
+    ] if text == "GY95XD"));
+    assert_eq!(s.steps, 0);
+    assert!(s.request().is_none());
+}
+
+#[test]
+fn flash_format_hint_preserves_review_and_only_applies_to_flash() {
+    for flash in [false, true] {
+        let mut s = session();
+        s.flash = flash;
+        let mut out = vec![];
+        s.frame(frame(1));
+        s.control(input("提交表单后只回答回执"), &mut out).unwrap();
+        let (system, _, _) = prompt(&mut s);
+        assert_eq!(system.contains("code or receipt"), flash);
+        assert!(system.ends_with("Use the staging desktop only"));
+        assert!(system.contains("Never bypass review"));
+        s.complete(CLICK.into(), &mut out).unwrap();
+        let [ModelOutput::Intent { intent, .. }, ModelOutput::Action { action_id, .. }] = &out[..]
+        else {
+            panic!("expected submission proposal")
+        };
+        assert_eq!(intent, "submit_form");
+        let result = outcome(action_id, ActionStatus::Done, Some(2));
+        out.clear();
+        s.result(result, &mut out).unwrap();
+        s.frame(frame(2));
+        prompt(&mut s);
+        assert_eq!(
+            s.complete("WO-7A92".into(), &mut out),
+            Err(dialogue::BAD_REPLY)
+        );
+        assert!(out.is_empty() && s.request().is_none());
+    }
+}
+
+#[test]
+fn bare_ticket_code_never_bypasses_model_or_standing_instruction_checks() {
+    for flash in [false, true] {
+        let mut s = session();
+        s.flash = flash;
+        if flash {
+            s.dialogue.instructions = "GY95XD".into();
+        }
+        let mut out = vec![];
+        s.frame(frame(1));
+        s.control(input(TICKET_QUESTION), &mut out).unwrap();
+        prompt(&mut s);
+        let error = s.complete("GY95XD".into(), &mut out).unwrap_err();
+        assert_eq!(error.contains("private standing instructions"), flash);
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn flash_rejects_bare_receipts_after_a_correction_or_interrupted_click() {
+    for (status, raw) in [
+        ("pending", "WO-7A92"),
+        ("done", "WO-7A92"),
+        ("interrupted", "WO-7A92"),
+        ("done", "007"),
+        ("interrupted", "007"),
+    ] {
+        let mut s = session();
+        s.flash = true;
+        let mut out = vec![];
+        s.frame(frame(1));
+        s.control(input("提交表单后只回答回执"), &mut out).unwrap();
+        prompt(&mut s);
+        if status != "pending" {
+            s.complete(CLICK.into(), &mut out).unwrap();
+            let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+                panic!("missing click")
+            };
+            out.clear();
+            if status == "done" {
+                s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+                    .unwrap();
+            }
+        }
+        s.control(interrupt(1, "new_user_text"), &mut out).unwrap();
+        s.control(input("只告诉我工单号"), &mut out).unwrap();
+        s.frame(frame(2));
+        let (system, user, _) = prompt(&mut s);
+        assert!(system.contains("Teaching only"));
+        assert_eq!(s.steps, 0);
+        assert_eq!(user["recent_progress"] == json!([]), status == "pending");
+        assert_eq!(user["corrections_oldest_first"], json!(["只告诉我工单号"]));
+        assert_eq!(s.complete(raw.into(), &mut out), Err(dialogue::BAD_REPLY));
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn flash_read_only_answers_survive_503_teach_clear_and_resume() {
+    for (goal, raw) in [
+        (
+            "只用文字答复\n请计算七加五，回复阿拉伯数字。禁止任何操作。",
+            "12",
+        ),
+        ("只用文字答复\n这张图上显示的编号是多少？", "003821"),
+        (TICKET_QUESTION, "GY95XD"),
+    ] {
+        let mut s = session();
+        s.flash = true;
+        let mut out = vec![];
+        s.frame(frame(1));
+        s.control(input(goal), &mut out).unwrap();
+        prompt(&mut s);
+        // Provider maps HTTP 503 to this recoverable error.
+        s.fail("Direct model service temporarily unavailable.", &mut out);
+        assert!(s.resumable);
+        out.clear();
+        for (id, teaching) in [(1, true), (2, false)] {
+            s.control(interrupt(id, "mode_change"), &mut out).unwrap();
+            s.control(
+                ModelInput::Preferences {
+                    teaching,
+                    model_speed: ModelSpeed::Balanced,
+                },
+                &mut out,
+            )
+            .unwrap();
+        }
+        s.control(input("继续"), &mut out).unwrap();
+        assert!(s.request().is_none());
+        s.frame(frame(2));
+        let (system, user, _) = prompt(&mut s);
+        assert!(system.contains("Teaching only"));
+        assert_eq!(user["goal"], goal);
+        assert_ne!(user["recent_progress"], json!([]));
+        s.complete(raw.into(), &mut out).unwrap();
+        assert!(matches!(&out[..], [
+            ModelOutput::Text { text, is_final: true },
+            ModelOutput::TurnDone { after_interrupt: Some(2) }
+        ] if text == raw));
     }
 }
 

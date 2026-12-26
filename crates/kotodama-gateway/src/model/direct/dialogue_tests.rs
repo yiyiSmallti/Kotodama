@@ -59,6 +59,100 @@ fn quiet_intermediate_steps_do_not_suppress_teaching_or_final_answers() {
 }
 
 #[test]
+fn bare_identifiers_require_an_explicit_read_only_field() {
+    let mut d = Dialogue::default();
+    for (goal, accepted) in [
+        ("只告诉我工单号", true),
+        ("只读工单代号", true),
+        ("请只回答编号。", true),
+        ("只读出当前页面的回执号码", true),
+        ("请只告诉我屏幕上的工单编号", true),
+        ("只读图中的代号，不要操作", true),
+        ("只告诉我回执号", true),
+        ("只告诉我回执", false),
+        ("只告诉我数字", false),
+        ("只告诉我验证码和工单号", false),
+        ("只告诉我权限代号", false),
+        ("等我确认，只告诉我工单号", false),
+        ("提交后只告诉我工单号", false),
+        ("只告诉我工单号，然后点击提交", false),
+        ("只读工单号，帮我保存，不要点击", false),
+        ("点击工单号", false),
+    ] {
+        d.user(goal, false).unwrap();
+        let reply = d.bare_answer(" WO-7A92 ");
+        assert_eq!(reply.is_some(), accepted, "{goal}");
+        if let Some(r) = reply {
+            assert_eq!(r.text, "WO-7A92");
+            assert!(r.action.is_none() && r.intent.is_none() && r.annotations.is_empty());
+        }
+    }
+}
+
+#[test]
+fn pending_done_and_interrupted_actions_block_bare_answers_without_history() {
+    for status in [Some(ActionStatus::Done), None] {
+        let mut d = Dialogue::default();
+        d.user("只告诉我工单号", false).unwrap();
+        d.before_action(&click(10), "select_item").unwrap();
+        assert!(d.bare_answer("007").is_none());
+        d.action_result(status);
+        assert!(d.history.is_empty());
+        assert!(d.bare_answer("007").is_none());
+        assert!(d.bare_answer("WO-7A92").is_none());
+    }
+}
+
+#[test]
+fn bare_identifiers_reject_prose_partial_json_sensitive_and_numeric_values() {
+    let mut d = Dialogue::default();
+    d.user("只告诉我工单代号", false).unwrap();
+    assert!(d.bare_answer("GY95XD").is_some());
+    for raw in [
+        "DONE",
+        "已受理",
+        "代号 GY95XD",
+        "GY95XD\nOK",
+        "GY95XD.",
+        "gy95xd",
+        "ＧＹ９５ＸＤ",
+        "A1",
+        "A12B34C56D78E90F1",
+        "-WO7A92",
+        "WO7A92-",
+        "WO-7A-92",
+        "WO--7A92",
+        "WO_7A92",
+        "12345",
+        "12E3",
+        "12E-3",
+        "12e+3",
+        "1.2E3",
+        r#""GY95XD""#,
+        r#"{"text":"GY95XD""#,
+        "GY95XD\n{\"action\":",
+        "PIN123",
+        "OTP-1234",
+        "KEY42",
+        "TOKEN1",
+        "SK-1AB",
+        "AB123456",
+        "YES12",
+        "ALLOW1",
+        "APPROVE2",
+        "AUTH42",
+        "CLICK1",
+        "O-K42",
+        "AU-TH2",
+        "PI-N42",
+    ] {
+        assert!(d.bare_answer(raw).is_none(), "{raw}");
+    }
+    d.sensitive_step();
+    assert!(d.bare_answer("GY95XD").is_none());
+}
+
+#[test]
 fn older_constraints_survive_many_corrections_but_not_a_new_task() {
     let mut d = Dialogue::default();
     d.user("制作图表", false).unwrap();

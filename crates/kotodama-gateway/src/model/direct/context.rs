@@ -79,10 +79,61 @@ fn explanation_only(text: &str) -> bool {
     )
 }
 
+// Match whole read-only clauses. An identifier mentioned in a request to
+// click, submit or report a result is not enough, even in teaching mode.
+pub(super) fn identifier_question(goal: &str) -> bool {
+    let mut asked = false;
+    for clause in goal.split(['，', ',', '。', '.', '？', '?', '\n']) {
+        let clause = clause.trim().trim_start_matches('请');
+        if matches!(
+            clause,
+            "" | "不要点击"
+                | "不要点"
+                | "不要操作"
+                | "不要做其他事"
+                | "禁止任何操作"
+                | "只用文字答复"
+                | "只用文字回答"
+        ) {
+            continue;
+        }
+        let Some(target) = [
+            "只读出",
+            "只读",
+            "只告诉我",
+            "只回答",
+            "只回复",
+            "只用文字回答",
+            "只答",
+        ]
+        .into_iter()
+        .find_map(|prefix| clause.strip_prefix(prefix)) else {
+            return false;
+        };
+        let field = target.trim_start_matches("这张").trim_start_matches("当前");
+        let field = ["屏幕", "页面", "截图", "图片", "新图", "图"]
+            .into_iter()
+            .find_map(|place| field.strip_prefix(place))
+            .unwrap_or(field)
+            .trim_start_matches(['上', '中'])
+            .trim_start_matches("显示")
+            .trim_start_matches('的');
+        if !matches!(
+            field,
+            "代号" | "编号" | "单号" | "工单代号" | "工单号" | "工单编号" | "回执号" | "回执号码"
+        ) {
+            return false;
+        }
+        asked = true;
+    }
+    asked
+}
+
 pub(super) fn guidance(text: &str) -> bool {
     let lower = text.to_ascii_lowercase().replace('’', "'");
     let request = text.strip_prefix('请').unwrap_or(text);
     question(&lower)
+        || identifier_question(text)
         || request.starts_with("只用文字答复")
         || request.starts_with("只用文字回答")
         || any(
