@@ -475,9 +475,8 @@ pub(super) fn acknowledgement(text: &str) -> bool {
 }
 
 // A closing offer to check the result or a note about pointing out a
-// location conveys no approval. Only match these complete endings. The
-// caller still checks the prefix and drops the entire teaching answer.
-pub(super) fn before_check_offer(answer: &str) -> Option<&str> {
+// location conveys no approval. Only match these complete endings.
+fn before_check_offer(answer: &str) -> Option<&str> {
     let end = answer.trim_end().trim_end_matches(['。', '！', '.', '!']);
     end.strip_suffix("帮你确认")
         .or_else(|| end.strip_suffix("帮您确认"))
@@ -489,6 +488,32 @@ pub(super) fn before_check_offer(answer: &str) -> Option<&str> {
                 .into_iter()
                 .find_map(|intro| prefix.strip_suffix(intro))
         })
+}
+
+// Some teaching replies ask the user to check and click for themselves.
+// Retain only the user's subject. Screen both sides of the matched 确认
+// so another confirmation or sensitive material still vetoes the reference.
+pub(super) fn subject_only(answer: &str) -> bool {
+    if let Some(prefix) = before_check_offer(answer) {
+        return !private(prefix);
+    }
+    let Some((prefix, suffix)) = answer.split_once("确认") else {
+        return false;
+    };
+    let Some(next) = suffix
+        .strip_prefix("无误")
+        .unwrap_or(suffix)
+        .strip_prefix('后')
+    else {
+        return false;
+    };
+    let next = next.strip_prefix('再').unwrap_or(next);
+    ["请", "请您", "请先", "请您先"]
+        .iter()
+        .any(|s| prefix.ends_with(s))
+        && (next.starts_with("自行点击") || next.starts_with("手动点击"))
+        && !private(prefix)
+        && !private(suffix)
 }
 
 // Drop both sides if either side is sensitive. This deliberately errs on

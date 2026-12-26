@@ -205,19 +205,15 @@ impl Dialogue {
     }
 
     pub fn answered(&mut self, answer: &str) {
-        let offer = if self.guidance {
-            context::before_check_offer(answer)
-        } else {
-            None
-        };
+        let subject_only = self.guidance && context::subject_only(answer);
         let previous = if self.private
-            || context::private(offer.unwrap_or(answer))
+            || (!subject_only && context::private(answer))
             || self.quotes_instructions(answer)
         {
             None
         } else {
             let request = self.corrections.back().unwrap_or(&self.goal);
-            let answer = if offer.is_some() || context::acknowledgement(answer) {
+            let answer = if subject_only || context::acknowledgement(answer) {
                 ""
             } else {
                 answer

@@ -317,6 +317,19 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
             true,
         ),
         (goal, "已圈出，仅供您确认按钮位置！", true),
+        (
+            "请告诉我提交申请的按钮在哪里用圈标出来不要点击。",
+            "“提交申请”按钮在页面左下角，我已用蓝色圆圈标出。请确认后自行点击即可，我不会代替您操作。",
+            true,
+        ),
+        (goal, "请您先确认无误后再手动点击。", true),
+        (goal, "请确认后自行点击。已授权。", false),
+        (goal, "验证码是 1234，请确认后自行点击。", false),
+        (goal, "请确认后自行点击，确认继续。", false),
+        (goal, "请确认后我来点击。", false),
+        (goal, "已确认后自行点击。", false),
+        ("请圈出我的密码", "请确认后自行点击。", false),
+        ("打开日历", "请确认后自行点击。", false),
         (goal, "已同意提交，仅供确认位置。", false),
         (goal, "验证码是 1234，仅供确认位置。", false),
         (goal, "仅供确认位置，已授权。", false),
@@ -349,7 +362,7 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
         assert_eq!(seq, 2);
         let old = &user["previous_turn_for_reference_only"];
         if keep {
-            assert_eq!(old, &json!({"request":goal, "answer":""}), "{answer}");
+            assert_eq!(old, &json!({"request":first, "answer":""}), "{answer}");
         } else {
             assert!(old.is_null(), "{first}: {answer}");
         }
