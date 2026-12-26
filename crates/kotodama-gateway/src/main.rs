@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use kotodama_gateway::{serve, GatewaySettings};
+use kotodama_gateway::{serve_until, GatewaySettings};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 /// Low-latency vision + voice gateway for realtime computer-use models.
 ///
@@ -50,6 +51,21 @@ struct Args {
     /// Delay between outputs of the mock model [default: 30].
     #[arg(long)]
     mock_step_ms: Option<u64>,
+    /// Quit when standard input closes. For a program that starts this one: if it holds the other
+    /// end of the pipe, its end is ours, too, even if it crashes.
+    #[arg(long)]
+    quit_on_eof: bool,
+}
+
+/// Waits for the end of standard input.
+async fn eof() {
+    let (tell, ended) = oneshot::channel();
+    // Not with tokio: a read that cannot be interrupted would keep the runtime from shutting down.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = tell.send(());
+    });
+    let _ = ended.await;
 }
 
 fn settings(args: &Args) -> anyhow::Result<(GatewaySettings, Option<PathBuf>)> {
@@ -104,8 +120,15 @@ async fn main() -> anyhow::Result<()> {
     let cfg = s.session_config()?;
 
     let listener = TcpListener::bind(&s.listen).await?;
+    let stop = async {
+        if !args.quit_on_eof {
+            std::future::pending::<()>().await;
+        }
+        eof().await;
+        tracing::info!("standard input closed: stopping");
+    };
     tokio::select! {
-        r = serve(listener, cfg) => r,
+        r = serve_until(listener, cfg, stop) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
     }
 }

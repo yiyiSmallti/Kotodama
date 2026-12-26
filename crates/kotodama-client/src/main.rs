@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
@@ -100,7 +101,15 @@ struct Args {
     /// The opposite, which is the default.
     #[arg(long, conflicts_with = "no_kill_switch")]
     kill_switch: bool,
+    /// Quit when standard input closes, also with the overlay open. For a program that starts this
+    /// one: if it holds the other end of the pipe, its end is ours, too, even if it crashes.
+    #[arg(long)]
+    quit_on_eof: bool,
 }
+
+/// How long the session may take to end in order after the program that started us is gone. More
+/// than [`run`] allows itself for giving back the user's keys.
+const LAST_WORDS: Duration = Duration::from_secs(6);
 
 /// File settings with the flags that were given applied on top.
 fn settings(args: &Args) -> anyhow::Result<(ClientSettings, Option<PathBuf>)> {
@@ -387,8 +396,18 @@ async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>, pending: Arc<Pe
     }
 }
 
-/// Hears what the user types. `quit`: the end of the input ends the program.
-fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, quit: bool) {
+/// What the end of the input means.
+#[derive(Clone, Copy, PartialEq)]
+enum Eof {
+    /// Nothing; there are other ways to quit.
+    Ignore,
+    Quit,
+    /// Nobody is left to notice if we hang.
+    QuitForSure,
+}
+
+/// Hears what the user types.
+fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, eof: Eof) {
     for line in std::io::stdin().lines() {
         let Ok(line) = line else { break };
         let line = line.trim();
@@ -419,7 +438,14 @@ fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, quit: bool) {
             return;
         }
     }
-    if quit {
+    if eof == Eof::QuitForSure {
+        std::thread::spawn(|| {
+            std::thread::sleep(LAST_WORDS);
+            tracing::warn!("the session does not end; leaving anyway");
+            std::process::exit(1);
+        });
+    }
+    if eof != Eof::Ignore {
         let _ = user.blocking_send(UserInput::Quit);
     }
 }
@@ -547,8 +573,13 @@ fn main() -> anyhow::Result<()> {
     rt.spawn(report(ev_rx, pending.clone()));
     {
         // Reading cannot be interrupted, so nobody waits for this thread.
-        let (user, pending, quit) = (user.clone(), pending.clone(), stage.is_none());
-        std::thread::spawn(move || listen(user, pending, quit));
+        let (user, pending) = (user.clone(), pending.clone());
+        let eof = match (cli.quit_on_eof, &stage) {
+            (true, _) => Eof::QuitForSure,
+            (false, None) => Eof::Quit,
+            (false, Some(_)) => Eof::Ignore,
+        };
+        std::thread::spawn(move || listen(user, pending, eof));
     }
     quit_when_told(&user);
 

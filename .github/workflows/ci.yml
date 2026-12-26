@@ -45,7 +45,7 @@ jobs:
           cargo clippy -p kotodama-client -p kotodama-overlay -p kotodama-gateway -p kotodama-train \
             --features kotodama-client/native,kotodama-client/mic,kotodama-client/speaker,kotodama-client/overlay,kotodama-client/kill-switch \
             --all-targets -- -D warnings
-      - run: cargo test -p kotodama-client -p kotodama-gateway --test wss --test closing
+      - run: cargo test -p kotodama-client -p kotodama-gateway --test wss --test closing --test orphan
         if: ${{ !cancelled() }}
       - run: cargo test -p kotodama-client -p kotodama-overlay --features kotodama-client/native,kotodama-client/overlay --lib
         if: ${{ !cancelled() }}
