@@ -567,6 +567,7 @@ class FakeBench:
         self.waiting: str | None = None
         self.untold: list[str] = []
         self.statuses: dict[str, str] = {}
+        self.applied = 0
         self.calls: list[tuple[str, dict]] = []
         self.ended: str | None = None
 
@@ -582,9 +583,18 @@ class FakeBench:
             threading.Thread(target=part, daemon=True).start()
 
     def capture(self) -> None:
-        t, out = self.now(), io.BytesIO()
-        self.game.draw(t).save(out, "PNG")
         with self.news:
+            revision = self.applied
+            t = self.now()
+            image = self.game.draw(t)
+        out = io.BytesIO()
+        image.save(out, "PNG")
+        with self.news:
+            # An action may have finished and its result already reached
+            # the player during PNG encoding. Never number the pre-action
+            # image as the next frame after that result.
+            if self.applied != revision:
+                return
             self.newest = (t, out.getvalue())
             while self.messages and self.messages[0][0] <= t:
                 self.untold.append(f"MESSAGE FROM THE USER ({t:.1f} s into the episode): {self.messages.pop(0)[1]}")
@@ -607,12 +617,14 @@ class FakeBench:
                     return
                 name, self.waiting = self.waiting, None
             time.sleep(self.takes_s)
-            self.game.do(self.now(), self.actions[name])
             with self.news:
+                self.game.do(self.now(), self.actions[name])
                 self.settle(name, "applied")
 
     def settle(self, name: str, status: str) -> None:
         self.statuses[name] = status
+        if status == "applied":
+            self.applied += 1
         said = json.dumps(self.actions[name], sort_keys=True)
         self.untold.append(f"Result of action {name} {said}: {status}.")
         self.news.notify_all()
