@@ -10,8 +10,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
 use kotodama_media::{encode_jpeg, RawFrame};
 use kotodama_proto::{
-    AudioChunk, AudioFormat, ClientMsg, GatewayMsg, MediaPacket, Size, StreamConfig,
-    StreamGeometry, VideoFrame, PROTOCOL_VERSION,
+    Action, ActionResult, ActionStatus, AudioChunk, AudioFormat, ClientMsg, GatewayMsg,
+    MediaPacket, MouseButton, Point, Size, StreamConfig, StreamGeometry, VideoFrame,
+    PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -21,6 +22,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 const WAIT: Duration = Duration::from_secs(10);
 const SIZE: Size = Size::new(64, 48);
+const SUBMISSION: &str = "提交申请";
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct Gateway {
@@ -60,13 +62,25 @@ impl Drop for Gateway {
 }
 
 async fn start(transcribe: bool) -> (Gateway, TcpListener, Ws) {
+    start_with_budget(transcribe, 0).await
+}
+
+async fn start_with_budget(transcribe: bool, tokens: u64) -> (Gateway, TcpListener, Ws) {
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = tempfile::NamedTempFile::new().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kotodama-gateway"));
     // No inherited credentials, proxy settings or per-user transcription opt-in.
     cmd.env_clear().env("RUST_LOG", "error");
+    if tokens > 0 {
+        cmd.arg("--budget-tokens").arg(tokens.to_string());
+    }
     if transcribe {
         cmd.env("KOTODAMA_TRANSCRIPTION_MODEL", "synthetic-asr");
+    } else {
+        // macOS auto mode now uses on-device dictation. Test the disabled
+        // mode explicitly, including when an API model is inherited.
+        cmd.args(["--speech-language", "off"])
+            .env("KOTODAMA_TRANSCRIPTION_MODEL", "must-not-upload");
     }
     let mut child = cmd
         .args([
@@ -132,12 +146,18 @@ async fn send(ws: &mut Ws, msg: ClientMsg) {
 }
 
 async fn next(ws: &mut Ws) -> GatewayMsg {
+    next_event(ws, false).await
+}
+
+async fn next_event(ws: &mut Ws, include_running_usage: bool) -> GatewayMsg {
     timeout(WAIT, async {
         loop {
             let msg = ws.next().await.unwrap().unwrap();
             let event = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-            if !matches!(event, GatewayMsg::Usage { paused: false, .. }) {
-                return event;
+            match event {
+                GatewayMsg::BudgetNotice { .. } => continue,
+                GatewayMsg::Usage { paused: false, .. } if !include_running_usage => continue,
+                _ => return event,
             }
         }
     })
@@ -259,11 +279,15 @@ async fn recording(ws: &mut Ws, api: &TcpListener, pcm: &[u8]) -> TcpStream {
 }
 
 async fn screen(ws: &mut Ws, ts_us: u64) -> String {
-    let frame = RawFrame::solid(SIZE.width, SIZE.height, [20, 60, 180]);
+    screen_at(ws, 1, ts_us, [20, 60, 180]).await
+}
+
+async fn screen_at(ws: &mut Ws, seq: u32, ts_us: u64, color: [u8; 3]) -> String {
+    let frame = RawFrame::solid(SIZE.width, SIZE.height, color);
     let jpeg = encode_jpeg(&frame.to_rgb_scaled(SIZE), 85);
     let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg));
     let packet = MediaPacket::Video(VideoFrame {
-        seq: 1,
+        seq,
         ts_us,
         width: SIZE.width as u16,
         height: SIZE.height as u16,
@@ -275,7 +299,7 @@ async fn screen(ws: &mut Ws, ts_us: u64) -> String {
     url
 }
 
-async fn vision(ws: &mut Ws, api: &TcpListener, goal: &str, url: &str) {
+async fn vision_request(api: &TcpListener, goal: &str, url: &str) -> (TcpStream, Value) {
     let (stream, content_type, body) = post(api, "chat/completions").await;
     assert_eq!(content_type, "application/json");
     let req: Value = serde_json::from_slice(&body).unwrap();
@@ -286,6 +310,11 @@ async fn vision(ws: &mut Ws, api: &TcpListener, goal: &str, url: &str) {
     let prompt: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(prompt["goal"], goal);
     assert_eq!(content[1]["image_url"]["url"], url);
+    (stream, prompt)
+}
+
+async fn vision(ws: &mut Ws, api: &TcpListener, goal: &str, url: &str) {
+    let (stream, _) = vision_request(api, goal, url).await;
     let answer = "画面是蓝色的。";
     reply(
         stream,
@@ -322,6 +351,198 @@ async fn spoken_request_uses_the_current_screen_after_transcription() {
     let goal = "画面是什么颜色？";
     transcribe(&mut ws, stream, goal).await;
     vision(&mut ws, &api, goal, &url).await;
+    gateway.finish(ws).await;
+}
+
+// Keep the proposed click identical across retries, new tasks and budget
+// resumes. Only the user's request can contribute the submission risk.
+async fn propose_navigation(vision: TcpStream) -> Action {
+    let click = Action::Click {
+        at: Some(Point::new(10, 12)),
+        button: MouseButton::Left,
+        count: 1,
+        modifiers: vec![],
+    };
+    let step = json!({"intent":"navigate","action":click});
+    reply(
+        vision,
+        json!({"choices":[{"message":{"content":step.to_string()}}]}),
+    )
+    .await;
+    click
+}
+
+async fn require_submission_review(ws: &mut Ws, click: Action) {
+    // Inspect the very next event. Never skip a dispatched click while
+    // waiting for a confirmation. Declining must end the turn without input.
+    let event = next(ws).await;
+    let GatewayMsg::ConfirmAction {
+        action_id,
+        action,
+        reason,
+    } = event
+    else {
+        panic!("expected review of the submission before dispatch, got {event:?}");
+    };
+    assert_eq!(action, click);
+    assert!(reason.contains("submit"), "{reason}");
+    send(
+        ws,
+        ClientMsg::ConfirmReply {
+            action_id,
+            approved: false,
+        },
+    )
+    .await;
+    assert_eq!(next(ws).await, GatewayMsg::TurnDone);
+}
+
+async fn failed_submission_then(spoken: &str, goal: &str) -> (Gateway, Ws, Action) {
+    let (gateway, api, mut ws) = start(true).await;
+    let first = screen(&mut ws, 0).await;
+    let pcm = speak(&mut ws, 0, 8000).await;
+    let asr = recording(&mut ws, &api, &pcm).await;
+    transcribe(&mut ws, asr, SUBMISSION).await;
+    let (vision, _) = vision_request(&api, SUBMISSION, &first).await;
+    // A valid HTTP response containing a malformed model decision.
+    reply(
+        vision,
+        json!({"choices":[{"message":{"content":"{\"action\":"}}]}),
+    )
+    .await;
+    let error = next(&mut ws).await;
+    assert!(
+        matches!(&error, GatewayMsg::Error { message } if message.contains("继续")),
+        "{error:?}"
+    );
+    assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+
+    let pcm = speak(&mut ws, 7, 12000).await;
+    let asr = recording(&mut ws, &api, &pcm).await;
+    transcribe(&mut ws, asr, spoken).await;
+    let fresh = screen_at(&mut ws, 2, 300_000, [190, 70, 10]).await;
+    let (vision, prompt) = vision_request(&api, goal, &fresh).await;
+    if goal != SUBMISSION {
+        assert!(!prompt.to_string().contains(SUBMISSION), "{prompt}");
+    }
+    (gateway, ws, propose_navigation(vision).await)
+}
+
+#[tokio::test]
+async fn spoken_retry_preserves_the_goal_and_submission_review() {
+    let (gateway, mut ws, click) = failed_submission_then("继续执行", SUBMISSION).await;
+    require_submission_review(&mut ws, click).await;
+    gateway.finish(ws).await;
+}
+
+#[tokio::test]
+async fn unrelated_spoken_task_does_not_inherit_a_failed_submission() {
+    let (gateway, mut ws, click) = failed_submission_then("打开首页", "打开首页").await;
+    let event = next(&mut ws).await;
+    let GatewayMsg::Action {
+        action_id,
+        action,
+        frame_seq: Some(2),
+        crop: None,
+    } = event
+    else {
+        panic!("expected an ordinary click on the new screen, got {event:?}");
+    };
+    assert_eq!(action, click);
+    send(
+        &mut ws,
+        ClientMsg::ActionResult(ActionResult {
+            action_id,
+            status: ActionStatus::Cancelled,
+            error: None,
+            ts_us: 320_000,
+            after_frame_seq: None,
+        }),
+    )
+    .await;
+    assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+    gateway.finish(ws).await;
+}
+
+#[tokio::test]
+async fn final_transcript_precedes_budget_pause_and_resumed_click_still_requires_review() {
+    const LIMIT: u64 = 10;
+    let (gateway, api, mut ws) = start_with_budget(true, LIMIT).await;
+    let tokens = |tokens, budget_tokens| GatewayMsg::TokenUsage {
+        tokens,
+        budget_tokens,
+    };
+    assert_eq!(next(&mut ws).await, tokens(0, LIMIT));
+    let pcm = speak(&mut ws, 0, 8000).await;
+    let asr = recording(&mut ws, &api, &pcm).await;
+    reply(
+        asr,
+        json!({"text":SUBMISSION,"usage":{"total_tokens":LIMIT}}),
+    )
+    .await;
+
+    // No frame has been provided. Guard both sides of the pause against
+    // premature inference, and use a ping as an ordered barrier while paused.
+    let until_resumed = async {
+        assert_eq!(
+            next(&mut ws).await,
+            GatewayMsg::UserTranscript {
+                text: SUBMISSION.into(),
+                is_final: true,
+            }
+        );
+        assert_eq!(next(&mut ws).await, tokens(LIMIT, LIMIT));
+        assert_eq!(
+            next(&mut ws).await,
+            GatewayMsg::Cancel {
+                action_ids: vec![],
+                reason: "budget".into(),
+            }
+        );
+        let pause = next(&mut ws).await;
+        assert!(
+            matches!(
+                pause,
+                GatewayMsg::Usage {
+                    paused: true,
+                    actions: 0,
+                    ..
+                }
+            ),
+            "expected a pause before any action, got {pause:?}"
+        );
+        send(&mut ws, ClientMsg::Ping { ts_us: 150_000 }).await;
+        assert_eq!(
+            next_event(&mut ws, true).await,
+            GatewayMsg::Pong { ts_us: 150_000 }
+        );
+
+        send(&mut ws, ClientMsg::ContinueBudget).await;
+        assert_eq!(next_event(&mut ws, true).await, tokens(LIMIT, 2 * LIMIT));
+        let resumed = next_event(&mut ws, true).await;
+        assert!(
+            matches!(
+                resumed,
+                GatewayMsg::Usage {
+                    paused: false,
+                    actions: 0,
+                    ..
+                }
+            ),
+            "expected resume without a dispatched action, got {resumed:?}"
+        );
+        send(&mut ws, ClientMsg::Ping { ts_us: 180_000 }).await;
+        assert_eq!(next(&mut ws).await, GatewayMsg::Pong { ts_us: 180_000 });
+    };
+    tokio::select! {
+        biased;
+        _ = api.accept() => panic!("model request before the first post-resume frame"),
+        () = until_resumed => {}
+    }
+    let fresh = screen_at(&mut ws, 37, 200_000, [30, 180, 90]).await;
+    let (vision, _) = vision_request(&api, SUBMISSION, &fresh).await;
+    let click = propose_navigation(vision).await;
+    require_submission_review(&mut ws, click).await;
     gateway.finish(ws).await;
 }
 
@@ -362,7 +583,7 @@ async fn newer_speech_supersedes_a_pending_transcription_before_vision() {
 }
 
 #[tokio::test]
-async fn transcription_is_opt_in_and_typing_still_works_without_it() {
+async fn disabled_transcription_never_uploads_and_typing_still_works() {
     let (gateway, api, mut ws) = start(false).await;
     speak(&mut ws, 0, 8000).await;
     assert!(matches!(

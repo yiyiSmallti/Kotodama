@@ -37,6 +37,8 @@ use tracing::info;
 use crate::executor::Executor;
 use crate::input::User;
 
+pub(crate) const PHYSICAL_TAKEOVER: &str = "physical_takeover";
+
 /// A hand that has not moved for this long rests.
 const REST_US: u64 = 250_000;
 /// Somebody who has not touched a key for this long pauses.
@@ -133,6 +135,9 @@ pub struct Takeover {
     trail: Mutex<VecDeque<(i32, i32)>>,
     /// No actions run before this time.
     hold_until_us: AtomicU64,
+    /// Only a connected client has a gateway to acknowledge local stops.
+    /// The poller must close this gate before it cancels the executor epoch.
+    pending_stops: Option<Mutex<Vec<&'static str>>>,
     /// When the user last moved the mouse, held a key, a button of the mouse, or
     /// keys that may lead to another window; 0 = never.
     moved_us: AtomicU64,
@@ -185,6 +190,36 @@ impl Takeover {
             apart,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn connected(apart: bool) -> Self {
+        Self {
+            pending_stops: Some(Mutex::default()),
+            ..Self::new(apart)
+        }
+    }
+
+    pub(crate) fn stopping(&self, reason: &'static str) {
+        if let Some(stops) = &self.pending_stops {
+            stops.lock().unwrap().push(reason);
+        }
+    }
+
+    // The gateway echoes one global Cancel per Stop, including while paused.
+    // A physical trip may race a Stop sent directly by the session thread.
+    pub(crate) fn acknowledged(&self, reason: &str) {
+        if let Some(stops) = &self.pending_stops {
+            let mut pending = stops.lock().unwrap();
+            if let Some(i) = pending.iter().position(|r| *r == reason) {
+                pending.swap_remove(i);
+            }
+        }
+    }
+
+    pub(crate) fn awaiting_cancel(&self) -> bool {
+        self.pending_stops
+            .as_ref()
+            .is_some_and(|s| !s.lock().unwrap().is_empty())
     }
 
     pub fn begin_inject(&self) {
@@ -314,7 +349,10 @@ impl Takeover {
     /// The user has done something since then that an action would disturb.
     pub fn stirred(&self, since_us: u64) -> bool {
         let moved = !self.apart && self.moved_us.load(SeqCst) > since_us;
-        moved || self.pressing.load(SeqCst) || self.typed_us.load(SeqCst) > since_us
+        moved
+            || self.pressing.load(SeqCst)
+            || self.clicked_us.load(SeqCst) > since_us
+            || self.typed_us.load(SeqCst) > since_us
     }
 
     /// The user turned to the model, and is done with what they did before.
@@ -648,6 +686,7 @@ pub fn spawn_poller(
                     let trip = det.poll(s, now, &state, executor.busy(), &cfg);
                     if let (Some(trip), Some(trips)) = (trip, &trips) {
                         if trip != Trip::Once {
+                            state.stopping(PHYSICAL_TAKEOVER);
                             state.hold(now + cfg.hold_ms * 1000);
                             executor.cancel_all();
                             info!(?trip, "physical takeover: cancelled queued actions");

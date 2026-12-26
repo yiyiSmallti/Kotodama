@@ -19,6 +19,9 @@ use tokio::sync::mpsc;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelIn {
     Control(ModelInput),
+    /// Internal acknowledgement for a billed direct request that would
+    /// immediately lead to another request without a desktop action.
+    ContinueDecision(u64),
     Audio(AudioChunk),
     /// Full-resolution crop image; always right after its `ModelInput::Crop`.
     Crop(VideoFrame),
@@ -27,6 +30,16 @@ pub enum ModelIn {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelEvent {
     Output(ModelOutput),
+    /// Only the in-process direct backend can request this budget check.
+    CheckBudget {
+        revision: u64,
+        after_interrupt: u64,
+    },
+    /// Error text has no epoch in protocol v1. Keep it for the direct backend.
+    DirectError {
+        after_interrupt: u64,
+        message: String,
+    },
     /// Speech produced by the model, forwarded to the client as-is.
     Audio(AudioChunk),
     /// The backend went away; `Some` carries the reason if it failed.

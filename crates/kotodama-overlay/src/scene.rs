@@ -27,6 +27,9 @@ const THIN: f32 = 0.3;
 pub const BEAD: [f32; 2] = [48.0, 24.0];
 /// Room left of the words for the orb.
 const SIDE: f32 = 23.0;
+/// A separate control, independent of the current caption and microphone.
+pub(crate) const STOP_SIZE: [f32; 2] = [58.0, 22.0];
+const STOP_SPACE: f32 = STOP_SIZE[0] + 4.0;
 /// The light that travels round the screen needs this many seconds.
 const ROUND: f32 = 6.0;
 /// The model counts as working this long after its last action: it is choosing the next one.
@@ -107,6 +110,7 @@ pub enum Msg {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
     Answer { id: String, yes: bool },
+    Stop,
     Listen(bool),
     Dock(Dock),
 }
@@ -132,6 +136,14 @@ pub struct Rect {
     pub h: f32,
 }
 impl Rect {
+    /// Signed distance to a horizontal pill. Shared by rasterization and
+    /// hit testing so the transparent corners cannot trigger a stop.
+    pub(crate) fn pill_distance(&self, [x, y]: [f32; 2]) -> f32 {
+        let r = self.h / 2.0;
+        let dx = x - self.x;
+        (dx - dx.clamp(r, (self.w - r).max(r))).hypot(y - self.y - r) - r
+    }
+
     /// Whether `p` lies in it or no further than `by` outside.
     pub fn near(&self, p: [f32; 2], by: [f32; 2]) -> bool {
         p[0] >= self.x - by[0]
@@ -225,6 +237,8 @@ pub struct Isle {
     /// How visible the words in it are.
     pub words: f32,
     pub caption: CaptionColors,
+    /// Stop pill in logical monitor coordinates, shared with input.
+    pub stop: Option<Rect>,
     pub orb: Orb,
     /// The light of whoever talks, how visible it is, and its colour.
     pub voice: Voice,
@@ -264,7 +278,7 @@ pub struct Picture {
 
 pub struct Shot {
     pub picture: Picture,
-    /// The island may take clicks: the model is not at work, or waits for an answer.
+    /// The native input window may take clicks unless it has to step aside.
     pub clickable: bool,
 }
 
@@ -322,6 +336,8 @@ struct Now {
     drives: bool,
     /// or it was told something and has not answered yet.
     thinking: bool,
+    /// Fallback when the model is busy but no transcript is visible.
+    status: Option<&'static str>,
 }
 
 pub struct Scene {
@@ -337,6 +353,9 @@ pub struct Scene {
     hearing: bool,
     working: bool,
     worked: f64,
+    stop_button: Option<Rect>,
+    /// The playback meter can lag behind a local stop.
+    hushed: bool,
     /// When the model last moved its pointer.
     moved: f64,
     questions: VecDeque<Question>,
@@ -393,6 +412,8 @@ impl Scene {
             hearing: false,
             working: false,
             worked: f64::MIN,
+            stop_button: None,
+            hushed: false,
             moved: f64::MIN,
             questions: VecDeque::new(),
             asked: 0.0,
@@ -480,13 +501,18 @@ impl Scene {
             } => self.words.mine(now, &text),
             Msg::Words { text, done, .. } => {
                 self.told = None;
+                self.hushed = false;
                 self.words.its(&text, done);
             }
             Msg::Sent => self.told = Some(now),
             Msg::Working(on) => {
-                self.told = None;
-                self.working = on;
-                self.worked = now;
+                // The worker drains a cancelled queue asynchronously. A late
+                // idle notification must not start another between-actions timer.
+                if self.working != on {
+                    self.told = None;
+                    self.working = on;
+                    self.worked = now;
+                }
             }
             Msg::At(p) => {
                 self.hand.at = Some(p);
@@ -498,6 +524,7 @@ impl Scene {
             }
             Msg::Key => self.hand.dip = self.hand.dip.max(0.4),
             Msg::Ask(q) => {
+                self.disarm_stop();
                 self.told = None;
                 if self.questions.is_empty() {
                     self.asked = now;
@@ -513,10 +540,11 @@ impl Scene {
                 self.words.note(now, "停手了。", 1.6);
             }
             Msg::Done { cut } => {
-                self.words.done();
                 if cut {
                     self.stop();
                 } else {
+                    self.disarm_stop();
+                    self.words.done();
                     self.told = None;
                     self.working = false;
                     self.worked = f64::MIN;
@@ -532,6 +560,12 @@ impl Scene {
     }
 
     fn stop(&mut self) {
+        self.words.drop_its();
+        self.hushed = true;
+        if self.source == Source::Model {
+            self.body = Body::Empty;
+            self.bead.words = 0.0;
+        }
         self.words.clear_budget();
         self.annotations.clear();
         self.cancel_gesture();
@@ -574,7 +608,12 @@ impl Scene {
     /// further left than it does.
     pub fn page_at(&self, world: &World) -> [f32; 2] {
         let i = self.isle(world);
-        let aside = (i.w - self.page.w).max(0.0);
+        let controls = if self.stop_button.is_some() {
+            STOP_SPACE
+        } else {
+            0.0
+        };
+        let aside = (i.w - controls - self.page.w).max(0.0);
         [i.x + aside, i.y + (i.h - self.page.h) / 2.0]
     }
 
@@ -621,6 +660,13 @@ impl Scene {
         if matches!(self.body, Body::Question { .. }) && self.bead.words > 0.0 {
             return None;
         }
+        if let Some(r) = self.stop_button {
+            return (!self.hushed && r.pill_distance(p) <= 0.0).then_some(Reply::Stop);
+        }
+        // Do not turn a press during expansion into a microphone toggle.
+        if self.working || self.now - self.worked < BETWEEN {
+            return None;
+        }
         Some(Reply::Listen(!self.listening))
     }
 
@@ -662,36 +708,42 @@ impl Scene {
         self.gesture = None;
     }
 
+    // A press belongs to one turn. An intervening question or turn boundary
+    // invalidates its click even if the next stop appears at the same spot.
+    fn disarm_stop(&mut self) {
+        if let Some(g) = &mut self.gesture {
+            if g.target == Some(Reply::Stop) {
+                g.target = None;
+            }
+        }
+    }
+
     pub(crate) fn pressed(&self) -> bool {
         self.gesture.is_some()
     }
 
     /// The person clicked on the island.
     pub fn click(&mut self, p: [f32; 2], world: &World) -> Option<Reply> {
-        if self.budget_paused {
-            return None;
-        }
-        if let Some(q) = self.questions.front() {
-            let yes = self.button(p, world)?;
-            if self.now - self.asked < SETTLE {
-                return None;
+        let reply = self.target(p, world)?;
+        match &reply {
+            Reply::Answer { id, .. } => self.settle(id),
+            Reply::Stop => self.tell(Msg::Taken),
+            Reply::Listen(on) => {
+                if !self.has_mic {
+                    self.words.note(self.now, "没接麦克风", 2.2);
+                    return None;
+                }
+                self.listening = *on;
+                self.words.clear();
+                if !on {
+                    self.hearing = false;
+                    self.stop();
+                    self.words.note(self.now, "没在听，点一下继续", 2.6);
+                }
             }
-            let id = q.id.clone();
-            self.settle(&id);
-            return Some(Reply::Answer { id, yes });
+            Reply::Dock(_) => unreachable!("only a drag changes the dock"),
         }
-        if !self.has_mic {
-            self.words.note(self.now, "没接麦克风", 2.2);
-            return None;
-        }
-        self.listening = !self.listening;
-        self.words.clear();
-        if !self.listening {
-            self.hearing = false;
-            self.stop();
-            self.words.note(self.now, "没在听，点一下继续", 2.6);
-        }
-        Some(Reply::Listen(self.listening))
+        Some(reply)
     }
 
     /// The next picture. `lay` measures what stands in the island, given the widest it may get.
@@ -724,7 +776,7 @@ impl Scene {
                 mark: self.mark(),
                 tip,
             },
-            clickable: n.asking || !n.drives,
+            clickable: n.status.is_none() || isle.stop.is_some(),
         }
     }
 
@@ -743,16 +795,32 @@ impl Scene {
             self.heard = now;
         }
         self.talks = self.hearing || self.listening && now - self.heard < 0.35;
-        let it = world.voice;
-        let voice = self.talks || world.sounding || it > 0.004;
-        let thinking = self.told.is_some_and(|t| now - t < PATIENCE);
+        let sounding = world.sounding || world.voice > 0.004;
+        self.hushed &= sounding && !drives && self.told.is_none();
+        let it = if self.hushed { 0.0 } else { world.voice };
+        let replying = sounding && !self.hushed;
+        let voice = self.talks || replying;
+        let thinking =
+            self.told.is_some_and(|t| now - t < PATIENCE) && !voice && !asking && !drives;
+        let status = if asking || self.budget_paused {
+            None
+        } else if drives {
+            Some("执行中")
+        } else if replying || self.words.streaming() {
+            Some("回复中")
+        } else if thinking {
+            Some("思考中")
+        } else {
+            None
+        };
         Now {
             you,
             it,
             voice,
             asking,
             drives,
-            thinking: thinking && !voice && !asking && !drives,
+            thinking,
+            status,
         }
     }
 
@@ -822,13 +890,13 @@ impl Scene {
         n: &Now,
         lay: &mut dyn FnMut(&Body, f32) -> Page,
     ) {
-        let said = self.words.step(now, world.sounding);
-        let (body, source) = match (self.questions.front(), said) {
+        let said = self.words.step(now, world.sounding && !self.hushed);
+        let (body, source) = match (self.questions.front(), said, n.status) {
             _ if self.budget_paused => (
                 Some(Body::Caption("会话已暂停，请确认用量".into())),
                 Source::Notice,
             ),
-            (Some(q), _) => (
+            (Some(q), _, _) => (
                 Some(Body::Question {
                     text: q.text.clone(),
                     no: q.no.clone(),
@@ -836,14 +904,16 @@ impl Scene {
                 }),
                 Source::Notice,
             ),
-            (None, Some((text, source))) => (Some(Body::Caption(text.to_string())), source),
-            (None, None) if !n.voice && !n.thinking && !n.drives => {
+            (None, Some((text, source)), _) => (Some(Body::Caption(text.to_string())), source),
+            (None, None, Some(status)) => (Some(Body::Caption(status.into())), Source::Notice),
+            (None, None, None) if !n.voice => {
                 (self.words.reminder(now).map(Body::Caption), Source::Notice)
             }
             _ => (None, Source::Notice),
         };
         self.open = body.is_some();
-        let widest = (world.size[0] - 2.0 * INSET - SIDE).max(1.0);
+        let controls = if n.status.is_some() { STOP_SPACE } else { 0.0 };
+        let widest = (world.size[0] - 2.0 * INSET - SIDE - controls).max(1.0);
         if let Some(body) = body {
             if body != self.body {
                 // Words of the same person go on; anything else fades in anew.
@@ -917,12 +987,28 @@ impl Scene {
         let near = (!open && self.hot) as u8 as f32;
         let to = if open {
             let side = if n.voice { 0.0 } else { SIDE };
-            [self.page.w + side, self.page.h]
+            if n.status.is_some() {
+                [
+                    self.page.w + side + STOP_SPACE,
+                    self.page.h.max(STOP_SIZE[1] + 8.0),
+                ]
+            } else {
+                [self.page.w + side, self.page.h]
+            }
         } else {
             [BEAD[0] + near * 6.0, BEAD[1] + near]
         };
         let d = &mut self.bead;
-        if calm {
+        // A streaming subtitle can grow between down and up. Hold the
+        // dimensions of the pressed button's island until release. Dragging
+        // still moves the whole island, and an approval takes precedence.
+        let holding_stop = self
+            .gesture
+            .as_ref()
+            .is_some_and(|g| g.target == Some(Reply::Stop));
+        if holding_stop && n.status.is_some() {
+            (d.vw, d.vh) = (0.0, 0.0);
+        } else if calm {
             (d.w, d.h, d.vw, d.vh) = (to[0], to[1], 0.0, 0.0);
         } else {
             let steps = (dt / 0.008).ceil().max(1.0) as usize;
@@ -988,14 +1074,28 @@ impl Scene {
             shown: d.orb * d.fresh * seen,
         };
         let age = self.born.map_or(0.0, |b| (self.now - b) as f32);
+        let x = self.dock.left(world.size[0], d.w, self.gesture.as_ref());
+        let shown = soft(age / 0.5);
+        // Anchor to the actual right edge, including during a spring or drag.
+        // Always show a complete pill or none at all.
+        self.stop_button = n
+            .status
+            .filter(|_| shown >= 0.5 && d.w >= STOP_SPACE + SIDE + 8.0 && d.h >= STOP_SIZE[1] + 4.0)
+            .map(|_| Rect {
+                x: (x + d.w - STOP_SPACE).round(),
+                y: (world.top + (d.h - STOP_SIZE[1]) / 2.0).round(),
+                w: STOP_SIZE[0],
+                h: STOP_SIZE[1],
+            });
         let isle = Isle {
-            x: self.dock.left(world.size[0], d.w, self.gesture.as_ref()),
+            x,
             y: world.top,
             w: d.w,
             h: d.h,
             radius: 13.0,
-            shown: soft(age / 0.5),
+            shown,
             words: d.words,
+            stop: self.stop_button,
             caption: if open && self.source != Source::Notice {
                 self.caption_style
             } else {
@@ -1103,6 +1203,217 @@ mod tests {
     }
     fn tip(p: &Picture) -> Tip {
         p.tip.expect("a pointer")
+    }
+
+    fn center(r: Rect) -> [f32; 2] {
+        [r.x + r.w / 2.0, r.y + r.h / 2.0]
+    }
+
+    #[test]
+    fn only_the_painted_pill_hits_at_each_display_scale() {
+        use crate::paint::{self, Bitmap};
+
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Working(true));
+        let i = p.run(1.0).isle;
+        let b = i.stop.unwrap();
+        for scale in [1.0, 1.25, 2.0] {
+            // Crop tightly around the control, including the dark inset.
+            let corner = [b.x, b.y].map(|v| (v * scale).floor() as i32 - 2);
+            let [w, h] = STOP_SIZE.map(|v| (v * scale).ceil() as u32 + 5);
+            let mut sheet = Bitmap::default();
+            let empty = Bitmap::default();
+            paint::isle(
+                &mut sheet,
+                scale,
+                corner,
+                [w, h],
+                &i,
+                (&empty, [0; 2]),
+                &empty,
+            );
+            for y in 0..h {
+                for x in 0..w {
+                    let at = [0, 1].map(|a| (corner[a] as f32 + [x, y][a] as f32 + 0.5) / scale);
+                    let is_stop = p.s.target(at, &p.w) == Some(Reply::Stop);
+                    let red = sheet.px[((y * w + x) * 4 + 2) as usize];
+                    // The dark square inside the pill is also interactive.
+                    let icon =
+                        (at[0] - b.x - 14.0).abs() <= 5.0 && (at[1] - b.y - 11.0).abs() <= 5.0;
+                    assert_eq!(is_stop, red >= 133 || icon, "{scale}x at {at:?} red={red}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stop_is_a_distinct_button_even_without_a_microphone() {
+        for (mic, listening) in [(false, false), (true, false), (true, true)] {
+            let mut p = Play::new(Look::default());
+            p.s.tell(Msg::Mic(mic));
+            p.s.tell(Msg::Listening(listening));
+            p.s.tell(Msg::Working(true));
+            let shot = p.shot(1.0);
+            assert!(shot.clickable);
+            let i = shot.picture.isle;
+            let b = i.stop.unwrap();
+            assert_eq!(*p.s.body(), caption("执行中"));
+            let mid = center(b);
+            for miss in [
+                [i.x + 10.0, mid[1]],
+                [b.x + 1.0, b.y + 1.0],
+                [b.x + b.w + 1.0, mid[1]],
+            ] {
+                p.s.begin(miss, &p.w);
+                assert_eq!(p.s.release(miss, &p.w), None);
+            }
+            p.s.begin(mid, &p.w);
+            assert_eq!(p.s.release(mid, &p.w), Some(Reply::Stop));
+            assert_eq!(p.s.release(mid, &p.w), None);
+            assert_eq!(p.s.listening(), listening);
+            p.s.tell(Msg::Done { cut: true });
+            assert!(p.run(0.4).isle.stop.is_none());
+            assert_eq!(*p.s.body(), caption("停手了。"));
+            assert_eq!(p.run(2.5).isle.w, BEAD[0]);
+        }
+    }
+
+    #[test]
+    fn stop_cannot_be_dragged_into_a_click_or_replace_an_approval() {
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Working(true));
+        let mid = center(p.run(1.0).isle.stop.unwrap());
+        p.s.begin(mid, &p.w);
+        p.s.drag([mid[0] + 8.0, mid[1]]);
+        assert_eq!(p.s.release(mid, &p.w), None);
+        p.s.begin(mid, &p.w);
+        assert_eq!(
+            p.s.release([1430.0, mid[1]], &p.w),
+            Some(Reply::Dock(Dock::Right))
+        );
+        let b = p.run(0.2).isle.stop.unwrap();
+        assert_eq!(b.x + b.w, p.w.size[0] - INSET - 4.0);
+        p.s.begin(center(b), &p.w);
+        p.ask("pending");
+        assert!(p.run(0.8).isle.stop.is_none());
+        assert_eq!(p.s.release(center(b), &p.w), None);
+        let yes = p.find(true);
+        p.s.begin(yes, &p.w);
+        assert_eq!(
+            p.s.release(yes, &p.w),
+            Some(Reply::Answer {
+                id: "pending".into(),
+                yes: true
+            })
+        );
+        assert!(p.run(0.5).isle.stop.is_some());
+        p.s.tell(Msg::BudgetPaused(true));
+        assert!(p.run(0.5).isle.stop.is_none());
+        assert_eq!(p.click(center(b)), None);
+    }
+
+    #[test]
+    fn a_growing_subtitle_does_not_move_a_pressed_stop_button() {
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Sent);
+        let b = p.run(1.0).isle.stop.unwrap();
+        p.s.begin(center(b), &p.w);
+        p.s.tell(Msg::Words {
+            mine: false,
+            text: "正在核对这份很长的报销单据".repeat(3),
+            done: false,
+        });
+        assert_eq!(p.run(0.15).isle.stop, Some(b));
+        assert_eq!(p.s.release(center(b), &p.w), Some(Reply::Stop));
+        assert!(p.run(1.0).isle.stop.is_none());
+    }
+
+    #[test]
+    fn a_held_stop_does_not_follow_a_new_turn() {
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Working(true));
+        let mid = center(p.run(1.0).isle.stop.unwrap());
+        p.s.begin(mid, &p.w);
+        p.s.tell(Msg::Done { cut: false });
+        p.s.tell(Msg::Working(true));
+        assert_eq!(center(p.run(0.1).isle.stop.unwrap()), mid);
+        assert_eq!(p.s.release(mid, &p.w), None);
+        assert_eq!(p.click(mid), Some(Reply::Stop));
+    }
+
+    #[test]
+    fn cancelled_captions_vanish_without_discarding_a_new_transcript() {
+        let mut p = Play::new(Look::default());
+        for text in ["旧".repeat(120), "下一句".into()] {
+            p.s.tell(Msg::Words {
+                mine: false,
+                text,
+                done: true,
+            });
+        }
+        assert_eq!(p.run(1.0).isle.words, 1.0);
+        p.s.tell(Msg::Done { cut: true });
+        assert_eq!(p.run(0.01).isle.words, 0.0);
+        assert_eq!(p.s.body(), &Body::Empty);
+        assert_eq!(p.run(9.0).isle.words, 0.0);
+        p.s.tell(Msg::Words {
+            mine: false,
+            text: "还没说完".into(),
+            done: false,
+        });
+        assert!(p.run(1.0).isle.stop.is_some());
+        p.s.tell(Msg::Hearing(true));
+        p.s.tell(Msg::Words {
+            mine: true,
+            text: "先等等".into(),
+            done: false,
+        });
+        p.s.tell(Msg::Done { cut: true });
+        assert!(p.run(0.5).isle.stop.is_none());
+        assert_eq!(*p.s.body(), caption("先等等"));
+    }
+
+    #[test]
+    fn draining_a_stopped_worker_cannot_revive_work_or_pointer() {
+        for end in [
+            Msg::Taken,
+            Msg::Done { cut: true },
+            Msg::Done { cut: false },
+        ] {
+            let mut p = Play::new(Look::default());
+            p.s.tell(Msg::Working(true));
+            p.s.tell(Msg::At([501.0, 420.0]));
+            assert!(p.run(STAYS + 0.1).tip.is_some());
+            p.s.tell(end);
+            assert!(p.run(1.2).tip.is_none());
+            p.s.tell(Msg::Working(false));
+            let pic = p.run(0.6);
+            assert!(pic.tip.is_none() && pic.isle.stop.is_none());
+            assert_eq!(pic.isle.orb.kind, Kind::Listening);
+            p.s.tell(Msg::Sent);
+            p.s.tell(Msg::Working(false));
+            assert_eq!(p.run(1.0).isle.orb.kind, Kind::Solving);
+            p.s.tell(Msg::Working(true));
+            p.s.tell(Msg::Working(false));
+            assert!(p.run(0.6).isle.stop.is_some(), "keep real action gaps");
+            assert!(p.run(BETWEEN).isle.stop.is_none());
+        }
+    }
+
+    #[test]
+    fn a_lagging_playback_meter_cannot_undo_stop() {
+        let mut p = Play::new(Look::default());
+        p.w.sounding = true;
+        p.w.voice = 0.6;
+        let b = p.run(1.0).isle.stop.unwrap();
+        assert_eq!(p.click(center(b)), Some(Reply::Stop));
+        let i = p.run(1.5).isle;
+        assert!(i.stop.is_none());
+        assert_eq!(i.glow, 0.0);
+        p.w = WORLD;
+        p.run(0.05);
+        p.w.sounding = true;
+        assert!(p.run(1.0).isle.stop.is_some());
     }
 
     #[test]
@@ -1312,10 +1623,12 @@ mod tests {
             tokens: false,
             percent: 20,
         });
-        assert_eq!(p.run(0.5).isle.w, BEAD[0]);
+        assert!(p.run(0.5).isle.stop.is_some());
+        assert_eq!(*p.s.body(), caption("执行中"));
         p.s.tell(Msg::Done { cut: false });
         p.w.sounding = true;
-        assert_eq!(p.run(0.5).isle.w, BEAD[0]);
+        assert!(p.run(0.5).isle.stop.is_some());
+        assert_eq!(*p.s.body(), caption("回复中"));
         p.w.sounding = false;
         assert_eq!(p.run(0.5).isle.caption, CaptionColors::default());
         assert_eq!(*p.s.body(), caption("时长预算已用 20%"));
@@ -1405,10 +1718,17 @@ mod tests {
         // Then the orb stands beside them, until they are read.
         p.s.tell(Msg::Hearing(false));
         let i = p.run(1.2).isle;
-        assert_eq!([i.w, i.orb.at[0], i.orb.at[1]], [129.0, 19.0, 13.0]);
+        assert_eq!(
+            [i.w, i.orb.at[0], i.orb.at[1]],
+            [129.0 + STOP_SPACE, 19.0, 15.0]
+        );
         assert_eq!((i.orb.kind, i.words), (Kind::Solving, 1.0));
-        assert_eq!(p.s.page_at(&p.w), [678.5, 5.0]);
-        let i = p.run(2.5).isle;
+        assert_eq!(p.s.page_at(&p.w), [678.5 - STOP_SPACE / 2.0, 7.0]);
+        assert!(p.run(2.5).isle.stop.is_some());
+        assert_eq!(*p.s.body(), caption("思考中"));
+        p.s.tell(Msg::Done { cut: false });
+        let i = p.run(1.0).isle;
+        assert!(i.stop.is_none());
         assert_eq!([i.w, i.h, i.words, i.glow], [BEAD[0], BEAD[1], 0.0, 0.0]);
     }
 

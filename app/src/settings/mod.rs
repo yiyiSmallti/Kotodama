@@ -65,6 +65,7 @@ struct Draft {
     websocket: String,
     api_base: String,
     api_model: String,
+    speech_language: String,
     instructions: String,
     action_speed: ActionSpeed,
     model_speed: ModelSpeed,
@@ -133,6 +134,7 @@ impl Files {
             },
             api_base: g.api_base.clone(),
             api_model: g.api_model.clone(),
+            speech_language: g.speech_language.clone(),
             instructions: c.instructions.clone().unwrap_or_default(),
             action_speed: c.action_speed,
             model_speed: g.model_speed,
@@ -256,6 +258,12 @@ impl Draft {
             if self.api_model != old.api_model {
                 edits.push(("gateway.api_model", self.api_model.as_str().into()));
             }
+            if self.speech_language != old.speech_language {
+                edits.push((
+                    "gateway.speech_language",
+                    self.speech_language.as_str().into(),
+                ));
+            }
         }
         if self.instructions != old.instructions {
             edits.push(("client.instructions", self.instructions.as_str().into()));
@@ -329,7 +337,9 @@ impl Draft {
         if old.connection != edited.connection
             || old.model() != edited.model()
             || edited.connection == Connection::Direct
-                && (old.api_base != edited.api_base || old.api_model != edited.api_model)
+                && (old.api_base != edited.api_base
+                    || old.api_model != edited.api_model
+                    || old.speech_language != edited.speech_language)
         {
             self.connection = edited.connection;
             if edited.connection == Connection::WebSocket {
@@ -337,7 +347,7 @@ impl Draft {
             }
         }
         if edited.connection == Connection::Direct {
-            keep!(api_base, api_model);
+            keep!(api_base, api_model, speech_language);
         }
         keep!(
             hotkey,
@@ -761,6 +771,7 @@ mod tests {
         edited.connection = Connection::Direct;
         edited.api_base = "https://example.test:8443/private/v1".into();
         edited.api_model = "my/vision".into();
+        edited.speech_language = "zh-CN".into();
         edited.instructions = "请先解释。\n\n保留 \"引号\"。".into();
         edited.action_speed = ActionSpeed::Deliberate;
         edited.model_speed = ModelSpeed::Thorough;

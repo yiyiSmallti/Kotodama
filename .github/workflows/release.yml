@@ -6,7 +6,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml", "packaging/**", "config/**", "Cargo.toml", "app/nsh.json", "app/icon.svg", "app/Cargo.*"]
+    paths: [".github/workflows/release.yml", "packaging/**", "crates/kotodama-gateway/src/model/direct/mac_speech.swift", "config/**", "Cargo.toml", "app/nsh.json", "app/icon.svg", "app/Cargo.*"]
   workflow_dispatch:
 
 permissions:
@@ -31,6 +31,18 @@ jobs:
       HAS_NOTARY: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Select macOS SDK 26+ for kotodama-speech
+        if: runner.os == 'macOS'
+        run: |
+          if packaging/build-speech.sh --check-sdk; then exit 0; fi
+          for dir in /Applications/Xcode*.app/Contents/Developer; do
+            if [[ -d "$dir" ]] && DEVELOPER_DIR="$dir" packaging/build-speech.sh --check-sdk; then
+              echo "DEVELOPER_DIR=$dir" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::No installed Xcode provides macOS SDK 26 or later"
+          exit 1
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -121,6 +133,18 @@ jobs:
       - name: Smoke test the command line archive
         run: |
           d="${ARCHIVE%.*}"; d="${d%.tar}"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            unpack="$RUNNER_TEMP/cli-smoke"
+            ditto -x -k "$ARCHIVE" "$unpack"
+            d="$unpack/${d##*/}"
+            speech="$d/kotodama-speech"
+            codesign --verify --strict "$speech"
+            test "$("$speech" --version </dev/null)" = "kotodama-speech 1"
+            if [[ $(sw_vers -productVersion | cut -d. -f1) -lt 26 ]]; then
+              if status=$("$speech" --check zh-CN </dev/null); then exit 1; fi
+              echo "$status" | jq -e '.event == "error" and .text == "unsupported"'
+            fi
+          fi
           config="$RUNNER_TEMP/smoke.toml"
           grep -q '^screen = "native"' "$d/kotodama.toml"
           sed 's/^screen = "native"/screen = "synthetic"/' "$d/kotodama.toml" > "$config"

@@ -12,7 +12,7 @@ mod words;
 
 use std::time::Duration;
 
-use kotodama_app_core::Dock;
+use kotodama_app_core::{Dock, State, Status, Turn};
 use nsh_core::desktop::{
     Display, QuitMode, QuitRequestOptions, SizeToContent, TitleBarOptions, TitleBarStyle,
     WindowAttributes, WindowFrame, WindowKind, WindowPosition,
@@ -21,7 +21,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{self, MenuItem, open_window, tray, window as app_window};
 use nsh_core::prelude::*;
 
-use session::{Editor, Start, Ui};
+use session::{Editor, Ui};
 
 /// Of the input box and of the main window at least.
 const WIDTH: f32 = 380.0;
@@ -58,7 +58,7 @@ fn show_main(ui: Ui) {
             .attributes(frame(LEAST))
             .attributes(move || capture(ui.visible.get()))
             .on_open_change(move |_| {
-                if ui.confirm.get() == Some(Start::Send(Editor::Main)) {
+                if ui.confirm.get().is_some_and(|c| c.editor() == Editor::Main) {
                     ui.confirm.set(None);
                 }
             })
@@ -121,8 +121,8 @@ fn follow_island(ui: Ui) {
 
 /// The input box, ready to type in.
 fn quick(ui: Ui) {
-    ui.uninvited.replace(false);
-    if ui.confirm.get() == Some(Start::Send(Editor::Main)) {
+    ui.uninvited.set(false);
+    if ui.confirm.get().is_some_and(|c| c.editor() == Editor::Main) {
         ui.confirm.set(None);
     }
     match ui.popup.get() {
@@ -131,29 +131,72 @@ fn quick(ui: Ui) {
     }
 }
 
-/// Brings the input box up when something needs the user, but leaves the keyboard where it is.
-/// Once that is settled the box goes away.
+#[derive(Clone, PartialEq, Debug)]
+enum Attention {
+    Immediate,
+    // A configured island may have failed to open. Give it the first
+    // chance, without relying on a platform-specific window probe.
+    Review(Option<String>, usize, String),
+}
+
+fn attention(s: &State, island: bool, blocked: bool) -> Option<Attention> {
+    if s.budget_paused()
+        || !s.tools.is_empty()
+        || (!blocked
+            && (s.status() == Status::Failed
+                || s.session_id.is_some() && matches!(s.turn, Turn::NeedsUser | Turn::Failed)))
+    {
+        return Some(Attention::Immediate);
+    }
+    let q = s.confirmations.first()?;
+    Some(if island {
+        Attention::Review(s.session_id.clone(), s.retry, q.action_id.clone())
+    } else {
+        Attention::Immediate
+    })
+}
+
+/// A passive prompt never mounts an editor or shows the conversation.
 fn ask(ui: Ui) {
     let needed = computed(move || {
-        let s = ui.state.get();
         let c = ui.controls.get();
-        c.paused
-            || !s.tools.is_empty()
-            || !s.confirmations.is_empty() && !ui.running_safety.get().island
-            || !c.running && s.error.is_some() && !ui.blocked.get()
+        if ui.ending.get() || (c.running && !c.connected) {
+            return None;
+        }
+        attention(
+            &ui.state.get(),
+            ui.running_safety.get().island,
+            ui.blocked.get(),
+        )
     });
     effect(move || {
         let needed = needed.get();
         untracked(|| {
-            if needed && ui.popup.get().is_none() {
-                ui.uninvited.replace(true);
-                open_quick(ui, false);
-            } else if !needed
-                && ui.uninvited.get()
-                && ui.confirm.get().is_none()
-                && ui.draft(Editor::Quick).with(String::is_empty)
-            {
-                ui.close_quick();
+            let Some(request) = needed else {
+                if ui.uninvited.get() {
+                    ui.close_quick();
+                }
+                return;
+            };
+            let delayed = matches!(request, Attention::Review(..));
+            let show = move || {
+                if ui.popup.get().is_none()
+                    && !ui.ending.get()
+                    && ui.confirm.get().is_none()
+                    && attention(
+                        &ui.session.get().snapshot(),
+                        ui.running_safety.get().island,
+                        ui.blocked.get(),
+                    ) == Some(request)
+                {
+                    ui.uninvited.set(true);
+                    open_quick(ui, false);
+                }
+            };
+            if delayed {
+                set_timeout(Duration::from_millis(1200), show);
+            } else {
+                show();
             }
         });
     });
@@ -171,7 +214,7 @@ fn open_quick(ui: Ui, activate: bool) {
     let mut popup = app_window()
         .id("quick")
         .kind(WindowKind::Popup)
-        .title("输入文字")
+        .title("快捷对话")
         .default_size(size(px(WIDTH), px(50.0)))
         .attributes(a)
         .attributes(move || capture(ui.visible.get()))
@@ -203,41 +246,118 @@ fn open_quick(ui: Ui, activate: bool) {
     ui.popup.replace(open_window(popup));
 }
 
+#[derive(Clone, PartialEq)]
+struct TrayState {
+    controls: words::Controls,
+    mode: &'static str,
+    activity: &'static str,
+    review: bool,
+    mic: bool,
+    on: bool,
+    speaking: bool,
+    ending: bool,
+    unsafe_all: bool,
+    visible: bool,
+    entry: session::VoiceEntry,
+    confirming: bool,
+    resume: bool,
+    checkpoint: bool,
+}
+
 fn menu(ui: Ui) {
     let items = computed(move || {
         let s = ui.state.get();
-        (
-            ui.controls.get(),
-            ui.mode_label(),
-            s.mic_available,
-            s.mic_on,
-            ui.ending.get(),
-            ui.unsafe_all(),
-            ui.visible.get(),
-        )
+        TrayState {
+            controls: ui.controls.get(),
+            mode: ui.mode_label(),
+            activity: words::activity(&s),
+            review: s.status() == Status::WaitingForConfirmation,
+            mic: ui.has_mic(),
+            on: s.mic_on,
+            speaking: s.speaking,
+            ending: ui.ending.get(),
+            unsafe_all: ui.unsafe_all(),
+            visible: ui.visible.get(),
+            entry: ui.safety.get().voice_entry(),
+            confirming: ui.confirm.get().is_some(),
+            resume: views::can_resume(ui),
+            checkpoint: words::checkpoint(&s),
+        }
     });
     let icon = ImageSrc::svg_markup(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><path stroke="#3481d8" stroke-width="2.4" stroke-linecap="round" d="M3 10v2m4-6v10m4-13v16m4-12v8m4-6v4"/></svg>"##,
     );
     effect(move || {
-        let (c, mode, mic, on, ending, unsafe_all, visible) = items.get();
-        let mut entries = vec![MenuItem::new(format!("{} · {mode}", c.status)).disabled(true)];
+        let TrayState {
+            controls: c,
+            mode,
+            mic,
+            on,
+            ending,
+            unsafe_all,
+            visible,
+            entry,
+            confirming,
+            resume,
+            activity,
+            review,
+            checkpoint,
+            speaking,
+        } = items.get();
+        let status = if ending {
+            "结束中"
+        } else if c.connected {
+            activity
+        } else {
+            c.status
+        };
+        let mut entries = vec![MenuItem::new(format!("{status} · {mode}")).disabled(true)];
         if unsafe_all {
             entries.push(MenuItem::new(words::UNSAFE).disabled(true));
         }
+        let voice = if !c.running {
+            MenuItem::new(entry.label())
+                .disabled(ending || confirming)
+                .on_select(move || ui.voice_entry(Editor::Quick, entry))
+        } else if c.paused {
+            MenuItem::new(if checkpoint {
+                "继续任务并打开麦克风"
+            } else {
+                "追加额度并继续，同时打开麦克风"
+            })
+            .disabled(!resume || !mic)
+            .on_select(move || ui.resume_listening())
+        } else {
+            MenuItem::new(if speaking && mic {
+                "麦克风 · 正在收音"
+            } else {
+                "麦克风"
+            })
+            .checked(on && mic)
+            .disabled(!c.connected || !mic || ending)
+            .on_select(move || ui.set_mic(!on))
+        };
         entries.extend([
             MenuItem::separator(),
             MenuItem::new(c.session)
-                .disabled(ending)
-                .on_select(move || ui.toggle()),
-            MenuItem::new("输入文字…").on_select(move || quick(ui)),
+                .disabled(ending || confirming)
+                .on_select(move || {
+                    if c.running {
+                        ui.end()
+                    } else {
+                        ui.start(session::Start::Session(Editor::Quick), false)
+                    }
+                }),
+            MenuItem::new(if review {
+                "查看待确认操作…"
+            } else {
+                "快捷对话…"
+            })
+            .on_select(move || quick(ui)),
             MenuItem::new("停手")
                 .disabled(!c.connected || ending)
                 .on_select(move || ui.stop()),
-            MenuItem::new("麦克风")
-                .checked(on)
-                .disabled(!c.connected || c.paused || !mic || ending)
-                .on_select(move || ui.mic()),
+            voice,
             MenuItem::separator(),
             MenuItem::new("对话记录…").on_select(move || show_main(ui)),
             MenuItem::new("设置…").on_select(move || settings::show(ui, settings::Page::General)),
@@ -304,6 +424,7 @@ pub fn App() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kotodama_app_core::Confirmation;
     use kotodama_app_core::settings::Preferences;
     use nsh_core::desktop::DisplayId;
 
@@ -361,5 +482,29 @@ mod tests {
                 assert!(quick_width(&screen) <= px(width));
             }
         }
+    }
+
+    #[test]
+    fn island_fallback_is_bound_to_the_unanswered_question_and_connection() {
+        let mut s = State::default();
+        s.session_id = Some("A".into());
+        s.confirmations.push(Confirmation {
+            action_id: "a".into(),
+            action: kotodama_proto::Action::Wait { duration_ms: 1 },
+            reason: String::new(),
+            question: "继续？".into(),
+            yes: "是".into(),
+            no: "否".into(),
+        });
+        assert_eq!(attention(&s, false, false), Some(Attention::Immediate));
+        let timer = attention(&s, true, false);
+        assert!(matches!(timer, Some(Attention::Review(..))));
+        s.retry += 1;
+        assert_ne!(timer, attention(&s, true, false));
+        s.retry = 0;
+        s.confirmations[0].action_id = "b".into();
+        assert_ne!(timer, attention(&s, true, false));
+        s.confirmations.clear();
+        assert_eq!(attention(&s, true, false), None);
     }
 }

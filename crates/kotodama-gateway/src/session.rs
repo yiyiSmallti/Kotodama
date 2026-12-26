@@ -140,8 +140,16 @@ struct State {
     teaching: bool,
     guidance: bool,
     spoken_follow_up: bool,
+    // Keep the prior risk categories until the final words establish whether
+    // this is a new request, an in-flight correction or an explicit retry.
+    spoken_correction: bool,
     captions: captions::Style,
+    /// Direct uses our VAD. External v1 peers may segment speech independently.
+    direct: bool,
     awaiting_transcript: bool,
+    /// An interrupt closed the previous reply. Do not reopen it with untagged
+    /// output while waiting for a new request (including during barge-in).
+    waiting_for_input: bool,
     // Discard the remainder of a stopped utterance through actual silence.
     discard_speech: bool,
     model_speed: ModelSpeed,
@@ -156,8 +164,8 @@ struct State {
     barge_in: bool,
     echo_guard_db: f32,
     echo_tail_us: u64,
-    /// Estimated end of playback of the model speech sent so far (gateway clock).
-    playback_until_us: u64,
+    /// Estimated end of playback (gateway clock). No echo tail before the first audio.
+    playback_until_us: Option<u64>,
     /// Actions sent to the client and not yet reported, with dispatch time.
     in_flight: HashMap<String, u64>,
     /// The first one waits for a yes or no, the others for the first one. Empty
@@ -188,13 +196,34 @@ struct State {
 }
 
 impl State {
+    fn hearing(&self) -> bool {
+        self.vad.is_speaking() && !self.discard_speech
+    }
+
+    fn accepts_transcript(&self, is_final: bool) -> bool {
+        if self.discard_speech {
+            return false;
+        }
+        if self.vad.is_speaking() && !is_final {
+            return true;
+        }
+        self.awaiting_transcript || (!self.direct && !self.waiting_for_input)
+    }
+
+    fn begin_turn(&mut self, now: u64) {
+        self.waiting_for_input = false;
+        self.pending_speech_end = Some(now);
+        self.pending_speech_end_action = Some(now);
+        self.model_active = true;
+    }
+
     /// Something is going on that a new turn of the user cuts short. Speech
     /// that is still being played counts, even if the model is done with it.
     fn busy(&self, now: u64) -> bool {
         self.model_active
             || !self.in_flight.is_empty()
             || !self.held.is_empty()
-            || now < self.playback_until_us
+            || self.playback_until_us.is_some_and(|end| now < end)
     }
 }
 
@@ -337,8 +366,11 @@ where
         teaching: cfg.teaching,
         guidance: false,
         spoken_follow_up: false,
+        spoken_correction: false,
         captions: captions::Style::default(),
+        direct: matches!(cfg.backend, BackendConfig::Direct(_)),
         awaiting_transcript: false,
+        waiting_for_input: false,
         discard_speech: false,
         model_speed: cfg.model_speed,
         require_generation: false,
@@ -348,8 +380,8 @@ where
         vad: Vad::new(cfg.vad.clone()),
         barge_in: cfg.barge_in,
         echo_guard_db: cfg.echo_guard_db,
-        echo_tail_us: cfg.echo_tail_ms * 1000,
-        playback_until_us: 0,
+        echo_tail_us: cfg.echo_tail_ms.saturating_mul(1000),
+        playback_until_us: None,
         in_flight: HashMap::new(),
         held: VecDeque::new(),
         closed_ids: HashSet::new(),
@@ -428,6 +460,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let reporting = st.events.enabled() || st.usage.limited();
+    let mut before_interrupt = 0;
     if let Some(report) = st.usage.token_message() {
         let _ = out.send(Out::Json(report)).await;
     }
@@ -455,8 +488,11 @@ where
             let token_pause_due = st.usage.token_pause_due();
             if let Some(report) = st.usage.tick(Instant::now()) {
                 if st.usage.paused() {
-                    st.usage.resume_work = st.model_active;
-                    st.finishing = st.model_active.then_some(FinishingTurn {
+                    // Never auto-resume an utterance whose final transcript
+                    // was not accepted by the gateway before the deadline.
+                    let incomplete = st.direct && (st.hearing() || st.awaiting_transcript);
+                    st.usage.resume_work = st.model_active && !incomplete;
+                    st.finishing = st.usage.resume_work.then_some(FinishingTurn {
                         generation: st.interrupt_id,
                         text_pending: token_pause_due,
                     });
@@ -467,7 +503,21 @@ where
                     if let Some(review) = &mut st.review {
                         review.forget();
                     }
-                    interrupt(st, "budget", model_in, out).await;
+                    let reason = if incomplete {
+                        "incomplete_speech"
+                    } else {
+                        "budget"
+                    };
+                    interrupt(st, reason, model_in, out).await;
+                    if incomplete {
+                        assistant_text(
+                            st,
+                            "暂停时还没听完。恢复额度后请再说一次。".into(),
+                            true,
+                            out,
+                        )
+                        .await;
+                    }
                     st.crop_requests.clear();
                     st.crop_images.clear();
                     st.crops.clear();
@@ -487,12 +537,20 @@ where
                 // forwarding a frame or releasing any approved actions.
                 if !st.usage.paused() && st.usage.expired(Instant::now()) {
                     if let Message::Text(t) = msg? {
-                        if let Ok(m @ ClientMsg::Stop {..}) = serde_json::from_str(&t) {
-                            on_client(st, m, model_in, out).await;
+                        if let Ok(m) = serde_json::from_str::<ClientMsg>(&t) {
+                            if matches!(m, ClientMsg::Stop { .. }) || typed_stop(&m) {
+                                on_client(st, m, model_in, out).await;
+                            }
                         }
                     }
                     continue;
                 }
+                // A correction can close and start a turn in the same select
+                // branch. The FIFO prefix already queued cannot be its reply.
+                let queued = model_events.len();
+                let generation = st.interrupt_id;
+                let waiting = st.waiting_for_input;
+                let hearing = st.hearing();
                 match msg? {
                     Message::Binary(_) if st.usage.paused() => {},
                     Message::Binary(b) => match MediaPacket::decode(&b) {
@@ -506,12 +564,41 @@ where
                     Message::Close(_) => return Ok(()),
                     _ => {}
                 }
+                if generation != st.interrupt_id
+                    || waiting && (!st.waiting_for_input || !hearing && st.hearing())
+                {
+                    before_interrupt = queued;
+                }
             }
             ev = model_events.recv() => {
+                if before_interrupt > 0 {
+                    before_interrupt -= 1;
+                    // Tagged work follows the normal cancellation path. Never
+                    // drop usage reports, backend failures or required receipts.
+                    if matches!(ev, Some(ModelEvent::Audio(_) | ModelEvent::Output(
+                        ModelOutput::Text { .. } | ModelOutput::UserTranscript { .. }
+                        | ModelOutput::TurnDone { after_interrupt: None }
+                    ))) {
+                        continue;
+                    }
+                }
                 // Token reports may precede the final text of the same response.
                 // Keep that text available, never its actions, tools or audio.
                 let paused = st.usage.paused() || st.usage.expired(Instant::now());
                 match ev {
+                    Some(ModelEvent::CheckBudget { revision, after_interrupt }) => {
+                        if st.direct && !paused && after_interrupt == st.interrupt_id {
+                            to_model(st, model_in, ModelIn::ContinueDecision(revision)).await;
+                        }
+                    }
+                    Some(ModelEvent::DirectError { after_interrupt, message }) => {
+                        let finishing = paused && st.finishing.as_mut().is_some_and(|turn| {
+                            turn.generation == after_interrupt && std::mem::take(&mut turn.text_pending)
+                        });
+                        if finishing || after_interrupt == st.interrupt_id && !st.usage.paused() {
+                            on_model(st, ModelOutput::Error { message }, model_in, out).await;
+                        }
+                    }
                     // Account for billed requests that finished while paused.
                     Some(ModelEvent::Output(o @ ModelOutput::TokenUsage { .. })) =>
                         on_model(st, o, model_in, out).await,
@@ -537,11 +624,17 @@ where
                     }
                     Some(ModelEvent::Output(_) | ModelEvent::Audio(_)) if paused => {},
                     Some(ModelEvent::Output(o)) => on_model(st, o, model_in, out).await,
+                    Some(ModelEvent::Audio(_)) if st.waiting_for_input => {},
                     Some(ModelEvent::Audio(a)) => {
+                        let duration = a.duration_us();
+                        if duration == 0 {
+                            continue;
+                        }
                         mark_first_output(st);
                         // Speech plays in real time on the client, queued after what was sent before.
                         let now = st.clock.now_us();
-                        st.playback_until_us = st.playback_until_us.max(now) + a.duration_us();
+                        let start = st.playback_until_us.unwrap_or(now).max(now);
+                        st.playback_until_us = Some(start.saturating_add(duration));
                         let _ = out.send(Out::Binary(MediaPacket::AudioOut(a).encode())).await;
                     }
                     Some(ModelEvent::Closed(reason)) => {
@@ -610,11 +703,14 @@ async fn on_media(
             }
         }
         MediaPacket::AudioIn(a) => {
+            let echo = st
+                .playback_until_us
+                .is_some_and(|end| now < end.saturating_add(st.echo_tail_us));
+            st.vad
+                .set_boost_db(if echo { st.echo_guard_db } else { 0.0 });
+            let vad_ev = st.vad.push(now, a.duration_us(), &a.samples);
             if st.discard_speech {
-                if matches!(
-                    st.vad.push(now, a.duration_us(), &a.samples),
-                    Some(VadEvent::SpeechEnd { .. })
-                ) {
+                if matches!(vad_ev, Some(VadEvent::SpeechEnd { .. })) {
                     st.discard_speech = false;
                 }
                 return;
@@ -622,16 +718,14 @@ async fn on_media(
             if let Some(r) = &st.rec {
                 r.audio(now, &a);
             }
-            let echo = now < st.playback_until_us + st.echo_tail_us;
-            st.vad
-                .set_boost_db(if echo { st.echo_guard_db } else { 0.0 });
-            let vad_ev = st.vad.push(now, a.duration_us(), &a.samples);
             to_model(st, model_in, ModelIn::Audio(a)).await;
             match vad_ev {
                 Some(VadEvent::SpeechStart { .. }) => {
-                    st.spoken_follow_up = st.guidance;
+                    st.awaiting_transcript = false;
+                    st.spoken_correction = st.busy(now) || st.workspace_pending.is_some();
+                    st.spoken_follow_up |= st.guidance;
                     st.guidance = false;
-                    if !st.busy(now) {
+                    if !st.direct && !st.spoken_correction {
                         if let Some(guard) = &mut st.semantic {
                             guard.user_text("");
                         }
@@ -645,7 +739,7 @@ async fn on_media(
                     if let Some(r) = &st.rec {
                         r.event(RecordEvent::SpeechStart { gw_us: now });
                     }
-                    if st.barge_in && st.busy(now) {
+                    if st.barge_in && st.busy(now) || st.direct && !st.held.is_empty() {
                         interrupt(st, "barge_in", model_in, out).await;
                     }
                     to_model(
@@ -673,8 +767,8 @@ async fn on_media(
     }
 }
 
-async fn speech_ended(st: &mut State, model_in: &mpsc::Sender<ModelIn>, out: &mpsc::Sender<Out>) {
-    let now = st.clock.now_us();
+/// End the visible/recorded segment even when its audio is being discarded.
+async fn close_segment(st: &State, now: u64, out: &mpsc::Sender<Out>) {
     let _ = out
         .send(Out::Json(GatewayMsg::Vad {
             speaking: false,
@@ -684,9 +778,12 @@ async fn speech_ended(st: &mut State, model_in: &mpsc::Sender<ModelIn>, out: &mp
     if let Some(r) = &st.rec {
         r.event(RecordEvent::SpeechEnd { gw_us: now });
     }
-    st.pending_speech_end = Some(now);
-    st.pending_speech_end_action = Some(now);
-    st.model_active = true;
+}
+
+async fn speech_ended(st: &mut State, model_in: &mpsc::Sender<ModelIn>, out: &mpsc::Sender<Out>) {
+    let now = st.clock.now_us();
+    close_segment(st, now, out).await;
+    st.begin_turn(now);
     st.awaiting_transcript = true;
     to_model(
         st,
@@ -789,25 +886,40 @@ async fn interrupt(
     let now = st.clock.now_us();
     st.lat.interrupts += 1;
     st.awaiting_transcript = false;
+    st.waiting_for_input = true;
+    st.pending_speech_end = None;
+    st.pending_speech_end_action = None;
     st.workspace_pending = None;
     st.model_active = false;
-    if reason != "barge_in" && st.vad.is_speaking() && !st.discard_speech {
-        st.discard_speech = true;
-        let _ = out
-            .send(Out::Json(GatewayMsg::Vad {
-                speaking: false,
-                ts_us: now,
-            }))
-            .await;
+    if reason != "barge_in" {
+        st.spoken_follow_up = false;
+        st.spoken_correction = false;
+        if st.hearing() {
+            st.discard_speech = true;
+            close_segment(st, now, out).await;
+        }
+        // Mute is a hard microphone boundary. Do not wait for silence on
+        // reopening, or commit a truncated utterance with ModelInput::SpeechEnd.
+        // Ordinary stops discard through silence, but reset any sub-VAD onset.
+        if reason == STOP_MUTED || !st.vad.is_speaking() {
+            st.vad.close();
+            st.discard_speech = false;
+        }
     }
-    // The client stops playback on cancel.
-    st.playback_until_us = now;
+    // Cancel cuts playback short. It cannot start or extend an echo tail.
+    st.playback_until_us = st.playback_until_us.map(|end| end.min(now));
     let cancelled = st.in_flight.len() + st.held.len();
-    // Stop the desktop before any potentially backpressured model I/O.
+    // Also acknowledge every idle Stop, before potentially backpressured model I/O.
+    // Keep the budget UI while discarding a partial or unreviewed utterance.
+    let client_reason = if reason == "incomplete_speech" {
+        "budget"
+    } else {
+        reason
+    };
     let _ = out
         .send(Out::Json(GatewayMsg::Cancel {
             action_ids: Vec::new(),
-            reason: reason.into(),
+            reason: client_reason.into(),
         }))
         .await;
     // Actions held back never reached the client: answer them here.
@@ -855,6 +967,10 @@ async fn caption_command(st: &mut State, cmd: captions::Command, out: &mpsc::Sen
     }
 }
 
+fn typed_stop(m: &ClientMsg) -> bool {
+    matches!(m, ClientMsg::UserText { text, .. } if kotodama_proto::stop_request(text))
+}
+
 async fn on_client(
     st: &mut State,
     m: ClientMsg,
@@ -862,6 +978,16 @@ async fn on_client(
     out: &mpsc::Sender<Out>,
 ) {
     let now = st.clock.now_us();
+    // Paused input never starts a new turn. A stop, including at the exact
+    // deadline, must still disarm the work that ContinueBudget would resume.
+    let m = if typed_stop(&m) && (st.usage.paused() || st.usage.expired(Instant::now())) {
+        ClientMsg::Stop {
+            ts_us: now,
+            reason: None,
+        }
+    } else {
+        m
+    };
     if st.usage.paused()
         && !matches!(
             m,
@@ -887,6 +1013,9 @@ async fn on_client(
             if st.usage.resume(resumed_at) {
                 st.finishing = None;
                 st.model_active = std::mem::take(&mut st.usage.resume_work);
+                if st.model_active {
+                    st.waiting_for_input = false;
+                }
                 if let Some(report) = st.usage.token_message() {
                     let _ = out.send(Out::Json(report)).await;
                 }
@@ -983,12 +1112,19 @@ async fn on_client(
                 let _ = out.send(Out::Json(GatewayMsg::TurnDone)).await;
                 return;
             }
-            let correction = st.busy(now) || st.workspace_pending.is_some();
+            let correction = st.busy(now) || st.workspace_pending.is_some() || st.hearing();
+            let previous = st.guidance || st.spoken_follow_up;
             st.awaiting_transcript = false;
             st.spoken_follow_up = false;
-            st.guidance = crate::model::direct::guidance_after(cmd, st.guidance);
+            st.spoken_correction = false;
+            let retry = st.direct && crate::model::direct::resume_request(cmd);
+            st.guidance = if correction || retry {
+                crate::model::direct::guidance_correction(cmd, previous)
+            } else {
+                crate::model::direct::guidance_after(cmd, previous)
+            };
             if let Some(guard) = &mut st.semantic {
-                if correction {
+                if correction || retry {
                     guard.correction(&text);
                 } else {
                     guard.user_text(&text);
@@ -1000,16 +1136,19 @@ async fn on_client(
                     text: text.clone(),
                 });
             }
-            // Typed input is a complete turn: treat it like the end of speech for latency.
+            // Direct finishes a standalone stop locally. Cancel dispatched
+            // actions first, even when ordinary corrections cannot barge in.
             if st.workspace_pending.is_some()
-                || st.vad.is_speaking() && !st.discard_speech
-                || (st.barge_in || st.guidance) && st.busy(now)
+                || st.hearing()
+                || st.direct && !st.held.is_empty()
+                || st.busy(now)
+                    && (st.barge_in
+                        || st.guidance
+                        || st.direct && crate::model::direct::stop_request(cmd))
             {
                 interrupt(st, "new_user_text", model_in, out).await;
             }
-            st.pending_speech_end = Some(now);
-            st.pending_speech_end_action = Some(now);
-            st.model_active = true;
+            st.begin_turn(now);
             to_model(
                 st,
                 model_in,
@@ -1094,19 +1233,7 @@ async fn on_client(
             st.usage.resume_work = false;
             st.finishing = None;
             let reason = reason.unwrap_or_else(|| "user_stop".into());
-            // What was heard of the sentence is over, but nobody waits for an answer.
-            let cut_off = reason == STOP_MUTED && st.vad.close() && !st.discard_speech;
-            if reason == STOP_MUTED {
-                st.discard_speech = false;
-            }
-            if cut_off {
-                speech_ended(st, model_in, out).await;
-            }
             interrupt(st, &reason, model_in, out).await;
-            if cut_off {
-                st.pending_speech_end = None;
-                st.pending_speech_end_action = None;
-            }
         }
         ClientMsg::Crop(info) => {
             let Some(asked) = st.crop_requests.remove(&info.req_id) else {
@@ -1158,6 +1285,16 @@ async fn on_model(
     out: &mpsc::Sender<Out>,
 ) {
     let now = st.clock.now_us();
+    // v1 captions have no interrupt id. Reject impossible timing before any
+    // activity, latency, semantic review, recording or UI state is changed.
+    match &o {
+        ModelOutput::UserTranscript { is_final, .. } if !st.accepts_transcript(*is_final) => return,
+        ModelOutput::Text { .. }
+        | ModelOutput::TurnDone {
+            after_interrupt: None,
+        } if st.waiting_for_input => return,
+        _ => {}
+    }
     // Sent before the model heard of the last interrupt.
     let outdated = matches!(
         &o,
@@ -1173,13 +1310,21 @@ async fn on_model(
                 after_interrupt: None
             }
         );
+    // Surface errors even after a stop, without starting a phantom turn.
+    let idle_notice = st.waiting_for_input
+        && matches!(o, ModelOutput::Error { .. } | ModelOutput::Escalate { .. });
     if !outdated
+        && !idle_notice
         && !matches!(
             o,
             ModelOutput::WorkspaceCall { .. }
                 | ModelOutput::TokenUsage { .. }
                 | ModelOutput::Intent { .. }
                 | ModelOutput::Annotation { .. }
+                | ModelOutput::UserTranscript {
+                    is_final: false,
+                    ..
+                }
         )
     {
         mark_first_output(st);
@@ -1236,7 +1381,7 @@ async fn on_model(
         } => {
             if st.teaching
                 || st.guidance
-                || (st.vad.is_speaking() && !st.discard_speech)
+                || st.hearing()
                 || after_interrupt != st.interrupt_id
                 || !st.model_active
                 || !st.workspace_tools.contains(&name)
@@ -1363,8 +1508,7 @@ async fn on_model(
             if st.teaching || st.guidance {
                 d.verdict = Verdict::Block;
                 d.reason = Some("teaching mode: explain or annotate only".into());
-            } else if st.vad.is_speaking()
-                && !st.discard_speech
+            } else if st.hearing()
                 && !matches!(
                     checked,
                     Action::MouseMove { .. } | Action::MouseUp { .. } | Action::Wait { .. }
@@ -1461,12 +1605,22 @@ async fn on_model(
             .then(|| captions::parse(&text))
             .flatten();
             if is_final {
-                st.guidance |= crate::model::direct::guidance_after(&text, st.spoken_follow_up);
+                let retry = st.direct && crate::model::direct::resume_request(&text);
+                let correction = std::mem::take(&mut st.spoken_correction) || retry;
+                st.guidance |= if correction {
+                    crate::model::direct::guidance_correction(&text, st.spoken_follow_up)
+                } else {
+                    crate::model::direct::guidance_after(&text, st.spoken_follow_up)
+                };
                 st.spoken_follow_up = false;
                 if let Some(guard) = &mut st.semantic {
-                    // Untagged transcripts may arrive after a correction.
-                    // They can add a review requirement, never remove it.
-                    guard.transcript(&text);
+                    if st.direct && !correction {
+                        guard.user_text(&text);
+                    } else {
+                        // Unversioned external transcripts can add risk but
+                        // cannot remove a prior review requirement.
+                        guard.transcript(&text);
+                    }
                 }
                 if let Some(r) = &st.rec {
                     r.event(RecordEvent::UserTranscript {

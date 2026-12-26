@@ -4,7 +4,11 @@
 mod audio;
 mod context;
 mod dialogue;
+mod dictation;
+mod preview;
 mod provider;
+#[cfg(target_os = "macos")]
+mod readback;
 
 use std::{
     sync::{Arc, Weak},
@@ -24,6 +28,9 @@ use provider::{Provider, Request};
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STEPS: u32 = 64;
+const STEP_LIMIT: &str =
+    "Reached the direct model action limit. Review progress before continuing.";
+const MISSING_FRAME: &str = "No fresh screenshot available. Check screen capture.";
 
 /// Shared read-only gate for typed requests and completed transcripts.
 pub(crate) fn guidance_requested(text: &str) -> bool {
@@ -41,6 +48,7 @@ pub(crate) fn guidance_requested(text: &str) -> bool {
 /// A new specific request can switch back to actions outside explicit teaching.
 pub(crate) fn guidance_after(text: &str, previous: bool) -> bool {
     guidance_requested(text)
+        || context::action_on_hold(text)
         || previous
             && matches!(
                 text.trim()
@@ -66,13 +74,27 @@ pub(crate) fn guidance_after(text: &str, previous: bool) -> bool {
             )
 }
 
+/// Within an active turn, identifying a target does not authorize input.
+/// Use the same rule for typed corrections and final speech transcripts.
+pub(crate) fn guidance_correction(text: &str, previous: bool) -> bool {
+    if let Some(goal) = context::reset_command(text) {
+        return guidance_after(goal, false);
+    }
+    guidance_after(text, previous) || (previous && !context::explicit_action_request(text))
+}
+
 type Outcome<T> = Result<T, &'static str>;
 type Service = Arc<dyn Fn(Request, &Weak<()>, &mut Vec<u64>) -> Outcome<String> + Send + Sync>;
 
 pub(super) fn spawn(cfg: &Config, start: ModelInput, end: BackendEnd) -> anyhow::Result<()> {
     let provider = Provider::new(cfg)?;
-    let speech = Speech::new(std::env::var("KOTODAMA_TRANSCRIPTION_MODEL").ok());
-    let session = Session::new(start, speech)?;
+    cfg.validate()?;
+    let speech = Speech::configured(
+        &cfg.speech_language,
+        std::env::var("KOTODAMA_TRANSCRIPTION_MODEL").ok(),
+    );
+    let mut session = Session::new(start, speech)?;
+    session.flash = provider::is_flash(&cfg.model);
     tokio::spawn(run(
         session,
         end,
@@ -94,8 +116,11 @@ enum Phase {
         id: String,
         kind: &'static str,
         frame: u32,
+        purpose: Option<String>,
     },
     Paused,
+    // A charge reached the gateway while our completion was in transit.
+    FinishedAtLimit,
 }
 
 struct Session {
@@ -103,7 +128,7 @@ struct Session {
     speech: Speech,
     // With gateway barge-in disabled, finish the pending action before
     // planning from a new utterance. Keep at most one such correction.
-    deferred_speech: Option<Outcome<Recording>>,
+    deferred_speech: Option<Outcome<Option<Recording>>>,
     size: Size,
     phase: Phase,
     teaching: bool,
@@ -114,6 +139,11 @@ struct Session {
     revision: u64,
     next_id: u64,
     continuing: bool,
+    // A failed read or planning step never schedules a retry. Resume is
+    // explicit and separate from both budget approval and an ordinary Stop.
+    resumable: bool,
+    flash: bool,
+    correcting_reply: bool,
     steps: u32,
     stale: u32,
     latest: Option<(Arc<VideoFrame>, Instant)>,
@@ -122,6 +152,20 @@ struct Session {
 
 fn at_least(seq: u32, minimum: u32) -> bool {
     seq.wrapping_sub(minimum) < (1 << 31)
+}
+
+pub(crate) use kotodama_proto::stop_request;
+
+/// The session's semantic guard and the planner must agree on which user
+/// commands can resume the previous task after an incomplete response.
+pub(crate) fn resume_request(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['。', '！', '!', '.'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "继续" | "继续执行" | "继续任务" | "重试" | "resume" | "continue" | "retry"
+    )
 }
 
 impl Session {
@@ -158,6 +202,9 @@ impl Session {
             revision: 0,
             next_id: 0,
             continuing: false,
+            resumable: false,
+            flash: false,
+            correcting_reply: false,
             steps: 0,
             stale: 0,
             latest: None,
@@ -217,11 +264,17 @@ impl Session {
                     return None;
                 }
                 self.phase = Phase::Thinking(image.seq);
-                Some(self.dialogue.request(
+                let mut request = self.dialogue.request(
                     image.clone(),
                     self.teaching || self.dialogue.guidance,
                     self.speed,
-                ))
+                );
+                if self.correcting_reply {
+                    if let Request::Vision { system, .. } = &mut request {
+                        dialogue::add_hint(system, "\nYour last proposal was discarded because the intent was null or a mark was incomplete. No input was sent. Reassess this new image. For an action, omit annotations and provide a specific non-null string intent.");
+                    }
+                }
+                Some(request)
             }
             _ => None,
         }
@@ -229,8 +282,45 @@ impl Session {
 
     fn user(&mut self, text: &str, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         self.revision += 1;
+        self.correcting_reply = false;
         self.deferred_speech = None;
         let mut text = text.trim();
+        if std::mem::take(&mut self.resumable) && resume_request(text) {
+            self.continuing = true;
+            self.dialogue.guidance |= self.teaching;
+            self.dialogue.remember("User requested continuation after a pause. Reassess the latest screen and remaining work. Do not repeat any completed or uncertain operation.".into());
+            self.fresh_only();
+            self.steps = 0;
+            self.stale = 0;
+            self.need_frame();
+            return Ok(());
+        }
+        // In a spoken correction, the system can mishear short Mandarin
+        // stop requests. Err on the side of stopping for standalone homophones.
+        let uncertain_stop = matches!(self.phase, Phase::Transcribing)
+            && matches!(
+                text.trim_end_matches(['。', '！', '!', '.']),
+                "停守" | "听手" | "听一下" | "聽一下"
+            );
+        if stop_request(text) || uncertain_stop {
+            self.dialogue.clear();
+            self.fresh_only();
+            out.push(ModelOutput::Annotation {
+                annotation: Default::default(),
+                after_interrupt: self.interrupt,
+            });
+            out.push(ModelOutput::Text {
+                text: if text.is_ascii() {
+                    "Stopped."
+                } else {
+                    "已停手。"
+                }
+                .into(),
+                is_final: true,
+            });
+            self.finish(out);
+            return Ok(());
+        }
         if let Some(new) = context::reset_command(text) {
             self.dialogue.clear();
             self.continuing = false;
@@ -275,6 +365,7 @@ impl Session {
             Phase::NeedFrame(_) | Phase::Thinking(_) | Phase::Acting { .. }
         );
         if let Phase::Acting { kind, .. } = self.phase {
+            self.dialogue.action_result(None);
             self.dialogue.remember(format!(
                 "{kind} interrupted, outcome unknown. Check the screen before any further action."
             ));
@@ -283,13 +374,18 @@ impl Session {
         if reason == "budget" && working {
             self.phase = Phase::Paused;
         } else {
-            self.phase = Phase::Idle;
+            self.phase = if reason == "budget" {
+                Phase::FinishedAtLimit
+            } else {
+                Phase::Idle
+            };
             self.continuing &= matches!(reason, "new_user_text" | "barge_in" | "mode_change");
             if !matches!(
                 reason,
                 "new_user_text" | "barge_in" | "mode_change" | "budget"
             ) {
                 self.dialogue.clear();
+                self.resumable = false;
             }
         }
     }
@@ -323,6 +419,11 @@ impl Session {
                 self.dialogue.remember("Budget resumed. Reassess the current goal from the new screenshot. Do not replay interrupted actions.".into());
                 self.need_frame();
             }
+            // The gateway can observe the charge just before our TurnDone.
+            // If continuation wins that race, explicitly close the new epoch.
+            ModelInput::ResumeBudget if matches!(self.phase, Phase::FinishedAtLimit) => {
+                self.finish(out);
+            }
             _ if matches!(self.phase, Phase::Paused) => (),
             ModelInput::UserText { text, .. } => {
                 self.speech.clear();
@@ -341,7 +442,7 @@ impl Session {
                 if matches!(self.phase, Phase::Acting { .. }) {
                     self.deferred_speech = Some(recording);
                 } else {
-                    self.phase = Phase::Audio(recording?);
+                    self.phase = recording?.map_or(Phase::Transcribing, Phase::Audio);
                 }
             }
             ModelInput::ActionResult(result) => self.result(result, out)?,
@@ -355,12 +456,20 @@ impl Session {
             ref id,
             kind,
             frame,
+            ref mut purpose,
         } = self.phase
         else {
             return Ok(());
         };
         if id != &result.action_id {
             return Ok(());
+        }
+        self.dialogue.action_result(Some(result.status));
+        if let Some(label) = purpose
+            .take()
+            .filter(|_| result.status == ActionStatus::Done)
+        {
+            self.dialogue.remember_click(label);
         }
         // The gateway cancels held actions just before sending Interrupt.
         if result.status == ActionStatus::Cancelled
@@ -399,7 +508,7 @@ impl Session {
         if self.speech.speaking() {
             self.phase = Phase::Listening;
         } else if let Some(recording) = self.deferred_speech.take() {
-            self.phase = Phase::Audio(recording?);
+            self.phase = recording?.map_or(Phase::Transcribing, Phase::Audio);
         } else {
             self.need_frame();
         }
@@ -418,7 +527,23 @@ impl Session {
         let Phase::Thinking(frame) = self.phase else {
             return Ok(());
         };
-        let reply = Reply::parse(&text, self.size, self.teaching || self.dialogue.guidance)?;
+        let reply = match Reply::parse(&text, self.size, self.teaching || self.dialogue.guidance) {
+            Err(dialogue::NULL_INTENT | dialogue::PARTIAL_MARK)
+                if self.flash
+                    && !self.correcting_reply
+                    && self.steps < MAX_STEPS
+                    && self.dialogue.can_resume() =>
+            {
+                // Drop the entire rejected proposal. No text, point, action,
+                // intent or approval is carried into this new observation.
+                self.correcting_reply = true;
+                self.fresh_only();
+                self.need_frame();
+                return Ok(());
+            }
+            other => other?,
+        };
+        self.correcting_reply = false;
         let intent = reply.intent.unwrap_or_default();
         if self.dialogue.quotes_instructions(&reply.text)
             || self.dialogue.quotes_instructions(&intent)
@@ -430,6 +555,12 @@ impl Session {
         {
             return Err("The direct model tried to repeat private standing instructions.");
         }
+        if let Some(action) = &reply.action {
+            if self.steps >= MAX_STEPS {
+                return Err(STEP_LIMIT);
+            }
+            self.dialogue.before_action(action, &intent)?;
+        }
         if reply.action.is_none() {
             self.dialogue.answered(&reply.text);
         } else if intent == "sensitive_input"
@@ -439,6 +570,15 @@ impl Session {
             self.dialogue.sensitive_step();
         }
         let after_interrupt = self.interrupt;
+        let purpose = (matches!(reply.action, Some(kotodama_proto::Action::Click { .. }))
+            && self.dialogue.can_resume()
+            && !matches!(
+                intent.as_str(),
+                "send_message" | "share" | "submit_form" | "permanent_delete" | "purchase"
+            )
+            && !reply.text.trim().is_empty()
+            && reply.text.len() <= 192)
+            .then(|| reply.text.trim().to_owned());
         for annotation in reply.annotations {
             out.push(ModelOutput::Annotation {
                 annotation,
@@ -448,15 +588,12 @@ impl Session {
         if !reply.text.trim().is_empty() {
             out.push(ModelOutput::Text {
                 text: reply.text,
-                is_final: true,
+                // A proposed step is replaceable progress, never a final
+                // answer. In particular it must not survive a budget stop.
+                is_final: reply.action.is_none(),
             });
         }
         if let Some(action) = reply.action {
-            if self.steps >= MAX_STEPS {
-                return Err(
-                    "Reached the direct model action limit. Review progress before continuing.",
-                );
-            }
             self.steps += 1;
             self.next_id += 1;
             let action_id = format!("direct-{}", self.next_id);
@@ -464,6 +601,7 @@ impl Session {
                 id: action_id.clone(),
                 kind: action.kind(),
                 frame,
+                purpose,
             };
             out.push(ModelOutput::Intent {
                 intent,
@@ -482,11 +620,43 @@ impl Session {
         Ok(())
     }
 
+    fn fail(&mut self, message: &'static str, out: &mut Vec<ModelOutput>) {
+        self.resumable = self.continuing
+            && self.dialogue.can_resume()
+            && matches!(self.phase, Phase::Thinking(_) | Phase::NeedFrame(_))
+            && (provider::recoverable(message)
+                || matches!(
+                    message,
+                    MISSING_FRAME
+                        | STEP_LIMIT
+                        | dialogue::BAD_REPLY
+                        | dialogue::NULL_INTENT
+                        | dialogue::PARTIAL_MARK
+                ));
+        let message = if self.resumable {
+            self.fresh_only();
+            let cause = match message {
+                MISSING_FRAME => "未获取到新画面",
+                STEP_LIMIT => "已到单轮操作上限",
+                _ => "模型没有返回完整可用的下一步",
+            };
+            format!(
+                "{}{cause}，请检查当前画面后说或输入「继续」。\n{message}",
+                kotodama_proto::DIRECT_TASK_PAUSED
+            )
+        } else {
+            self.dialogue.clear();
+            message.into()
+        };
+        out.push(ModelOutput::Error { message });
+        self.finish(out);
+    }
+
     fn finish(&mut self, out: &mut Vec<ModelOutput>) {
         self.phase = Phase::Idle;
         self.continuing = false;
         self.deferred_speech = None;
-        if self.speech.speaking() {
+        if self.speech.speaking() || self.speech.has_stream() {
             self.speech.clear();
         }
         out.push(ModelOutput::TurnDone {
@@ -503,9 +673,12 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
     } = end;
     let mut jobs: JoinSet<(u64, Vec<u64>, Outcome<String>)> = JoinSet::new();
     let mut live = Arc::new(());
+    let mut preview = preview::Preview::default();
     let mut out = Vec::new();
+    let mut waiting_for_budget = false;
     loop {
         let revision = session.revision;
+        let mut check_budget = false;
         let deadline = match session.phase {
             Phase::NeedFrame(deadline) => Some(deadline),
             _ => None,
@@ -516,11 +689,54 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
             msg = input.recv() => match msg {
                 None | Some(ModelIn::Control(ModelInput::SessionEnd)) => break,
                 Some(ModelIn::Control(msg)) => session.control(msg, &mut out),
+                Some(ModelIn::ContinueDecision(id)) => {
+                    if id == revision {
+                        waiting_for_budget = false;
+                    }
+                    Ok(())
+                }
                 Some(ModelIn::Audio(audio)) => { session.speech.push(audio); Ok(()) },
                 Some(ModelIn::Crop(_)) => Ok(()),
             },
+            update = session.speech.next(), if session.speech.has_stream() && matches!(session.phase, Phase::Listening | Phase::Transcribing) => {
+                match update {
+                    Ok(dictation::Update::Partial(text)) => {
+                        preview.partial(&session, &text, &mut out);
+                        out.push(ModelOutput::UserTranscript { text, is_final: false });
+                        Ok(())
+                    }
+                    Ok(dictation::Update::Final(text)) if matches!(session.phase, Phase::Transcribing) => {
+                        session.speech.clear();
+                        session.complete(text, &mut out)
+                    }
+                    _ => Err(update.err().unwrap_or("本机听写提前结束，请重说一次。")),
+                }
+            },
+            Some(mark) = preview.jobs.join_next(), if !preview.jobs.is_empty() => {
+                if let Ok(Some(mark)) = mark {
+                    preview.ready(&session, mark, &mut out);
+                }
+                Ok(())
+            }
             Some(done) = jobs.join_next(), if !jobs.is_empty() => match done {
                 Ok((id, usage, reply)) => {
+                    let accepted = id == revision;
+                    let transcribing = accepted && matches!(session.phase, Phase::Transcribing);
+                    let result = if accepted {
+                        reply.and_then(|text| session.complete(text, &mut out))
+                    } else {
+                        Ok(())
+                    };
+                    // Register the final spoken goal (and its review rules)
+                    // before its cost can suspend the turn. No desktop output
+                    // is sent until the gateway has counted all charges.
+                    if transcribing && matches!(out.first(), Some(ModelOutput::UserTranscript {is_final:true,..}))
+                        && events.send(ModelEvent::Output(out.remove(0))).await.is_err() {
+                        return;
+                    }
+                    check_budget = accepted && result.is_ok()
+                        && matches!(session.phase, Phase::NeedFrame(_))
+                        && usage.iter().any(|&tokens| tokens != 0);
                     // Charges belong to HTTP requests, including superseded
                     // and unusable replies, not to accepted desktop actions.
                     for tokens in usage {
@@ -528,35 +744,52 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                             return;
                         }
                     }
-                    if id == revision { reply.and_then(|text| session.complete(text, &mut out)) } else { Ok(()) }
+                    result
                 }
                 Err(e) if e.is_panic() => Err("Direct model worker stopped"),
                 _ => Ok(()),
             },
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => Err("No fresh screenshot available. Check screen capture."),
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => Err(MISSING_FRAME),
             frame = video.take() => match frame {
                 Some((frame, _)) => {session.frame(frame); Ok(())},
                 None => break,
             },
         };
         if session.revision != revision {
+            waiting_for_budget = false;
             live = Arc::new(());
+            preview.clear(&session, &mut out);
+            preview.prepare(&session);
         }
         if let Err(message) = result {
-            session.dialogue.clear();
-            out.push(ModelOutput::Error {
-                message: message.into(),
-            });
-            session.finish(&mut out);
+            session.fail(message, &mut out);
         }
+        preview.refresh(&session, &mut out);
         for output in out.drain(..) {
-            if events.send(ModelEvent::Output(output)).await.is_err() {
+            let event = match output {
+                ModelOutput::Error { message } => ModelEvent::DirectError {
+                    after_interrupt: session.interrupt,
+                    message,
+                },
+                other => ModelEvent::Output(other),
+            };
+            if events.send(event).await.is_err() {
+                return;
+            }
+        }
+        if check_budget {
+            waiting_for_budget = true;
+            let check = ModelEvent::CheckBudget {
+                revision: session.revision,
+                after_interrupt: session.interrupt,
+            };
+            if events.send(check).await.is_err() {
                 return;
             }
         }
         // A running blocking HTTP call cannot be preempted. Allow a new
         // correction to overtake it, cap resource use, discard old revisions.
-        if input.is_empty() && jobs.len() < 2 {
+        if !waiting_for_budget && input.is_empty() && jobs.len() < 2 {
             if let Some((frame, _)) = video.try_take() {
                 session.frame(frame);
             }

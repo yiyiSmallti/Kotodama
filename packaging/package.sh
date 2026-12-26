@@ -36,6 +36,8 @@ for b in "${bins[@]}"; do
 done
 
 if [[ "$name" == macos* ]]; then
+  packaging/build-speech.sh "$stage/kotodama-speech"
+  bins+=(kotodama-speech)
   for b in "${bins[@]}"; do
     if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
       codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$stage/$b"
@@ -44,6 +46,8 @@ if [[ "$name" == macos* ]]; then
     fi
     codesign --verify --verbose "$stage/$b"
   done
+  protocol=$("$stage/kotodama-speech" --version </dev/null)
+  test "$protocol" = "kotodama-speech 1"
 fi
 
 cp config/kotodama.example.toml "$stage/kotodama.toml"

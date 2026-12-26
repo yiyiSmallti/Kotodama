@@ -1,7 +1,7 @@
 //! What the two windows and the tray say about the same session.
 
 use kotodama_app_core::{
-    ActionEntry, Mode, Speaker, State, Status, TokenUsage, ToolConfirmation, Usage,
+    ActionEntry, Line, Mode, Speaker, State, Status, TokenUsage, ToolConfirmation, Turn, Usage,
 };
 use kotodama_proto::{Action, ActionStatus, MouseButton, Point, ScrollDirection};
 
@@ -16,6 +16,39 @@ pub struct Controls {
     pub running: bool,
     pub connected: bool,
     pub paused: bool,
+}
+
+pub fn activity(s: &State) -> &'static str {
+    if s.can_retry_task() {
+        return "任务已暂停";
+    }
+    if s.speaking && s.status() == Status::Idle {
+        return "听写中";
+    }
+    if s.status() != Status::Idle {
+        return Controls::new(s.status(), s.retry).status;
+    }
+    match s.turn {
+        Turn::Ready => "待命",
+        Turn::Waiting => "等待回复",
+        Turn::Replying => "回复中",
+        Turn::Ended => "本轮结束",
+        Turn::Stopped => "已停手",
+        Turn::Interrupted => "本轮已中断",
+        Turn::NeedsUser => "需要你接手",
+        Turn::Failed => "本轮出错",
+    }
+}
+
+pub fn audio(s: &State, file: bool) -> &'static str {
+    if file {
+        return "音频文件";
+    }
+    match (s.mic_on, s.speaking) {
+        (false, _) => "麦克风已关",
+        (true, false) => "麦克风已开",
+        (true, true) => "正在收音",
+    }
 }
 
 impl Controls {
@@ -150,6 +183,50 @@ pub struct Row {
     pub text: String,
 }
 
+fn caption(line: &Line) -> &'static str {
+    match (line.speaker, line.is_final) {
+        (Speaker::User, true) => "你",
+        (Speaker::User, false) => "你 · 转写中",
+        (Speaker::Model, true) => "模型",
+        (Speaker::Model, false) => "模型 · 回复中",
+    }
+}
+
+/// Stop at the most recent request. An old answer below a fresh
+/// correction would look like the model had already responded to it.
+pub fn recent(s: &State) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(2);
+    for line in s.conversation.iter().rev() {
+        let mine = line.speaker == Speaker::User;
+        if !mine && !rows.is_empty() {
+            continue;
+        }
+        let mut text = line.text.trim();
+        if !text.is_empty() {
+            let mut clipped = false;
+            if let Some((end, _)) = text.char_indices().nth(160) {
+                text = &text[..end];
+                clipped = true;
+            }
+            rows.push(Row {
+                index: usize::from(!mine),
+                mine,
+                caption: caption(line).into(),
+                text: if clipped {
+                    format!("{text}…")
+                } else {
+                    text.into()
+                },
+            });
+        }
+        if mine {
+            break;
+        }
+    }
+    rows.reverse();
+    rows
+}
+
 impl Page {
     pub fn rows(self, s: &State, note: Option<String>) -> Vec<Row> {
         let mut rows = Vec::new();
@@ -164,17 +241,11 @@ impl Page {
         match self {
             Self::Talk => {
                 for line in &s.conversation {
-                    let who = if line.speaker == Speaker::User {
-                        "你"
-                    } else {
-                        "模型"
-                    };
-                    let caption = if line.is_final {
-                        who.into()
-                    } else {
-                        format!("{who} · 输入中")
-                    };
-                    add(line.speaker == Speaker::User, caption, line.text.clone());
+                    add(
+                        line.speaker == Speaker::User,
+                        caption(line).into(),
+                        line.text.clone(),
+                    );
                 }
             }
             Self::Actions => {
@@ -196,7 +267,9 @@ impl Page {
 }
 
 pub fn error(message: &str) -> &str {
-    if message.starts_with("starting client:") {
+    if let Some(summary) = kotodama_proto::direct_pause_summary(message) {
+        summary
+    } else if message.starts_with("starting client:") {
         "无法启动客户端"
     } else if message.starts_with("starting gateway:") {
         "无法启动网关"
@@ -306,6 +379,48 @@ pub fn details(tool: &ToolConfirmation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_shows_partial_then_final_and_never_pairs_a_correction_with_an_old_answer() {
+        let mut s = State::default();
+        let line = |speaker, text: &str, is_final| Line {
+            speaker,
+            text: text.into(),
+            is_final,
+        };
+        s.conversation.extend([
+            line(Speaker::User, "旧请求", true),
+            line(Speaker::Model, "旧答复", true),
+            line(Speaker::User, "改成蓝色", false),
+        ]);
+        let rows = recent(&s);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].caption, "你 · 转写中");
+        s.conversation.back_mut().unwrap().is_final = true;
+        s.conversation
+            .push_back(line(Speaker::Model, "正在调整", false));
+        let rows = recent(&s);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "改成蓝色");
+        assert_eq!(rows[1].caption, "模型 · 回复中");
+        s.conversation
+            .push_back(line(Speaker::Model, &"回".repeat(400), true));
+        let rows = recent(&s);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].caption, "模型");
+        assert!(rows[1].text.ends_with('…'));
+        assert_eq!(rows[1].text.chars().count(), 161);
+        assert_eq!(
+            Page::Talk
+                .rows(&s, None)
+                .last()
+                .unwrap()
+                .text
+                .chars()
+                .count(),
+            400
+        );
+    }
 
     #[test]
     fn token_display_uses_exact_cumulative_counts_and_hides_unreported_values() {

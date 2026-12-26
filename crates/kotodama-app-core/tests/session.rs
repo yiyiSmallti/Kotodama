@@ -39,7 +39,12 @@ echo $$ >> "$0.pids"
 export RUST_LOG=info
 test -n "$KOTODAMA_TOKEN"
 for last do :; done
-test "$last" = "${{0%/*}}/kotodama.toml"
+if [ "$last" != "${{0%/*}}/kotodama.toml" ]; then
+    test "${{0##*/}}" = client
+    test "$(wc -l < "$0.pids")" -gt 1
+    test "$5" = --dry-run
+    test -f "$last"
+fi
 {body}
 "#
         ),
@@ -57,19 +62,23 @@ struct App {
 
 impl App {
     fn new(gateway: &str, client: &str) -> Self {
+        Self::configured(gateway, client, "mic=false", Mode::DryRun)
+    }
+
+    fn configured(gateway: &str, client: &str, audio: &str, mode: Mode) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("kotodama.toml");
         fs::write(
             &config,
-            "[client]\nscreen='synthetic'\nlive=false\nmic=false\nspeaker=false\nkill_switch=false\n\
-             [gateway]\nmodel='mock'\n",
+            format!("[client]\nscreen='synthetic'\nlive=false\n{audio}\nspeaker=false\nkill_switch=false\n\
+             [gateway]\nmodel='mock'\n"),
         ).unwrap();
         let programs = Programs {
             gateway: script(dir.path(), "gateway", gateway),
             client: script(dir.path(), "client", client),
         };
         let (session, changed) = Session::new(programs, config).unwrap();
-        session.start(Mode::DryRun);
+        session.start(mode);
         Self {
             session,
             changed,
@@ -276,6 +285,175 @@ echo '{"type":"hello","v":1,"version":"test"}'
 echo '{"type":"listening","addr":"127.0.0.1:1234"}'
 read -r line || echo 'gateway EOF' >&2
 "#;
+
+// Only shell stand-ins. No socket, audio file, microphone or desktop is used.
+const CONNECTED: &str = r#"
+echo '{"type":"hello","v":1,"version":"test"}'
+echo '{"type":"connected","session_id":"first"}'
+"#;
+const LOST: &str = r#"echo '{"type":"ended","error":"connection lost"}'"#;
+
+fn expect_audio_restart(app: &App, retry: usize, gateways: usize) {
+    let state = app.wait(|s| s.status() == Status::Failed);
+    let message = state.error.as_deref().unwrap();
+    assert!(message.contains("手动重新开始会话"), "{message}");
+    assert!(!message.contains("private.wav"));
+    assert_eq!(state.retry, retry);
+    assert_eq!(app.pids("gateway").len(), gateways);
+    assert_eq!(app.pids("client").len(), 1);
+}
+
+fn disconnect_after_disabling_audio(source: &str) {
+    let client = format!(
+        r#"{CONNECTED}
+echo '{{"type":"mic","available":false,"on":false}}'
+printf '[client]\nmic=false\n' > "$last"
+{LOST}"#
+    );
+    let app = App::configured(GATEWAY, &client, source, Mode::DryRun);
+    expect_audio_restart(&app, 0, 1);
+}
+
+#[test]
+fn reconnect_remembers_initial_mic_even_if_disabled_before_disconnect() {
+    disconnect_after_disabling_audio("mic=true");
+}
+
+#[test]
+fn reconnect_remembers_initial_audio_file_even_if_removed_before_disconnect() {
+    disconnect_after_disabling_audio("audio_file='private.wav'");
+}
+
+#[test]
+fn reconnect_remembers_an_audio_source_reported_by_the_first_client() {
+    let client = format!(
+        r#"{CONNECTED}
+echo '{{"type":"mic","available":true,"on":true}}'
+echo '{{"type":"mic","available":false,"on":false}}'
+{LOST}"#
+    );
+    let app = App::new(GATEWAY, &client);
+    expect_audio_restart(&app, 0, 1);
+}
+
+#[test]
+fn reconnect_paused_mic_stays_stopped_and_keeps_the_last_allowance() {
+    let client = format!(
+        r#"{CONNECTED}
+echo '{{"type":"usage","elapsed_s":60,"budget_s":60,"actions":2,"paused":true}}'
+{LOST}"#
+    );
+    let app = App::configured(GATEWAY, &client, "mic=true", Mode::DryRun);
+    expect_audio_restart(&app, 0, 1);
+    let usage = app.session.snapshot().usage.unwrap();
+    assert!(usage.paused);
+    assert_eq!(
+        (usage.elapsed_s, usage.budget_s, usage.actions),
+        (60, 60, 2)
+    );
+}
+
+#[test]
+fn reconnect_checks_new_audio_before_launching_a_second_gateway() {
+    for source in ["mic=true", "audio_file=\"private.wav\""] {
+        let client = format!(
+            r#"{CONNECTED}
+printf '[client]\n{source}\n' > "$last"
+{LOST}"#
+        );
+        let app = App::new(GATEWAY, &client);
+        expect_audio_restart(&app, 1, 1);
+    }
+}
+
+#[test]
+fn reconnect_rechecks_audio_after_gateway_start_before_launching_the_client() {
+    for source in ["mic=true", "audio_file=\"private.wav\""] {
+        let gateway = format!(
+            r#"
+if [ -f "$0.started" ]; then
+    printf '[client]\n{source}\n' > "$last"
+fi
+: > "$0.started"
+{GATEWAY}"#
+        );
+        let app = App::new(&gateway, &format!("{CONNECTED}{LOST}"));
+        expect_audio_restart(&app, 1, 2);
+    }
+}
+
+fn text_reconnect(edit: &str) -> App {
+    let client = format!(
+        r#"
+if [ "$5" = --live ]; then
+    {CONNECTED}
+    {LOST}
+    exit 0
+fi
+test "$5" = --dry-run
+test "$last" != "${{0%/*}}/kotodama.toml"
+{edit}
+grep -q '^mic = false$' "$last"
+grep -q '^speaker = false$' "$last"
+grep -q '^kill_switch = false$' "$last"
+if grep -qE 'audio_file|\[gateway\]|private-token' "$last"; then exit 1; fi
+echo "$last" > "$0.retry-path"
+{CONNECTED}
+read -r line
+"#
+    );
+    App::configured(
+        GATEWAY,
+        &client,
+        "mic=false\ngateway='ws://localhost/?key=private-token'",
+        Mode::Live,
+    )
+}
+
+#[test]
+fn reconnect_text_only_uses_checked_dry_run_settings_and_cleans_up() {
+    let app = text_reconnect("");
+    let state = app.wait(|s| s.retry == 1 && s.status() == Status::Idle);
+    assert_eq!(state.mode, Mode::DryRun);
+    assert_eq!(app.pids("client").len(), 2);
+    let path = fs::read_to_string(app.dir.path().join("client.retry-path")).unwrap();
+    assert!(!Path::new(path.trim()).exists());
+    app.stop();
+}
+
+#[test]
+fn reconnect_late_audio_edit_never_reaches_client_or_publishes_connected() {
+    for source in ["mic=true", "audio_file=\"private.wav\""] {
+        let app = text_reconnect(&format!(
+            r#"printf '[client]\n{source}\n' > "${{0%/*}}/kotodama.toml""#
+        ));
+        let state = app.wait(|s| {
+            assert!(!(s.retry > 0 && s.session_id.is_some()));
+            s.status() == Status::Failed
+        });
+        assert!(state.error.as_deref().unwrap().contains("手动重新开始会话"));
+        assert_eq!(state.retry, 1);
+        assert_eq!(app.pids("client").len(), 2);
+        let path = fs::read_to_string(app.dir.path().join("client.retry-path")).unwrap();
+        assert!(!Path::new(path.trim()).exists());
+    }
+}
+
+#[test]
+fn reconnect_text_only_still_respects_a_paused_budget() {
+    let client = format!(
+        r#"{CONNECTED}
+echo '{{"type":"usage","elapsed_s":60,"budget_s":60,"actions":0,"paused":true}}'
+{LOST}"#
+    );
+    let app = App::new(GATEWAY, &client);
+    let state = app.wait(|s| s.status() == Status::Failed);
+    assert!(state.usage.unwrap().paused);
+    assert!(state.error.as_deref().unwrap().contains("connection lost"));
+    assert_eq!(state.retry, 0);
+    assert_eq!(app.pids("gateway").len(), 1);
+    assert_eq!(app.pids("client").len(), 1);
+}
 
 #[test]
 fn repeated_crash_stops_after_three_retries() {

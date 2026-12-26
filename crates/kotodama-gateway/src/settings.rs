@@ -18,6 +18,8 @@ pub struct GatewaySettings {
     pub model: String,
     pub api_base: String,
     pub api_model: String,
+    /// Direct voice input. A named language requests local Mac recognition only.
+    pub speech_language: String,
     pub teaching: bool,
     pub model_speed: kotodama_proto::ModelSpeed,
     pub budget_minutes: u32,
@@ -49,6 +51,7 @@ impl Default for GatewaySettings {
             model: "mock".into(),
             api_base: "http://127.0.0.1:11434/v1".into(),
             api_model: "qwen3-vl:8b".into(),
+            speech_language: "auto".into(),
             teaching: false,
             model_speed: Default::default(),
             budget_minutes: 0,
@@ -114,6 +117,7 @@ impl GatewaySettings {
             let direct = crate::model::direct::Config {
                 base: self.api_base.clone(),
                 model: self.api_model.clone(),
+                speech_language: self.speech_language.clone(),
             };
             direct.validate()?;
             Ok(BackendConfig::Direct(direct))

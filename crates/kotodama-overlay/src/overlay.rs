@@ -48,11 +48,30 @@ struct Way {
     dismiss: bool,
     /// The model is about to click; the island steps aside until then.
     until: Option<Instant>,
+    /// An unchanged input region that every outstanding click misses.
+    clear: Option<[i32; 4]>,
 }
 
 impl Way {
     fn aside(&self) -> bool {
         self.until.is_some_and(|t| t > Instant::now())
+    }
+
+    fn reserve(&mut self, at: [i32; 2]) {
+        // Keep a stationary stop button usable during clicks elsewhere.
+        // Never expand into a reserved click, including rapid successive clicks.
+        self.clear = self.caught.filter(|&area| {
+            !self.pressed && !Self::hit(area, at) && (!self.aside() || self.clear == Some(area))
+        });
+        self.until = Some(Instant::now() + AWAY);
+    }
+
+    fn hit([x, y, w, h]: [i32; 4], at: [i32; 2]) -> bool {
+        (x - 2..x + w + 2).contains(&at[0]) && (y - 2..y + h + 2).contains(&at[1])
+    }
+
+    fn allows(&self, area: [i32; 4], stop: bool) -> bool {
+        !self.aside() || stop && self.clear == Some(area)
     }
 
     fn can_dismiss(&self, question: bool) -> bool {
@@ -129,11 +148,9 @@ impl Handle {
     pub fn make_way(&self, at: [i32; 2]) -> bool {
         let end = Instant::now() + ASIDE;
         let mut way = lock(&self.shared.way);
-        way.until = Some(Instant::now() + AWAY);
+        way.reserve(at);
         loop {
-            let hit = way.caught.is_some_and(|[x, y, w, h]| {
-                (x - 2..x + w + 2).contains(&at[0]) && (y - 2..y + h + 2).contains(&at[1])
-            });
+            let hit = way.caught.is_some_and(|r| Way::hit(r, at));
             if (!hit && !way.pressed && !way.dismiss) || self.shared.gone.load(Relaxed) {
                 return true;
             }
@@ -314,7 +331,11 @@ impl Overlay {
             }
             if !lost {
                 self.point(&shot)?;
-                if now - shone >= FRAME - 0.002 {
+                // Input is updated on every tick. Never leave a moving stop
+                // button painted at the previous tick's hit target.
+                if now - shone >= FRAME - 0.002
+                    || self.drawn.isle.and_then(|(i, _)| i.stop) != shot.picture.isle.stop
+                {
                     let button = over.and_then(|p| self.scene.button(p, &world));
                     if self.shine(now, &shot, &world, button)? {
                         shone = now;
@@ -345,14 +366,16 @@ impl Overlay {
         }
     }
 
-    /// Both input windows step aside before a model click.
+    /// Input windows in the way step aside before a model click.
     fn catch(&mut self, s: &Shot, world: &World, cursor: Option<[i32; 2]>) -> Result<()> {
-        let aside = lock(&self.shared.way).aside();
-        let area = (s.clickable && !aside).then(|| self.scene.isle(world));
+        let stop = s.picture.isle.stop.is_some();
+        let area = s.clickable.then(|| self.scene.isle(world)).filter(|&r| {
+            lock(&self.shared.way).allows(crate::window::cover(r, self.density), stop)
+        });
         let mut caught = self.desk.catch(area)?;
         let mut way = lock(&self.shared.way);
         // The model may have asked in between.
-        if caught.is_some() && way.aside() {
+        if caught.is_some_and(|r| !way.allows(r, stop)) {
             caught = self.desk.catch(None)?;
         }
         if caught.is_none() {
@@ -468,8 +491,8 @@ impl Overlay {
                 [x, y],
                 [w as u32, h as u32],
                 &p.isle,
-                &self.words,
-                at,
+                (&self.words, at),
+                &self.letters.stop_label,
             );
             self.desk.put(Sheet::Isle, [x, y], &self.canvas)?;
         }
@@ -504,6 +527,30 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unchanged_stop_region_outside_all_model_clicks_can_stay() {
+        let area = [100, 20, 300, 60];
+        let mut way = Way {
+            caught: Some(area),
+            ..Way::default()
+        };
+        way.reserve([600, 400]);
+        way.reserve([420, 40]);
+        assert!(way.allows(area, true));
+        assert!(!way.allows(area, false));
+        assert!(!way.allows([100, 20, 340, 60], true));
+        way.reserve([400, 40]); // within the native rounding margin
+        way.reserve([600, 400]);
+        assert!(!way.allows(area, true));
+        way.until = None;
+        way.pressed = true;
+        way.reserve([600, 400]);
+        assert!(
+            !way.allows(area, true),
+            "a grab may extend outside the island"
+        );
+    }
 
     #[test]
     fn a_model_click_requires_the_native_button_to_be_gone() {

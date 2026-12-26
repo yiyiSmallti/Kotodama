@@ -123,6 +123,42 @@ impl CropInfo {
 /// heard of an unfinished sentence was not meant for the model.
 pub const STOP_MUTED: &str = "muted";
 
+/// Shared, user-visible prefix for a direct planning failure that retained a
+/// safe task. The desktop may offer the normal "继续执行" text shortcut.
+/// The gateway alone decides whether a task can actually be resumed.
+pub const DIRECT_TASK_PAUSED: &str = "任务已暂停。";
+
+/// The diagnostic after the first line remains available in the log.
+pub fn direct_pause_summary(message: &str) -> Option<&str> {
+    message.strip_prefix(DIRECT_TASK_PAUSED)?;
+    message.lines().next()
+}
+
+/// A complete stop utterance is a local control. A substring could be the
+/// name of a button, quoted text, or part of a negated request.
+pub fn stop_request(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['。', '！', '!', '.', '，', ','])
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "停" | "停手"
+            | "停止"
+            | "停止操作"
+            | "停下"
+            | "停一下"
+            | "先停一下"
+            | "先停下"
+            | "停下来"
+            | "别动了"
+            | "停下來"
+            | "stop"
+            | "stop now"
+            | "please stop"
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {

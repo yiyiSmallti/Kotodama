@@ -69,7 +69,8 @@ check_macos() {
     jq -e --arg v "$version" '.CFBundleShortVersionString == $v and .LSUIElement == true
       and .LSMinimumSystemVersion == "14.0" and (.NSMicrophoneUsageDescription | length > 0)' >/dev/null
   codesign --verify --deep --strict "$app"
-  for bin in "$contents/MacOS/Kotodama" "$contents/Helpers/kotodama" "$contents/Helpers/kotodama-gateway"; do
+  for bin in "$contents/MacOS/Kotodama" "$contents/Helpers/kotodama" \
+    "$contents/Helpers/kotodama-gateway" "$contents/Helpers/kotodama-speech"; do
     codesign --verify --strict "$bin"
     for arch in arm64 x86_64; do
       lipo "$bin" -verify_arch "$arch"
@@ -79,7 +80,7 @@ check_macos() {
         grep -q '^Timestamp=' <<<"$details"
       fi
       ent=$(codesign -d --arch "$arch" --entitlements - --xml "$bin" 2>/dev/null)
-      if [[ $bin == */kotodama-gateway ]]; then
+      if [[ $bin == */kotodama-gateway || $bin == */kotodama-speech ]]; then
         test -z "$ent"
       else
         plutil -convert json -o - - <<<"$ent" |
@@ -88,6 +89,9 @@ check_macos() {
     done
   done
   check_children "$contents/Helpers"
+  local protocol
+  protocol=$("$contents/Helpers/kotodama-speech" --version </dev/null)
+  test "$protocol" = "kotodama-speech 1"
 }
 
 check_linux() {
@@ -109,11 +113,13 @@ case "$platform" in
     for b in kotodama kotodama-gateway; do
       lipo -create "target/${targets[0]}/release/$b" "target/${targets[1]}/release/$b" -output "$bin/$b"
     done
+    packaging/build-speech.sh "$bin/kotodama-speech"
     # NSH writes the app's entitlements alongside the unsigned bundle.
     identity=${MACOS_SIGN_IDENTITY:--}
     sign=(codesign --force --options runtime --sign "$identity")
     if [[ $identity == - ]]; then sign+=(--timestamp=none); else sign+=(--timestamp); fi
     "${sign[@]}" "$bin/kotodama-gateway"
+    "${sign[@]}" "$bin/kotodama-speech"
     "${sign[@]}" --entitlements "$out/Kotodama.entitlements" "$bin/kotodama"
     "${sign[@]}" --entitlements "$out/Kotodama.entitlements" "$app"
     zip="$pkg-macos-universal.zip"

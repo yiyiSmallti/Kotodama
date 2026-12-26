@@ -80,7 +80,7 @@ pub enum Event {
 }
 
 /// Device pixels that cover `r`.
-fn cover(r: Rect, density: f32) -> [i32; 4] {
+pub(super) fn cover(r: Rect, density: f32) -> [i32; 4] {
     let (x, y) = ((r.x * density).floor(), (r.y * density).floor());
     [
         x as i32,

@@ -12,6 +12,122 @@ const W: u32 = 1440;
 const H: u32 = 292;
 const SCALE: f32 = 2.0;
 
+/// Real font layout and paint, without opening a window or reading the screen.
+#[test]
+fn render_stop_sequence() {
+    const WIDTH: u32 = 1080;
+    const ROW: u32 = 136;
+    let mut scene = Scene::new(Look::default());
+    let mut world = World {
+        size: [WIDTH as f32 / SCALE, ROW as f32 / SCALE],
+        top: 14.0,
+        mic: 0.0,
+        voice: 0.0,
+        sounding: false,
+    };
+    let mut letters = Letters::new(SCALE);
+    let mut film = RawFrame::solid(WIDTH, ROW * 7, [227, 233, 243]);
+    let (mut sheet, mut words) = (Bitmap::default(), Bitmap::default());
+    let mut now = 0.0;
+    for row in 0..7 {
+        match row {
+            0 => scene.tell(Msg::Sent),
+            1 => scene.tell(Msg::Working(true)),
+            2 => {
+                world.sounding = true;
+                world.voice = 0.6;
+                scene.tell(Msg::Words {
+                    mine: false,
+                    text: "我会先核对表格中的金额和日期，再把确认无误的内容填入申请表。".into(),
+                    done: false,
+                });
+            }
+            3 => {
+                world.sounding = false;
+                world.voice = 0.0;
+                scene.tell(Msg::Ask(Question {
+                    id: "fill".into(),
+                    text: "将核对后的金额填入申请表？".into(),
+                    no: "取消".into(),
+                    yes: "允许".into(),
+                    at: None,
+                }));
+            }
+            4 => {
+                scene.tell(Msg::Settled("fill".into()));
+                scene.tell(Msg::CaptionStyle {
+                    text_color: Some([255, 221, 153]),
+                    background: Some([20, 43, 72]),
+                });
+                scene.tell(Msg::Words {
+                    mine: false,
+                    text: "正在核对本月的报销明细。".into(),
+                    done: false,
+                });
+            }
+            5 => {
+                scene.tell(Msg::Working(false));
+                scene.tell(Msg::Done { cut: true });
+            }
+            _ => {}
+        }
+        let mut tick = || {
+            now += 1.0 / 60.0;
+            scene.step(now, &world, &mut |b, w| letters.lay(b, w))
+        };
+        for _ in 1..if row == 6 { 108 } else { 60 } {
+            tick();
+        }
+        let shot = tick();
+        let i = shot.picture.isle;
+        assert!(shot.clickable);
+        assert_eq!(i.stop.is_some(), matches!(row, 0..=2 | 4));
+        letters.paint(&mut words, None);
+        let at = scene.page_at(&world).map(|v| (v * SCALE).round() as i32);
+        paint::isle(
+            &mut sheet,
+            SCALE,
+            [0, 0],
+            [WIDTH, ROW],
+            &i,
+            (&words, at),
+            &letters.stop_label,
+        );
+        if let Some(b) = i.stop {
+            // The entire pill, including its square and shaped label, must
+            // survive the voice glow and a custom subtitle colour.
+            let pixel = |x: u32, y: u32| {
+                let x = (b.x * SCALE) as u32 + x;
+                let y = (b.y * SCALE) as u32 + y;
+                let j = ((y * WIDTH + x) * 4) as usize;
+                &sheet.px[j..j + 4]
+            };
+            assert_eq!(pixel(8, 22), [140, 149, 255, 255]);
+            assert_eq!(pixel(28, 22), [15, 12, 11, 255]);
+            assert!((12..32).any(|y| (46..96).any(|x| pixel(x, y)[2] < 100)));
+            if row == 4 {
+                let p = [b.x + b.w / 2.0, b.y + b.h / 2.0];
+                scene.begin(p, &world);
+                assert_eq!(scene.release(p, &world), Some(Reply::Stop));
+            }
+        }
+        for (dst, &[b, g, r, a]) in film.rgba[(row * WIDTH * ROW * 4) as usize..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(sheet.px.as_chunks::<4>().0)
+        {
+            for (d, src) in dst.iter_mut().zip([r, g, b]) {
+                *d = src.saturating_add((u16::from(*d) * u16::from(255 - a) / 255) as u8);
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("KOTODAMA_STOP_PREVIEW") {
+        let jpeg = encode_jpeg(&film.to_rgb_scaled(film.size()), 97);
+        std::fs::write(path, jpeg).unwrap();
+    }
+}
+
 #[test]
 fn render_fixture() {
     let mut scene = Scene::new(Look {
@@ -143,7 +259,15 @@ fn render_fixture() {
         }
         assert!(letters.paint(&mut words, None));
         let at = scene.page_at(&world).map(|v| (v * SCALE).round() as i32);
-        paint::isle(&mut sheet, SCALE, [0, 0], [W, H], &isle, &words, at);
+        paint::isle(
+            &mut sheet,
+            SCALE,
+            [0, 0],
+            [W, H],
+            &isle,
+            (&words, at),
+            &letters.stop_label,
+        );
         composite(&sheet, [0, 0]);
         let from = (row * W * H * 4) as usize;
         for (dst, &[b, g, r, a]) in film.rgba[from..]

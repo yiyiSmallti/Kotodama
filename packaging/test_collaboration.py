@@ -272,7 +272,7 @@ def exercise(client, model, check_budget):
     stale(billed=7, text="STALE", action=CLICK, annotations=[MARK])
     client.expect("token_usage", tokens=7, budget_tokens=10)
     corrected(text="Other control", action=CLICK, intent="submit_form")
-    client.expect("model_text", final=True, text="Other control")
+    client.expect("model_text", final=False, text="Other control")
     pending = client.confirmation()
     client.send("stop")
     client.expect("settled", action_id=pending)
@@ -294,7 +294,8 @@ def exercise(client, model, check_budget):
         client.done("Resumed")
 
     # An action from a response that exhausts the allowance must never run.
-    ask("Still there?", action=CLICK, intent="navigate", billed=3)
+    ask("Still there?", text="A blocked step must not appear as an answer.",
+        action=CLICK, intent="navigate", billed=3)
     client.expect("token_usage", tokens=10, budget_tokens=10)
     client.expect("cancelled", reason="budget")
     pause = client.expect("usage", paused=True, actions=1)

@@ -33,6 +33,9 @@ struct Args {
     /// Vision model served by the direct chat completions endpoint.
     #[arg(long)]
     api_model: Option<String>,
+    /// Direct dictation: auto, local Chinese/English on Mac, or disabled.
+    #[arg(long, value_parser = ["auto", "zh-CN", "zh-TW", "en-US", "off"])]
+    speech_language: Option<String>,
     /// Only allow visual guidance, no desktop actions or workspace tools.
     #[arg(long)]
     teaching: bool,
@@ -119,6 +122,7 @@ fn settings(args: &Args) -> anyhow::Result<(GatewaySettings, Option<PathBuf>)> {
         model,
         api_base,
         api_model,
+        speech_language,
         budget_minutes,
         budget_tokens,
         vad_end_ms,

@@ -1,5 +1,5 @@
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -19,6 +19,8 @@ const STOP: Duration = Duration::from_secs(6);
 const RETRIES: usize = 3;
 const GATEWAY: &str = "gateway";
 const CLIENT: &str = "client";
+const AUDIO_RESTART: &str =
+    "会话涉及麦克风或音频文件，已停止自动重连。请确认音频设置后手动重新开始会话。";
 
 pub struct Programs {
     pub gateway: PathBuf,
@@ -145,6 +147,48 @@ enum Failure {
     Lost(String),
 }
 
+struct Attempt {
+    mode: Mode,
+    reconnect: bool,
+    // Remember the source even after mute, shutdown or an edit to the file.
+    audio: bool,
+    connected: Option<Instant>,
+}
+
+fn has_audio(settings: &Settings) -> bool {
+    settings.client().mic || settings.client().audio_file.is_some()
+}
+
+fn text_only_settings(path: &Path) -> Result<Settings, Failure> {
+    let settings =
+        Settings::load(path).map_err(|e| Failure::Fatal(format!("configuration: {e}")))?;
+    if has_audio(&settings) {
+        return Err(Failure::Fatal(AUDIO_RESTART.into()));
+    }
+    Ok(settings)
+}
+
+// The client reads --config after spawn. Rechecking the shared path alone
+// would still let an edit between the check and that read enable recording.
+fn reconnect_config(path: &Path) -> Result<tempfile::TempPath, Failure> {
+    let settings = text_only_settings(path)?;
+    // Only [client] is needed. The loopback --gateway flag overrides its
+    // configured address, which may contain credentials.
+    let mut client = settings.client().clone();
+    client.gateway.clear();
+    let text = client.to_toml();
+    if text.is_empty() {
+        return Err(Failure::Fatal(
+            "无法生成重连配置，请手动重新开始会话。".into(),
+        ));
+    }
+    let mut file = tempfile::NamedTempFile::new()
+        .map_err(|e| Failure::Fatal(format!("creating reconnect configuration: {e}")))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| Failure::Fatal(format!("writing reconnect configuration: {e}")))?;
+    Ok(file.into_temp_path())
+}
+
 impl Worker {
     fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let value = f(Arc::make_mut(&mut self.state.lock().unwrap()));
@@ -166,9 +210,17 @@ impl Worker {
         let mut retry = 0;
         let mut mode = self.update(|s| s.starting(requested, retry));
         loop {
-            let mut connected = None;
-            let failure = self.attempt(mode, &mut connected).await;
-            if connected.is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+            let mut attempt = Attempt {
+                mode,
+                reconnect: retry > 0,
+                audio: false,
+                connected: None,
+            };
+            let failure = self.attempt(&mut attempt).await;
+            if attempt
+                .connected
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
+            {
                 retry = 0;
             }
             let reason = match failure {
@@ -176,11 +228,17 @@ impl Worker {
                     self.update(|s| s.end(None));
                     return;
                 }
+                // A new client opens audio unmuted, even in dry run. End
+                // before publishing a retry or resetting the old allowance.
+                Err(Failure::Lost(_)) if attempt.audio && attempt.connected.is_some() => {
+                    self.update(|s| s.end(Some(AUDIO_RESTART.into())));
+                    return;
+                }
                 // Reconnecting starts a new allowance. Never do that on behalf
                 // of someone who has yet to decide whether to continue.
                 Err(Failure::Lost(reason))
                     if retry < RETRIES
-                        && (connected.is_some() || retry > 0)
+                        && (attempt.connected.is_some() || retry > 0)
                         && !self.state.lock().unwrap().budget_paused() =>
                 {
                     reason
@@ -212,13 +270,13 @@ impl Worker {
         }
     }
 
-    async fn attempt(
-        &mut self,
-        mode: Mode,
-        connected: &mut Option<Instant>,
-    ) -> Result<(), Failure> {
+    async fn attempt(&mut self, attempt: &mut Attempt) -> Result<(), Failure> {
         let settings = Settings::for_session(&self.config)
             .map_err(|e| Failure::Fatal(format!("configuration: {e}")))?;
+        attempt.audio = has_audio(&settings);
+        if attempt.reconnect && attempt.audio {
+            return Err(Failure::Fatal(AUDIO_RESTART.into()));
+        }
         self.update(|s| {
             s.teaching = settings.gateway().teaching;
             s.model_speed = settings.gateway().model_speed;
@@ -232,7 +290,7 @@ impl Worker {
         let mut gateway = spawn(gateway, GATEWAY, &self.config, &secrets, &tx)?;
         let mut client = None;
         let result = self
-            .drive(mode, connected, &mut client, &secrets, &tx, &mut rx)
+            .drive(attempt, &mut client, &secrets, &tx, &mut rx)
             .await;
 
         drop(tx);
@@ -279,8 +337,7 @@ impl Worker {
     // None on stop, or the name of the child that closed its pipe without an ended event.
     async fn drive(
         &mut self,
-        mode: Mode,
-        connected: &mut Option<Instant>,
+        attempt: &mut Attempt,
         client: &mut Option<Child>,
         secrets: &Arc<Secrets>,
         tx: &Sender,
@@ -288,9 +345,10 @@ impl Worker {
     ) -> Result<Option<&'static str>, Failure> {
         let mut deadline = Instant::now() + START;
         let mut pending = Vec::new();
+        let mut snapshot = None;
         loop {
             let (who, output) = tokio::select! {
-                _ = sleep_until(deadline), if connected.is_none() => {
+                _ = sleep_until(deadline), if attempt.connected.is_none() => {
                     let who = if client.is_some() { CLIENT } else { GATEWAY };
                     return Err(Failure::Lost(format!("{who} timed out during startup")));
                 }
@@ -298,7 +356,7 @@ impl Worker {
                     match request {
                         None | Some(Request::Send(Command::Quit)) => return Ok(None),
                         Some(Request::Start(_)) => {}
-                        Some(request) if connected.is_some() => self.write(client.as_mut().unwrap(), request).await?,
+                        Some(request) if attempt.connected.is_some() => self.write(client.as_mut().unwrap(), request).await?,
                         Some(request @ Request::Send(Command::Say { .. })) => pending.push(request),
                         _ => {}
                     }
@@ -328,24 +386,47 @@ impl Worker {
                         .arg(std::process::id().to_string())
                         .arg("--gateway")
                         .arg(format!("ws://{addr}"))
-                        .arg(match mode {
+                        .arg(match attempt.mode {
                             Mode::DryRun => "--dry-run",
                             Mode::Live => "--live",
                         });
-                    *client = Some(spawn(cmd, CLIENT, &self.config, secrets, tx)?);
+                    // A gateway can take seconds to start. Recheck here as
+                    // well as before launching it, then pin the checked input.
+                    if attempt.reconnect {
+                        snapshot = Some(reconnect_config(&self.config)?);
+                    }
+                    let path = snapshot.as_deref().unwrap_or(&self.config);
+                    *client = Some(spawn(cmd, CLIENT, path, secrets, tx)?);
                     deadline = Instant::now() + START;
                 }
                 Output::Event(e @ Event::Connected { .. }) if who == CLIENT => {
-                    *connected = Some(Instant::now());
+                    // A late edit cannot change the pinned client settings,
+                    // but still requires a fresh start before publishing the
+                    // connection or forwarding any queued text.
+                    if snapshot.take().is_some() {
+                        text_only_settings(&self.config)?;
+                    }
+                    attempt.connected = Some(Instant::now());
                     self.update(|s| s.event(e));
                     for request in pending.drain(..) {
                         self.write(client.as_mut().unwrap(), request).await?;
                     }
                 }
                 Output::Event(Event::Error { message } | Event::ModelFailed { message })
-                    if connected.is_none() =>
+                    if attempt.connected.is_none() =>
                 {
                     return Err(Failure::Lost(format!("{who}: {message}")));
+                }
+                Output::Event(
+                    e @ Event::Mic {
+                        available: true, ..
+                    },
+                ) if who == CLIENT => {
+                    if attempt.reconnect {
+                        return Err(Failure::Fatal(AUDIO_RESTART.into()));
+                    }
+                    attempt.audio = true;
+                    self.update(|s| s.event(e));
                 }
                 other => self.apply(who, other),
             }

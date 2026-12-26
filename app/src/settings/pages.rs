@@ -271,7 +271,7 @@ fn devices(f: Form) -> View {
             group()
                 .child(toggle(
                     "麦克风",
-                    "把你的声音发送给模型。",
+                    "用语音下达指令。可在「模型」中选择听写方式。",
                     move || d.get().mic,
                     move |v| d.update(|s| s.mic = v),
                 ))
@@ -288,7 +288,7 @@ fn devices(f: Form) -> View {
                 .child(rule())
                 .child(toggle(
                     "说话打断模型",
-                    "检测到你开口时，模型停止回答。",
+                    "检测到你开口时，打断当前操作或回答，听取新指令。",
                     move || d.get().barge_in,
                     move |v| d.update(|s| s.barge_in = v),
                 )),

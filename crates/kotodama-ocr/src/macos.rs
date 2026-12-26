@@ -8,7 +8,25 @@ use objc2_foundation::{ns_string, NSArray, NSData, NSDictionary, NSError, NSRect
 #[link(name = "Vision", kind = "framework")]
 extern "C" {}
 
+enum Mode {
+    Labels,
+    Digits,
+}
+
 pub(super) fn recognize(jpeg: &[u8], width: u32, height: u32) -> Result<Vec<Line>, &'static str> {
+    recognize_text(jpeg, width, height, Mode::Labels)
+}
+
+pub(super) fn digits(jpeg: &[u8], width: u32, height: u32) -> Result<Vec<Line>, &'static str> {
+    recognize_text(jpeg, width, height, Mode::Digits)
+}
+
+fn recognize_text(
+    jpeg: &[u8],
+    width: u32,
+    height: u32,
+    mode: Mode,
+) -> Result<Vec<Line>, &'static str> {
     autoreleasepool(|_| {
         let data = NSData::with_bytes(jpeg);
         let options = NSDictionary::<NSString, AnyObject>::new();
@@ -27,7 +45,25 @@ pub(super) fn recognize(jpeg: &[u8], width: u32, height: u32) -> Result<Vec<Line
                 msg_send![alloc, initWithData: &*data, options: &*options];
             let handler = handler.ok_or("无法读取当前画面。")?;
             let request: Retained<AnyObject> = msg_send![class!(VNRecognizeTextRequest), new];
-            let _: () = msg_send![&*request, setRecognitionLanguages: &*languages];
+            let _: () = msg_send![&*request, setUsesLanguageCorrection: false];
+            if matches!(mode, Mode::Labels) {
+                // Keep the accurate level for Chinese. Select revision 2 up
+                // front where supported: on some systems revision 3 loads a
+                // handwriting model that breaks subsequent requests, including
+                // a later fallback to revision 2 in the same process.
+                let revisions: Retained<AnyObject> =
+                    msg_send![class!(VNRecognizeTextRequest), supportedRevisions];
+                let available: bool = msg_send![&*revisions, containsIndex: 2usize];
+                if available {
+                    let _: () = msg_send![&*request, setRevision: 2usize];
+                }
+            }
+            if matches!(mode, Mode::Digits) {
+                // VNRequestTextRecognitionLevelFast, which defaults to en-US.
+                let _: () = msg_send![&*request, setRecognitionLevel: 1isize];
+            } else {
+                let _: () = msg_send![&*request, setRecognitionLanguages: &*languages];
+            }
             let requests = NSArray::from_slice(&[&*request]);
             let result: Result<(), Retained<NSError>> =
                 msg_send![&*handler, performRequests: &*requests, error: _];
@@ -156,22 +192,25 @@ mod tests {
         JpegEncoder::new_with_quality(&mut jpeg, 95)
             .encode_image(&frame)
             .unwrap();
-        let lines = crate::recognize(&jpeg, frame.width(), frame.height()).unwrap();
-        for (word, x, y, w, h) in [("SAVE", 40, 32, 310, 90), ("中国", 270, 190, 192, 88)] {
-            let line = lines
-                .iter()
-                .find(|line| line.text.eq_ignore_ascii_case(word))
-                .unwrap_or_else(|| panic!("Expected {word}, Vision returned {lines:?}"));
-            // Vision may include slightly different padding across OS releases.
-            assert!(
-                line.x.abs_diff(x) <= 20 && line.y.abs_diff(y) <= 20,
-                "{line:?}"
-            );
-            assert!(
-                line.w.abs_diff(w) <= 35 && line.h.abs_diff(h) <= 25,
-                "{line:?}"
-            );
-            assert!(line.confidence > 0.0 && line.confidence <= 1.0, "{line:?}");
+        // Loading models can succeed even when the second request fails.
+        for _ in 0..2 {
+            let lines = crate::recognize(&jpeg, frame.width(), frame.height()).unwrap();
+            for (word, x, y, w, h) in [("SAVE", 40, 32, 310, 90), ("中国", 270, 190, 192, 88)] {
+                let line = lines
+                    .iter()
+                    .find(|line| line.text.eq_ignore_ascii_case(word))
+                    .unwrap_or_else(|| panic!("Expected {word}, Vision returned {lines:?}"));
+                // Vision may include slightly different padding across OS releases.
+                assert!(
+                    line.x.abs_diff(x) <= 20 && line.y.abs_diff(y) <= 20,
+                    "{line:?}"
+                );
+                assert!(
+                    line.w.abs_diff(w) <= 35 && line.h.abs_diff(h) <= 25,
+                    "{line:?}"
+                );
+                assert!(line.confidence > 0.0 && line.confidence <= 1.0, "{line:?}");
+            }
         }
     }
 }

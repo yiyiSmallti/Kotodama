@@ -4,7 +4,7 @@
 
 use crate::glow::{Column, Light};
 use crate::orb;
-use crate::scene::{Isle, Mark, Tip, IT};
+use crate::scene::{Isle, Mark, Rect, Tip, IT};
 
 /// What lies under the words in the island, and the thin line round it.
 pub(crate) const INK: [u8; 3] = [0x0b, 0x0c, 0x0f];
@@ -195,8 +195,8 @@ pub fn isle(
     corner: [i32; 2],
     size: [u32; 2],
     i: &Isle,
-    words: &Bitmap,
-    at: [i32; 2],
+    (words, at): (&Bitmap, [i32; 2]),
+    stop_label: &Bitmap,
 ) {
     out.clear(size[0], size[1]);
     let k = density;
@@ -258,6 +258,9 @@ pub fn isle(
         let mid = [left + i.orb.at[0] * k, top + i.orb.at[1] * k];
         orb::paint(out, k, mid, i.orb.kind, i.orb.time, i.orb.shown * i.shown);
     }
+    if let Some(button) = i.stop {
+        stop(out, k, corner, button, stop_label, i.shown);
+    }
     if i.words <= 0.0 {
         return;
     }
@@ -265,8 +268,12 @@ pub fn isle(
     let span = |d: i32, long: u32, end: u32| {
         d.max(0) as u32..(d + long as i32).clamp(0, end as i32) as u32
     };
+    // During expansion the page may be wider than the available space.
+    let end = i.stop.map_or(size[0], |b| {
+        ((b.x - 3.0) * k - corner[0] as f32).floor() as u32
+    });
     for y in span(dy, words.h, size[1]) {
-        for x in span(dx, words.w, size[0]) {
+        for x in span(dx, words.w, end.min(size[0])) {
             let s = (((y as i32 - dy) as u32 * words.w + (x as i32 - dx) as u32) * 4) as usize;
             let s = &words.px[s..s + 4];
             if s[3] == 0 {
@@ -279,6 +286,30 @@ pub fn isle(
                 out.lay(x, y, rgb, a * (s[3] as f32 / 255.0));
             } else {
                 out.over(x, y, s, a);
+            }
+        }
+    }
+}
+
+/// Keep this opaque over speech glow and independent of caption tint.
+fn stop(out: &mut Bitmap, k: f32, corner: [i32; 2], button: Rect, label: &Bitmap, shown: f32) {
+    let x0 = button.x * k - corner[0] as f32;
+    let y0 = button.y * k - corner[1] as f32;
+    for y in y0.floor() as u32..((y0 + button.h * k).ceil() as u32).min(out.h) {
+        for x in x0.floor() as u32..((x0 + button.w * k).ceil() as u32).min(out.w) {
+            let px = (x as f32 + 0.5 - x0) / k;
+            let py = (y as f32 + 0.5 - y0) / k;
+            let d = button.pill_distance([button.x + px, button.y + py]);
+            out.lay(x, y, [255, 149, 140], cover(d * k) * shown);
+            // A small rounded stop square, recognisable even without a CJK font.
+            let a = (px - 14.0).abs() - 2.5;
+            let b = (py - button.h / 2.0).abs() - 2.5;
+            let square = a.max(0.0).hypot(b.max(0.0)) - 1.5;
+            out.lay(x, y, INK, cover(square * k) * shown);
+            let (u, v) = (x as i32 - x0.round() as i32, y as i32 - y0.round() as i32);
+            if (0..label.w as i32).contains(&u) && (0..label.h as i32).contains(&v) {
+                let at = ((v as u32 * label.w + u as u32) * 4) as usize;
+                out.over(x, y, &label.px[at..at + 4], shown);
             }
         }
     }
@@ -385,7 +416,17 @@ mod tests {
             px: vec![247, 244, 242, 255, 124, 122, 121, 128],
         };
         let mut b = Bitmap::default();
-        let draw = |b: &mut Bitmap, i: &Isle| isle(b, 1.0, [4, 4], [112, 30], i, &words, [58, 28]);
+        let draw = |b: &mut Bitmap, i: &Isle| {
+            isle(
+                b,
+                1.0,
+                [4, 4],
+                [112, 30],
+                i,
+                (&words, [58, 28]),
+                &Bitmap::default(),
+            )
+        };
         draw(&mut b, &island);
         assert_eq!(at(&b, 54.0, 24.0), [153, 221, 255, 255]);
         assert_eq!(at(&b, 55.0, 24.0), [113, 132, 138, 255]);
@@ -419,7 +460,15 @@ mod tests {
         };
         let ink = [0x0f, 0x0c, 0x0b, 255];
         let mut b = Bitmap::default();
-        isle(&mut b, 1.0, [4, 4], [112, 30], &i, &words, [70, 18]);
+        isle(
+            &mut b,
+            1.0,
+            [4, 4],
+            [112, 30],
+            &i,
+            (&words, [70, 18]),
+            &Bitmap::default(),
+        );
         assert_eq!(at(&b, 50.0, 6.0), ink);
         assert_eq!(at(&b, 6.0, 2.0)[3], 0, "round corners");
         assert_eq!(at(&b, 50.0, 1.0), [31; 4], "a thin line round it");
@@ -436,8 +485,8 @@ mod tests {
             [4, 4],
             [112, 30],
             &Isle { orb, ..i },
-            &words,
-            [70, 18],
+            (&words, [70, 18]),
+            &Bitmap::default(),
         );
         let bright = |x: std::ops::Range<u32>| {
             x.flat_map(|x| (2..28).map(move |y| (x, y)))
@@ -458,8 +507,8 @@ mod tests {
                 glow: 1.0,
                 ..i
             },
-            &words,
-            [70, 18],
+            (&words, [70, 18]),
+            &Bitmap::default(),
         );
         let [blue, _, red, a] = at(&b, 56.0, 24.0);
         assert!(

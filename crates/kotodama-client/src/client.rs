@@ -36,7 +36,9 @@ use crate::capture::ScreenSource;
 use crate::executor::{Executor, FrameHint, Rig};
 use crate::input::InputDriver;
 use crate::playback::Player;
-use crate::takeover::{spawn_poller, ProbeFactory, Takeover, TakeoverConfig, Trip};
+use crate::takeover::{
+    spawn_poller, ProbeFactory, Takeover, TakeoverConfig, Trip, PHYSICAL_TAKEOVER,
+};
 use crate::ui::Pending;
 use crate::watch::{Unwatched, Watch};
 
@@ -234,9 +236,17 @@ fn capture_loop(
             continue;
         };
         let t0 = Instant::now();
+        let started_us = clock.now_us();
         match screen.capture() {
             Ok(frame) => {
                 if stop.load(Ordering::Acquire) || media.active() != Some(epoch) {
+                    continue;
+                }
+                // Either reserve an earlier sequence number than the action's
+                // floor, or discard a capture straddling the action. In
+                // particular it must not consume the forced refresh.
+                let last = hint.finished_us.lock().unwrap();
+                if last.is_some_and(|end| started_us <= end) {
                     continue;
                 }
                 let change = detector.observe(&frame);
@@ -244,25 +254,20 @@ fn capture_loop(
                     hint.mark_large_change();
                 }
                 let force = hint.force.swap(false, Ordering::SeqCst);
-                let now = clock.now_us();
-                let sent = if sched.should_send(now, !change.is_static(), force) {
+                let sent = sched
+                    .should_send(started_us, !change.is_static(), force)
+                    .then(|| hint.next_seq.fetch_add(1, Ordering::SeqCst));
+                drop(last);
+                let video = sent.map(|seq| {
                     let rgb = frame.to_rgb_scaled(geometry.stream);
-                    let jpeg = encode_jpeg(&rgb, cfg.jpeg_quality);
-                    let seq = hint.next_seq.fetch_add(1, Ordering::SeqCst);
-                    out.put((
-                        epoch,
-                        VideoFrame {
-                            seq,
-                            ts_us: now,
-                            width: rgb.width() as u16,
-                            height: rgb.height() as u16,
-                            jpeg,
-                        },
-                    ));
-                    Some(seq)
-                } else {
-                    None
-                };
+                    VideoFrame {
+                        seq,
+                        ts_us: started_us,
+                        width: rgb.width() as u16,
+                        height: rgb.height() as u16,
+                        jpeg: encode_jpeg(&rgb, cfg.jpeg_quality),
+                    }
+                });
                 let mut latest = raw.lock().unwrap();
                 if media.active() != Some(epoch) {
                     // A late capture may have consumed the resume request.
@@ -279,8 +284,13 @@ fn capture_loop(
                 *latest = Some(RawCapture {
                     frame: Arc::new(frame),
                     frame_seq,
-                    ts_us: now,
+                    ts_us: started_us,
                 });
+                drop(latest);
+                // A crop requested on receipt must see at least this frame.
+                if let Some(video) = video {
+                    out.put((epoch, video));
+                }
             }
             Err(e) => warn!("screen capture failed: {e}"),
         }
@@ -528,7 +538,7 @@ pub async fn run(
 
     // Executor.
     let (res_tx, mut res_rx) = mpsc::unbounded_channel();
-    let takeover = Arc::new(Takeover::new(cfg.own_pointer));
+    let takeover = Arc::new(Takeover::connected(cfg.own_pointer));
     let rig = Rig {
         geometry,
         clock,
@@ -666,6 +676,25 @@ pub async fn run(
                         ) {
                             continue;
                         }
+                        // A local stop has already cancelled the executor's old
+                        // epoch. Refuse late actions here, including crop actions,
+                        // so they cannot queue under the new epoch and run later.
+                        if let GatewayMsg::Action { action_id, .. } = &m {
+                            if muted_turn || takeover.awaiting_cancel() || takeover.held(clock.now_us()) {
+                                let r = ActionResult {
+                                    action_id: action_id.clone(),
+                                    status: ActionStatus::Cancelled,
+                                    error: Some("local stop or user takeover".into()),
+                                    ts_us: clock.now_us(),
+                                    after_frame_seq: None,
+                                };
+                                watch.told(&m);
+                                watch.result(&r);
+                                let _ = events.send(m);
+                                if !send_ctl(ClientMsg::ActionResult(r)).await { break Ok(()); }
+                                continue;
+                            }
+                        }
                         match &m {
                             GatewayMsg::Usage { paused: true, .. } if !budget_paused => {
                                 media.transition();
@@ -759,7 +788,13 @@ pub async fn run(
                                         })
                                         .await
                                         .unwrap_or_else(|e| Err(format!("crop task failed: {e}"))),
-                                    };
+                                    }.and_then(|(info, jpeg)| {
+                                        // An action may also finish while the crop is encoded.
+                                        if hint.finished_us.lock().unwrap().is_some_and(|end| info.ts_us <= end) {
+                                            return Err("waiting for a post-action capture".to_string());
+                                        }
+                                        Ok((info, jpeg))
+                                    });
                                     let msgs = match made {
                                         Ok((mut info, jpeg)) => {
                                             info.changed_since_request = asked_frame
@@ -796,6 +831,9 @@ pub async fn run(
                                 // since later actions were planned on top of the cancelled ones.
                                 debug!(n = action_ids.len(), "cancel: {reason}");
                                 executor.cancel_all();
+                                if action_ids.is_empty() {
+                                    takeover.acknowledged(reason);
+                                }
                                 voice.hush();
                                 // A turn can finish with a question still open. Only a cancel drops it.
                                 dismiss();
@@ -808,7 +846,7 @@ pub async fn run(
                         }
                         let _ = events.send(m);
                     }
-                    Message::Binary(b) if !budget_paused => match MediaPacket::decode(&b) {
+                    Message::Binary(b) if !budget_paused && !muted_turn && !takeover.awaiting_cancel() => match MediaPacket::decode(&b) {
                         Ok(MediaPacket::AudioOut(a)) => voice.say(&a, clock.now_us()),
                         Ok(_) => {}
                         Err(e) => warn!("bad media from gateway: {e}"),
@@ -838,10 +876,17 @@ pub async fn run(
             }
             r = res_rx.recv() => {
                 if let Some(r) = r {
+                    if hint.force.load(Ordering::SeqCst) {
+                        capture.handle.thread().unpark();
+                    }
                     if !send_ctl(ClientMsg::ActionResult(r)).await { break Ok(()); }
                 }
             }
             u = user.recv() => {
+                let u = match u {
+                    Some(UserInput::Text(text)) if budget_paused && kotodama_proto::stop_request(&text) => Some(UserInput::Stop),
+                    other => other,
+                };
                 match u {
                     Some(UserInput::ContinueBudget) => {
                         if budget_paused && !resume_requested {
@@ -875,21 +920,27 @@ pub async fn run(
                         muted_turn = !on;
                         mic.listen(on, watch.as_ref());
                         if !on {
+                            takeover.stopping(STOP_MUTED);
+                            executor.cancel_all();
                             dismiss();
                             requests.cancel();
-                            executor.cancel_all();
                             takeover.turn(false, clock.now_us());
                             voice.hush();
-                            send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some(STOP_MUTED.into()) }).await;
+                            if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some(STOP_MUTED.into()) }).await {
+                                break Ok(());
+                            }
                         }
                     }
                     Some(UserInput::Stop) => {
+                        takeover.stopping("user_stop");
+                        executor.cancel_all();
                         dismiss();
                         requests.cancel();
-                        executor.cancel_all();
                         takeover.turn(false, clock.now_us());
                         voice.hush();
-                        send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: None }).await;
+                        if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: None }).await {
+                            break Ok(());
+                        }
                     }
                     Some(UserInput::Quit) | None => break Ok(()),
                 }
@@ -901,11 +952,14 @@ pub async fn run(
                     continue;
                 }
                 warn!(?trip, "user took over: actions stopped");
+                takeover.turn(false, clock.now_us());
                 requests.cancel();
                 dismiss();
                 watch.tripped(trip);
                 voice.hush();
-                send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some("physical_takeover".into()) }).await;
+                if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some(PHYSICAL_TAKEOVER.into()) }).await {
+                    break Ok(());
+                }
             }
             _ = ping.tick() => { send_ctl(ClientMsg::Ping { ts_us: clock.now_us() }).await; }
         }

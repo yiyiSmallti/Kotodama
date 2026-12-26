@@ -13,6 +13,7 @@ fn Panel() -> impl IntoElement {
     f.draft.update(|s| {
         s.api_base = "http://127.0.0.1:11434/v1".into();
         s.api_model = "qwen3-vl:8b".into();
+        s.speech_language = "auto".into();
         s.budget_minutes = "0".into();
         s.budget_tokens = "0".into();
     });
@@ -22,8 +23,16 @@ fn Panel() -> impl IntoElement {
         .child(label(move || {
             f.draft.with(|s| {
                 format!(
-                    "{:?} {:?} {} {}",
-                    s.action_speed, s.model_speed, s.teaching, s.budget_minutes
+                    "{:?} {:?} {} {} {} {} {} mic={} live={}",
+                    s.action_speed,
+                    s.model_speed,
+                    s.teaching,
+                    s.budget_minutes,
+                    s.api_base == "http://127.0.0.1:3425/v1",
+                    s.api_model,
+                    s.speech_language,
+                    s.mic,
+                    s.live
                 )
             })
         }))
@@ -214,6 +223,31 @@ fn keyboard_save_follows_the_active_model_fields_after_switching_modes() {
     assert!(saved.items.iter().any(|item| matches!(item,
         MountItem::Command { id, command: Command::Focus } if *id == websocket)));
     assert_inline(&core, &switched, websocket, "请填写完整的 ws://");
+}
+
+#[test]
+fn magpie_preset_prefills_direct_without_activating_input() {
+    let mut core = Core::new(ApproxTextEngine, size(px(432.), px(1400.)));
+    core.mount_root(&Root::of::<Panel>());
+    let initial = core.commit().unwrap();
+    let mut click = |batch: &MountBatch, name: &str| {
+        assert!(core.component_event(field_id(batch, name), EventKind::Press, &EventPayload::None));
+        core.commit().unwrap()
+    };
+    let direct = click(&initial, "直连 API");
+    let preset = click(&direct, "使用 Magpie 的 GLM-5.3-Flash");
+    assert!(shows(&preset, "true glm/glm-5.3-flash"));
+    assert!(shows(&preset, "mic=false live=false"));
+    #[cfg(target_os = "macos")]
+    {
+        assert!(shows(&preset, "zh-CN mic=false"));
+        let english = click(&direct, "直连听写 · 英语");
+        assert!(shows(&english, "en-US mic=false"));
+        let disabled = click(&direct, "直连听写 · 关闭");
+        assert!(shows(&disabled, "off mic=false"));
+        let auto = click(&direct, "直连听写 · 自动");
+        assert!(shows(&auto, "KOTODAMA_TRANSCRIPTION_MODEL"));
+    }
 }
 
 #[test]

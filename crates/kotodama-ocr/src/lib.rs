@@ -1,4 +1,4 @@
-//! On-device OCR, used only on explicit local text-target requests.
+//! On-device OCR for local text targets and temporary dictation hints.
 use image::{codecs::jpeg::JpegDecoder, DynamicImage, ImageDecoder, RgbImage};
 use std::io::Cursor;
 
@@ -133,10 +133,25 @@ pub struct Line {
 
 /// Blocking, local operation. Never pass unchecked frame metadata to a native decoder.
 pub fn recognize(jpeg: &[u8], width: u32, height: u32) -> Result<Vec<Line>, &'static str> {
+    recognize_with(jpeg, width, height, platform::recognize)
+}
+
+/// Fast Latin and digit recognition for checking a requested number's length.
+#[cfg(target_os = "macos")]
+pub fn recognize_digits(jpeg: &[u8], width: u32, height: u32) -> Result<Vec<Line>, &'static str> {
+    recognize_with(jpeg, width, height, macos::digits)
+}
+
+fn recognize_with(
+    jpeg: &[u8],
+    width: u32,
+    height: u32,
+    run: impl FnOnce(&[u8], u32, u32) -> Result<Vec<Line>, &'static str>,
+) -> Result<Vec<Line>, &'static str> {
     if !valid_size(width, height) || screen_decoder(jpeg, width, height).is_none() {
         return Err("无法识别当前画面，请检查画面尺寸和录屏权限。");
     }
-    let mut lines = platform::recognize(jpeg, width, height)?;
+    let mut lines = run(jpeg, width, height)?;
     lines.retain(|line| {
         !line.text.trim().is_empty()
             && line.text.len() <= 2048
