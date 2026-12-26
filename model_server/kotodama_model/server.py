@@ -27,6 +27,7 @@ import asyncio
 import itertools
 import json
 import logging
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Awaitable
 
@@ -34,6 +35,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from .workspace import TOOLS
+from .llm import model_speed, report_usage
 from .protocol import Audio, Frame, Kind, ProtocolError, decode, encode
 
 log = logging.getLogger("kotodama_model")
@@ -91,10 +93,15 @@ class Session:
         self._ids = itertools.count(1)
         self._audio_seq = itertools.count()
         self._turn: asyncio.Task | None = None
+        # Tasks started by an interrupted turn must not send work under the
+        # identifier of the new turn, even if an inference ignores cancellation.
+        self._origin: ContextVar[asyncio.Task | None] = ContextVar("turn_origin", default=None)
         self._crop_waiters: dict[str, asyncio.Future] = {}
         self._crop_meta: dict[int, dict] = {}
         self._send_lock = asyncio.Lock()
         self._last_interrupt = 0
+        self.teaching = False
+        self.model_speed = "balanced"
         self.workspace_tools: set[str] = set()
         self._workspace_waiters: dict[str, asyncio.Future] = {}
 
@@ -124,6 +131,10 @@ class Session:
     async def on_interrupt(self, reason: str) -> None:
         """The current turn was already cancelled; stop talking too."""
 
+    async def on_resume_budget(self) -> None:
+        """Only sent after the user explicitly extends a paused session."""
+        await self.turn_done()
+
     async def on_end(self) -> None:
         """The session is over."""
 
@@ -141,6 +152,7 @@ class Session:
         self._turn = None
 
     async def _guard(self, coro: Awaitable[Any]) -> None:
+        self._origin.set(asyncio.current_task())
         try:
             await coro
         except asyncio.CancelledError:
@@ -157,9 +169,30 @@ class Session:
 
     # ------------------------------------------------------------ outputs
 
+    def _require_current(self) -> None:
+        origin = self._origin.get()
+        if origin is not None and origin is not self._turn:
+            raise asyncio.CancelledError
+
     async def send(self, msg: dict) -> None:
         async with self._send_lock:
+            if msg.get("type") != "token_usage":
+                self._require_current()
             await self.ws.send(json.dumps(msg, ensure_ascii=False))
+
+    async def token_usage(self, tokens: int) -> None:
+        """Report the provider's token delta for one request, including work already billed."""
+        if type(tokens) is int and 0 < tokens < 2**64:
+            await self.send(dict(type="token_usage", tokens=tokens))
+
+    async def annotate(self, annotation: dict) -> None:
+        """Draw on the local overlay without injecting mouse or keyboard input."""
+        await self.send(dict(type="annotation", annotation=annotation, after_interrupt=self._last_interrupt))
+
+    async def intent(self, intent: str) -> None:
+        """Request extra review of the following action. This grants no authority."""
+        if intent:
+            await self.send(dict(type="intent", intent=intent, after_interrupt=self._last_interrupt))
 
     async def act(
         self,
@@ -179,6 +212,8 @@ class Session:
         The action also names the last interrupt received, so that the gateway
         cancels it if it crosses a newer one on the way.
         """
+        if self.teaching:
+            raise ValueError("teaching mode only allows annotations and explanations")
         action_id = action_id or f"{self.session_id}-a{next(self._ids)}"
         msg: dict = {
             "type": "action",
@@ -197,7 +232,7 @@ class Session:
 
     async def workspace_call(self, name: str, args: dict) -> dict:
         """Request an advertised tool on the connected desktop, scoped to this turn."""
-        if name not in self.workspace_tools or self._workspace_waiters:
+        if self.teaching or name not in self.workspace_tools or self._workspace_waiters:
             raise ValueError("workspace tool unavailable or busy")
         req_id = f"tool-{next(self._ids)}"
         future = asyncio.get_running_loop().create_future()
@@ -242,6 +277,7 @@ class Session:
         """Model speech (s16le). Send it in small chunks (~20-100 ms) as it is generated."""
         a = Audio(next(self._audio_seq), 0, sample_rate, channels, pcm)
         async with self._send_lock:
+            self._require_current()
             await self.ws.send(encode(Kind.AUDIO_OUT, a))
 
     async def escalate(self, reason: str, context: Any = None) -> None:
@@ -276,7 +312,14 @@ class Session:
 
     async def _dispatch_json(self, m: dict) -> bool:
         t = m.get("type")
-        if t == "user_text":
+        if t == "preferences":
+            if isinstance(m.get("teaching"), bool):
+                self.teaching = m["teaching"]
+            if m.get("model_speed") in ("fast", "balanced", "thorough"):
+                self.model_speed = m["model_speed"]
+        elif t == "resume_budget":
+            await self.on_resume_budget()
+        elif t == "user_text":
             await self.on_text(m["text"])
         elif t == "speech_start":
             await self.on_speech_start(m["ts_us"])
@@ -295,6 +338,8 @@ class Session:
             # Gateways older than this field ignore what we echo.
             self._last_interrupt = m.get("interrupt_id", 0)
             self.cancel_turn()
+            if m.get("reason") == "budget":
+                self.latest_frame = None
             await self.on_interrupt(m.get("reason", ""))
         elif t == "frames_dropped":
             self.frames_dropped += m["count"]
@@ -356,7 +401,11 @@ async def _handler(session_cls: type[Session], ws: ServerConnection) -> None:
         await ws.close(1002, "unsupported protocol")
         return
     log.info("session %s started", start.get("session_id"))
-    await session_cls(ws, start)._run()
+    session = session_cls(ws, start)
+    # Scope the callbacks to this connection and child tasks, even when
+    # multiple sessions share the same model instance.
+    with report_usage(session.token_usage), model_speed(lambda: session.model_speed):
+        await session._run()
     log.info("session %s ended", start.get("session_id"))
 
 

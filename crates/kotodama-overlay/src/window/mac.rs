@@ -36,7 +36,7 @@ struct Win {
 
 pub struct Desk {
     app: Retained<NSApplication>,
-    /// From the lowest to the topmost, see [`Sheet`]. Clicks go through them.
+    /// From the lowest to the topmost. Only the dismiss sheet is interactive.
     wins: Vec<Win>,
     /// Takes the clicks that the island wants. It cannot be seen.
     pad: Retained<NSPanel>,
@@ -177,6 +177,9 @@ impl Desk {
         desk.lay(&isle.panel, isle.frame);
         // Clicks count where nothing can be seen only if this is said.
         desk.pad.setIgnoresMouseEvents(false);
+        desk.wins[Sheet::Dismiss as usize]
+            .panel
+            .setIgnoresMouseEvents(false);
         debug!(density, notch, bar, "overlay windows ready");
         Ok(desk)
     }
@@ -202,27 +205,71 @@ impl Desk {
         NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
     }
 
-    pub fn pump(&mut self, out: &mut Vec<Event>) -> Result<()> {
+    pub fn pump(&mut self, out: &mut Vec<Event>, track: bool) -> Result<Option<[i32; 2]>> {
         autoreleasepool(|_| {
+            let close = &self.wins[Sheet::Dismiss as usize].panel;
+            let pixels = |p: [f32; 2]| p.map(|v| (v * self.density as f32).floor() as i32);
             while let Some(e) = self.next(None, true) {
-                if e.windowNumber() != self.pad.windowNumber() {
+                let dismiss = e.windowNumber() == close.windowNumber();
+                if !dismiss && e.windowNumber() != self.pad.windowNumber() {
                     self.app.sendEvent(&e);
-                } else if e.r#type() == NSEventType::LeftMouseDown {
+                } else if matches!(
+                    e.r#type(),
+                    NSEventType::LeftMouseDown
+                        | NSEventType::LeftMouseDragged
+                        | NSEventType::LeftMouseUp
+                        | NSEventType::RightMouseDown
+                ) {
                     let sent = e.CGEvent();
                     let field = CGEventField::EventSourceUserData;
                     if CGEvent::integer_value_field(sent.as_deref(), field) == i64::from(self.mark)
                     {
-                        debug!("a click of the model's came to the island");
+                        debug!("a click of the model's came to the overlay");
                         continue;
                     }
-                    let (corner, at) = (self.pad.frame().origin, e.locationInWindow());
-                    out.push(Event::Click(self.logical(corner.x + at.x, corner.y + at.y)));
+                    // The pad itself moves during a drag. Use the event's global
+                    // screen position, even for events queued before that move.
+                    let at = if let Some(ref sent) = sent {
+                        let p = CGEvent::location(Some(sent));
+                        [
+                            p.x as f32 - self.place.x as f32,
+                            p.y as f32 - self.place.y as f32,
+                        ]
+                    } else {
+                        let panel = if dismiss { close } else { &self.pad };
+                        let (corner, at) = (panel.frame().origin, e.locationInWindow());
+                        self.logical(corner.x + at.x, corner.y + at.y)
+                    };
+                    if dismiss {
+                        if matches!(
+                            e.r#type(),
+                            NSEventType::LeftMouseDown | NSEventType::LeftMouseUp
+                        ) && !e.modifierFlags().contains(NSEventModifierFlags::Control)
+                        {
+                            out.push(Event::Dismiss {
+                                at: pixels(at),
+                                down: e.r#type() == NSEventType::LeftMouseDown,
+                            });
+                        }
+                        continue;
+                    }
+                    out.push(match e.r#type() {
+                        NSEventType::LeftMouseDown
+                            if e.modifierFlags().contains(NSEventModifierFlags::Control) =>
+                        {
+                            Event::Clear
+                        }
+                        NSEventType::LeftMouseDown => Event::Down(at),
+                        NSEventType::LeftMouseDragged => Event::Drag(at),
+                        NSEventType::LeftMouseUp => Event::Up(at),
+                        _ => Event::Clear,
+                    });
                 }
             }
             let at = NSEvent::mouseLocation();
             let at = self.logical(at.x, at.y);
             let over = self.caught.is_some_and(|[x, y, w, h]| {
-                let [px, py] = at.map(|v| (v * self.density as f32).floor() as i32);
+                let [px, py] = pixels(at);
                 (x..x + w).contains(&px) && (y..y + h).contains(&py)
             });
             if over {
@@ -231,8 +278,8 @@ impl Desk {
                 out.push(Event::Over(None));
             }
             self.over = over;
-        });
-        Ok(())
+            Ok(track.then(|| pixels(at)))
+        })
     }
 
     /// Sleeps for at most `nap`, or until something happens.
@@ -300,12 +347,11 @@ impl Desk {
         let mut frame = [x.floor(), y.floor(), (x + w).ceil(), (y + h).ceil()];
         if sheet == Sheet::Isle {
             let [x0, y0, x1, y1] = win.frame;
-            frame = [
-                frame[0].min(x0),
-                frame[1].min(y0),
-                frame[2].max(x1),
-                frame[3].max(y1),
-            ];
+            // Move the reserved space with the island. Taking the union of
+            // all previous positions would grow a monitor-wide backing store.
+            let width = (x1 - x0).max(frame[2] - frame[0]);
+            let left = x0.clamp(frame[2] - width, frame[0]);
+            frame = [left, frame[1].min(y0), left + width, frame[3].max(y1)];
         }
         autoreleasepool(|_| {
             at_once(|| {
@@ -351,6 +397,9 @@ impl Desk {
         if w.shown {
             w.shown = false;
             w.panel.orderOut(None);
+            if sheet == Sheet::Dismiss {
+                CATransaction::flush();
+            }
         }
         Ok(())
     }

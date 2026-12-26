@@ -6,11 +6,16 @@
 
 use std::collections::VecDeque;
 
+use kotodama_proto::{collaboration::caption_contrast, Annotation};
+
+use crate::annotations::Annotations;
 use crate::border::{Edge, Voices};
+pub use crate::dock::Dock;
+use crate::dock::{Gesture, INSET};
 use crate::glow::Voice;
 use crate::orb::{self, Kind};
 use crate::paint::{mix, soft};
-use crate::words::Words;
+use crate::words::{Source, Words};
 
 /// The two colours: pale blue is the person, pale apricot the model. One at a time, and plain.
 pub const YOU: [u8; 3] = [156, 203, 255];
@@ -49,6 +54,20 @@ pub struct Question {
 /// What the client tells the overlay.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
+    /// Non-interactive guidance, already mapped to device pixels on this monitor.
+    Annotation(Annotation),
+    /// Session-only subtitle colours. Each missing component restores its default.
+    CaptionStyle {
+        text_color: Option<[u8; 3]>,
+        background: Option<[u8; 3]>,
+    },
+    /// Show the latest allowance threshold when the island is idle.
+    BudgetNotice {
+        tokens: bool,
+        percent: u8,
+    },
+    /// Usage needs confirmation. Only explicit renewal resumes the session.
+    BudgetPaused(bool),
     /// Whether there is a microphone to listen with.
     Mic(bool),
     /// A muted microphone can still be switched back on here.
@@ -89,6 +108,7 @@ pub enum Msg {
 pub enum Reply {
     Answer { id: String, yes: bool },
     Listen(bool),
+    Dock(Dock),
 }
 
 /// What stands in the island.
@@ -170,6 +190,29 @@ pub struct Orb {
     pub shown: f32,
 }
 
+/// Validated overrides for an ordinary subtitle. The default keeps the
+/// original glyphs, dark background and full voice glow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptionColors {
+    pub(crate) text_color: Option<[u8; 3]>,
+    pub(crate) background: Option<[u8; 3]>,
+}
+
+impl CaptionColors {
+    fn checked(text_color: Option<[u8; 3]>, background: Option<[u8; 3]>) -> Self {
+        // Compare the effective sRGB colours, even when just one is supplied.
+        let text = text_color.unwrap_or(crate::letters::TEXT);
+        let fill = background.unwrap_or(crate::paint::INK);
+        if caption_contrast(text, fill) < 4.5 {
+            return Self::default();
+        }
+        Self {
+            text_color,
+            background,
+        }
+    }
+}
+
 /// The island at the top of the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Isle {
@@ -181,6 +224,7 @@ pub struct Isle {
     pub shown: f32,
     /// How visible the words in it are.
     pub words: f32,
+    pub caption: CaptionColors,
     pub orb: Orb,
     /// The light of whoever talks, how visible it is, and its colour.
     pub voice: Voice,
@@ -282,6 +326,10 @@ struct Now {
 
 pub struct Scene {
     look: Look,
+    pub(crate) annotations: Annotations,
+    dock: Dock,
+    gesture: Option<Gesture>,
+    budget_paused: bool,
     now: f64,
     born: Option<f64>,
     has_mic: bool,
@@ -296,8 +344,8 @@ pub struct Scene {
     ring_at: Option<[f32; 2]>,
     words: Words,
     body: Body,
-    /// Whose words the island last held.
-    mine: bool,
+    source: Source,
+    caption_style: CaptionColors,
     page: Page,
     page_for: f32,
     open: bool,
@@ -334,6 +382,10 @@ impl Scene {
     pub fn new(look: Look) -> Self {
         Self {
             look,
+            annotations: Annotations::default(),
+            dock: Dock::Center,
+            gesture: None,
+            budget_paused: false,
             now: 0.0,
             born: None,
             has_mic: false,
@@ -347,7 +399,8 @@ impl Scene {
             ring_at: None,
             words: Words::default(),
             body: Body::Empty,
-            mine: false,
+            source: Source::Notice,
+            caption_style: CaptionColors::default(),
             page: Page::default(),
             page_for: 0.0,
             open: false,
@@ -382,11 +435,41 @@ impl Scene {
     pub fn tell(&mut self, msg: Msg) {
         let now = self.now;
         match msg {
+            Msg::CaptionStyle {
+                text_color,
+                background,
+            } => {
+                self.caption_style = CaptionColors::checked(text_color, background);
+            }
+            Msg::BudgetNotice { tokens, percent } => {
+                if !self.budget_paused {
+                    self.words.budget_notice(now, tokens, percent);
+                }
+            }
+            Msg::Annotation(mark) => {
+                if !self.budget_paused {
+                    self.annotations.apply(mark, now);
+                }
+            }
+            Msg::BudgetPaused(paused) => {
+                if paused && !self.budget_paused {
+                    self.stop();
+                    self.words.clear();
+                    self.listening = false;
+                    self.hearing = false;
+                }
+                self.budget_paused = paused;
+            }
             Msg::Mic(there) => {
                 self.has_mic = there;
                 self.listening = there;
             }
-            Msg::Listening(on) => self.listening = self.has_mic && on,
+            Msg::Listening(on) => {
+                self.listening = self.has_mic && on;
+                if !on {
+                    self.annotations.clear();
+                }
+            }
             Msg::Hearing(on) => {
                 self.told = (self.hearing && !on).then_some(now);
                 self.hearing = on;
@@ -444,11 +527,14 @@ impl Scene {
                 let secs = crate::words::reading(&text) + 1.0;
                 self.words.note(now, &text, secs);
             }
-            Msg::Quit => {}
+            Msg::Quit => self.stop(),
         }
     }
 
     fn stop(&mut self) {
+        self.words.clear_budget();
+        self.annotations.clear();
+        self.cancel_gesture();
         self.told = None;
         self.working = false;
         self.worked = f64::MIN;
@@ -477,7 +563,7 @@ impl Scene {
     pub fn isle(&self, world: &World) -> Rect {
         let d = &self.bead;
         Rect {
-            x: (world.size[0] - d.w) / 2.0,
+            x: self.dock.left(world.size[0], d.w, self.gesture.as_ref()),
             y: world.top,
             w: d.w,
             h: d.h,
@@ -513,11 +599,78 @@ impl Scene {
 
     /// The mouse is over the island, or left it.
     pub fn hover(&mut self, on: bool) {
-        self.hot = on;
+        self.hot = on || self.gesture.is_some();
+    }
+
+    /// Snapshot the action under the pointer. An approval must already be
+    /// settled at mouse-down, and still be the same question on release.
+    fn target(&self, p: [f32; 2], world: &World) -> Option<Reply> {
+        if self.budget_paused || !self.isle(world).near(p, [0.0; 2]) {
+            return None;
+        }
+        if let Some(q) = self.questions.front() {
+            if self.now - self.asked < SETTLE {
+                return None;
+            }
+            return Some(Reply::Answer {
+                id: q.id.clone(),
+                yes: self.button(p, world)?,
+            });
+        }
+        // A disappearing question is still visible for a few frames.
+        if matches!(self.body, Body::Question { .. }) && self.bead.words > 0.0 {
+            return None;
+        }
+        Some(Reply::Listen(!self.listening))
+    }
+
+    pub(crate) fn begin(&mut self, p: [f32; 2], world: &World) {
+        self.cancel_gesture();
+        let isle = self.isle(world);
+        if isle.near(p, [0.0; 2]) {
+            self.gesture = Some(Gesture::new(p, isle, self.target(p, world)));
+        }
+    }
+
+    pub(crate) fn drag(&mut self, p: [f32; 2]) {
+        if let Some(g) = &mut self.gesture {
+            g.update(p);
+        }
+    }
+
+    pub(crate) fn release(&mut self, p: [f32; 2], world: &World) -> Option<Reply> {
+        let mut g = self.gesture.take()?;
+        g.update(p);
+        if let Some(dock) = g.drop_at(world.size[0], self.bead.w) {
+            let changed = self.dock != dock;
+            self.dock = dock;
+            return changed.then_some(Reply::Dock(dock));
+        }
+        if g.target.is_some() && g.target == self.target(p, world) {
+            return self.click(p, world);
+        }
+        None
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn end_drag(&mut self, p: [f32; 2], world: &World) -> Option<Reply> {
+        self.gesture.as_mut()?.target = None;
+        self.release(p, world)
+    }
+
+    pub(crate) fn cancel_gesture(&mut self) {
+        self.gesture = None;
+    }
+
+    pub(crate) fn pressed(&self) -> bool {
+        self.gesture.is_some()
     }
 
     /// The person clicked on the island.
     pub fn click(&mut self, p: [f32; 2], world: &World) -> Option<Reply> {
+        if self.budget_paused {
+            return None;
+        }
         if let Some(q) = self.questions.front() {
             let yes = self.button(p, world)?;
             if self.now - self.asked < SETTLE {
@@ -556,9 +709,10 @@ impl Scene {
             Some(_) => (now - self.now).clamp(0.0, 0.1) as f32,
         };
         self.now = now;
+        self.annotations.expire(now);
 
-        self.track_words(now, world, lay);
         let n = self.look_round(now, world);
+        self.track_words(now, world, &n, lay);
         let tip = self.track_pointer(dt, &n);
         self.track_marks(dt, n.asking);
         let (isle, room) = self.track_isle(dt, world, &n);
@@ -661,26 +815,39 @@ impl Scene {
         }
     }
 
-    fn track_words(&mut self, now: f64, world: &World, lay: &mut dyn FnMut(&Body, f32) -> Page) {
+    fn track_words(
+        &mut self,
+        now: f64,
+        world: &World,
+        n: &Now,
+        lay: &mut dyn FnMut(&Body, f32) -> Page,
+    ) {
         let said = self.words.step(now, world.sounding);
-        let (body, mine) = match (self.questions.front(), said) {
+        let (body, source) = match (self.questions.front(), said) {
+            _ if self.budget_paused => (
+                Some(Body::Caption("会话已暂停，请确认用量".into())),
+                Source::Notice,
+            ),
             (Some(q), _) => (
                 Some(Body::Question {
                     text: q.text.clone(),
                     no: q.no.clone(),
                     yes: q.yes.clone(),
                 }),
-                false,
+                Source::Notice,
             ),
-            (None, Some((text, mine))) => (Some(Body::Caption(text.to_string())), mine),
-            _ => (None, false),
+            (None, Some((text, source))) => (Some(Body::Caption(text.to_string())), source),
+            (None, None) if !n.voice && !n.thinking && !n.drives => {
+                (self.words.reminder(now).map(Body::Caption), Source::Notice)
+            }
+            _ => (None, Source::Notice),
         };
         self.open = body.is_some();
-        let widest = world.size[0] - 24.0;
+        let widest = (world.size[0] - 2.0 * INSET - SIDE).max(1.0);
         if let Some(body) = body {
             if body != self.body {
                 // Words of the same person go on; anything else fades in anew.
-                let goes_on = mine == self.mine
+                let goes_on = source == self.source
                     && matches!((&body, &self.body), (Body::Caption(_), Body::Caption(_)));
                 if !goes_on {
                     self.bead.words = 0.0;
@@ -688,7 +855,7 @@ impl Scene {
                 self.body = body;
                 self.page_for = 0.0;
             }
-            self.mine = mine;
+            self.source = source;
         }
         if self.page_for != widest && self.body != Body::Empty {
             self.page_for = widest;
@@ -771,6 +938,8 @@ impl Scene {
                 (d.w, d.h, d.vw, d.vh) = (to[0], to[1], 0.0, 0.0);
             }
         }
+        // Stop spring overshoot at the edge on narrow displays.
+        d.w = d.w.min((world.size[0] - 2.0 * INSET).max(BEAD[0]));
         let on = open as u8 as f32;
         d.words = toward(d.words, on, if open { 9.0 } else { 20.0 }, dt);
         d.aside = if calm {
@@ -820,13 +989,18 @@ impl Scene {
         };
         let age = self.born.map_or(0.0, |b| (self.now - b) as f32);
         let isle = Isle {
-            x: (world.size[0] - d.w) / 2.0,
+            x: self.dock.left(world.size[0], d.w, self.gesture.as_ref()),
             y: world.top,
             w: d.w,
             h: d.h,
             radius: 13.0,
             shown: soft(age / 0.5),
             words: d.words,
+            caption: if open && self.source != Source::Notice {
+                self.caption_style
+            } else {
+                CaptionColors::default()
+            },
             orb,
             voice: d.voice,
             glow: d.glow,
@@ -929,6 +1103,279 @@ mod tests {
     }
     fn tip(p: &Picture) -> Tip {
         p.tip.expect("a pointer")
+    }
+
+    #[test]
+    fn drag_tracks_the_grip_and_docks_without_switching_the_microphone() {
+        let mut p = Play::new(Look::default());
+        p.run(1.0);
+        for (to, dock) in [
+            (-200.0, Dock::Left),
+            (2000.0, Dock::Right),
+            (730.0, Dock::Center),
+        ] {
+            let i = p.s.isle(&p.w);
+            p.s.begin([i.x + i.w * 0.25, i.y + 10.0], &p.w);
+            p.s.drag([420.0, 100.0]);
+            let moved = p.run(0.1).isle;
+            assert!((moved.x + moved.w * 0.25 - 420.0).abs() < 0.01);
+            assert_eq!(moved.y, p.w.top);
+            p.s.drag([to, 100.0]);
+            let i = p.run(0.1).isle;
+            assert!(i.x >= INSET && i.x + i.w <= p.w.size[0] - INSET + 0.01);
+            assert_eq!(p.s.release([to, 100.0], &p.w), Some(Reply::Dock(dock)));
+            let drawn = p.run(0.2).isle;
+            assert_eq!(drawn.x, p.s.isle(&p.w).x);
+            assert_eq!(drawn.x, dock.left(p.w.size[0], drawn.w, None));
+            assert!(p.s.listening());
+        }
+        // A round trip is still a drag. A tiny jitter is a click.
+        let mid = [720.0, 16.0];
+        p.s.begin(mid, &p.w);
+        p.s.drag([716.0, 20.0]);
+        assert_eq!(p.s.release(mid, &p.w), None);
+        assert!(p.s.listening());
+        p.s.begin(mid, &p.w);
+        assert_eq!(p.s.release([722.0, 15.0], &p.w), Some(Reply::Listen(false)));
+    }
+
+    #[test]
+    fn only_a_fresh_click_on_the_same_settled_button_can_approve() {
+        let mut p = Play::new(Look::default());
+        p.ask("a");
+        p.run(0.3);
+        p.s.begin(p.find(true), &p.w);
+        p.run(0.7);
+        assert_eq!(p.s.release(p.find(true), &p.w), None);
+        let yes = p.find(true);
+        p.s.begin(yes, &p.w);
+        assert_eq!(p.s.end_drag(yes, &p.w), None);
+        assert_eq!(p.s.questions.front().unwrap().id, "a");
+        p.s.begin(yes, &p.w);
+        p.s.drag([12.0, 20.0]);
+        assert_eq!(p.s.release(yes, &p.w), None);
+        p.s.begin(yes, &p.w);
+        p.s.tell(Msg::Settled("a".into()));
+        p.ask("b");
+        p.run(1.0);
+        assert_eq!(p.s.release(yes, &p.w), None);
+        p.s.begin(yes, &p.w);
+        p.s.cancel_gesture();
+        assert_eq!(p.s.release(yes, &p.w), None);
+        // Even a release without intermediate motion events can be a drag.
+        p.s.begin(yes, &p.w);
+        assert_eq!(
+            p.s.release([1430.0, 18.0], &p.w),
+            Some(Reply::Dock(Dock::Right))
+        );
+        let i = p.run(0.2).isle;
+        assert_eq!(i.x + i.w, p.w.size[0] - INSET);
+        let no = p.find(false);
+        p.s.begin(no, &p.w);
+        assert_eq!(
+            p.s.release(no, &p.w),
+            Some(Reply::Answer {
+                id: "b".into(),
+                yes: false
+            })
+        );
+        assert!(p.s.listening());
+    }
+
+    #[test]
+    fn losing_the_native_release_only_finishes_a_drag() {
+        let mut p = Play::new(Look::default());
+        let mid = [720.0, 16.0];
+        p.s.begin(mid, &p.w);
+        assert_eq!(p.s.end_drag(mid, &p.w), None);
+        p.s.begin(mid, &p.w);
+        p.s.drag([1400.0, 50.0]);
+        assert_eq!(
+            p.s.end_drag([1440.0, 80.0], &p.w),
+            Some(Reply::Dock(Dock::Right))
+        );
+        assert!(p.s.listening());
+    }
+
+    #[test]
+    fn subtitle_contrast_is_checked_after_component_resets() {
+        let default = CaptionColors::default();
+        let white = Some([255; 3]);
+        let navy = Some([20, 43, 72]);
+        let gold = Some([255, 221, 153]);
+        // These two grey-on-white pairs straddle 4.5. Don't round up.
+        assert_ne!(CaptionColors::checked(Some([118; 3]), white), default);
+        assert_eq!(CaptionColors::checked(Some([119; 3]), white), default);
+        assert_eq!(CaptionColors::checked(None, white), default);
+        assert_eq!(CaptionColors::checked(Some([0; 3]), None), default);
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Words {
+            mine: false,
+            text: "字幕".into(),
+            done: false,
+        });
+        let original = p.run(1.0).isle;
+        for (text_color, background) in [(gold, navy), (None, navy), (gold, None), (None, None)] {
+            p.s.tell(Msg::CaptionStyle {
+                text_color,
+                background,
+            });
+            let next = p.run(0.05).isle;
+            assert_eq!(
+                next.caption,
+                CaptionColors {
+                    text_color,
+                    background
+                }
+            );
+            assert_eq!(
+                Isle {
+                    caption: default,
+                    ..next
+                },
+                original
+            );
+        }
+        p.s.tell(Msg::CaptionStyle {
+            text_color: gold,
+            background: navy,
+        });
+        p.s.tell(Msg::CaptionStyle {
+            text_color: white,
+            background: white,
+        });
+        assert_eq!(p.run(0.05).isle.caption, default);
+    }
+
+    #[test]
+    fn styles_follow_the_speaker_and_never_apply_to_system_messages() {
+        let mut p = Play::new(Look::default());
+        let default = CaptionColors::default();
+        let style = Msg::CaptionStyle {
+            text_color: Some([15, 28, 42]),
+            background: Some([244, 246, 255]),
+        };
+        p.s.tell(style.clone());
+        assert_eq!(p.run(1.0).isle.caption, default, "idle bead");
+        p.s.tell(Msg::Hearing(true));
+        p.s.tell(Msg::Words {
+            mine: true,
+            text: "你好".into(),
+            done: false,
+        });
+        assert_ne!(p.run(0.5).isle.caption, default);
+        p.s.tell(Msg::Hearing(false));
+        p.s.tell(Msg::Words {
+            mine: false,
+            text: "停手了。".into(),
+            done: false,
+        });
+        assert_ne!(p.run(1.0).isle.caption, default);
+        assert_eq!(*p.s.body(), caption("停手了。"));
+        // Same glyphs, different source. No frame may retain the custom colours.
+        p.s.tell(Msg::Taken);
+        assert_eq!(p.run(0.01).isle.caption, default);
+        assert_eq!(*p.s.body(), caption("停手了。"));
+        p.s.tell(Msg::Note("再按一次 Esc，它就停手。".into()));
+        assert_eq!(p.run(0.1).isle.caption, default);
+        p.ask("a");
+        p.s.tell(style);
+        assert_eq!(p.run(0.8).isle.caption, default);
+        assert_eq!(p.s.button(p.find(true), &p.w), Some(true));
+        p.s.tell(Msg::BudgetPaused(true));
+        assert_eq!(p.run(0.01).isle.caption, default);
+        p.s.tell(Msg::BudgetPaused(false));
+        p.s.tell(Msg::Words {
+            mine: false,
+            text: "继续".into(),
+            done: true,
+        });
+        assert_ne!(p.run(0.2).isle.caption, default);
+        let mut other = Play::new(Look::default());
+        other.s.tell(Msg::Words {
+            mine: false,
+            text: "继续".into(),
+            done: true,
+        });
+        assert_eq!(other.run(0.2).isle.caption, default);
+    }
+
+    #[test]
+    fn budget_notices_wait_for_idle_and_yield_to_words_and_approvals() {
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::CaptionStyle {
+            text_color: Some([255; 3]),
+            background: None,
+        });
+        p.s.tell(Msg::Working(true));
+        p.s.tell(Msg::BudgetNotice {
+            tokens: false,
+            percent: 20,
+        });
+        assert_eq!(p.run(0.5).isle.w, BEAD[0]);
+        p.s.tell(Msg::Done { cut: false });
+        p.w.sounding = true;
+        assert_eq!(p.run(0.5).isle.w, BEAD[0]);
+        p.w.sounding = false;
+        assert_eq!(p.run(0.5).isle.caption, CaptionColors::default());
+        assert_eq!(*p.s.body(), caption("时长预算已用 20%"));
+        p.s.tell(Msg::Words {
+            mine: false,
+            text: "这句话还没说完".into(),
+            done: false,
+        });
+        p.s.tell(Msg::BudgetNotice {
+            tokens: true,
+            percent: 40,
+        });
+        assert_ne!(p.run(0.1).isle.caption, CaptionColors::default());
+        assert_eq!(*p.s.body(), caption("这句话还没说完"));
+        p.s.tell(Msg::Note("重要提示".into()));
+        p.run(0.1);
+        assert_eq!(*p.s.body(), caption("重要提示"));
+        p.ask("pending");
+        p.s.tell(Msg::BudgetNotice {
+            tokens: false,
+            percent: 30,
+        });
+        p.run(1.0);
+        assert!(matches!(p.s.body(), Body::Question { .. }));
+        p.s.tell(Msg::Settled("pending".into()));
+        assert_eq!(p.run(1.0).isle.caption, CaptionColors::default());
+        assert_eq!(
+            *p.s.body(),
+            caption("时长预算已用 30% · Token 预算已用 40%")
+        );
+        p.s.tell(Msg::BudgetPaused(true));
+        p.s.tell(Msg::BudgetNotice {
+            tokens: false,
+            percent: 50,
+        });
+        p.run(0.1);
+        assert_eq!(*p.s.body(), caption("会话已暂停，请确认用量"));
+        p.s.tell(Msg::BudgetPaused(false));
+        assert_eq!(p.run(1.0).isle.w, BEAD[0]);
+    }
+
+    #[test]
+    fn budget_pause_is_persistent_and_never_resumes_by_click() {
+        let mut p = Play::new(Look::default());
+        p.ask("pending");
+        p.run(0.7);
+        let yes = p.find(true);
+        p.s.begin(yes, &p.w);
+        p.s.tell(Msg::BudgetPaused(true));
+        assert_eq!(p.s.release(yes, &p.w), None);
+        p.run(10.0);
+        assert_eq!(*p.s.body(), caption("会话已暂停，请确认用量"));
+        let mid = [720.0, 16.0];
+        p.s.begin(mid, &p.w);
+        assert_eq!(p.s.release(mid, &p.w), None);
+        assert!(!p.s.listening());
+        p.s.tell(Msg::BudgetPaused(false));
+        assert_eq!(p.run(1.0).isle.w, BEAD[0]);
+        assert!(!p.s.listening());
+        assert_eq!(p.click(mid), Some(Reply::Listen(true)));
     }
 
     #[test]

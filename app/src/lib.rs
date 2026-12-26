@@ -12,9 +12,10 @@ mod words;
 
 use std::time::Duration;
 
+use kotodama_app_core::Dock;
 use nsh_core::desktop::{
     Display, QuitMode, QuitRequestOptions, SizeToContent, TitleBarOptions, TitleBarStyle,
-    WindowAttributes, WindowKind, WindowPosition,
+    WindowAttributes, WindowFrame, WindowKind, WindowPosition,
 };
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{self, MenuItem, open_window, tray, window as app_window};
@@ -65,8 +66,26 @@ fn show_main(ui: Ui) {
     );
 }
 
-fn below_island(screen: &Display) -> WindowPosition {
-    let x = screen.bounds.origin.x + (screen.bounds.size.width - px(WIDTH)) / 2.0;
+fn quick_width(screen: &Display) -> Points {
+    screen.visible_bounds.size.width.min(px(WIDTH))
+}
+
+fn below_island(screen: &Display, dock: Dock) -> Point<Points> {
+    // Match the overlay's 12-point edge inset, but leave the system Dock
+    // or taskbar visible. The center anchor is relative to the full screen.
+    let width = quick_width(screen);
+    let visible = screen.visible_bounds;
+    let room = visible.size.width - width;
+    let inset = px(12.).min(room / 2.);
+    let left = visible.origin.x + inset;
+    let right = visible.origin.x + room - inset;
+    let x = match dock {
+        Dock::Left => left,
+        Dock::Center => (screen.bounds.origin.x + (screen.bounds.size.width - width) / 2.)
+            .max(left)
+            .min(right),
+        Dock::Right => right,
+    };
     let top = screen
         .cutouts
         .iter()
@@ -79,7 +98,25 @@ fn below_island(screen: &Display) -> WindowPosition {
     } else {
         5.0
     };
-    WindowPosition::At(point(x, top + px(margin + 24.0 + 8.0)))
+    point(x, top + px(margin + 24.0 + 8.0))
+}
+
+/// Move the existing popup in place, keeping focus, draft, and automatic height.
+fn follow_island(ui: Ui) {
+    let window = desktop::current_window();
+    let dock = computed(move || ui.state.get().dock);
+    effect(move || {
+        let position = dock.get();
+        if let Some(screen) = desktop::displays().iter().find(|s| s.primary) {
+            let at = below_island(screen, position);
+            window.set_bounds(WindowFrame {
+                x: Some(at.x),
+                y: Some(at.y),
+                width: Some(quick_width(screen)),
+                ..Default::default()
+            });
+        }
+    });
 }
 
 /// The input box, ready to type in.
@@ -100,7 +137,8 @@ fn ask(ui: Ui) {
     let needed = computed(move || {
         let s = ui.state.get();
         let c = ui.controls.get();
-        !s.tools.is_empty()
+        c.paused
+            || !s.tools.is_empty()
             || !s.confirmations.is_empty() && !ui.running_safety.get().island
             || !c.running && s.error.is_some() && !ui.blocked.get()
     });
@@ -149,11 +187,18 @@ fn open_quick(ui: Ui, activate: bool) {
                 ui.confirm.set(None);
             }
         })
-        .content(move || views::quick(ui));
+        .content(move || {
+            follow_island(ui);
+            views::quick(ui)
+        });
     if let Some(screen) = desktop::displays().iter().find(|s| s.primary) {
         popup = popup
             .display(screen.id)
-            .default_position(below_island(screen));
+            .default_size(size(quick_width(screen), px(50.)))
+            .default_position(WindowPosition::At(below_island(
+                screen,
+                ui.state.get().dock,
+            )));
     }
     ui.popup.replace(open_window(popup));
 }
@@ -191,7 +236,7 @@ fn menu(ui: Ui) {
                 .on_select(move || ui.stop()),
             MenuItem::new("麦克风")
                 .checked(on)
-                .disabled(!mic || ending)
+                .disabled(!c.connected || c.paused || !mic || ending)
                 .on_select(move || ui.mic()),
             MenuItem::separator(),
             MenuItem::new("对话记录…").on_select(move || show_main(ui)),
@@ -276,15 +321,45 @@ mod tests {
             true,
         );
         assert_eq!(
-            below_island(&screen),
-            WindowPosition::At(point(px(530.), px(62.)))
+            below_island(&screen, Dock::Center),
+            point(px(530.), px(62.))
         );
         screen
             .cutouts
             .push(bounds(point(px(670.), px(0.)), size(px(100.), px(32.))));
         assert_eq!(
-            below_island(&screen),
-            WindowPosition::At(point(px(530.), px(70.)))
+            below_island(&screen, Dock::Center),
+            point(px(530.), px(70.))
         );
+        assert_eq!(below_island(&screen, Dock::Left), point(px(72.), px(70.)));
+        assert_eq!(
+            below_island(&screen, Dock::Right),
+            point(px(1048.), px(70.))
+        );
+    }
+
+    #[test]
+    fn dock_tracks_the_outer_edge_without_overflowing_narrow_displays() {
+        let mut screen = Display::new(
+            DisplayId(2),
+            bounds(point(px(-1000.), px(80.)), size(px(1000.), px(800.))),
+            bounds(point(px(-1000.), px(80.)), size(px(1000.), px(800.))),
+            true,
+        );
+        assert_eq!(
+            below_island(&screen, Dock::Left),
+            point(px(-988.), px(117.))
+        );
+        assert_eq!(
+            below_island(&screen, Dock::Right),
+            point(px(-392.), px(117.))
+        );
+        for (width, expected) in [(390., -995.), (320., -1000.)] {
+            screen.visible_bounds.size.width = px(width);
+            for dock in [Dock::Left, Dock::Right, Dock::Center] {
+                assert_eq!(below_island(&screen, dock).x, px(expected));
+                assert!(quick_width(&screen) <= px(width));
+            }
+        }
     }
 }

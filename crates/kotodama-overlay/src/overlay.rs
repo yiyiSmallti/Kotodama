@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tracing::debug;
 
+use crate::annotations::Dismiss;
 use crate::border::{self, Edge};
 use crate::letters::Letters;
 use crate::paint::{self, Bitmap};
-use crate::scene::{Isle, Look, Mark, Msg, Orb, Reply, Scene, Shot, Tip, World, BEAD};
+use crate::scene::{Body, Isle, Look, Mark, Msg, Orb, Reply, Scene, Shot, Tip, World, BEAD};
 use crate::window::{Desk, Event, Place, Sheet, SIDES};
 
 /// Seconds between two pictures of the island while it moves, and of the lights, which are slower.
@@ -41,8 +42,22 @@ pub struct Options {
 struct Way {
     /// Where the island takes clicks: x, y, width, height in device pixels of the monitor.
     caught: Option<[i32; 4]>,
+    /// A native pointer grab may extend beyond the visible island.
+    pressed: bool,
+    /// A button on X11 may have an implicit grab, even outside its bounds.
+    dismiss: bool,
     /// The model is about to click; the island steps aside until then.
     until: Option<Instant>,
+}
+
+impl Way {
+    fn aside(&self) -> bool {
+        self.until.is_some_and(|t| t > Instant::now())
+    }
+
+    fn can_dismiss(&self, question: bool) -> bool {
+        self.caught.is_some() && !self.pressed && !question && !self.aside()
+    }
 }
 
 #[derive(Default)]
@@ -108,8 +123,8 @@ impl Handle {
         at.map(|v| v as f32 / self.density)
     }
 
-    /// The model is about to press a mouse button at `at` (device pixels of the monitor): lets it
-    /// through to what is under the island. Returns false if the island would not step aside.
+    /// The model is about to press a mouse button at `at` (device pixels of the monitor).
+    /// Returns false if the interactive windows could not step aside.
     /// After the click, [`Handle::passed`] has to be called.
     pub fn make_way(&self, at: [i32; 2]) -> bool {
         let end = Instant::now() + ASIDE;
@@ -119,7 +134,7 @@ impl Handle {
             let hit = way.caught.is_some_and(|[x, y, w, h]| {
                 (x - 2..x + w + 2).contains(&at[0]) && (y - 2..y + h + 2).contains(&at[1])
             });
-            if !hit || self.shared.gone.load(Relaxed) {
+            if (!hit && !way.pressed && !way.dismiss) || self.shared.gone.load(Relaxed) {
                 return true;
             }
             let left = end.saturating_duration_since(Instant::now());
@@ -145,6 +160,7 @@ impl Handle {
 /// What the windows show, so that nothing is drawn twice.
 #[derive(Default)]
 struct Drawn {
+    dismiss: Dismiss,
     edge: Option<Edge>,
     /// When it was drawn.
     edge_at: f64,
@@ -211,10 +227,11 @@ impl Overlay {
     /// does to the island.
     pub fn run(mut self, mut reply: impl FnMut(Reply)) -> Result<()> {
         let r = self.watch(&mut reply);
-        self.shared.gone.store(true, Relaxed);
-        lock(&self.shared.way).caught = None;
-        self.shared.cleared.notify_all();
+        let _ = self.desk.hide(Sheet::Dismiss);
         let _ = self.desk.catch(None);
+        *lock(&self.shared.way) = Way::default();
+        self.shared.gone.store(true, Relaxed);
+        self.shared.cleared.notify_all();
         r
     }
 
@@ -243,20 +260,46 @@ impl Overlay {
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            self.desk.pump(&mut events)?;
+            let cursor = self
+                .desk
+                .pump(&mut events, !self.scene.annotations.is_empty())?;
             for e in events.drain(..) {
                 match e {
-                    Event::Click(p) => {
-                        over = Some(p);
-                        if let Some(r) = self.scene.click(p, &world) {
+                    Event::Dismiss { at, down } => {
+                        if !lost && !self.scene.pressed() && !lock(&self.shared.way).aside() {
+                            self.drawn
+                                .dismiss
+                                .input(&mut self.scene.annotations, at, down);
+                        }
+                    }
+                    Event::Down(p) => self.scene.begin(p, &world),
+                    Event::Drag(p) => self.scene.drag(p),
+                    Event::Up(p) => {
+                        if let Some(r) = self.scene.release(p, &world) {
                             reply(r);
                         }
                     }
+                    #[cfg(windows)]
+                    Event::EndDrag(p) => {
+                        if let Some(r) = self.scene.end_drag(p, &world) {
+                            reply(r);
+                        }
+                    }
+                    Event::Cancel => self.scene.cancel_gesture(),
+                    Event::Clear => {
+                        self.scene.cancel_gesture();
+                        self.scene.annotations.clear();
+                    }
                     Event::Over(p) => over = p,
-                    Event::Lost => lost = true,
+                    Event::Lost => {
+                        lost = true;
+                        over = None;
+                        self.scene.cancel_gesture();
+                    }
                     Event::Back => {
                         lost = false;
                         self.drawn = Drawn::default();
+                        self.scene.annotations.invalidate();
                     }
                 }
             }
@@ -269,7 +312,6 @@ impl Overlay {
             if shot.picture.tip != tip {
                 (tip, moved) = (shot.picture.tip, now);
             }
-            self.catch(&shot, &world)?;
             if !lost {
                 self.point(&shot)?;
                 if now - shone >= FRAME - 0.002 {
@@ -279,6 +321,23 @@ impl Overlay {
                     }
                 }
             }
+            if !lost && self.scene.annotations.dirty() {
+                let size = [self.place.w, self.place.h];
+                let at = self.scene.annotations.paint(
+                    &mut self.canvas,
+                    &mut self.letters,
+                    size,
+                    self.density,
+                );
+                if let Some(at) = at {
+                    self.desk.put(Sheet::Annotations, at, &self.canvas)?;
+                } else {
+                    self.desk.hide(Sheet::Annotations)?;
+                }
+            }
+            // The island window must move before installing its X11 input
+            // region. Note bounds also have to be laid out before hover.
+            self.catch(&shot, &world, cursor.filter(|_| !lost))?;
 
             let nap = if now - moved.max(shone) < 0.5 { 8 } else { 16 };
             self.desk
@@ -286,19 +345,45 @@ impl Overlay {
         }
     }
 
-    /// Lets the island take clicks, unless the model is about to make one.
-    fn catch(&mut self, s: &Shot, world: &World) -> Result<()> {
-        let aside = lock(&self.shared.way)
-            .until
-            .is_some_and(|t| t > Instant::now());
+    /// Both input windows step aside before a model click.
+    fn catch(&mut self, s: &Shot, world: &World, cursor: Option<[i32; 2]>) -> Result<()> {
+        let aside = lock(&self.shared.way).aside();
         let area = (s.clickable && !aside).then(|| self.scene.isle(world));
         let mut caught = self.desk.catch(area)?;
         let mut way = lock(&self.shared.way);
         // The model may have asked in between.
-        if caught.is_some() && way.until.is_some_and(|t| t > Instant::now()) {
+        if caught.is_some() && way.aside() {
             caught = self.desk.catch(None)?;
         }
+        if caught.is_none() {
+            self.scene.cancel_gesture();
+        }
+        way.pressed = self.scene.pressed();
         way.caught = caught;
+        let question =
+            s.picture.isle.words > 0.0 && matches!(self.scene.body(), Body::Question { .. });
+        let cursor = cursor.filter(|_| way.can_dismiss(question));
+        if self.drawn.dismiss.update(
+            &self.scene.annotations,
+            cursor,
+            [self.place.w, self.place.h],
+            self.density,
+            caught.unwrap_or_default(),
+        ) {
+            // Reserve the input region before mapping it. Keep it reserved
+            // until the OS acknowledges hiding it, without locking across
+            // the window-server round trip.
+            way.dismiss = true;
+            drop(way);
+            if let Some(button) = self.drawn.dismiss.shown {
+                button.paint(&mut self.canvas, self.density);
+                self.desk.put(Sheet::Dismiss, button.at, &self.canvas)?;
+            } else {
+                self.desk.hide(Sheet::Dismiss)?;
+            }
+            way = lock(&self.shared.way);
+        }
+        way.dismiss = self.drawn.dismiss.shown.is_some();
         self.shared.cleared.notify_all();
         Ok(())
     }
@@ -351,7 +436,7 @@ impl Overlay {
             }
         }
 
-        let sheet = self.around(p.room, world.top);
+        let sheet = self.around(p.room, &p.isle);
         let words = self.letters.paint(&mut self.words, button);
         // Between two pictures of its lights, the island is drawn only if it moves, too.
         let light = self.drawn.isle.is_some_and(|(was, at)| {
@@ -406,16 +491,52 @@ impl Overlay {
     }
 
     /// A window in which the island has `room` to grow: x, y, width, height in device pixels. Its
-    /// size changes in steps, and round the middle of the screen.
-    fn around(&self, room: [f32; 2], top: f32) -> [i32; 4] {
+    /// size changes in steps around its current center.
+    fn around(&self, room: [f32; 2], isle: &Isle) -> [i32; 4] {
         let [w, h] = room.map(|v| ((v + 4.0) * self.density).ceil() as i32);
         let half = (w / 2 + 16) / 16 * 16;
-        let y = ((top - 2.0) * self.density).floor() as i32;
-        [
-            self.place.w as i32 / 2 - half,
-            y,
-            2 * half,
-            (h + 15) / 8 * 8,
-        ]
+        let y = ((isle.y - 2.0) * self.density).floor() as i32;
+        let mid = ((isle.x + isle.w / 2.0) * self.density).round() as i32;
+        [mid - half, y, 2 * half, (h + 15) / 8 * 8]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_click_requires_the_native_button_to_be_gone() {
+        let handle = Handle {
+            tx: mpsc::channel().0,
+            shared: Arc::new(Shared::default()),
+            windows: vec![],
+            density: 1.0,
+            start: [0; 2],
+        };
+        lock(&handle.shared.way).dismiss = true;
+        // No desk is pumping. Even away from the island an implicit
+        // button grab must time out safely, never swallow model input.
+        assert!(!handle.make_way([600, 400]));
+        lock(&handle.shared.way).dismiss = false;
+        assert!(handle.make_way([600, 400]));
+        handle.passed();
+        assert!(lock(&handle.shared.way).aside());
+    }
+
+    #[test]
+    fn dismissal_defers_to_approvals_dragging_and_model_input() {
+        let mut way = Way::default();
+        assert!(!way.can_dismiss(false));
+        way.caught = Some([300, 10, 200, 60]);
+        assert!(way.can_dismiss(false));
+        assert!(!way.can_dismiss(true));
+        way.pressed = true;
+        assert!(!way.can_dismiss(false));
+        way.pressed = false;
+        way.until = Some(Instant::now() + AWAY);
+        assert!(!way.can_dismiss(false));
+        way.until = Some(Instant::now());
+        assert!(way.can_dismiss(false));
     }
 }

@@ -20,13 +20,13 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use kotodama_media::SessionClock;
 use kotodama_proto::{
-    Action, ActionResult, ActionStatus, CropInfo, MouseButton, Point, ScrollDirection,
+    Action, ActionResult, ActionSpeed, ActionStatus, CropInfo, MouseButton, Point, ScrollDirection,
     StreamGeometry,
 };
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
-use crate::input::{is_modifier, parse_combo, Dir, InputDriver, User};
+use crate::input::{is_modifier, parse_combo, ActionTiming, Dir, InputDriver, User};
 use crate::keep_off::KeepOff;
 use crate::takeover::Takeover;
 use crate::watch::Watch;
@@ -152,16 +152,49 @@ impl Load {
 #[derive(Clone)]
 pub struct Executor {
     tx: mpsc::Sender<Order>,
+    worker: std::thread::Thread,
     epoch: Arc<AtomicU64>,
     load: Arc<Load>,
 }
 
-/// So much text is typed at once: enough not to be slow, and little enough to stop soon.
-const TEXT_CHUNK: usize = 32;
 /// A window that was clicked has the keyboard after this time at the latest.
 const SETTLE: Duration = Duration::from_millis(500);
 /// Time between two positions of a moving pointer.
 const STEP: Duration = Duration::from_millis(8);
+
+/// Only scale the model's gestures. Focus checks, user handoff, explicit waits
+/// and the time a key is held all use real time.
+struct Pace {
+    motion: f32,
+    before_action: Duration,
+    text_chunk: usize,
+    between_keys: Duration,
+}
+
+impl Pace {
+    fn new(speed: ActionSpeed) -> Self {
+        let (motion, before, text_chunk, between) = match speed {
+            ActionSpeed::Deliberate => (2.0, 120, 1, 16),
+            ActionSpeed::Balanced => (1.0, 0, 32, 0),
+            ActionSpeed::Fast => (0.5, 0, 64, 0),
+        };
+        Self {
+            motion,
+            before_action: Duration::from_millis(before),
+            text_chunk,
+            between_keys: Duration::from_millis(between),
+        }
+    }
+
+    fn drag_steps(&self, from: Point, to: Point, glide: bool) -> i32 {
+        let steps = if glide {
+            Glide::new(from, to).secs / STEP.as_secs_f32()
+        } else {
+            12.0
+        };
+        (steps * self.motion) as i32
+    }
+}
 
 /// The way a hand moves the pointer: quickest in the middle, in a slight curve.
 struct Glide {
@@ -255,8 +288,8 @@ struct Ctx<'a> {
     driver: &'a mut dyn InputDriver,
     rig: &'a Rig,
     crop: Option<&'a CropInfo>,
-    epoch: &'a AtomicU64,
-    my_epoch: u64,
+    timing: &'a ActionTiming,
+    pace: &'a Pace,
     /// The frame that the action was planned on, until it has begun.
     frame_seq: Option<u32>,
     /// Since when the user keeps it from getting on.
@@ -269,7 +302,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn cancelled(&self) -> bool {
-        self.epoch.load(Ordering::SeqCst) != self.my_epoch
+        self.timing.cancelled()
     }
 
     /// Whether the action may go ahead.
@@ -325,13 +358,14 @@ impl Ctx<'_> {
             }
             self.rig.takeover.wait(Some(since));
             self.driver.rest(self.user());
-            std::thread::sleep(LOOK);
+            self.timing.pause(LOOK);
         };
         self.rig.takeover.wait(None);
-        self.frame_seq = None;
         if r.is_ok() {
+            self.check()?;
             self.rig.takeover.began(self.rig.clock.now_us());
         }
+        self.frame_seq = None;
         r
     }
 
@@ -339,7 +373,8 @@ impl Ctx<'_> {
         let start = Instant::now();
         while start.elapsed() < d && !self.cancelled() {
             self.driver.rest(self.user());
-            std::thread::sleep(LOOK.min(d));
+            self.timing
+                .pause(LOOK.min(d.saturating_sub(start.elapsed())));
         }
     }
 
@@ -382,25 +417,25 @@ impl Ctx<'_> {
                 let way = Glide::new(from, to);
                 let start = Instant::now();
                 loop {
-                    let t = start.elapsed().as_secs_f32() / way.secs;
+                    let t = start.elapsed().as_secs_f32() / (way.secs * self.pace.motion);
                     if t >= 1.0 {
                         break;
                     }
-                    if self.cancelled() {
-                        anyhow::bail!("cancelled while moving the pointer");
-                    }
+                    self.check()?;
                     let p = way.at(t);
                     if self.down.is_some() {
                         self.allowed(p)?;
+                        self.check()?;
                     }
                     self.driver.pass(p)?;
                     self.rig.watch.moved(p);
                     self.driver.rest(self.user());
-                    std::thread::sleep(STEP);
+                    self.timing.pause(STEP);
                 }
                 self.allowed(to)?;
             }
         }
+        self.check()?;
         self.driver.move_to(to)?;
         self.at = Some(to);
         self.rig.watch.moved(to);
@@ -417,7 +452,7 @@ impl Ctx<'_> {
             None => self.driver.cursor()?,
         };
         let r = match at.is_none_or(|p| self.rig.watch.make_way(p)) {
-            true => f(self, at),
+            true => self.check().map_err(Into::into).and_then(|_| f(self, at)),
             false => Err(anyhow::anyhow!("the client's own window is in the way")),
         };
         self.rig.watch.passed();
@@ -440,6 +475,7 @@ impl Ctx<'_> {
             self.check()?;
             self.wait(LOOK);
         }
+        self.check()?;
         Ok(())
     }
 
@@ -449,6 +485,7 @@ impl Ctx<'_> {
             self.driver.end();
             self.my_turn()?;
         }
+        self.check()?;
         Ok(())
     }
 
@@ -458,16 +495,15 @@ impl Ctx<'_> {
             if let Some(p) = at {
                 c.rig.watch.pressed(p);
             }
-            if !c.rig.keep_off.enabled() {
-                return c.driver.click(b, count);
-            }
-            if c.driver.checks_clicks() {
+            if !c.rig.keep_off.enabled() || c.driver.checks_clicks() {
                 c.pointer()?;
+                c.check()?;
                 return c.driver.click(b, count);
             }
             for _ in 0..count {
                 c.check()?;
                 c.pointer()?;
+                c.check()?;
                 c.driver.click(b, 1)?;
             }
             Ok(())
@@ -482,11 +518,11 @@ impl Ctx<'_> {
                 from.is_none() || c.down.is_none(),
                 "already holding a mouse button"
             );
-            let pressed = c.driver.button(b, Dir::Press);
-            if pressed.is_ok() || from.is_none() {
-                *c.down = Some(HeldButton { button: b, from });
-            }
-            pressed?;
+            c.check()?;
+            // A driver can still refuse while waiting for the user's mouse.
+            // A failed press gives us no button to release on cancellation.
+            c.driver.button(b, Dir::Press)?;
+            *c.down = Some(HeldButton { button: b, from });
             if let Some(p) = at {
                 c.rig.watch.pressed(p);
             }
@@ -501,8 +537,10 @@ impl Ctx<'_> {
             let_go(self.driver, self.rig, held)?;
         } else {
             // A stray mouse_up is an action, not cleanup.
+            way?;
             self.pointer()?;
-            self.driver.button(b, Dir::Release)?;
+            self.check()?;
+            return self.driver.button(b, Dir::Release);
         }
         way
     }
@@ -519,6 +557,7 @@ impl Ctx<'_> {
                 .rig
                 .keep_off
                 .keyboard()
+                .and_then(|_| self.check().map_err(Into::into))
                 .and_then(|_| self.driver.key(k, Dir::Press))
             {
                 Ok(()) => pressed.push(k.clone()),
@@ -574,26 +613,18 @@ impl Ctx<'_> {
     /// so that drag-and-drop targets register the motion.
     fn drag(&mut self, a: Point, b: Point) -> anyhow::Result<()> {
         self.press(MouseButton::Left)?;
-        let steps = if self.rig.glide {
-            (Glide::new(a, b).secs / STEP.as_secs_f32()) as i32
-        } else {
-            12
-        };
-        let mut res = Ok(());
-        for i in 1..=steps {
+        let steps = self.pace.drag_steps(a, b, self.rig.glide);
+        let res = (1..=steps).try_for_each(|i| -> anyhow::Result<()> {
+            self.check()?;
             let p = Point::new(a.x + (b.x - a.x) * i / steps, a.y + (b.y - a.y) * i / steps);
-            if self.rig.keep_off.enabled() && self.cancelled() {
-                res = Err(anyhow::anyhow!("cancelled while dragging"));
-                break;
-            }
-            if let Err(e) = self.allowed(p).and_then(|_| self.driver.move_to(p)) {
-                res = Err(e);
-                break;
-            }
+            self.allowed(p)?;
+            self.check()?;
+            self.driver.move_to(p)?;
             self.at = Some(p);
             self.rig.watch.moved(p);
-            std::thread::sleep(STEP);
-        }
+            self.timing.pause(STEP);
+            Ok(())
+        });
         let up = self.release(MouseButton::Left);
         res.and(up)
     }
@@ -660,6 +691,7 @@ impl Ctx<'_> {
                     for _ in 0..n {
                         c.check()?;
                         c.pointer()?;
+                        c.check()?;
                         c.driver.scroll(dx.signum(), dy.signum())?;
                     }
                     Ok(())
@@ -670,10 +702,12 @@ impl Ctx<'_> {
                 #[cfg(all(feature = "native", target_os = "linux"))]
                 if self.driver.native_text() {
                     self.rig.keep_off.keyboard()?;
+                    self.check()?;
                     if let Some(mods) = crate::clipboard::stage(text)? {
                         self.check()?;
                         self.rig.watch.typed();
                         self.rig.keep_off.keyboard()?;
+                        self.check()?;
                         anyhow::ensure!(
                             self.driver.chord(&mods, &["v".into()])?,
                             "keyboard taken over before paste"
@@ -684,20 +718,24 @@ impl Ctx<'_> {
                 let chars: Vec<char> = text.chars().collect();
                 let mut done = 0;
                 while done < chars.len() {
-                    if self.cancelled() {
-                        anyhow::bail!("cancelled while typing");
-                    }
+                    self.check()?;
                     self.rig.watch.typed();
                     let chunk = if self.rig.keep_off.enabled() {
                         1
                     } else {
-                        TEXT_CHUNK
+                        self.pace.text_chunk
                     };
                     let next: String = chars[done..].iter().take(chunk).collect();
                     self.rig.keep_off.keyboard()?;
+                    self.check()?;
                     match self.driver.text(&next)? {
                         0 => self.share_keyboard()?,
-                        n => (done, self.since) = (done + n, None),
+                        n => {
+                            (done, self.since) = (done + n, None);
+                            if done < chars.len() {
+                                self.timing.pause(self.pace.between_keys);
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -709,13 +747,15 @@ impl Ctx<'_> {
                 self.keyboard()?;
                 let mut left = (*repeat).clamp(1, 100);
                 while left > 0 {
-                    if self.cancelled() {
-                        anyhow::bail!("cancelled");
-                    }
+                    self.check()?;
                     self.rig.watch.typed();
                     self.rig.keep_off.keyboard()?;
+                    self.check()?;
                     if self.driver.chord(&mods, &rest)? {
                         (left, self.since) = (left - 1, None);
+                        if left > 0 {
+                            self.timing.pause(self.pace.between_keys);
+                        }
                     } else {
                         self.share_keyboard()?;
                     }
@@ -733,7 +773,7 @@ impl Ctx<'_> {
                     while start.elapsed() < d && on(c) {
                         c.rig.keep_off.keyboard()?;
                         c.driver.rest(c.user());
-                        std::thread::sleep(LOOK.min(d));
+                        c.timing.pause(LOOK.min(d.saturating_sub(start.elapsed())));
                     }
                     Ok(())
                 })
@@ -878,7 +918,8 @@ impl InputDriver for Marked {
 struct Hands {
     driver: Marked,
     rig: Rig,
-    epoch: Arc<AtomicU64>,
+    timing: ActionTiming,
+    pace: Pace,
     down: Option<HeldButton>,
 }
 
@@ -894,23 +935,33 @@ impl Hands {
 
     fn run(&mut self, job: &Job) -> (ActionStatus, Option<String>) {
         let idle = matches!(job.action, Action::Wait { .. });
+        self.timing.my_epoch = job.epoch;
+        self.driver.inner.start_action(self.timing.clone());
         let mut ctx = Ctx {
             driver: &mut self.driver,
             rig: &self.rig,
             crop: job.crop.as_ref(),
-            epoch: &self.epoch,
-            my_epoch: job.epoch,
+            timing: &self.timing,
+            pace: &self.pace,
             frame_seq: job.frame_seq.filter(|_| !idle),
             since: None,
             at: None,
             down: &mut self.down,
         };
-        // If there is only one pointer, the user has to be done with it before it moves.
-        let may = match idle || self.rig.takeover.apart() {
-            true => ctx.check().map_err(Into::into),
-            false => ctx.my_turn(),
-        };
-        let res = may.and_then(|_| ctx.run(&job.action));
+        let res = (|| -> anyhow::Result<()> {
+            ctx.check()?;
+            // Give the user a chance to stop each action in a batch before
+            // borrowing input or changing focus. Never delay a release.
+            if !idle && ctx.down.is_none() && !matches!(job.action, Action::MouseUp { .. }) {
+                ctx.wait(self.pace.before_action);
+                ctx.check()?;
+            }
+            // If there is only one pointer, the user has to be done with it before it moves.
+            if !idle && !self.rig.takeover.apart() {
+                ctx.my_turn()?;
+            }
+            ctx.run(&job.action)
+        })();
         let cancelled = ctx.cancelled();
         if res.is_err() && self.rig.keep_off.enabled() && self.down.is_some() {
             self.let_go();
@@ -944,6 +995,19 @@ impl Executor {
     where
         F: FnOnce() -> anyhow::Result<Box<dyn InputDriver>> + Send + 'static,
     {
+        Self::spawn_with_speed(make_driver, rig, results, ActionSpeed::Balanced)
+    }
+
+    /// Like [`Self::spawn`], with one speed for the executor and its live driver.
+    pub fn spawn_with_speed<F>(
+        make_driver: F,
+        rig: Rig,
+        results: tokio::sync::mpsc::UnboundedSender<ActionResult>,
+        speed: ActionSpeed,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnOnce() -> anyhow::Result<Box<dyn InputDriver>> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel::<Order>();
         let epoch = Arc::new(AtomicU64::new(0));
         let load = Arc::new(Load {
@@ -952,7 +1016,7 @@ impl Executor {
         });
         let (ep, ld) = (epoch.clone(), load.clone());
         let (ready_tx, ready_rx) = mpsc::channel();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("executor".into())
             .spawn(move || {
                 let mut hands = match make_driver() {
@@ -969,7 +1033,12 @@ impl Executor {
                                 keys: 0,
                             },
                             rig,
-                            epoch: ep,
+                            timing: ActionTiming {
+                                speed,
+                                epoch: ep,
+                                my_epoch: 0,
+                            },
+                            pace: Pace::new(speed),
                             down: None,
                         }
                     }
@@ -1030,11 +1099,18 @@ impl Executor {
                 if let Some(tell) = gone {
                     let _ = tell.send(());
                 }
-            })?;
+            })?
+            .thread()
+            .clone();
         ready_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("executor thread died"))??;
-        Ok(Self { tx, epoch, load })
+        Ok(Self {
+            tx,
+            worker,
+            epoch,
+            load,
+        })
     }
 
     /// Queues an action. `frame_seq` is the frame the model decided on (enables
@@ -1078,6 +1154,7 @@ impl Executor {
     /// Cancels everything queued or running.
     pub fn cancel_all(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.worker.unpark();
         let _ = self.tx.send(Order::LetGo);
     }
 
@@ -1152,16 +1229,24 @@ mod tests {
     }
 
     fn setup_with(init: impl FnOnce(&mut Rig, &Arc<Mutex<DryRunDriver>>)) -> Setup {
+        setup_at(ActionSpeed::Balanced, init)
+    }
+
+    fn setup_at(
+        speed: ActionSpeed,
+        init: impl FnOnce(&mut Rig, &Arc<Mutex<DryRunDriver>>),
+    ) -> Setup {
         let log = Arc::new(Mutex::new(DryRunDriver::new(false)));
         let l2 = log.clone();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let hint = Arc::new(FrameHint::default());
         let mut rig = rig(hint.clone(), Arc::new(Unwatched), false);
         init(&mut rig, &log);
-        let ex = Executor::spawn(
+        let ex = Executor::spawn_with_speed(
             move || Ok(Box::new(Shared(l2)) as Box<dyn InputDriver>),
             rig,
             tx,
+            speed,
         )
         .unwrap();
         (ex, log, rx, hint)
@@ -1177,6 +1262,180 @@ mod tests {
             glide,
             keep_off: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn speeds_keep_unicode_shortcuts_and_drag_endpoints() {
+        let text = "你🙂e\u{301}".repeat(9);
+        for (speed, chunks, steps) in [
+            (ActionSpeed::Deliberate, 36, 24),
+            (ActionSpeed::Balanced, 2, 12),
+            (ActionSpeed::Fast, 1, 6),
+        ] {
+            let (ex, log, mut rx, _) = setup_at(speed, |_, _| {});
+            let start = Instant::now();
+            ex.submit("text".into(), Action::TypeText { text: text.clone() }, None);
+            ex.submit(
+                "keys".into(),
+                Action::Key {
+                    combo: "ctrl+s".into(),
+                    repeat: 2,
+                },
+                None,
+            );
+            ex.submit(
+                "drag".into(),
+                Action::Drag {
+                    from: Point::new(0, 0),
+                    to: Point::new(120, 60),
+                    modifiers: vec![],
+                },
+                None,
+            );
+            for id in ["text", "keys", "drag"] {
+                let r = rx.recv().await.unwrap();
+                assert_eq!((r.action_id.as_str(), r.status), (id, ActionStatus::Done));
+            }
+            if speed == ActionSpeed::Deliberate {
+                assert!(start.elapsed() >= Duration::from_millis(3 * 120 + 36 * 16));
+            }
+            let d = log.lock().unwrap();
+            let typed: String = d.log[..chunks]
+                .iter()
+                .map(|l| l.strip_prefix("text ").unwrap())
+                .collect();
+            assert_eq!(typed, text);
+            assert_eq!(
+                d.log[chunks..chunks + 6],
+                ["key ctrl press", "key s click", "key ctrl release"].repeat(2)
+            );
+            let drag = &d.log[chunks + 6..];
+            assert_eq!(drag.len(), steps + 3);
+            assert_eq!(drag[..2], ["move 0 0", "button left press"]);
+            assert_eq!(drag[steps + 1..], ["move 240 120", "button left release"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_slow_batch_prevents_the_next_click_and_text() {
+        let (ex, log, mut rx, _) = setup_at(ActionSpeed::Deliberate, |_, _| {});
+        ex.submit(
+            "click".into(),
+            Action::Click {
+                at: Some(Point::new(2, 3)),
+                button: MouseButton::Left,
+                count: 2,
+                modifiers: vec!["shift".into()],
+            },
+            None,
+        );
+        ex.submit(
+            "text".into(),
+            Action::TypeText {
+                text: "never".into(),
+            },
+            None,
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        ex.cancel_all();
+        for _ in 0..2 {
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Cancelled);
+        }
+        assert!(log.lock().unwrap().log.is_empty());
+        ex.submit("next".into(), Action::TypeText { text: "好".into() }, None);
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        assert_eq!(log.lock().unwrap().log, ["text 好"]);
+    }
+
+    #[tokio::test]
+    async fn a_driver_cancelled_before_down_never_releases_the_users_mouse() {
+        struct Interrupted {
+            stop: Arc<Mutex<Option<Executor>>>,
+            released: Arc<AtomicBool>,
+        }
+        impl InputDriver for Interrupted {
+            fn button(&mut self, _: MouseButton, dir: Dir) -> anyhow::Result<()> {
+                if dir == Dir::Press {
+                    self.stop.lock().unwrap().take().unwrap().cancel_all();
+                    anyhow::bail!("cancelled while waiting for the user's mouse");
+                }
+                self.released.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn move_to(&mut self, _: Point) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn scroll(&mut self, _: i32, _: i32) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn key(&mut self, _: &str, _: Dir) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn text(&mut self, _: &str) -> anyhow::Result<usize> {
+                unreachable!()
+            }
+        }
+        let stop = Arc::new(Mutex::new(None));
+        let released = Arc::new(AtomicBool::new(false));
+        let driver = Interrupted {
+            stop: stop.clone(),
+            released: released.clone(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ex = Executor::spawn(
+            move || Ok(Box::new(driver)),
+            rig(Default::default(), Arc::new(Unwatched), false),
+            tx,
+        )
+        .unwrap();
+        *stop.lock().unwrap() = Some(ex.clone());
+        ex.submit(
+            "down".into(),
+            Action::MouseDown {
+                button: MouseButton::Left,
+            },
+            None,
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Cancelled);
+        ex.quit().await;
+        assert!(!released.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cancel_during_unprotected_drag_releases_button_and_modifier_immediately() {
+        #[derive(Default)]
+        struct Stop(Mutex<Option<Executor>>);
+        impl Watch for Stop {
+            fn moved(&self, p: Point) {
+                if p.x > 0 {
+                    self.0.lock().unwrap().take().unwrap().cancel_all();
+                }
+            }
+        }
+        let stop = Arc::new(Stop::default());
+        let (ex, log, mut rx, _) = setup_at(ActionSpeed::Deliberate, |r, _| r.watch = stop.clone());
+        *stop.0.lock().unwrap() = Some(ex.clone());
+        ex.submit(
+            "drag".into(),
+            Action::Drag {
+                from: Point::new(0, 0),
+                to: Point::new(120, 60),
+                modifiers: vec!["shift".into()],
+            },
+            None,
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Cancelled);
+        assert_eq!(
+            log.lock().unwrap().log,
+            [
+                "move 0 0",
+                "key shift press",
+                "button left press",
+                "move 10 5",
+                "button left release",
+                "key shift release",
+            ]
+        );
     }
 
     mod keep_off {

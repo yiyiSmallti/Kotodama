@@ -114,9 +114,29 @@ class Tried:
     def clear(self) -> None:
         self._typed: _Typed | None = None
         self._field = 0
+        self._uncertain: dict | None = None
         self._all: list[_Try] = []
         self._recent: deque[tuple[float, dict]] = deque()
         self._blocked: deque[tuple[float, dict]] = deque()
+
+    @property
+    def has_uncertain_action(self) -> bool:
+        return self._uncertain is not None
+
+    def mark_uncertain(self, action: dict, size: tuple[int, int]) -> None:
+        """An interrupted send may already have taken effect. Don't count it as a success."""
+        if action["type"] not in _IGNORED:
+            self._near = NEAR * max(size)
+            self._uncertain = _signature(action, self._field)
+
+    def check_uncertain(self, action: dict) -> None:
+        prior = self._uncertain
+        if prior is None:
+            return
+        sig = _signature(action, self._field)
+        submit = prior["type"] == "type_text" and sig["type"] == "key" and sig["keys"] == ["return"]
+        if submit or same(prior, sig, self._near):
+            raise LoopBlocked("previous action outcome unknown. Check the result before retrying or submitting")
 
     def _expire(self, now: float) -> None:
         for entries in (self._recent, self._blocked):
@@ -130,6 +150,8 @@ class Tried:
         """Record a completed action. True if it completed an A-B-A-B cycle."""
         if action["type"] in _IGNORED:
             return False
+        if action["type"] != "zoom":
+            self._uncertain = None
         self._near = NEAR * max(size)
         self._follow_typing(action, what)
         if not (t := self._find(action)):

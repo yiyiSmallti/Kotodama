@@ -1,12 +1,15 @@
-//! What the Kotodama client draws on the screen: one pointer, a thin line round the four sides
-//! that lights up with the sound going in and out, and an island at the top for words.
+//! Kotodama's pointer, voice border, click-through guidance and dockable island.
 
+mod annotations;
 mod border;
+mod dock;
 mod glow;
 mod letters;
 mod orb;
 mod overlay;
 mod paint;
+#[cfg(all(test, not(windows)))]
+mod preview;
 pub mod scene;
 mod window;
 mod words;

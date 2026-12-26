@@ -40,7 +40,9 @@ macOS 的 `~/Library/Application Support/kotodama/`、Windows 的 `%APPDATA%\kot
 ./kotodama                         # 读 [client]；默认 live = false，只打印动作不真操作
 ```
 
-改 `kotodama.toml` 里的 `model = "ws://你的模型服务:9000"`，然后在确认无误后把 `live = true`。
+命令行包的示例配置启用真实屏幕和麦克风。想用键盘试用时，先把 `[client]` 下的 `mic` 改为 `false`。只想看测试画面时，再将 `screen` 改为 `"synthetic"`。
+
+把 `[gateway]` 下的 `model` 改为 `"local"`，保留真实屏幕和演练模式，就可以试“圈出保存按钮”。macOS 和 Windows 使用系统识字，Linux 需要 Tesseract 和相应语言包。使用实时模型时，可设为 `"ws://127.0.0.1:9000"`。也可以用 `"direct"` 并配置 `api_base` 和 `api_model`。演练时仍会向所选服务发送画面。核对服务和操作权限后再决定是否把 `live` 改为 `true`。
 命令行参数会覆盖配置文件，例如 `./kotodama --live`、`./kotodama-gateway --model ws://gpu:9000`。
 `--print-config` 打印实际生效的配置。
 

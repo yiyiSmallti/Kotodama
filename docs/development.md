@@ -85,6 +85,27 @@ KOTODAMA_DESKTOP=1 cargo test -p kotodama-client --features native,overlay --tes
 WAV 和重采样、mock 模型；端到端测试会在本机起真实的网关、mock 模型和客户端，覆盖动作链路、
 确认流程、语音打断和录制；外部模型协议用一个假模型服务做了测试；训练导出也有测试。
 
+### 协作功能的隔离测试
+
+以下命令从仓库根目录执行。先在 Python 虚拟环境中安装 `model_server` 的开发依赖。测试只使用回环服务、合成音视频和演练客户端，不截取当前桌面，也不操作实际应用。
+
+```bash
+cargo test --locked --manifest-path app/Cargo.toml --workspace
+cargo build --locked -p kotodama-client -p kotodama-gateway
+python -m pip install -e './model_server[dev]'
+python -I -S packaging/test_collaboration.py --check-budget
+python packaging/test_live_bridge.py --check-speech-stop
+```
+
+第一项脚本以兼容 Chat Completions 的本机测试服务检验直连、纠正、确认与额度。去掉 `--check-budget` 可跳过实际的一分钟计时，Token 限额仍会测试。第二项使用脚本识别器和视觉模型核对语音未结束时的标注、画面变化、修正和停手。用 `--gateway` 和第一项的 `--client` 可直接测试打包后的程序。
+
+macOS 还可以用系统 Vision 识别合成按钮。该测试会在审批前把“保存”换成“删除”，并检查过期的点击是否被拦下。
+
+```bash
+python packaging/test_local_ocr.py
+KOTODAMA_OVERLAY_PREVIEW=/tmp/kotodama-overlay.jpg cargo test --locked -p kotodama-overlay --lib preview::render_fixture
+```
+
 ## 窗口 App 打包
 
 在目标系统上准备 Bash、jq、[NSH 0.11.0](https://github.com/longbridge/nsh/releases/tag/v0.11.0) 和上面的 Rust 编译环境。

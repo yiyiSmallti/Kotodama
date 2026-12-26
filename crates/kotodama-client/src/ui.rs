@@ -41,6 +41,57 @@ impl Pending {
 /// More than this much text (in Chinese characters) is not shown in full.
 const LONG: f32 = 150.0;
 
+/// The gateway's fixed semantic reasons describe possible consequences.
+/// Never interpolate a free-form reason or a sensitive key/text payload.
+pub fn review_question(a: &Action, reason: &str) -> (String, &'static str, &'static str) {
+    let reason = reason.trim();
+    // A declarative text rule can take precedence over the semantic check.
+    let sensitive = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        [
+            "sensitive",
+            "credentials",
+            "password",
+            "passwd",
+            "验证码",
+            "密码",
+            "密钥",
+            "api_key",
+            "api key",
+            "token=",
+            "secret=",
+            "bearer ",
+            "private key-----",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
+    };
+    if sensitive(reason) || matches!(a, Action::TypeText { text } if sensitive(text)) {
+        return (
+            "这一步可能会输入密码或其他敏感信息，是否允许？".into(),
+            "取消",
+            "允许",
+        );
+    }
+    let effect = match reason {
+        "verify local text target" => {
+            return (
+                "请核对识别到的文字位置，确定点击这里？".into(),
+                "取消",
+                "点击",
+            )
+        }
+        "may send a message or email" => "发送消息或邮件",
+        "may share or publish data" => "共享或公开数据",
+        "may permanently delete data" => "永久删除数据",
+        "may make a payment or place an order" => "付款或下单",
+        "may submit a form" => "提交表单",
+        _ => return question(a),
+    };
+    let (text, no, yes) = question(a);
+    (format!("这一步可能会{effect}。{text}"), no, yes)
+}
+
 /// Asks for an action in few words: the question, no and yes.
 pub fn question(a: &Action) -> (String, &'static str, &'static str) {
     match a {
@@ -120,6 +171,13 @@ impl Stage {
     pub fn run(self, _: impl FnMut(UserInput)) -> anyhow::Result<()> {
         match self {}
     }
+    pub fn run_with_dock(
+        self,
+        _: impl FnMut(UserInput),
+        _: impl FnMut(&'static str),
+    ) -> anyhow::Result<()> {
+        match self {}
+    }
 }
 
 #[cfg(feature = "overlay")]
@@ -127,7 +185,7 @@ mod shown {
     use anyhow::{Context, Result};
     use kotodama_overlay::scene::{self, Msg, Question, Reply};
     use kotodama_overlay::{Handle, Options, Overlay, Place};
-    use kotodama_proto::GatewayMsg;
+    use kotodama_proto::{Annotation, GatewayMsg};
 
     use super::*;
 
@@ -194,16 +252,26 @@ mod shown {
         }
 
         /// Runs on the main thread until the session has ended.
-        pub fn run(self, mut act: impl FnMut(UserInput)) -> Result<()> {
+        pub fn run(self, act: impl FnMut(UserInput)) -> Result<()> {
+            self.run_with_dock(act, |_| {})
+        }
+
+        /// As in `run`, with a separate notification for positioning quick entry.
+        /// The island starts at "center". Reports "left", "center" or "right"
+        /// only when a completed drag changes its dock.
+        pub fn run_with_dock(
+            self,
+            mut act: impl FnMut(UserInput),
+            mut on_dock: impl FnMut(&'static str),
+        ) -> Result<()> {
             self.overlay
-                .run(|r| {
-                    act(match r {
-                        Reply::Answer { id, yes } => UserInput::Confirm {
-                            action_id: id,
-                            approved: yes,
-                        },
-                        Reply::Listen(on) => UserInput::Listen(on),
-                    })
+                .run(|r| match r {
+                    Reply::Answer { id, yes } => act(UserInput::Confirm {
+                        action_id: id,
+                        approved: yes,
+                    }),
+                    Reply::Listen(on) => act(UserInput::Listen(on)),
+                    Reply::Dock(dock) => on_dock(dock.as_str()),
                 })
                 .context("the overlay is gone")
         }
@@ -221,9 +289,41 @@ mod shown {
         }
     }
 
+    fn guidance(geometry: StreamGeometry, annotation: &Annotation) -> Option<Msg> {
+        // Validate first. Clamping bad input to an edge would indicate a
+        // different target. The drawing sheet itself uses physical pixels.
+        annotation.validate(geometry.stream).ok()?;
+        if geometry.screen.width == 0 || geometry.screen.height == 0 {
+            return None;
+        }
+        let mut mark = annotation.clone();
+        for point in &mut mark.points {
+            *point = geometry.to_screen(*point);
+        }
+        Some(Msg::Annotation(mark))
+    }
+
     impl Watch for Ui {
         fn told(&self, m: &GatewayMsg) {
             let msg = match m {
+                GatewayMsg::CaptionStyle {
+                    text_color,
+                    background,
+                } => Msg::CaptionStyle {
+                    text_color: *text_color,
+                    background: *background,
+                },
+                GatewayMsg::BudgetNotice { tokens, percent } => Msg::BudgetNotice {
+                    tokens: *tokens,
+                    percent: *percent,
+                },
+                GatewayMsg::Usage { paused, .. } => Msg::BudgetPaused(*paused),
+                GatewayMsg::Annotation { annotation } => {
+                    if let Some(msg) = guidance(self.geometry, annotation) {
+                        self.handle.tell(msg);
+                    }
+                    return;
+                }
                 GatewayMsg::Vad { speaking, .. } => Msg::Hearing(*speaking),
                 GatewayMsg::UserTranscript { text, is_final } => Msg::Words {
                     mine: true,
@@ -236,9 +336,11 @@ mod shown {
                     done: *is_final,
                 },
                 GatewayMsg::ConfirmAction {
-                    action_id, action, ..
+                    action_id,
+                    action,
+                    reason,
                 } => {
-                    let (text, no, yes) = super::question(action);
+                    let (text, no, yes) = super::review_question(action, reason);
                     let at = action.points().first().copied();
                     Msg::Ask(Question {
                         id: action_id.clone(),
@@ -304,6 +406,37 @@ mod shown {
         }
     }
 
+    #[test]
+    fn annotations_use_stream_pixels_and_preserve_identity() {
+        let g = StreamGeometry::new(Size::new(3000, 1800), Size::new(1200, 720));
+        let mut a = Annotation {
+            kind: kotodama_proto::AnnotationKind::Draw,
+            points: vec![
+                Point::new(0, 1),
+                Point::new(499, 300),
+                Point::new(1199, 719),
+            ],
+            id: "guide".into(),
+            color: "#1aB7EF".into(),
+            ttl_ms: 1357,
+            ..Default::default()
+        };
+        let mut expected = a.clone();
+        expected.points = vec![
+            Point::new(0, 3),
+            Point::new(1248, 750),
+            Point::new(2998, 1798),
+        ];
+        assert_eq!(guidance(g, &a), Some(Msg::Annotation(expected)));
+        a.points[1].x = 1200;
+        assert_eq!(guidance(g, &a), None);
+        let clear = Annotation {
+            id: a.id,
+            ..Default::default()
+        };
+        assert_eq!(guidance(g, &clear), Some(Msg::Annotation(clear)));
+    }
+
     #[cfg(not(windows))]
     mod eye {
         use kotodama_media::RawFrame;
@@ -340,6 +473,57 @@ mod shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_names_the_effect_and_keeps_the_original_action() {
+        let click = Action::Click {
+            at: Some(Point::new(7, 8)),
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+        };
+        for (reason, effect) in [
+            ("may send a message or email", "发送消息或邮件"),
+            ("may share or publish data", "共享或公开数据"),
+            ("may permanently delete data", "永久删除数据"),
+            ("may make a payment or place an order", "付款或下单"),
+            ("may submit a form", "提交表单"),
+        ] {
+            let (prompt, no, yes) = review_question(&click, reason);
+            assert!(prompt.contains(effect) && prompt.ends_with("点击这里？"));
+            assert!(!prompt.contains(reason));
+            assert_eq!((no, yes), ("不点", "点击"));
+        }
+        let text = Action::TypeText { text: "字".into() };
+        assert_eq!(review_question(&text, "先问"), question(&text));
+    }
+
+    #[test]
+    fn sensitive_prompts_omit_text_and_individual_keys() {
+        let reason = "may enter credentials or other sensitive data";
+        for a in [
+            Action::TypeText {
+                text: "321892".into(),
+            },
+            Action::Key {
+                combo: "7".into(),
+                repeat: 1,
+            },
+            Action::HoldKey {
+                combo: "9".into(),
+                duration_ms: 20,
+            },
+        ] {
+            let (prompt, _, _) = review_question(&a, reason);
+            assert!(prompt.contains("敏感信息"));
+            assert!(!prompt.chars().any(|c| c.is_ascii_digit()));
+        }
+        let a = Action::TypeText {
+            text: "password=example".into(),
+        };
+        let (prompt, _, _) = review_question(&a, "text contains \"password\"");
+        assert!(!prompt.contains("example") && !prompt.contains("password"));
+    }
 
     #[test]
     fn questions_name_what_will_happen() {

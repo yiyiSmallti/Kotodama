@@ -1,0 +1,329 @@
+use kotodama_app_core::{local_models, settings::direct_defaults};
+
+use super::*;
+
+fn step(number: &'static str, title: &'static str) -> View {
+    row()
+        .child(
+            label(number)
+                .text_center()
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(22.))
+                .w(px(22.))
+                .rounded_full()
+                .bg(FILL),
+        )
+        .child(heading(title))
+}
+
+#[derive(PartialEq)]
+pub(super) enum Discovery {
+    Idle,
+    Loading,
+    Finished(Result<Vec<String>, String>),
+}
+
+fn local_http(s: &Draft) -> Option<String> {
+    (s.connection == Connection::Direct
+        && s.api_base.starts_with("http://")
+        && matches!(s.remote(), Ok(false)))
+    .then(|| s.api_base.clone())
+}
+
+fn discovery(d: Signal<Draft>, base: String) -> View {
+    let state = signal(Discovery::Idle);
+    discovery_panel(d, state, move || {
+        if state.with(|s| matches!(s, Discovery::Loading))
+            || d.with(local_http).as_ref() != Some(&base)
+        {
+            return;
+        }
+        state.set(Discovery::Loading);
+        let requested = base.clone();
+        spawn(async move {
+            let result = blocking(move || local_models::list(&requested))
+                .await
+                .unwrap_or_else(|_| Err("检测中断，请重试或手动填写模型名称。".into()));
+            state.try_set(Discovery::Finished(result));
+        });
+    })
+}
+
+pub(super) fn discovery_panel(
+    d: Signal<Draft>,
+    state: Signal<Discovery>,
+    check: impl Fn() + 'static,
+) -> View {
+    let loading = move || state.with(|s| matches!(s, Discovery::Loading));
+    view()
+        .gap_2()
+        .child(
+            row()
+                .child(
+                    control(
+                        move || {
+                            if loading() {
+                                "正在检测…"
+                            } else {
+                                "检测本机模型"
+                            }
+                        },
+                        check,
+                    )
+                    .accessibility_label("检测本机模型")
+                    .busy(loading)
+                    .disabled(loading),
+                )
+                .child(
+                    hint("仅读取本机模型列表，不发送画面或密钥。")
+                        .flex_1()
+                        .min_w_0(),
+                ),
+        )
+        .child(dynamic(move || {
+            state.with(|status| match status {
+                Discovery::Idle | Discovery::Loading => None,
+                Discovery::Finished(Err(e)) => Some(view().child(hint(e.clone()).text_color(WARN))),
+                Discovery::Finished(Ok(names)) => {
+                    Some(choices(d, names, move || state.set(Discovery::Idle)))
+                }
+            })
+        }))
+}
+
+fn choices(d: Signal<Draft>, names: &[String], close: impl Fn() + Copy + 'static) -> View {
+    let mut list = view().gap_1().p_1();
+    for name in names {
+        let value = name.clone();
+        list = list.child(
+            press(move || {
+                d.update(|s| s.api_model.clone_from(&value));
+                close();
+            })
+            .accessibility_label(format!("选择模型 {name}"))
+            .min_h(px(32.))
+            .px_2()
+            .gap_2()
+            .rounded(px(8.))
+            .bg(FILL)
+            .hover(|s| s.bg(RULE))
+            .child(label(name.clone()).flex_1().min_w_0().truncate())
+            .child(hint("选用")),
+        );
+    }
+    view()
+        .gap_1()
+        .child(
+            row()
+                .child(
+                    hint(format!(
+                        "找到 {} 个模型，请选择支持图片输入的模型。",
+                        names.len()
+                    ))
+                    .flex_1(),
+                )
+                .child(control("收起", close).accessibility_label("收起本机模型列表")),
+        )
+        .child(scroll().max_h(px(154.)).focusable(true).child(list))
+}
+
+fn direct(f: Form) -> View {
+    let d = f.draft;
+    let (local_base, local_model) = direct_defaults();
+    // Each address owns its request and results. Editing it or leaving direct
+    // mode disposes this region, so a late reply cannot fill a different form.
+    let local = computed(move || d.with(local_http));
+    let entry = |title, input: View| {
+        row()
+            .items_start()
+            .child(label(title).w(px(66.)).line_height(px(34.)))
+            .child(input.flex_1().min_w_0())
+    };
+    group()
+        .child(
+            row()
+                .flex_wrap()
+                .child(step("2", "填写直连信息"))
+                .child(view().flex_1())
+                .child(control("使用本机默认值", move || {
+                    d.update(|s| {
+                        s.api_base = local_base.into();
+                        s.api_model = local_model.into();
+                    });
+                })),
+        )
+        .child(entry(
+            "API 基址",
+            checked_field(
+                f.model_address,
+                field(
+                    "API 基址",
+                    move || d.with(|s| s.api_base.clone()),
+                    move |v| d.update(|s| s.api_base = v),
+                )
+                .keyboard_type(KeyboardType::Url)
+                .placeholder(local_base),
+                move || d.with(|s| s.remote().is_err()),
+                "远程请用 HTTPS，仅本机可用 HTTP。地址中不能有凭据、查询参数或片段。",
+            ),
+        ))
+        .child(entry(
+            "模型名称",
+            checked_field(
+                f.model_name,
+                field(
+                    "模型名称",
+                    move || d.with(|s| s.api_model.clone()),
+                    move |v| d.update(|s| s.api_model = v),
+                )
+                .placeholder(local_model),
+                move || d.with(|s| !valid_api_model(&s.api_model)),
+                "请填写模型名称，去掉首尾空格和换行，最多 512 字节。",
+            ),
+        ))
+        .child(dynamic(move || local.get().map(|base| discovery(d, base))))
+        .child(hint("需要支持图片输入的视觉模型和兼容 OpenAI 的接口。"))
+}
+
+fn websocket(f: Form) -> View {
+    let d = f.draft;
+    group()
+        .child(step("2", "填写实时模型地址"))
+        .child(checked_field(
+            f.model_address,
+            field(
+                "模型地址",
+                move || d.with(|s| s.websocket.clone()),
+                move |v| d.update(|s| s.websocket = v),
+            )
+            .keyboard_type(KeyboardType::Url)
+            .placeholder("ws://localhost:9000"),
+            move || d.with(|s| s.remote().is_err()),
+            "请填写完整的 ws:// 或 wss:// 模型地址。",
+        ))
+        .child(hint(
+            "连接 Kotodama 实时模型服务。地址会按原文保存，远程建议使用 wss://。",
+        ))
+}
+
+fn local(d: Signal<Draft>) -> View {
+    group()
+        .child(step("2", "在会话中输入文字指令"))
+        .child(
+            view()
+                .rounded(px(9.))
+                .bg(BACK)
+                .p_3()
+                .gap_2()
+                .child(label("圈出保存按钮").selectable(true))
+                .child(label("点击“发送”").selectable(true)),
+        )
+        .child(hint(
+            "遇到同名按钮，先按提示选择目标。例如，回复「第二个」。",
+        ))
+        .child(
+            label(move || {
+                d.with(|s| {
+                    if s.teaching {
+                        "教学模式只标注目标。关闭教学模式后，每次点击前仍需你批准。"
+                    } else if !s.live {
+                        "演练模式只记录动作。真实点击前需要你逐次批准。"
+                    } else {
+                        "每次点击前都需要你批准。"
+                    }
+                })
+            })
+            .text_color(WARN),
+        )
+        .child(when(
+            move || d.with(|s| s.screen == Screen::Synthetic),
+            || hint("要识别桌面文字，请在「屏幕与声音」中选择「真实屏幕」。"),
+        ))
+}
+
+fn disclosure(s: &Draft) -> Text {
+    match s.remote() {
+        Err(_) => hint("填写有效地址后，这里会显示模型服务的位置。"),
+        Ok(false) if s.connection == Connection::Mock => hint(
+            "mock 支持离线演示，无需模型服务。试试「帮我圈出屏幕右上角」或「用箭头指向屏幕中间」。这些短句只按方位标注，查找按钮文字可选「本机识字」。",
+        ),
+        Ok(false) if s.connection == Connection::Local => hint(
+            "只在你请求定位文字时运行本机文字识别（OCR），画面不会发往远程模型。无需 API 密钥，不支持语音输入。",
+        ),
+        Ok(false) => hint("模型服务位于本机。保存后，下次会话使用此连接。"),
+        Ok(true) => {
+            let (endpoint, data) = if s.connection == Connection::Direct {
+                (&s.api_base, "画面、消息、常驻指令和用于转写的音频")
+            } else {
+                (&s.websocket, "画面、消息、常驻指令和已启用的音频")
+            };
+            label(format!(
+                "{data}可能发送到 {}。请确认你信任此服务。",
+                destination(endpoint)
+            ))
+            .text_color(WARN)
+        }
+    }
+}
+
+pub(super) fn page(f: Form) -> View {
+    let d = f.draft;
+    let mode = computed(move || d.with(|s| s.connection));
+    let option = |title, connection| {
+        choice(
+            title,
+            move || mode.get() == connection,
+            move || d.update(|s| s.connection = connection),
+        )
+        .accessibility_label(title)
+        .min_h(px(30.))
+        .flex_1()
+    };
+    view()
+        .gap_3()
+        .child(
+            group().child(step("1", "选择模型来源")).child(
+                trough()
+                    .flex_col()
+                    .items_stretch()
+                    .child(row().gap(px(2.))
+                        .child(option("直连 API", Connection::Direct))
+                        .child(option("WebSocket", Connection::WebSocket)))
+                    .child(row().gap(px(2.))
+                        .child(option("模拟 mock", Connection::Mock))
+                        .child(option("本机识字", Connection::Local))),
+            ),
+        )
+        .child(when(
+            move || mode.get() == Connection::Direct,
+            move || direct(f),
+        ))
+        .child(when(
+            move || mode.get() == Connection::WebSocket,
+            move || websocket(f),
+        ))
+        .child(when(
+            move || mode.get() == Connection::Local,
+            move || local(d),
+        ))
+        .child(
+            group()
+                .child(dynamic(move || {
+                    let number = if mode.get() == Connection::Mock {
+                        "2"
+                    } else {
+                        "3"
+                    };
+                    step(number, "确认数据去向")
+                }))
+                .child(dynamic(move || d.with(disclosure)))
+                .child(when(move || mode.get() == Connection::Local, || {
+                    hint("macOS 和 Windows 使用系统自带的文字识别。Linux 需在系统中安装 Tesseract。")
+                }))
+                .child(when(move || mode.get() == Connection::Direct, || {
+                    view().gap_2()
+                        .child(hint("可选密钥仅从环境变量 KOTODAMA_API_KEY 读取，只通过 HTTPS 发送。请勿把密钥填入地址。"))
+                        .child(hint("设置环境变量 KOTODAMA_TRANSCRIPTION_MODEL 后，启用的音频也会发到同一接口转写。"))
+                })),
+        )
+}

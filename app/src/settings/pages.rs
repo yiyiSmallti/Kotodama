@@ -11,6 +11,11 @@ use crate::views::{
 };
 use crate::words::{DRY, UNSAFE};
 
+mod collaboration;
+mod model;
+#[cfg(test)]
+mod tests;
+
 fn hint(s: impl IntoReactive<SharedString>) -> Text {
     label(s)
         .text_size(px(12.))
@@ -38,6 +43,7 @@ fn line(title: &'static str, help: &'static str, right: impl IntoElement) -> Vie
         .child(
             view()
                 .flex_1()
+                .min_w_0()
                 .gap_1()
                 .child(label(title))
                 .child((!help.is_empty()).then(|| hint(help))),
@@ -73,7 +79,7 @@ fn field(
     title: &'static str,
     value: impl Fn() -> String + 'static,
     change: impl Fn(String) + 'static,
-) -> impl IntoElement {
+) -> nsh_base::Input {
     input()
         .label(title)
         .value(value)
@@ -89,6 +95,32 @@ fn field(
         .focus(|s| s.border_color(WARM))
         .text_size(px(13.))
         .text_color(INK)
+}
+
+fn checked_field(
+    target: FieldTarget,
+    input: nsh_base::Input,
+    invalid: impl Fn() -> bool + 'static,
+    message: &'static str,
+) -> View {
+    let invalid = computed(invalid);
+    view()
+        .element_ref(&target.block)
+        .gap_1()
+        .child(
+            input
+                .element_ref(&target.control)
+                .border_color(move || if invalid.get() { WARN } else { RULE })
+                .optional_accessibility_description(move || invalid.get().then(|| message.into())),
+        )
+        .child(when(
+            move || invalid.get(),
+            move || {
+                hint(message)
+                    .text_color(WARN)
+                    .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+            },
+        ))
 }
 
 fn general(f: Form) -> View {
@@ -146,18 +178,33 @@ fn general(f: Form) -> View {
         .child(heading("灵动岛"))
         .child(
             group()
-                .child(line(
-                    "显示灵动岛",
-                    "自动模式仅在支持的真实屏幕上显示。",
-                    trough()
-                        .child(overlay("自动", Overlay::Auto))
-                        .child(overlay("开", Overlay::On))
-                        .child(overlay("关", Overlay::Off)),
-                ))
-                .child(when(
-                    move || d.get().overlay == Overlay::On && d.get().screen == Screen::Synthetic,
-                    || hint("测试画面无法打开灵动岛，请选「自动」或「关」。").text_color(WARN),
-                ))
+                .child(
+                    view()
+                        .element_ref(&f.overlay_choice.block)
+                        .gap_1()
+                        .child(line(
+                            "显示灵动岛",
+                            "自动模式仅在支持的真实屏幕上显示。",
+                            trough()
+                                .child(overlay("自动", Overlay::Auto))
+                                .child(
+                                    overlay("开", Overlay::On)
+                                        .element_ref(&f.overlay_choice.control),
+                                )
+                                .child(overlay("关", Overlay::Off)),
+                        ))
+                        .child(when(
+                            move || {
+                                d.with(|s| {
+                                    s.overlay == Overlay::On && s.screen == Screen::Synthetic
+                                })
+                            },
+                            || {
+                                hint("测试画面无法打开灵动岛，请选「自动」或「关」。")
+                                    .text_color(WARN)
+                            },
+                        )),
+                )
                 .child(rule())
                 .child(toggle(
                     "屏幕边缘发光",
@@ -191,40 +238,6 @@ fn general(f: Form) -> View {
                     move |v| d.update(|s| s.reduce_motion = v),
                 )),
         )
-}
-
-fn model(f: Form) -> View {
-    let d = f.draft;
-    group()
-        .child(
-            row()
-                .child(heading("模型地址"))
-                .child(view().flex_1())
-                .child(control("使用 mock", move || {
-                    d.update(|s| s.model = "mock".into())
-                })),
-        )
-        .child(field(
-            "模型地址",
-            move || d.get().model,
-            move |v| d.update(|s| s.model = v),
-        ))
-        .child(dynamic(move || {
-            let model = d.get().model;
-            match remote_model(&model) {
-                Err(_) => label("请输入 mock 或完整的 ws://、wss:// 地址。").text_color(WARN),
-                Ok(true) => label(format!(
-                    "这是远程模型。画面和声音会发送到 {}。",
-                    destination(&model)
-                ))
-                .text_color(WARN),
-                Ok(false) if model == "mock" => hint("mock 模拟模型回复，适合本机测试。"),
-                Ok(false) => hint("连接本机上的模型服务。"),
-            }
-        }))
-        .child(hint(
-            "可填写模型服务地址，例如 ws://localhost:9000。地址按原文保存在配置文件中。",
-        ))
 }
 
 fn devices(f: Form) -> View {
@@ -532,6 +545,7 @@ pub fn window(ui: Ui) -> View {
     for (page, path, title) in [
         (Page::General, icon::GEAR, "通用"),
         (Page::Model, icon::SPARK, "模型"),
+        (Page::Collaboration, collaboration::ICON, "协作偏好"),
         (Page::Devices, icon::SCREEN, "屏幕与声音"),
         (Page::Control, icon::POINTER, "控制与安全"),
         (Page::Permissions, icon::LOCK, "权限"),
@@ -543,6 +557,7 @@ pub fn window(ui: Ui) -> View {
                 f.warning.set(None);
                 f.page.set(page);
             })
+            .accessibility_label(title)
             .selected(selected)
             .justify_start()
             .gap(px(9.))
@@ -561,6 +576,7 @@ pub fn window(ui: Ui) -> View {
     let title = move || match f.page.get() {
         Page::General => "通用",
         Page::Model => "模型",
+        Page::Collaboration => "协作偏好",
         Page::Devices => "屏幕与声音",
         Page::Control => "控制与安全",
         Page::Permissions => "权限",
@@ -604,7 +620,8 @@ pub fn window(ui: Ui) -> View {
             } else {
                 match page {
                     Page::General => general(f),
-                    Page::Model => model(f),
+                    Page::Model => model::page(f),
+                    Page::Collaboration => collaboration::page(f),
                     Page::Devices => devices(f),
                     Page::Control => control_page(f),
                     Page::Permissions => permission_page(ui),
@@ -630,6 +647,7 @@ pub fn window(ui: Ui) -> View {
 fn footer(ui: Ui) -> View {
     let f = ui.settings;
     row()
+        .flex_wrap()
         .child(when(
             move || ui.restart_needed.get(),
             move || {

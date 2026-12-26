@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-app"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "block2",
  "kotodama-app-core",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-app-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "getrandom 0.4.4",
  "kotodama-client",
@@ -1536,12 +1536,13 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "toml_edit 0.22.27",
+ "ureq",
  "url",
 ]
 
 [[package]]
 name = "kotodama-client"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "clap",
@@ -1563,12 +1564,14 @@ dependencies = [
 
 [[package]]
 name = "kotodama-gateway"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "futures-util",
  "kotodama-media",
+ "kotodama-ocr",
  "kotodama-proto",
  "rustls",
  "serde",
@@ -1579,11 +1582,13 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "ureq",
+ "url",
 ]
 
 [[package]]
 name = "kotodama-media"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "image",
  "kotodama-proto",
@@ -1591,8 +1596,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kotodama-ocr"
+version = "0.1.14"
+dependencies = [
+ "image",
+ "objc2",
+ "objc2-foundation",
+ "windows",
+]
+
+[[package]]
 name = "kotodama-proto"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -2626,6 +2641,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -3431,6 +3447,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "ureq"
+version = "3.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
+dependencies = [
+ "base64",
+ "log",
+ "percent-encoding",
+ "rustls",
+ "rustls-pki-types",
+ "ureq-proto",
+ "utf8-zero",
+ "webpki-roots",
+]
+
+[[package]]
+name = "ureq-proto"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab9375d563e483ef4fa1268fbd7c0fefc0e39598920872e1e7eff4f05210b57"
+dependencies = [
+ "base64",
+ "http",
+ "httparse",
+ "log",
+]
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3474,6 +3518,12 @@ name = "utf-8"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
+
+[[package]]
+name = "utf8-zero"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
 
 [[package]]
 name = "utf8_iter"
@@ -3581,6 +3631,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

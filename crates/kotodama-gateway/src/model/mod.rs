@@ -6,6 +6,8 @@
 //! * video goes through a [`LatestSlot`], so a slow model always gets the
 //!   newest frame instead of a backlog.
 
+pub mod direct;
+pub(crate) mod local;
 pub mod mock;
 pub mod ws;
 
@@ -33,6 +35,7 @@ pub enum ModelEvent {
 
 /// The gateway's handle on one model session.
 pub struct ModelLink {
+    pub(crate) review: Option<local::Review>,
     pub input: mpsc::Sender<ModelIn>,
     pub video: LatestSlot<VideoFrame>,
     pub events: mpsc::Receiver<ModelEvent>,
@@ -53,6 +56,7 @@ pub fn link_pair(capacity: usize) -> (ModelLink, BackendEnd) {
     let video = LatestSlot::new();
     (
         ModelLink {
+            review: None,
             input: in_tx,
             video: video.clone(),
             events: ev_rx,
@@ -68,6 +72,10 @@ pub fn link_pair(capacity: usize) -> (ModelLink, BackendEnd) {
 /// Which backend a gateway session should open.
 #[derive(Clone, Debug)]
 pub enum BackendConfig {
+    /// On-device text recognition and explicit target selection.
+    Local,
+    /// Embedded vision loop using an OpenAI-compatible chat completions API.
+    Direct(direct::Config),
     /// External realtime model speaking the Kotodama model protocol over WebSocket.
     Ws { url: String },
     /// In-process scripted model for demos and tests.
@@ -77,6 +85,8 @@ pub enum BackendConfig {
 impl BackendConfig {
     pub fn describe(&self) -> String {
         match self {
+            BackendConfig::Local => "local".into(),
+            BackendConfig::Direct(_) => "direct".into(),
             BackendConfig::Ws { url } => format!("ws:{url}"),
             BackendConfig::Mock(_) => "mock".into(),
         }
@@ -84,8 +94,10 @@ impl BackendConfig {
 
     /// Opens a session. `start` must be [`ModelInput::SessionStart`].
     pub async fn open(&self, start: ModelInput) -> anyhow::Result<ModelLink> {
-        let (link, end) = link_pair(1024);
+        let (mut link, end) = link_pair(1024);
         match self {
+            BackendConfig::Local => link.review = Some(local::spawn(start, end)?),
+            BackendConfig::Direct(cfg) => direct::spawn(cfg, start, end)?,
             BackendConfig::Ws { url } => ws::spawn(url, start, end).await?,
             BackendConfig::Mock(cfg) => mock::spawn(cfg.clone(), start, end),
         }

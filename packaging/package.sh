@@ -50,7 +50,21 @@ cp config/kotodama.example.toml "$stage/kotodama.toml"
 cp config/policy.example.toml README.md LICENSE THIRD-PARTY.md "$stage/"
 cp packaging/INSTALL.md "$stage/"
 cp -r licenses "$stage/"
-cp docs/realtime-model-protocol.md docs/virtual-mouse.md "$stage/"
+cp docs/virtual-mouse.md "$stage/"
+sed 's|](\.\./|](|g' docs/realtime-model-protocol.md > "$stage/realtime-model-protocol.md"
+# Retain the original top-level files for existing users, and keep the
+# relative links in README and the collaboration guide usable offline.
+mkdir -p "$stage/docs/images" "$stage/packaging" "$stage/model_server" "$stage/config" \
+  "$stage/crates/kotodama-proto/src" "$stage/crates/kotodama-gateway/examples"
+cp docs/{app,architecture,memory,realtime-model-protocol,training,virtual-mouse}.md "$stage/docs/"
+# Keep source-only workflow references as paths, without shipping a CI workflow.
+sed -E 's@\[([^][]+)\]\(\.\./\.github/([^)]+)\)@\1 (`.github/\2`)@g' docs/development.md > "$stage/docs/development.md"
+cp crates/kotodama-proto/src/{action,app,collaboration,control,media}.rs "$stage/crates/kotodama-proto/src/"
+cp crates/kotodama-gateway/examples/model_server_stub.rs "$stage/crates/kotodama-gateway/examples/"
+cp docs/images/hero.svg docs/images/collaboration.jpg "$stage/docs/images/"
+cp config/kotodama.example.toml config/policy.example.toml "$stage/config/"
+cp model_server/README.md "$stage/model_server/"
+cp packaging/INSTALL.md "$stage/packaging/"
 
 cd dist
 case "$name" in

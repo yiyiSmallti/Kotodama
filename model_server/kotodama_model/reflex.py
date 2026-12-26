@@ -173,6 +173,7 @@ class Reflex:
     only_if: str | None = None  # what the region has to show then, in words
     ignore: list[Box] = field(default_factory=list)  # see busy()
     hold_ms: float | None = None  # default: debounce generic changes, react immediately to a specific colour
+    intents: tuple[str, ...] = ()  # review hints for this action only, sent if the watch fires
 
     def check(self, image: Image.Image, last: Image.Image | None = None) -> str:
         """ "yes", "no", or "void", which wins: then the screen is not the one the plan was made for.
@@ -309,7 +310,7 @@ class Reflexes:
     def _matches(old: Reflex, new: Reflex) -> bool:
         return (old.region == new.region and old.event == new.event and old.color == new.color
                 and old.action == new.action and old.only_if == new.only_if and old.unless == new.unless
-                and old.hold_ms == new.hold_ms and old.ignore == new.ignore
+                and old.hold_ms == new.hold_ms and old.ignore == new.ignore and old.intents == new.intents
                 and old.expires_s == new.expires_s and old.before.size == new.before.size
                 and (not old.unless or not _changed(old.before, new.before, old.unless, old.ignore)))
 

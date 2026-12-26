@@ -1,10 +1,12 @@
 //! What the two windows and the tray say about the same session.
 
-use kotodama_app_core::{ActionEntry, Mode, Speaker, State, Status, ToolConfirmation};
+use kotodama_app_core::{
+    ActionEntry, Mode, Speaker, State, Status, TokenUsage, ToolConfirmation, Usage,
+};
 use kotodama_proto::{Action, ActionStatus, MouseButton, Point, ScrollDirection};
 
-pub const DRY: &str = "演练：不会真的操作";
-pub const UNSAFE: &str = "警告：已放行所有操作（unsafe_allow_all）";
+pub const DRY: &str = "演练 · 不会真的操作";
+pub const UNSAFE: &str = "警告 · 已放行所有操作（unsafe_allow_all）";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Controls {
@@ -13,6 +15,7 @@ pub struct Controls {
     pub send: &'static str,
     pub running: bool,
     pub connected: bool,
+    pub paused: bool,
 }
 
 impl Controls {
@@ -26,6 +29,7 @@ impl Controls {
                 Status::Idle => "待命",
                 Status::Working => "工作中",
                 Status::WaitingForConfirmation => "等待确认",
+                Status::Paused => "已暂停",
                 Status::Failed => "出错",
             },
             session: if running {
@@ -33,26 +37,101 @@ impl Controls {
             } else {
                 "开始会话"
             },
-            send: if running {
+            send: if status == Status::Paused {
+                "已暂停"
+            } else if running {
                 "发送"
             } else {
                 "开始会话并发送"
             },
             running,
             connected: running && status != Status::Starting,
+            paused: status == Status::Paused,
         }
     }
 
     pub fn can_send(self, draft: &str, composing: bool) -> bool {
-        !composing && (!self.running || self.connected) && !draft.trim().is_empty()
+        !self.paused && !composing && (!self.running || self.connected) && !draft.trim().is_empty()
     }
 
     pub fn mode(self, mode: Mode) -> &'static str {
         if self.running && mode == Mode::Live {
-            "真实操作：可以控制电脑"
+            "真实操作 · 可以控制电脑"
         } else {
             DRY
         }
+    }
+}
+
+fn clock(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours == 0 {
+        format!("{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
+}
+
+pub fn usage(u: Usage) -> String {
+    let elapsed = clock(u.elapsed_s);
+    let actions = u.actions;
+    if u.budget_s == 0 {
+        format!("已用 {elapsed} · {actions} 次操作")
+    } else {
+        format!("已用 {elapsed} / {} · {actions} 次操作", clock(u.budget_s))
+    }
+}
+
+fn grouped(n: u64) -> String {
+    let mut digits = n.to_string();
+    for i in (1..digits.len()).rev().skip(2).step_by(3) {
+        digits.insert(i, ',');
+    }
+    digits
+}
+
+pub fn tokens(u: TokenUsage) -> Option<String> {
+    match (u.tokens, u.budget_tokens) {
+        (0, 0) => None,
+        (0, limit) => Some(format!("Token 上限 {} · 用量待上报", grouped(limit))),
+        (used, 0) => Some(format!("Token 用量 {}", grouped(used))),
+        (used, limit) => Some(format!("Token 用量 {} / {}", grouped(used), grouped(limit))),
+    }
+}
+
+fn time_exhausted(s: &State) -> bool {
+    s.usage
+        .is_some_and(|u| u.budget_s > 0 && u.elapsed_s >= u.budget_s)
+}
+
+fn tokens_exhausted(s: &State) -> bool {
+    s.token_usage
+        .is_some_and(|u| u.budget_tokens > 0 && u.tokens >= u.budget_tokens)
+}
+
+/// A midpoint pause uses the existing allowance. A late token report can
+/// still exhaust it before the user decides to continue.
+pub fn checkpoint(s: &State) -> bool {
+    s.budget_paused() && !time_exhausted(s) && !tokens_exhausted(s)
+}
+
+/// Only exhausted limits are extended. The cumulative limit can already
+/// include previous extensions or an overshoot on the last model reply.
+pub fn extension(s: &State) -> String {
+    if checkpoint(s) {
+        return "会话已在用量达到 50% 时暂停。继续将使用剩余额度，不追加额度。".into();
+    }
+    let mut extra = Vec::new();
+    if s.extension_minutes > 0 && time_exhausted(s) {
+        extra.push(format!("{} 分钟", s.extension_minutes));
+    }
+    if s.extension_tokens > 0 && tokens_exhausted(s) {
+        extra.push(format!("{} Token", grouped(s.extension_tokens)));
+    }
+    if extra.is_empty() {
+        "会话已暂停。继续时仅为已用完的项目追加一份原定额度。".into()
+    } else {
+        format!("会话已暂停。继续将追加 {}。", extra.join(" 和 "))
     }
 }
 
@@ -227,6 +306,106 @@ pub fn details(tool: &ToolConfirmation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_display_uses_exact_cumulative_counts_and_hides_unreported_values() {
+        let reading = |tokens, budget_tokens| {
+            super::tokens(TokenUsage {
+                tokens,
+                budget_tokens,
+            })
+        };
+        assert_eq!(reading(0, 0), None);
+        assert_eq!(
+            reading(0, 1000).as_deref(),
+            Some("Token 上限 1,000 · 用量待上报")
+        );
+        assert_eq!(reading(123, 0).as_deref(), Some("Token 用量 123"));
+        assert_eq!(
+            reading(1234567, 1000000).as_deref(),
+            Some("Token 用量 1,234,567 / 1,000,000")
+        );
+        assert_eq!(
+            reading(u64::MAX, 0).as_deref(),
+            Some("Token 用量 18,446,744,073,709,551,615")
+        );
+    }
+
+    #[test]
+    fn midpoint_uses_the_existing_allowance_until_either_limit_is_hit() {
+        let mut s = State::default();
+        s.session_id = Some("s".into());
+        s.usage = Some(Usage {
+            elapsed_s: 30,
+            budget_s: 60,
+            paused: true,
+            ..Default::default()
+        });
+        assert!(checkpoint(&s));
+        assert!(extension(&s).contains("50%") && extension(&s).contains("不追加额度"));
+        s.token_usage = Some(TokenUsage {
+            tokens: 101,
+            budget_tokens: 100,
+        });
+        assert!(!checkpoint(&s));
+        s.token_usage.as_mut().unwrap().budget_tokens = 0;
+        assert!(checkpoint(&s));
+        s.usage.as_mut().unwrap().elapsed_s = 60;
+        assert!(!checkpoint(&s));
+        s.usage.as_mut().unwrap().budget_s = 0;
+        s.token_usage = Some(TokenUsage {
+            tokens: 53,
+            budget_tokens: 100,
+        });
+        assert!(checkpoint(&s));
+        s.usage.as_mut().unwrap().paused = false;
+        assert!(!checkpoint(&s));
+        s.usage.as_mut().unwrap().paused = true;
+        s.session_id = None;
+        assert!(!checkpoint(&s));
+    }
+
+    #[test]
+    fn extension_names_only_the_limits_hit_and_the_original_increments() {
+        let mut s = State::default();
+        s.extension_minutes = 15;
+        s.extension_tokens = 5000;
+        s.usage = Some(Usage {
+            elapsed_s: 1200,
+            budget_s: 1800,
+            paused: true,
+            ..Default::default()
+        });
+        s.token_usage = Some(TokenUsage {
+            tokens: 10223,
+            budget_tokens: 10000,
+        });
+        let hint = extension(&s);
+        assert!(hint.contains("5,000 Token") && !hint.contains("分钟"));
+        s.usage.as_mut().unwrap().elapsed_s = 1800;
+        assert!(extension(&s).contains("15 分钟 和 5,000 Token"));
+        s.token_usage = None;
+        let hint = extension(&s);
+        assert!(hint.contains("15 分钟") && !hint.contains("Token"));
+    }
+
+    #[test]
+    fn allowance_is_optional_and_pausing_preserves_the_connection_but_disables_send() {
+        let mut u = Usage {
+            elapsed_s: 65,
+            actions: 8,
+            ..Default::default()
+        };
+        assert_eq!(usage(u), "已用 01:05 · 8 次操作");
+        u.budget_s = 7200;
+        assert_eq!(usage(u), "已用 01:05 / 2:00:00 · 8 次操作");
+        let c = Controls::new(Status::Paused, 0);
+        assert!(c.connected && c.running && c.paused);
+        assert_eq!(c.status, "已暂停");
+        for draft in ["hello", "y", "/teach", "/act", "/clear", "/speed thorough"] {
+            assert!(!c.can_send(draft, false));
+        }
+    }
 
     #[test]
     fn menu_and_send_follow_the_session() {

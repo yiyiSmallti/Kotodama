@@ -23,18 +23,22 @@ Real-time desktop computer use: your model watches the screen, listens, and work
 模型边看边听，想好了就动手，你也可以随时开口打断它。
 
 > [!IMPORTANT]
-> Kotodama 是连接模型和桌面的客户端与网关，**不包含 AI 模型**。要让它真正干活，需要接入你自己的实时多模态模型。
-> 自带的 mock 模型只认固定命令，用来试跑整条链路。
+> **想先在本机试用？** 选“本机识字”，键入“圈出保存按钮”，无需 API 密钥。默认的 mock 还可以演示标注和固定指令。
+> 要看懂图表、规划多步任务或听懂语音，请接入视觉模型或实时模型服务。安装包不含通用模型权重。下文的协作功能适用于本分支构建。
 
 ## 功能
 
 - **各用各的鼠标**：模型用自己的指针在它的窗口里点击、打字，你在自己的窗口里接着干活。
 - **随时打断**：你一开口，它就停下手里的事。按 Esc 会在本地立刻停手，不经过网络。
-- **看得到它在干什么**：屏幕顶部的灵动岛显示双方说的话，四边的光表示谁在说话。这些提示不会进入模型看到的画面。
-- **敏感操作先问你**：含 `sudo`、`password` 的输入和关闭窗口之类的快捷键，要你点头才执行；`rm -rf /` 这类命令直接拦下。
+- **边说边看**。Python 桥接可在说完前显示临时转写和目标指示点。你明确要求移动指针时，还可选择提前移动。点击和输入等待说完后再执行。
+- **连续协作**。可以先让它指出图例，再说“帮我把它挪到右边”。直连和 Python 桥接会保留有限的本次会话上下文。用 `/reset` 清空。
+- **只教你操作**。教学模式下可画指示点、圈、箭头、高亮、线条、文字注释，也能清除标注。网关拦住桌面操作和工作目录工具。
+- **可移动的灵动岛**。拖到屏幕上方的左侧、中央或右侧。窗口里的快捷键可切换语音和键入。还可以说“把字幕改成白字蓝底”。
+- **敏感操作先确认**。网关结合请求、动作和模型提供的意图，遇到可能发送消息、公开数据、支付或永久删除等操作时提醒你核对。
+- **节奏和用量**。独立选择操作速度和推理偏好，编辑常驻指令。连接时长或模型上报的 Token 达到限额后，先暂停，等你决定是否继续。
 - **不点错地方**：如果画面在模型做决定之后突然大变，比如弹出窗口，这一步会作废，让它看清新画面再来。
 - **看得清小图标**：平时传缩小的画面来省时间，需要时模型可以要一块原始分辨率的局部图。
-- **模型随你选**：通过开放的 WebSocket 协议接入，不绑定任何厂商，附带 Python 模板。
+- **模型随你选**。网关可直连兼容 OpenAI Chat Completions 的视觉模型，也可通过 WebSocket 接入实时服务。
 - **可以录下来训练**：把会话录在本地，再导出成训练数据集。默认不录。
 
 ## 快速开始
@@ -50,6 +54,23 @@ Real-time desktop computer use: your model watches the screen, listens, and work
 | Linux x86_64 | 用 `sudo apt install ./kotodama-app-v…-linux-amd64.deb`，或给 `…AppImage` 加执行权限后直接运行。两种包均未签名。 |
 
 macOS 缺少发布证书时只有临时签名。校验下载、系统依赖、配置文件位置和权限见[安装说明](packaging/INSTALL.md)。
+
+### 试用实时协作
+
+在“设置 → 模型”选择连接方式。切换模型后，保存并开始新会话。要看真实画面和标注，在设置中选择真实屏幕并启用屏幕提示，首次建议使用演练。
+
+| 想体验什么 | 选择 | 试着发送 |
+|---|---|---|
+| 不连接服务，试试标注和追问 | 模拟 mock | “帮我圈出屏幕右上角”，再发“把它移到左下角” |
+| 查找当前画面上的文字 | 本机识字 | “圈出保存按钮”或“点击‘保存’”。有多个结果时再说“第二个”。点击前仍会要求确认 |
+| 对着当前画面用自然语言提问 | 直连 API | 填写基址和模型名，或点击“检测本机模型”选择已运行的视觉模型。先发 `/teach`，再问“更改图例位置要点哪里？” |
+| 边说边定位、持续看图、跟着用户逐步教学 | WebSocket | 启动[实时桥接](model_server/README.md#实时协作)，用 `/guide 教我调整图例` 开始跟随指导 |
+
+本机识字在 macOS 和 Windows 上调用系统 OCR，Linux 需要系统 Tesseract 和对应语言包。它按用户指定的文字定位，无法判断无文字图标的功能。详细示例见[桌面应用手册](docs/app.md)。
+
+下图由浮层渲染器使用示例数据生成。三行分别展示教学标注、操作确认和预算暂停。
+
+![灵动岛的三种停靠位置和教学标注、确认、暂停状态](docs/images/collaboration.jpg)
 
 ### 命令行
 
@@ -99,6 +120,20 @@ click 640 360; type hello world; key ctrl+s; say done
 
 ## 接入你的模型
 
+### 直接连接视觉模型
+
+在本机已有兼容的视觉模型服务时，可以直接启动网关。请把模型名和端口换成服务实际使用的值。
+
+```bash
+./kotodama-gateway --model direct --api-base http://127.0.0.1:11434/v1 \
+  --api-model qwen3-vl:8b --teaching --budget-minutes 15
+./kotodama --screen native --overlay on --dry-run
+```
+
+两条命令分别在两个终端运行。远程直连使用 HTTPS，需要认证时在网关启动前设置 `KOTODAMA_API_KEY`。可选的 `KOTODAMA_TRANSCRIPTION_MODEL` 将已启用的麦克风语音交给同一服务转写。直连按语句转写，低延迟语音预览使用下方的桥接服务。
+
+### 连接实时模型服务
+
 1. **让模型服务实现[实时模型协议](docs/realtime-model-protocol.md)。** 用 Python 的话，从 [`model_server/`](model_server/README.md) 的模板改起最快，
    里面有一个 vLLM + SenseVoice 的桥接例子；用 Rust 可以参考 [`model_server_stub.rs`](crates/kotodama-gateway/examples/model_server_stub.rs)。
 2. **让网关连上它：**
@@ -110,13 +145,13 @@ click 640 360; type hello world; key ctrl+s; say done
 3. **先看它想做什么。** 客户端默认是演练模式，用真实屏幕，但只打印动作：
 
    ```bash
-   ./kotodama
+   ./kotodama --screen native --dry-run
    ```
 
 4. **确认没问题，再让它动手：**
 
    ```bash
-   ./kotodama --live
+   ./kotodama --screen native --live
    ```
 
 macOS 需要在"系统设置 → 隐私与安全性"里给启动它的终端打开屏幕录制、辅助功能和麦克风权限，改完重开终端。
@@ -130,6 +165,11 @@ macOS 需要在"系统设置 → 隐私与安全性"里给启动它的终端打�
 | 打字告诉它 | 在客户端的终端里输入 |
 | 同意或拒绝一步操作 | 点灵动岛上的按钮，或在终端输入 `y` / `n` |
 | 关掉或打开麦克风 | 空闲时点一下灵动岛 |
+| 在输入框切换语音与键入 | macOS 按 ⌘D，其他系统按 Ctrl+D。需先启用麦克风 |
+| 只看指导、恢复操作 | 单独发送 `/teach`、`/act`。恢复后仍遵守演练或真实操作的设置 |
+| 清除标注 | 点击“清除标注”，右键点击灵动岛，或发送 `/clear` |
+| 改变推理偏好 | `/speed fast`、`/speed balanced`、`/speed thorough`。具体效果取决于模型 |
+| 继续暂停的会话 | 点击“追加额度并继续”，或在终端输入 `/continue-budget` |
 | 取消当前任务 | 在终端输入 `/stop` |
 
 你和模型不能同时用同一个窗口。它要用你正在用的窗口时，会等你停下来。细节见[虚拟鼠标](docs/virtual-mouse.md)。
@@ -161,11 +201,9 @@ macOS 需要在"系统设置 → 隐私与安全性"里给启动它的终端打�
 | **先问你** | 关闭窗口、退出或锁屏的快捷键，含 `sudo`、`password` 等字样的输入，以及你划定的屏幕区域 |
 | **放行** | 其他动作 |
 
-规则都可以改，见 [`policy.example.toml`](config/policy.example.toml)。这套检查按关键字和快捷键匹配，不理解操作的含义，
-所以重要的事情请看着它做。
+规则见 [`policy.example.toml`](config/policy.example.toml)。本地意图检查结合中英文请求、动作特征和模型意图标签，可能误判或遗漏。重要操作请核对实际目标和后果。模型的意图标签不能把被拦截的操作改成放行。
 
-屏幕画面和麦克风音频会发给你接入的模型服务。如果它不在本机上，请确认你信任它，并用 `wss://` 加密连接。
-程序只连接证书受操作系统信任的服务器，自建服务的证书怎么配见[加密连接](packaging/INSTALL.md#加密连接wss)。
+使用外部模型时，画面、消息、常驻指令以及启用的语音可能发送给该服务。请先确认数据去向。远程 WebSocket 推荐使用 `wss://`，证书说明见[加密连接](packaging/INSTALL.md#加密连接wss)。
 
 > [!NOTE]
 > `wss://` 从 v0.1.1 开始支持。还在用 v0.1.0 的话，请先升级。
@@ -180,9 +218,15 @@ live = false          # true：真的操作鼠标键盘
 mouse = "virtual"     # "real"：直接移动你的光标
 mic = true            # 使用麦克风
 overlay = "auto"      # 屏幕提示："auto" / "on" / "off"
+action_speed = "balanced"  # deliberate / balanced / fast
+instructions = "用中文说明下一步，提交前让我核对。"
 
 [gateway]
-model = "mock"        # 或者 "ws://127.0.0.1:9000"、"wss://你的模型服务"
+model = "mock"        # local / direct / ws://127.0.0.1:9000 / wss://…
+model_speed = "balanced"  # fast / balanced / thorough
+teaching = false
+budget_minutes = 0    # 每次会话的分钟数，0 不限
+budget_tokens = 0     # 仅统计提供方上报的实际值，0 不限
 # record = "sessions" # 录制会话
 ```
 
@@ -204,7 +248,7 @@ flowchart LR
     G -- "检查过的动作" --> C
 ```
 
-画面只保留最新一帧，模型慢的时候不会越积越多；声音则一段不丢。客户端和网关用 Rust 编写。更多见[架构与低延迟设计](docs/architecture.md)。
+网关向模型传递最新一帧，避免积压旧画面。音频按顺序传输，模型长时间跟不上时会优先保留中断等控制消息。客户端和网关用 Rust 编写。更多见[架构与低延迟设计](docs/architecture.md)。
 
 ## 文档
 
@@ -217,7 +261,7 @@ flowchart LR
 | [Python 模型模板](model_server/README.md) | 几行代码写一个模型服务 |
 | [架构与低延迟设计](docs/architecture.md) | 各个 crate 的分工和关键取舍 |
 | [录制与训练数据](docs/training.md) | 录制格式、统计和导出 |
-| [窗口 App 设计](docs/app.md) | App 的结构、JSON 通信和安全规则（开发中） |
+| [桌面应用手册](docs/app.md) | 模型设置、协作与教学、预算、权限和 JSON 通信 |
 | [开发与发布](docs/development.md) | 从源码运行、测试、打包和签名 |
 
 ## 许可

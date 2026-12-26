@@ -102,6 +102,9 @@ struct Args {
     /// Standing instructions for the model.
     #[arg(long)]
     instructions: Option<String>,
+    /// Local mouse and keyboard pacing, independent of model inference.
+    #[arg(long,value_parser=["deliberate","balanced","fast"])]
+    action_speed: Option<String>,
     /// Do not let Esc stop the model at once, nor moving the mouse if the model uses yours.
     #[arg(long)]
     no_kill_switch: bool,
@@ -145,6 +148,9 @@ fn settings(args: &Args) -> anyhow::Result<(ClientSettings, Option<PathBuf>)> {
     }
     if args.instructions.is_some() {
         s.instructions = args.instructions.clone();
+    }
+    if let Some(speed) = &args.action_speed {
+        s.action_speed = serde_json::from_value(serde_json::Value::String(speed.clone()))?;
     }
     if args.audio_file.is_some() {
         s.audio_file = args.audio_file.clone();
@@ -361,6 +367,38 @@ fn answer(line: &str) -> Option<bool> {
 async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>) {
     while let Some(m) = events.recv().await {
         match m {
+            GatewayMsg::BudgetNotice { tokens, percent } => {
+                let item = if tokens { "tokens" } else { "session time" };
+                eprintln!("Budget reminder: at least {percent}% of {item} used.");
+            }
+            GatewayMsg::TokenUsage {
+                tokens,
+                budget_tokens,
+            } => {
+                if tokens == 0 {
+                    eprintln!(
+                        "session token budget {budget_tokens} (requires model usage reports)"
+                    );
+                } else if budget_tokens == 0 {
+                    eprintln!("session {tokens} reported tokens");
+                } else {
+                    eprintln!("session {tokens}/{budget_tokens} reported tokens");
+                }
+            }
+            GatewayMsg::Usage {
+                elapsed_s,
+                budget_s,
+                actions,
+                paused,
+            } => {
+                eprintln!(
+                    "session {elapsed_s}s, budget {budget_s}s (0 = unlimited), {actions} actions"
+                );
+                if paused {
+                    eprintln!("Paused. Use /continue-budget to resume (and extend any exhausted allowance) or /quit to end this session.");
+                }
+            }
+            GatewayMsg::Annotation { annotation } => eprintln!("annotation: {annotation:?}"),
             GatewayMsg::Welcome { session_id, .. } => eprintln!(
                 "connected, session {session_id}. Type to talk; /stop cancels, /quit exits."
             ),
@@ -384,8 +422,8 @@ async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>) {
                 reason,
             } => {
                 eprintln!(
-                    "CONFIRM {action_id}: {} ({reason}) — approve? [y/N]",
-                    serde_json::to_string(&action).unwrap_or_default()
+                    "CONFIRM {action_id}: {} — approve? [y/N]",
+                    kotodama_client::ui::review_question(&action, &reason).0
                 );
             }
             GatewayMsg::Cancel { reason, .. } => {
@@ -417,6 +455,7 @@ enum Eof {
 fn terminal(line: &str, pending: &Pending) -> Option<UserInput> {
     Some(match line.trim() {
         "/stop" => UserInput::Stop,
+        "/continue-budget" => UserInput::ContinueBudget,
         "/quit" => UserInput::Quit,
         l if l.starts_with("/allow-tool ") || l.starts_with("/deny-tool ") => {
             UserInput::WorkspaceReply {
@@ -683,7 +722,12 @@ fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()
         let act = |input: UserInput| {
             let _ = user.blocking_send(input);
         };
-        if let Err(e) = stage.run(act) {
+        let reposition = |position: &'static str| {
+            events.send(Event::Dock {
+                position: position.into(),
+            })
+        };
+        if let Err(e) = stage.run_with_dock(act, reposition) {
             tracing::warn!("{e:#}; the session goes on in the terminal");
         }
     }

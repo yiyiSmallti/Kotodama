@@ -24,9 +24,30 @@ struct Args {
     /// Address to accept desktop clients on [default: 127.0.0.1:7878].
     #[arg(long)]
     listen: Option<String>,
-    /// Model backend: `mock`, or the ws:// / wss:// URL of a realtime model server [default: mock].
+    /// Model backend: `mock`, `local` (on-device OCR), `direct` or a ws:// / wss:// URL.
     #[arg(long)]
     model: Option<String>,
+    /// Chat completions base for direct mode. Use HTTPS or loopback HTTP.
+    #[arg(long)]
+    api_base: Option<String>,
+    /// Vision model served by the direct chat completions endpoint.
+    #[arg(long)]
+    api_model: Option<String>,
+    /// Only allow visual guidance, no desktop actions or workspace tools.
+    #[arg(long)]
+    teaching: bool,
+    /// Local session allowance in minutes, excluding pauses. 0 = unlimited.
+    #[arg(long)]
+    budget_minutes: Option<u32>,
+    /// Pause after this many provider-reported tokens. 0 = unlimited.
+    #[arg(long)]
+    budget_tokens: Option<u64>,
+    /// Remind at ten-percent intervals and pause at half of each allowance.
+    #[arg(long)]
+    budget_checkpoints: bool,
+    /// Preferred model effort, independent of the client's action speed.
+    #[arg(long,value_parser=["fast","balanced","thorough"])]
+    model_speed: Option<String>,
     /// Safety policy TOML (defaults are used for missing fields).
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -96,6 +117,10 @@ fn settings(args: &Args) -> anyhow::Result<(GatewaySettings, Option<PathBuf>)> {
     set!(
         listen,
         model,
+        api_base,
+        api_model,
+        budget_minutes,
+        budget_tokens,
         vad_end_ms,
         echo_guard_db,
         echo_tail_ms,
@@ -117,6 +142,15 @@ fn settings(args: &Args) -> anyhow::Result<(GatewaySettings, Option<PathBuf>)> {
     }
     if args.no_barge_in {
         s.barge_in = false;
+    }
+    if args.teaching {
+        s.teaching = true;
+    }
+    if args.budget_checkpoints {
+        s.budget_checkpoints = true;
+    }
+    if let Some(speed) = &args.model_speed {
+        s.model_speed = serde_json::from_value(serde_json::Value::String(speed.clone()))?;
     }
     Ok((s, path))
 }
