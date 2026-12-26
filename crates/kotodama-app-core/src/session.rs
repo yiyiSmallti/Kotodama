@@ -27,8 +27,16 @@ pub struct Programs {
 
 impl Programs {
     pub fn beside_app() -> io::Result<Self> {
-        let app = env::current_exe()?;
-        let program = |name: &str| app.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX));
+        // On a case-insensitive volume a sibling named kotodama would be the app itself.
+        let mut dir = env::current_exe()?;
+        dir.pop();
+        if cfg!(target_os = "macos") {
+            dir.pop(); // Contents/MacOS
+            dir.push("Helpers");
+        } else {
+            dir.push("nsh/assets/bin");
+        }
+        let program = |name: &str| dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
         Ok(Self {
             gateway: program("kotodama-gateway"),
             client: program("kotodama"),
@@ -504,6 +512,23 @@ async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_programs_have_their_own_directory() {
+        let programs = Programs::beside_app().unwrap();
+        let app = env::current_exe().unwrap();
+        let dir = app.parent().unwrap();
+        #[cfg(target_os = "macos")]
+        let bin = dir.parent().unwrap().join("Helpers");
+        #[cfg(not(target_os = "macos"))]
+        let bin = dir.join("nsh/assets/bin");
+        let suffix = env::consts::EXE_SUFFIX;
+        assert_eq!(programs.client, bin.join(format!("kotodama{suffix}")));
+        assert_eq!(
+            programs.gateway,
+            bin.join(format!("kotodama-gateway{suffix}"))
+        );
+    }
 
     #[tokio::test]
     async fn fresh_tokens_and_no_credentials_in_diagnostics() {

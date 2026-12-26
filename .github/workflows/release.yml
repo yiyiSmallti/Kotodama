@@ -1,12 +1,12 @@
 name: release
 
 # Tag vX.Y.Z to publish a GitHub release. Pull requests that touch packaging
-# build the archives without publishing.
+# build the archives and app packages without publishing.
 on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml", "packaging/**", "config/**"]
+    paths: [".github/workflows/release.yml", "packaging/**", "config/**", "Cargo.toml", "app/nsh.json", "app/icon.svg", "app/Cargo.*"]
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,8 @@ jobs:
         shell: bash
     env:
       VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dev' }}
+      HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
+      HAS_NOTARY: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain
@@ -38,13 +40,45 @@ jobs:
         run: |
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev libx11-dev pkg-config
+          sudo apt-get install -y libwayland-dev libpipewire-0.3-dev libdbus-1-dev libgbm-dev libegl-dev libclang-dev libxcb1-dev libxcb-randr0-dev libasound2-dev libx11-dev pkg-config libgtk-4-dev jq
+      - name: NSH 0.11.0 and packaging tools
+        run: |
+          cd "$RUNNER_TEMP"
+          fetch() {
+            curl -fsSL --retry 3 "$1" -o "$2"
+            if [[ $RUNNER_OS == macOS ]]; then
+              echo "$3  $2" | shasum -a 256 -c -
+            else
+              echo "$3  $2" | sha256sum -c -
+            fi
+          }
+          url=https://github.com/longbridge/nsh/releases/download/v0.11.0
+          case "$RUNNER_OS" in
+            macOS)
+              fetch "$url/nsh-macos-arm64.tar.gz" nsh.tar.gz 0a226c02f5fed9f2259394f8aabd0ffb5bbdbdf226711ea4be429639ca91761c
+              tar -xzf nsh.tar.gz
+              ;;
+            Linux)
+              fetch "$url/nsh-linux-x86_64.tar.gz" nsh.tar.gz 518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287
+              tar -xzf nsh.tar.gz
+              fetch https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage appimagetool ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+              chmod +x appimagetool
+              echo "NSH_APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
+              ;;
+            Windows)
+              fetch "$url/nsh-windows-x86_64.zip" nsh.zip 3872f4cb9644823488c3324f5f98fb683cda577813d0f3163d3d110a228822f6
+              7z x nsh.zip
+              choco install innosetup --version=6.7.1 --allow-downgrade -y --no-progress
+              fetch https://github.com/jrathlev/InnoUnpacker-Windows-GUI/releases/download/ui_2_2_14/innounp-2.zip innounp.zip 078ddb005aa17e669f0b5545980bff92200f7401418174172dca0d75f9e5d8f0
+              7z x innounp.zip -onsh/bin innounp.exe
+              ;;
+          esac
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
       # Optional Developer ID signing + notarization; without these secrets the
       # macOS binaries are ad-hoc signed (users must clear the quarantine flag).
       - name: Import signing certificate
-        if: runner.os == 'macOS' && env.HAS_CERT == 'true'
+        if: runner.os == 'macOS' && github.event_name != 'pull_request' && env.HAS_CERT == 'true'
         env:
-          HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
           P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
@@ -56,31 +90,50 @@ jobs:
           security unlock-keychain -p "$pw" "$kc"
           security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$kc"
           security set-key-partition-list -S apple-tool:,apple: -k "$pw" "$kc" >/dev/null
-          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          security list-keychains -d user | xargs security list-keychains -d user -s "$kc"
           echo "MACOS_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
       - name: Build and package
         run: |
           # A plain assignment keeps the script's exit status (inside echo it would be lost).
           out=$(packaging/package.sh ${{ matrix.name }} ${{ matrix.targets }})
           echo "ARCHIVE=$(echo "$out" | tail -1)" >> "$GITHUB_ENV"
-      - name: Notarize
-        if: runner.os == 'macOS' && env.MACOS_SIGN_IDENTITY != '' && env.HAS_NOTARY == 'true'
+      - name: Package and smoke test the desktop app
+        run: packaging/app.sh
+      - name: Notarize the archive and app, staple the app
+        if: runner.os == 'macOS' && github.event_name != 'pull_request' && env.MACOS_SIGN_IDENTITY != '' && env.HAS_NOTARY == 'true'
         env:
-          HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: xcrun notarytool submit "$ARCHIVE" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
-      - name: Smoke test
+        run: |
+          # A manual build uses VERSION=dev for the archive, but the app always has its real version.
+          zips=(dist/kotodama-app-v*-macos-universal.zip)
+          zip=${zips[0]}
+          for file in "$ARCHIVE" "$zip"; do
+            xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait --output-format json | jq -e '.status == "Accepted"'
+          done
+          ditto -x -k "$zip" "$RUNNER_TEMP/notarized"
+          app="$RUNNER_TEMP/notarized/Kotodama.app"
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" "$zip"
+      - name: Smoke test the command line archive
         run: |
           d="${ARCHIVE%.*}"; d="${d%.tar}"
-          "$d/kotodama-gateway" --version
-          "$d/kotodama" --version
-          (cd "$d" && ./kotodama --print-config | grep -q 'screen = "native"')
+          config="$RUNNER_TEMP/smoke.toml"
+          grep -q '^screen = "native"' "$d/kotodama.toml"
+          sed 's/^screen = "native"/screen = "synthetic"/' "$d/kotodama.toml" > "$config"
+          "$d/kotodama-gateway" --config "$config" --version
+          "$d/kotodama" --config "$config" --version
+          "$d/kotodama" --config "$config" --dry-run --print-config | grep 'screen = "synthetic"'
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ${{ env.ARCHIVE }}
+          path: |
+            ${{ env.ARCHIVE }}
+            dist/kotodama-app-v*
+          if-no-files-found: error
 
   python:
     runs-on: ubuntu-latest
@@ -107,7 +160,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}

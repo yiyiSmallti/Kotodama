@@ -39,19 +39,33 @@ Real-time desktop computer use: your model watches the screen, listens, and work
 
 ## 快速开始
 
+### 窗口 App
+
+在 [Releases](https://github.com/yiyiSmallti/Kotodama/releases/latest) 选 `kotodama-app-v…` 开头的安装包。App 已带客户端和网关，打开 Kotodama 后从托盘或主窗口开始会话。第一次建议用内置的 mock 模型和演练模式。
+
+| 系统 | 安装 |
+|---|---|
+| macOS 14 及以上（Apple 芯片和 Intel） | 解压 `…-macos-universal.zip`，将 `Kotodama.app` 拖到“应用程序”。在“隐私与安全性”里给 Kotodama 开屏幕录制、辅助功能，用语音时再开麦克风。 |
+| Windows x86_64 | 运行 `…-windows-x86_64-setup.exe`，从开始菜单打开。安装程序未签名。 |
+| Linux x86_64 | 用 `sudo apt install ./kotodama-app-v…-linux-amd64.deb`，或给 `…AppImage` 加执行权限后直接运行。两种包均未签名。 |
+
+macOS 缺少发布证书时只有临时签名。校验下载、系统依赖、配置文件位置和权限见[安装说明](packaging/INSTALL.md)。
+
+### 命令行
+
 先用自带的 mock 模型跑一遍。这一步不需要 AI 模型，也不会动你的鼠标键盘。
 
 **1. 下载并解压**
 
-从 [Releases](https://github.com/yiyiSmallti/Kotodama/releases/latest) 下载对应系统的包：
+从 [Releases](https://github.com/yiyiSmallti/Kotodama/releases/latest) 下载对应系统的 `kotodama-v…` 命令行压缩包：
 
 | 系统 | 文件 | 第一次打开 |
 |---|---|---|
 | Windows x86_64 | `…-windows-x86_64.zip` | 如果提示"未知发布者"，点"更多信息 → 仍要运行" |
-| macOS（Apple 芯片和 Intel） | `…-macos-universal.zip` | 没有经过 Apple 公证，要先运行下面的命令 |
+| macOS（Apple 芯片和 Intel） | `…-macos-universal.zip` | 未公证的构建可能需要手动放行 |
 | Linux x86_64 | `…-linux-x86_64.tar.gz` | 需要 glibc 2.39 以上，例如 Ubuntu 24.04 |
 
-macOS 在解压出来的目录里运行：
+macOS 仅在确认来源、校验下载且未公证的程序被拦截时，在解压目录里运行：
 
 ```bash
 xattr -d com.apple.quarantine kotodama kotodama-gateway kotodama-train
@@ -158,7 +172,7 @@ macOS 需要在"系统设置 → 隐私与安全性"里给启动它的终端打�
 
 ## 配置
 
-所有程序共用一个 `kotodama.toml`，下载包里已经有一份，放在程序旁边就会生效。常改的几项：
+窗口 App 使用用户配置目录下的 `kotodama.toml`。命令行压缩包自带一份，放在程序旁边就会生效。常改的几项：
 
 ```toml
 [client]

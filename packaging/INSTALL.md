@@ -1,5 +1,27 @@
 # Kotodama 安装与运行
 
+## 窗口 App
+
+下载文件名以 `kotodama-app-v` 开头的包和同一版的 `SHA256SUMS`。用 `shasum -a 256 文件名`（macOS）、
+`Get-FileHash 文件名`（PowerShell）或 `sha256sum 文件名`（Linux）核对。只运行来源可信、校验值相符的文件。
+
+- **macOS 14 及以上**。Apple 芯片和 Intel 共用一个 ZIP。解压后把整个 `Kotodama.app` 拖到“应用程序”，打开后看菜单栏。
+  在“系统设置 → 隐私与安全性”中，给 **Kotodama** 开屏幕录制（共享屏幕）和辅助功能（控制和急停），
+  需要语音输入时再允许麦克风。改完权限退出并重开 App。缺少发布证书时仅有 ad hoc 签名，缺少公证凭据时未公证；
+  被系统拦截时可在同一设置页选择“仍要打开”。
+- **Windows x86_64**。运行 `…-setup.exe`，安装到当前用户，从开始菜单打开 Kotodama。安装程序未签名，
+  SmartScreen 可能提示未知发布者。语音输入需要在“隐私和安全性 → 麦克风”中允许桌面应用访问。
+- **Linux x86_64**。两种包都未签名，需要 glibc 2.39、GTK 4.14 或更新版本和下文列出的客户端运行库。
+  在 Ubuntu 24.04 等系统上用 `sudo apt install ./kotodama-app-v…-linux-amd64.deb`（换成实际文件名），
+  从应用菜单或用 `kotodama-app` 启动。也可用 `chmod +x 文件名.AppImage` 后运行 `./文件名.AppImage`。
+  Wayland 截屏需要在系统弹窗中选择要共享的画面，控制桌面请用 X11。
+
+客户端和网关都在 App 里，开始会话时自动启动。先用 mock 模型和演练模式试用。App 读写的 `kotodama.toml` 在
+macOS 的 `~/Library/Application Support/kotodama/`、Windows 的 `%APPDATA%\kotodama\` 或 Linux 的
+`$XDG_CONFIG_HOME/kotodama/`（默认 `~/.config/kotodama/`）。要使用命令行或导出训练数据，另下命令行压缩包。
+
+## 命令行压缩包
+
 压缩包里有：
 
 | 文件 | 作用 |

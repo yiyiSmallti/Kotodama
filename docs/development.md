@@ -46,10 +46,12 @@ cd app
 cargo run --locked -- --config "$dir/kotodama.toml"
 ```
 
-未指定程序时，App 在自身可执行文件旁找客户端和网关。客户端需要支持 `--keep-off-pid` 才能启动会话。
+开发时用上面的环境变量指定两个程序。安装后，macOS 在 `Kotodama.app/Contents/Helpers/` 找它们，
+Windows 和 Linux 在 App 可执行文件所在目录下的 `nsh/assets/bin/` 找。客户端需要支持 `--keep-off-pid` 才能启动会话。
 配置路径也可用 `KOTODAMA_CONFIG` 指定，默认用用户配置目录里的 `kotodama.toml`。
 同目录的 `app.toml` 中可设 `hotkey = "Ctrl+Option+K"`（其他系统用 `Ctrl+Alt+K`）。
-在 `app/` 下单独运行 `cargo test --locked --workspace`。
+在 `app/` 下单独运行 `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、
+`cargo test --locked --workspace` 和 `cargo build --locked --workspace`。
 
 ### 由别的程序启动
 
@@ -82,16 +84,37 @@ KOTODAMA_DESKTOP=1 cargo test -p kotodama-client --features native,overlay --tes
 WAV 和重采样、mock 模型；端到端测试会在本机起真实的网关、mock 模型和客户端，覆盖动作链路、
 确认流程、语音打断和录制；外部模型协议用一个假模型服务做了测试；训练导出也有测试。
 
+## 窗口 App 打包
+
+在目标系统上准备 Bash、jq、[NSH 0.11.0](https://github.com/longbridge/nsh/releases/tag/v0.11.0) 和上面的 Rust 编译环境。
+核对对应的 `.sha256` 再解压，保留整个 NSH 目录，把其中的 `bin` 加到 `PATH`。各平台还需要以下工具。
+
+| 平台 | 准备 |
+|---|---|
+| macOS | Xcode 命令行工具，`rustup target add aarch64-apple-darwin x86_64-apple-darwin` |
+| Windows x86_64 | Git Bash、MSVC、Inno Setup 6，解包测试用的 [innounp 2](https://github.com/jrathlev/InnoUnpacker-Windows-GUI/releases/tag/ui_2_2_14) 放在 `PATH` 上 |
+| Ubuntu 24.04 x86_64 | 上面的客户端开发包、`libgtk-4-dev`、`dpkg-deb` 和 [appimagetool](https://github.com/AppImage/appimagetool/releases/tag/1.9.1)（放到 `PATH` 或设 `NSH_APPIMAGETOOL`） |
+
+在仓库根目录执行 `packaging/app.sh`。脚本先用和命令行包相同的 `native,mic,speaker,overlay` 特性编译客户端，
+再用 NSH 构建窗口 App。`app/icon.svg` 是图标源文件，打包时自动转换。产物在 `dist/`，以 `kotodama-app-v` 开头。
+
+- macOS 生成通用 ZIP，先签两个子程序，再签 App。只有客户端和 App 有麦克风权限。
+  不设 `MACOS_SIGN_IDENTITY` 就用 ad hoc 签名。设为 Developer ID 时启用安全时间戳。本地脚本不提交公证。
+- Windows 生成当前用户的安装程序。Linux 用同一份 NSH AppDir 生成 AppImage 和 Debian 包，
+  Debian 包和启动命令都叫 `kotodama-app`，不占用命令行的 `kotodama`。
+- 每个包都解到临时目录，检查布局，给两个子程序传临时配置和 `--version`，不安装或启动窗口。
+  macOS 还检查通用架构、`codesign --verify --deep --strict` 和各架构的签名权限。
+
 ## 发布新版本
 
-打 `vX.Y.Z` 标签就会触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)：三个平台各自编译
-（带 `native,mic,speaker,overlay`）、打包、冒烟测试，再连同 Python wheel 和 `SHA256SUMS` 发到 GitHub Release。
-改到打包相关文件的 PR 只构建不发布。本地打包：`packaging/package.sh linux-x86_64 x86_64-unknown-linux-gnu`。
+1. 以根目录 `Cargo.toml` 的 `workspace.package.version` 为准，同步 `app/Cargo.toml`、`app/nsh.json` 的版本，
+   递增 `nsh.json` 的 `build`。在根目录和 `app/` 分别运行 `cargo check` 更新两份锁文件。打包时会核对三处版本和发布标签。
+2. 修改打包文件的 PR 会试打三个平台的包，不发布。检查各平台的 CI 和安装包后，打对应的 `vX.Y.Z` 标签。
+   原有命令行包仍用 `packaging/package.sh`，例如 `packaging/package.sh linux-x86_64 x86_64-unknown-linux-gnu`。
+3. [发布工作流](../.github/workflows/release.yml) 将 App 安装包、命令行压缩包、Python 包和 `SHA256SUMS`
+   一起上传到 GitHub Release，并自动生成发布说明。核对资产和校验值，在发布说明中注明签名和公证情况。
 
-签名不是必须的，但没签名时用户第一次打开会被拦一下：
-
-| 平台 | 不签名会怎样 | 怎么签 |
-|---|---|---|
-| macOS | 构建时做 ad-hoc 签名，Apple 芯片能跑；但下载后 Gatekeeper 会拦，要 `xattr -d com.apple.quarantine` 或在设置里放行 | 在仓库 Secrets 配 `MACOS_CERTIFICATE_P12`（base64）、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_SIGN_IDENTITY`（Developer ID Application），再加 `APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD` 就会自动公证。需要 Apple 开发者账号（99 美元/年） |
-| Windows | SmartScreen 提示"未知发布者"，点"仍要运行"即可 | 需要代码签名证书（如 Azure Trusted Signing），工作流里还没接 |
-| Linux | 无影响 | 不需要；`SHA256SUMS` 用来校验下载 |
+macOS 在 GitHub Secrets 配好 `MACOS_CERTIFICATE_P12`（base64）、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_SIGN_IDENTITY`
+后用 Developer ID 签名，否则只做 ad hoc 签名。另有 `APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD` 时，
+CI 将两个 ZIP 分别提交公证，给 App 装订并验证公证票据后重新压缩。PR 不使用这些凭据。Windows、Linux 包未签名。
+各系统的安装和权限见[安装说明](../packaging/INSTALL.md)。
