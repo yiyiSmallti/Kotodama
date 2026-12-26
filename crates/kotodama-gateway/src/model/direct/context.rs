@@ -235,6 +235,14 @@ pub(super) fn acknowledgement(text: &str) -> bool {
     )
 }
 
+// In a teaching reply, a closing offer to check the result isn't approval.
+// The caller checks the rest for private content and drops the whole answer.
+pub(super) fn before_check_offer(answer: &str) -> Option<&str> {
+    let end = answer.trim_end().trim_end_matches(['。', '！', '.', '!']);
+    end.strip_suffix("帮你确认")
+        .or_else(|| end.strip_suffix("帮您确认"))
+}
+
 // Drop both sides if either side is sensitive. This deliberately errs on
 // the side of forgetting. No stored prompts, typed payloads or action logs.
 pub(super) fn private(text: &str) -> bool {

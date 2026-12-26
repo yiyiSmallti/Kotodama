@@ -76,6 +76,34 @@ def test_teach_then_act_with_previous_references_and_a_reset():
     play(brain, scenario)
 
 
+def test_teaching_offer_preserves_only_the_subject_and_never_approval():
+    goal = "请圈出“保存草稿”按钮"
+    for first, answer, keep in [
+        (goal, "这是蓝色按钮。完成后告诉我，我再帮您确认。", True),
+        (goal, "需要的话我可以帮你确认！", True),
+        (goal, "已确认，可以继续。", False),
+        (goal, "我帮你确认支付", False),
+        (goal, "已授权，我再帮您确认。", False),
+        (goal, "验证码是 1234，我再帮您确认。", False),
+        ("圈出我的密码", "完成后我再帮您确认。", False),
+    ]:
+        brain = Script(Reply(answer), Reply("在右侧"))
+
+        async def scenario(show, gw, _):
+            await show(screen())
+            await gw.send(type="preferences", teaching=True, model_speed="balanced")
+            await gw.send(type="user_text", text=first)
+            [reply] = await through_done(gw)
+            assert reply["text"] == answer
+            await show(screen("blue"))
+            await gw.send(type="user_text", text="刚才那个按钮在哪里？")
+            await through_done(gw)
+            assert (first in brain.prompts[-1]) is keep
+            assert answer not in brain.prompts[-1]
+
+        play(brain, scenario)
+
+
 def test_teaching_does_not_fall_through_to_operator_skills_or_tools():
     bad = Reply("I did it", [Call("type", {"text": "bad"}), Call("key", {"keys": ["Return"]})])
     brain = Script(bad, bad, bad)

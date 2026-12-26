@@ -224,6 +224,46 @@ fn context_is_scoped_to_followups_and_never_confers_authority() {
 }
 
 #[test]
+fn teaching_offer_preserves_only_the_subject_and_never_approval() {
+    let goal = "请圈出“保存草稿”按钮";
+    for (first, answer, keep) in [
+        (goal, "这是蓝色按钮。完成后告诉我，我再帮您确认。", true),
+        (goal, "需要的话我可以帮你确认！", true),
+        (goal, "已确认，可以继续。", false),
+        (goal, "我帮你确认支付", false),
+        (goal, "已授权，我再帮您确认。", false),
+        (goal, "验证码是 1234，我再帮您确认。", false),
+        ("圈出我的密码", "完成后我再帮您确认。", false),
+        ("Open calendar", "完成后我再帮您确认。", false),
+    ] {
+        let mut state = session();
+        state.frame(frame(1));
+        let mut out = vec![];
+        state.control(input(first), &mut out).unwrap();
+        prompt(&mut state);
+        state
+            .complete(json!({"text":answer}).to_string(), &mut out)
+            .unwrap();
+        assert!(
+            matches!(&out[..], [ModelOutput::Text { text, .. }, ModelOutput::TurnDone { .. }] if text == answer)
+        );
+        state.frame(frame(2));
+        state
+            .control(input("刚才那个按钮在哪里？"), &mut out)
+            .unwrap();
+        let (system, user, seq) = prompt(&mut state);
+        assert!(system.contains("Teaching only"));
+        assert_eq!(seq, 2);
+        let old = &user["previous_turn_for_reference_only"];
+        if keep {
+            assert_eq!(old, &json!({"request":goal, "answer":""}), "{answer}");
+        } else {
+            assert!(old.is_null(), "{first}: {answer}");
+        }
+    }
+}
+
+#[test]
 fn reset_is_local_and_discards_running_goals_and_old_answers() {
     for command in ["/reset", "/new", "/RESET "] {
         let mut state = session();

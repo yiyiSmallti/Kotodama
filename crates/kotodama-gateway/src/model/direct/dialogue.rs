@@ -93,21 +93,28 @@ impl Dialogue {
     }
 
     pub fn answered(&mut self, answer: &str) {
-        let previous =
-            if self.private || context::private(answer) || self.quotes_instructions(answer) {
-                None
+        let offer = if self.guidance {
+            context::before_check_offer(answer)
+        } else {
+            None
+        };
+        let previous = if self.private
+            || context::private(offer.unwrap_or(answer))
+            || self.quotes_instructions(answer)
+        {
+            None
+        } else {
+            let request = self.corrections.back().unwrap_or(&self.goal);
+            let answer = if offer.is_some() || context::acknowledgement(answer) {
+                ""
             } else {
-                let request = self.corrections.back().unwrap_or(&self.goal);
-                let answer = if context::acknowledgement(answer) {
-                    ""
-                } else {
-                    answer
-                };
-                Some(serde_json::json!({
-                    "request": request.chars().take(384).collect::<String>(),
-                    "answer": answer.chars().take(512).collect::<String>()
-                }))
+                answer
             };
+            Some(serde_json::json!({
+                "request": request.chars().take(384).collect::<String>(),
+                "answer": answer.chars().take(512).collect::<String>()
+            }))
+        };
         let guidance = self.guidance;
         self.clear();
         // "Continue" after an explanation asks for another hint. Keep this
