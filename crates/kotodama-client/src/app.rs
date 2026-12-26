@@ -22,6 +22,7 @@ pub fn input(line: &[u8]) -> anyhow::Result<Option<UserInput>> {
             action_id,
             approved,
         },
+        Command::ToolReply { number, approved } => UserInput::WorkspaceReply { number, approved },
         Command::Stop => UserInput::Stop,
         Command::Listen { on } => UserInput::Listen(on),
         Command::Quit => UserInput::Quit,

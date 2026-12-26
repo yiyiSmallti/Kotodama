@@ -43,6 +43,7 @@ use crate::watch::{Unwatched, Watch};
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub workspace: Option<crate::workspace::Workspace>,
+    pub keep_off_pid: Vec<u32>,
     pub gateway_url: String,
     /// Stream frames fit in this long edge...
     pub max_edge: u32,
@@ -75,6 +76,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             workspace: None,
+            keep_off_pid: Vec::new(),
             gateway_url: "ws://127.0.0.1:7878".into(),
             max_edge: 1280,
             max_pixels: 1280 * 800,
@@ -443,6 +445,7 @@ pub async fn run(
         takeover: takeover.clone(),
         watch: watch.clone(),
         glide: cfg.glide,
+        keep_off: crate::keep_off::KeepOff::new(cfg.keep_off_pid.clone()),
     };
     let executor = Executor::spawn(make_driver, rig, res_tx)?;
     let mut voice = Voice {

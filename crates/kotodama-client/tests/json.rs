@@ -1,6 +1,7 @@
 //! The app at one end of the client, a gateway we can question at the other.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -31,11 +32,17 @@ impl Drop for Client {
 }
 
 impl Client {
-    fn start(url: &str, auth: bool) -> Self {
+    fn start(url: &str, auth: bool, workspace: Option<&Path>) -> Self {
         let log = tempfile::NamedTempFile::new().unwrap();
         let config = tempfile::NamedTempFile::new().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_kotodama"));
         command.env_remove("KOTODAMA_TOKEN");
+        if let Some(root) = workspace {
+            command
+                .arg("--workspace")
+                .arg(root)
+                .arg("--workspace-write");
+        }
         if auth {
             command
                 .env("KOTODAMA_TOKEN", TOKEN)
@@ -45,6 +52,10 @@ impl Client {
             .args([
                 "--json",
                 "--quit-on-eof",
+                "--keep-off-pid",
+                "7",
+                "--keep-off-pid",
+                "8",
                 "--screen",
                 "synthetic",
                 "--dry-run",
@@ -146,14 +157,27 @@ async fn read(ws: &mut Ws) -> ClientMsg {
 }
 
 async fn connected() -> (Client, Ws) {
+    connect(None).await
+}
+
+async fn connect(workspace: Option<&Path>) -> (Client, Ws) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = Client::start(&format!("ws://{}", listener.local_addr().unwrap()), false);
+    let client = Client::start(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        false,
+        workspace,
+    );
     let (tcp, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     let mut ws = timeout(WAIT, tokio_tungstenite::accept_async(tcp))
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(read(&mut ws).await, ClientMsg::Hello { .. }));
+    if workspace.is_some() {
+        assert!(
+            matches!(read(&mut ws).await, ClientMsg::WorkspaceTools { tools } if tools.contains(&"write".into()))
+        );
+    }
     send(
         &mut ws,
         GatewayMsg::Welcome {
@@ -350,7 +374,11 @@ async fn actions_report_work_and_results() {
 #[tokio::test]
 async fn bearer_is_sent_but_never_logged_even_at_trace() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::start(&format!("ws://{}", listener.local_addr().unwrap()), true);
+    let mut client = Client::start(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        true,
+        None,
+    );
     client.ready();
     let (tcp, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     let deny = |req: &Request, _: Response| {
@@ -389,5 +417,112 @@ async fn quitting_reports_the_last_cancellation_before_ended() {
     assert_eq!(result["type"], "action_result");
     assert_eq!(result["status"], "cancelled");
     assert_eq!(client.event(), json!({"type":"working","on":false}));
+    client.finish();
+}
+
+async fn ask_to_write(ws: &mut Ws, client: &Client, root: &Path, number: u64) {
+    let args = json!({"path":"test","content":"一\n二"});
+    send(
+        ws,
+        GatewayMsg::WorkspaceCall {
+            req_id: number.to_string(),
+            name: "write".into(),
+            args: args.clone(),
+            after_interrupt: 0,
+        },
+    )
+    .await;
+    assert_eq!(
+        client.event(),
+        json!({"type":"tool_confirm","number":number,
+        "name":"write","args":args,"root":root.canonicalize().unwrap(),"timeout_s":30})
+    );
+}
+
+#[tokio::test]
+async fn tool_replies_are_numbered_and_count_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut client, mut ws) = connect(Some(tmp.path())).await;
+    for (number, approved) in [(1, false), (2, true)] {
+        ask_to_write(&mut ws, &client, tmp.path(), number).await;
+        for (n, yes) in [
+            (number - 1, !approved),
+            (number + 1, !approved),
+            (number, approved),
+            (number, !approved),
+        ] {
+            client.command(json!({"type":"tool_reply","number":n,"approved":yes}));
+        }
+        assert_eq!(
+            client.event(),
+            json!({"type":"tool_settled","number":number})
+        );
+        let ClientMsg::WorkspaceResult { req_id, result } = read(&mut ws).await else {
+            panic!()
+        };
+        assert_eq!(req_id, number.to_string());
+        if approved {
+            assert_eq!(result, json!({"dry_run":true}));
+        } else {
+            assert!(result["error"].is_string());
+        }
+    }
+    client.command(json!({"type":"quit"}));
+    client.finish();
+    assert!(!tmp.path().join("test").exists());
+}
+
+#[tokio::test]
+async fn tool_questions_close_on_interrupt_and_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut client, mut ws) = connect(Some(tmp.path())).await;
+    ask_to_write(&mut ws, &client, tmp.path(), 1).await;
+    // A new turn cancels the old one. Even the terminal command is just text.
+    client.command(json!({"type":"say","text":"/allow-tool 1"}));
+    assert!(matches!(read(&mut ws).await,ClientMsg::UserText {text,..} if text=="/allow-tool 1"));
+    assert_eq!(client.event(), json!({"type":"tool_settled","number":1}));
+    ask_to_write(&mut ws, &client, tmp.path(), 2).await;
+    send(
+        &mut ws,
+        GatewayMsg::Cancel {
+            action_ids: vec![],
+            reason: "cut".into(),
+        },
+    )
+    .await;
+    assert_eq!(client.event(), json!({"type":"tool_settled","number":2}));
+    assert_eq!(client.event(), json!({"type":"cancelled","reason":"cut"}));
+    client.command(json!({"type":"tool_reply","number":2,"approved":true}));
+    client.command(json!({"type":"stop"}));
+    assert!(matches!(read(&mut ws).await, ClientMsg::Stop { .. }));
+    ask_to_write(&mut ws, &client, tmp.path(), 3).await;
+    drop(client.child.stdin.take());
+    assert_eq!(client.event(), json!({"type":"tool_settled","number":3}));
+    client.finish();
+}
+
+#[cfg(not(feature = "native"))]
+#[tokio::test]
+async fn keep_off_without_window_apis_fails_closed() {
+    let (mut client, mut ws) = connected().await;
+    send(
+        &mut ws,
+        GatewayMsg::Action {
+            action_id: "a".into(),
+            action: Action::TypeText {
+                text: "test".into(),
+            },
+            frame_seq: None,
+            crop: None,
+        },
+    )
+    .await;
+    assert_eq!(client.event()["type"], "action");
+    assert_eq!(client.event()["type"], "working");
+    let result = client.event();
+    assert_eq!(result["status"], "failed");
+    assert!(result["error"].as_str().unwrap().contains("no window API"));
+    assert_eq!(client.event(), json!({"type":"working","on":false}));
+    client.command(json!({"type":"quit"}));
     client.finish();
 }

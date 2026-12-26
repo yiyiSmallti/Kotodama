@@ -57,7 +57,7 @@ kotodama-overlay = { workspace = true, optional = true }
 device_query = { version = "4", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", features = ["xinput", "xkb", "xtest"], optional = true }
+x11rb = { version = "0.13", features = ["res", "shape", "xinput", "xkb", "xtest"], optional = true }
 # Speaks to input methods. The screen capture needs it for the portals of Wayland anyway.
 zbus = { version = "6", default-features = false, features = ["default-rt", "ibus"], optional = true }
 
@@ -99,6 +99,7 @@ windows-sys = { version = "0.61", features = [
 ], optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 kotodama-gateway.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false }

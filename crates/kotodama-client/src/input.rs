@@ -103,6 +103,8 @@ pub fn is_modifier(k: &str) -> bool {
 
 /// Low-level input operations, in physical screen pixels.
 pub trait InputDriver {
+    /// Drivers that wait or send several events check again just before sending.
+    fn protect(&mut self, _keep_off: crate::keep_off::KeepOff) {}
     /// Only real desktop input drivers can touch the system clipboard.
     fn native_text(&self) -> bool {
         false
@@ -272,6 +274,7 @@ mod native {
     /// (`origin` offset for multi-monitor, `/ scale` for macOS logical points).
     pub struct NativeDriver {
         enigo: Enigo,
+        keep_off: crate::keep_off::KeepOff,
         origin: (i32, i32),
         input_scale: f32,
     }
@@ -288,6 +291,7 @@ mod native {
                 Enigo::new(&settings).context("initialising input (accessibility permission?)")?;
             Ok(Self {
                 enigo,
+                keep_off: Default::default(),
                 origin,
                 input_scale: input_scale.max(0.1),
             })
@@ -350,11 +354,19 @@ mod native {
     }
 
     impl InputDriver for NativeDriver {
+        fn protect(&mut self, keep_off: crate::keep_off::KeepOff) {
+            self.keep_off = keep_off;
+        }
         fn native_text(&self) -> bool {
             true
         }
         fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
             let (x, y) = self.to_os(p);
+            // Enigo maps absolute positions to the primary display on Windows.
+            #[cfg(windows)]
+            if self.keep_off.enabled() {
+                return crate::hand::move_to((x, y));
+            }
             Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)
         }
         fn to_os(&self, p: Point) -> (i32, i32) {
@@ -381,6 +393,9 @@ mod native {
             Ok(())
         }
         fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()> {
+            if dir != Dir::Release {
+                self.keep_off.keyboard()?;
+            }
             Ok(self.enigo.key(Self::map_key(key)?, Self::dir(dir))?)
         }
         fn text(&mut self, s: &str) -> anyhow::Result<usize> {

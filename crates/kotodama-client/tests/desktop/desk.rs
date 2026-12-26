@@ -684,6 +684,7 @@ impl Model {
             takeover: takeover.clone(),
             watch,
             glide,
+            keep_off: Default::default(),
         };
         let (tx, done) = unbounded_channel();
         let hand = hand::open(Realm {

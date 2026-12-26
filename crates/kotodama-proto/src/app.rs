@@ -37,6 +37,10 @@ pub enum Command {
         action_id: String,
         approved: bool,
     },
+    ToolReply {
+        number: u64,
+        approved: bool,
+    },
     Stop,
     Listen {
         on: bool,
@@ -106,6 +110,16 @@ pub enum Event {
     },
     Settled {
         action_id: String,
+    },
+    ToolConfirm {
+        number: u64,
+        name: String,
+        args: serde_json::Value,
+        root: String,
+        timeout_s: u64,
+    },
+    ToolSettled {
+        number: u64,
     },
     Cancelled {
         reason: String,
@@ -229,6 +243,7 @@ mod tests {
     fn commands() {
         for line in [
             r#"{"type":"confirm","action_id":"a","approved":false}"#,
+            r#"{"type":"tool_reply","number":1,"approved":true}"#,
             r#"{"type":"stop"}"#,
             r#"{"type":"listen","on":true}"#,
             r#"{"type":"quit"}"#,
@@ -250,6 +265,8 @@ mod tests {
             r#"{"type":"action_result","action_id":"a","status":"failed","error":"busy"}"#,
             r#"{"type":"confirm","action_id":"b","action":{"type":"type_text","text":"字"},"reason":"r","question":"输入「字」？","yes":"输入","no":"不输"}"#,
             r#"{"type":"settled","action_id":"b"}"#,
+            r#"{"type":"tool_confirm","number":1,"name":"write","args":{"path":"a","content":"b"},"root":"desk","timeout_s":30}"#,
+            r#"{"type":"tool_settled","number":1}"#,
             r#"{"type":"cancelled","reason":"stop"}"#,
             r#"{"type":"turn_done"}"#,
             r#"{"type":"stopped","by":"escape"}"#,

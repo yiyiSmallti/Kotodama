@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
+use kotodama_proto::app::{Event, Events};
 use serde_json::{json, Value};
 
+const APPROVAL: Duration = Duration::from_secs(30);
 const OUTPUT: usize = 16 * 1024;
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 
@@ -19,6 +21,8 @@ pub struct Workspace {
     root: PathBuf,
     write: bool,
     shell: bool,
+    pub dry_run: bool,
+    pub events: Events,
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -64,7 +68,13 @@ impl Workspace {
     pub fn new(root: &Path, write: bool, shell: bool) -> Result<Self> {
         let root = root.canonicalize()?;
         ensure!(root.is_dir(), "workspace must be a directory");
-        Ok(Self { root, write, shell })
+        Ok(Self {
+            root,
+            write,
+            shell,
+            dry_run: false,
+            events: Events::default(),
+        })
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -113,6 +123,9 @@ impl Workspace {
     pub(crate) fn run(&self, name: &str, args: &Value, cancel: &AtomicBool) -> Result<Value> {
         check(cancel)?;
         ensure!(self.names().iter().any(|n| n == name), "tool disabled");
+        if self.dry_run {
+            return Ok(json!({"dry_run":true}));
+        }
         let dir = || {
             if args.get("path").is_some() {
                 arg(args, "path")
@@ -353,7 +366,13 @@ fn capture(mut reader: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<
 pub(crate) struct Requests {
     next: u64,
     active: Option<(String, Arc<AtomicBool>)>,
-    approval: Option<tokio::sync::oneshot::Sender<bool>>,
+    approval: Option<Approval>,
+}
+
+struct Approval {
+    reply: tokio::sync::oneshot::Sender<bool>,
+    until: tokio::time::Instant,
+    events: Events,
 }
 
 impl Requests {
@@ -361,13 +380,22 @@ impl Requests {
         if let Some((_, flag)) = self.active.take() {
             flag.store(true, Ordering::Release);
         }
-        self.approval = None;
+        self.settle();
+    }
+
+    fn settle(&mut self) -> Option<Approval> {
+        let ask = self.approval.take()?;
+        ask.events.send(Event::ToolSettled { number: self.next });
+        Some(ask)
     }
 
     pub fn answer(&mut self, number: u64, yes: bool) {
         if number == self.next {
-            if let Some(tx) = self.approval.take() {
-                let _ = tx.send(yes);
+            if let Some(ask) = self.settle() {
+                // The timeout task may not have run yet.
+                if tokio::time::Instant::now() < ask.until {
+                    let _ = ask.reply.send(yes);
+                }
             }
         }
     }
@@ -379,7 +407,7 @@ impl Requests {
             .is_some_and(|(pending, _)| pending == id)
         {
             self.active = None;
-            self.approval = None;
+            self.settle();
             true
         } else {
             false
@@ -406,19 +434,31 @@ impl Requests {
         let ask = if matches!(name.as_str(), "bash" | "powershell" | "edit" | "write") {
             self.next += 1;
             let (tx, rx) = tokio::sync::oneshot::channel();
-            self.approval = Some(tx);
+            let until = tokio::time::Instant::now() + APPROVAL;
+            let events = workspace.events.clone();
+            if events.enabled() {
+                events.send(Event::ToolConfirm {
+                    number: self.next,
+                    name: name.clone(),
+                    args: args.clone(),
+                    root: workspace.root.display().to_string(),
+                    timeout_s: APPROVAL.as_secs(),
+                });
+            }
+            self.approval = Some(Approval {
+                reply: tx,
+                until,
+                events,
+            });
             eprintln!("LOCAL approval required for {name} in {:?}: {args}\nShell commands have full user permissions. Type /allow-tool {} or /deny-tool {} within 30 s.",workspace.root,self.next,self.next);
-            Some(rx)
+            Some((rx, until))
         } else {
             None
         };
         let workspace = workspace.clone();
         tokio::spawn(async move {
-            if let Some(rx) = ask {
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(30), rx).await,
-                    Ok(Ok(true))
-                ) {
+            if let Some((rx, until)) = ask {
+                if !matches!(tokio::time::timeout_at(until, rx).await, Ok(Ok(true))) {
                     let _ =
                         results.send((id, json!({"error":"local approval declined or expired"})));
                     return;
@@ -540,6 +580,27 @@ mod tests {
         assert_eq!(data["stdout"], "abc");
         assert_eq!(data["stderr"], "def");
         assert_eq!(data["exit_code"], 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_approval_cannot_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(tmp.path(), true, false).unwrap();
+        let mut req = Requests::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for (number, id) in [(1, "a"), (2, "b")] {
+            let args = json!({"path":"test","content":"late"});
+            assert!(req.start(&ws, id.into(), "write".into(), args, tx.clone()));
+            tokio::time::advance(APPROVAL).await;
+            if number == 2 {
+                req.answer(number, true);
+            }
+            let (id, data) = rx.recv().await.unwrap();
+            assert!(data["error"].is_string());
+            assert!(req.finish(&id));
+            assert!(req.approval.is_none());
+        }
+        assert!(!tmp.path().join("test").exists());
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 #[derive(Parser, Debug)]
 #[command(name = "kotodama", version)]
 struct Args {
-    /// Expose read, ls, find and grep on a trusted desktop directory (live mode only).
+    /// Offer tools on a trusted directory. JSON dry runs only rehearse approvals.
     #[arg(long)]
     workspace: Option<PathBuf>,
     /// Offer write and edit, requiring local approval on stdin for each request.
@@ -56,6 +56,9 @@ struct Args {
     /// Actually click and press keys. Without it, actions are only logged.
     #[arg(long, conflicts_with = "dry_run")]
     live: bool,
+    /// Refuse input to this process's windows. May be given more than once.
+    #[arg(long, value_name = "PID", value_parser = clap::value_parser!(u32).range(1..))]
+    keep_off_pid: Vec<u32>,
     /// Whose pointer the model uses [default: virtual].
     #[arg(long, value_enum)]
     mouse: Option<Mouse>,
@@ -567,13 +570,18 @@ fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()
     let mut screen = open_screen(&args)?;
     let stage = open_overlay(&args, &mut screen)?;
     let mut cfg = args.client_config();
+    cfg.keep_off_pid = cli.keep_off_pid;
     if let Some(root) = &cli.workspace {
-        anyhow::ensure!(args.live, "workspace access requires live mode");
-        cfg.workspace = Some(kotodama_client::workspace::Workspace::new(
+        // The app can rehearse approvals too. Only live sessions may run tools.
+        anyhow::ensure!(args.live || cli.json, "workspace access requires live mode");
+        let mut workspace = kotodama_client::workspace::Workspace::new(
             root,
             cli.workspace_write,
             cli.workspace_shell,
-        )?);
+        )?;
+        workspace.dry_run = !args.live;
+        workspace.events = events.clone();
+        cfg.workspace = Some(workspace);
     }
     let geometry = cfg.geometry(screen.source.size());
     let start = match &stage {

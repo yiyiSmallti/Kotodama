@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use kotodama_media::SessionClock;
 use kotodama_proto::{
     Action, ActionResult, ActionStatus, CropInfo, MouseButton, Point, ScrollDirection,
@@ -26,6 +27,7 @@ use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
 use crate::input::{is_modifier, parse_combo, Dir, InputDriver, User};
+use crate::keep_off::KeepOff;
 use crate::takeover::Takeover;
 use crate::watch::Watch;
 
@@ -90,6 +92,7 @@ pub struct Rig {
     /// The pointer glides to its target, for the user to follow, instead of
     /// being there at once.
     pub glide: bool,
+    pub keep_off: KeepOff,
 }
 
 impl Rig {
@@ -196,6 +199,56 @@ impl Glide {
     }
 }
 
+struct HeldButton {
+    button: MouseButton,
+    from: Option<Point>,
+}
+
+fn target(driver: &mut dyn InputDriver, rig: &Rig) -> anyhow::Result<Point> {
+    let p = driver
+        .cursor()
+        .context("cannot locate mouse target")?
+        .context("unknown mouse position")?;
+    rig.keep_off.mouse(driver.to_os(p))?;
+    Ok(p)
+}
+
+/// A window may have come up under a held button, even during cancellation.
+/// Try the press point first, then the corners. Never leave the button down.
+fn let_go(driver: &mut dyn InputDriver, rig: &Rig, held: HeldButton) -> anyhow::Result<()> {
+    let mut safe = Ok(());
+    if let Some(from) = held.from {
+        safe = target(driver, rig).map(|_| ());
+        if safe.is_err() {
+            let size = rig.geometry.screen;
+            let (x, y) = (size.width as i32 - 1, size.height as i32 - 1);
+            let places = [
+                from,
+                Point::new(0, 0),
+                Point::new(x, 0),
+                Point::new(0, y),
+                Point::new(x, y),
+            ];
+            let mut found = false;
+            for p in places {
+                if rig.keep_off.mouse(driver.to_os(p)).is_ok()
+                    && driver.move_to(p).is_ok()
+                    && target(driver, rig).is_ok()
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                // If the window server stopped answering, retreat to where we pressed.
+                let _ = driver.move_to(from);
+            }
+        }
+    }
+    driver.button(held.button, Dir::Release)?;
+    safe
+}
+
 struct Ctx<'a> {
     driver: &'a mut dyn InputDriver,
     rig: &'a Rig,
@@ -209,7 +262,7 @@ struct Ctx<'a> {
     /// Where this job put the pointer.
     at: Option<Point>,
     /// The mouse button that the model pressed and has not let go.
-    down: &'a mut Option<MouseButton>,
+    down: &'a mut Option<HeldButton>,
 }
 
 impl Ctx<'_> {
@@ -304,8 +357,24 @@ impl Ctx<'_> {
         }
     }
 
+    fn allowed(&self, p: Point) -> anyhow::Result<()> {
+        if self.rig.keep_off.enabled() {
+            self.rig.keep_off.mouse(self.driver.to_os(p))?;
+        }
+        Ok(())
+    }
+
+    fn pointer(&mut self) -> anyhow::Result<Option<Point>> {
+        self.rig
+            .keep_off
+            .enabled()
+            .then(|| target(self.driver, self.rig))
+            .transpose()
+    }
+
     /// Puts the pointer there.
     fn go(&mut self, to: Point) -> anyhow::Result<()> {
+        self.allowed(to)?;
         if self.rig.glide {
             if let Some(from) = self.driver.cursor()?.filter(|p| *p != to) {
                 let way = Glide::new(from, to);
@@ -319,11 +388,15 @@ impl Ctx<'_> {
                         anyhow::bail!("cancelled while moving the pointer");
                     }
                     let p = way.at(t);
+                    if self.down.is_some() {
+                        self.allowed(p)?;
+                    }
                     self.driver.pass(p)?;
                     self.rig.watch.moved(p);
                     self.driver.rest(self.user());
                     std::thread::sleep(STEP);
                 }
+                self.allowed(to)?;
             }
         }
         self.driver.move_to(to)?;
@@ -375,15 +448,31 @@ impl Ctx<'_> {
             if let Some(p) = at {
                 c.rig.watch.pressed(p);
             }
-            c.driver.click(b, count)
+            if !c.rig.keep_off.enabled() {
+                return c.driver.click(b, count);
+            }
+            for _ in 0..count {
+                c.check()?;
+                c.pointer()?;
+                c.driver.click(b, 1)?;
+            }
+            Ok(())
         })
     }
 
     fn press(&mut self, b: MouseButton) -> anyhow::Result<()> {
         self.free()?;
         self.clear(|c, at| {
-            *c.down = Some(b);
-            c.driver.button(b, Dir::Press)?;
+            let from = c.pointer()?;
+            anyhow::ensure!(
+                from.is_none() || c.down.is_none(),
+                "already holding a mouse button"
+            );
+            let pressed = c.driver.button(b, Dir::Press);
+            if pressed.is_ok() || from.is_none() {
+                *c.down = Some(HeldButton { button: b, from });
+            }
+            pressed?;
             if let Some(p) = at {
                 c.rig.watch.pressed(p);
             }
@@ -394,10 +483,13 @@ impl Ctx<'_> {
     fn release(&mut self, b: MouseButton) -> anyhow::Result<()> {
         // Whatever happens, the button must not stay down. The way is clear for long enough.
         let way = self.clear(|_, _| Ok(()));
-        if *self.down == Some(b) {
-            *self.down = None;
+        if let Some(held) = self.down.take_if(|h| h.button == b) {
+            let_go(self.driver, self.rig, held)?;
+        } else {
+            // A stray mouse_up is an action, not cleanup.
+            self.pointer()?;
+            self.driver.button(b, Dir::Release)?;
         }
-        self.driver.button(b, Dir::Release)?;
         way
     }
 
@@ -409,7 +501,12 @@ impl Ctx<'_> {
         let mut pressed = Vec::new();
         let mut res = Ok(());
         for k in keys {
-            match self.driver.key(k, Dir::Press) {
+            match self
+                .rig
+                .keep_off
+                .keyboard()
+                .and_then(|_| self.driver.key(k, Dir::Press))
+            {
                 Ok(()) => pressed.push(k.clone()),
                 Err(e) => {
                     res = Err(e);
@@ -436,6 +533,9 @@ impl Ctx<'_> {
         mods: &[String],
         f: impl FnOnce(&mut Self) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        if !mods.is_empty() {
+            self.pointer()?;
+        }
         if !self.driver.with(mods)? {
             return self.with_keys(mods, f);
         }
@@ -468,7 +568,11 @@ impl Ctx<'_> {
         let mut res = Ok(());
         for i in 1..=steps {
             let p = Point::new(a.x + (b.x - a.x) * i / steps, a.y + (b.y - a.y) * i / steps);
-            if let Err(e) = self.driver.move_to(p) {
+            if self.rig.keep_off.enabled() && self.cancelled() {
+                res = Err(anyhow::anyhow!("cancelled while dragging"));
+                break;
+            }
+            if let Err(e) = self.allowed(p).and_then(|_| self.driver.move_to(p)) {
                 res = Err(e);
                 break;
             }
@@ -513,6 +617,7 @@ impl Ctx<'_> {
             } => {
                 let (a, b) = (self.map(*from), self.map(*to));
                 let mods = Self::mods(modifiers)?;
+                self.allowed(b)?;
                 self.go(a)?;
                 self.my_turn()?;
                 self.with_mods(&mods, |c| c.drag(a, b))
@@ -534,15 +639,27 @@ impl Ctx<'_> {
                 };
                 self.my_turn()?;
                 self.free()?;
-                self.clear(|c, _| c.driver.scroll(dx, dy))
+                self.clear(|c, _| {
+                    if !c.rig.keep_off.enabled() {
+                        return c.driver.scroll(dx, dy);
+                    }
+                    for _ in 0..n {
+                        c.check()?;
+                        c.pointer()?;
+                        c.driver.scroll(dx.signum(), dy.signum())?;
+                    }
+                    Ok(())
+                })
             }
             Action::TypeText { text } => {
                 self.keyboard()?;
                 #[cfg(all(feature = "native", target_os = "linux"))]
                 if self.driver.native_text() {
+                    self.rig.keep_off.keyboard()?;
                     if let Some(mods) = crate::clipboard::stage(text)? {
                         self.check()?;
                         self.rig.watch.typed();
+                        self.rig.keep_off.keyboard()?;
                         anyhow::ensure!(
                             self.driver.chord(&mods, &["v".into()])?,
                             "keyboard taken over before paste"
@@ -557,7 +674,13 @@ impl Ctx<'_> {
                         anyhow::bail!("cancelled while typing");
                     }
                     self.rig.watch.typed();
-                    let next: String = chars[done..].iter().take(TEXT_CHUNK).collect();
+                    let chunk = if self.rig.keep_off.enabled() {
+                        1
+                    } else {
+                        TEXT_CHUNK
+                    };
+                    let next: String = chars[done..].iter().take(chunk).collect();
+                    self.rig.keep_off.keyboard()?;
                     match self.driver.text(&next)? {
                         0 => self.share_keyboard()?,
                         n => (done, self.since) = (done + n, None),
@@ -576,6 +699,7 @@ impl Ctx<'_> {
                         anyhow::bail!("cancelled");
                     }
                     self.rig.watch.typed();
+                    self.rig.keep_off.keyboard()?;
                     if self.driver.chord(&mods, &rest)? {
                         (left, self.since) = (left - 1, None);
                     } else {
@@ -593,6 +717,7 @@ impl Ctx<'_> {
                     let (start, begun) = (Instant::now(), c.rig.clock.now_us());
                     let on = |c: &Self| !c.cancelled() && !c.rig.takeover.stirred(begun);
                     while start.elapsed() < d && on(c) {
+                        c.rig.keep_off.keyboard()?;
                         c.driver.rest(c.user());
                         std::thread::sleep(LOOK.min(d));
                     }
@@ -737,14 +862,14 @@ struct Hands {
     driver: Marked,
     rig: Rig,
     epoch: Arc<AtomicU64>,
-    down: Option<MouseButton>,
+    down: Option<HeldButton>,
 }
 
 impl Hands {
     fn let_go(&mut self) {
-        if let Some(b) = self.down.take() {
-            if let Err(e) = self.driver.button(b, Dir::Release) {
-                warn!("failed to release the {b:?} button: {e}");
+        if let Some(held) = self.down.take() {
+            if let Err(e) = let_go(&mut self.driver, &self.rig, held) {
+                warn!("releasing the mouse button: {e}");
             }
         }
         self.driver.leave();
@@ -770,6 +895,9 @@ impl Hands {
         };
         let res = may.and_then(|_| ctx.run(&job.action));
         let cancelled = ctx.cancelled();
+        if res.is_err() && self.rig.keep_off.enabled() && self.down.is_some() {
+            self.let_go();
+        }
         if !idle {
             self.driver.end();
         }
@@ -811,7 +939,10 @@ impl Executor {
             .name("executor".into())
             .spawn(move || {
                 let mut hands = match make_driver() {
-                    Ok(inner) => {
+                    Ok(mut inner) => {
+                        if rig.keep_off.enabled() {
+                            inner.protect(rig.keep_off.clone());
+                        }
                         let _ = ready_tx.send(Ok(()));
                         Hands {
                             driver: Marked {
@@ -961,6 +1092,9 @@ mod tests {
     /// Driver that shares its log with the test.
     struct Shared(Arc<Mutex<DryRunDriver>>);
     impl InputDriver for Shared {
+        fn to_os(&self, p: Point) -> (i32, i32) {
+            (p.x / 2 - 100, p.y / 2 + 40)
+        }
         fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
             self.0.lock().unwrap().move_to(p)
         }
@@ -997,11 +1131,16 @@ mod tests {
     );
 
     fn setup() -> Setup {
+        setup_with(|_, _| {})
+    }
+
+    fn setup_with(init: impl FnOnce(&mut Rig, &Arc<Mutex<DryRunDriver>>)) -> Setup {
         let log = Arc::new(Mutex::new(DryRunDriver::new(false)));
         let l2 = log.clone();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let hint = Arc::new(FrameHint::default());
-        let rig = rig(hint.clone(), Arc::new(Unwatched), false);
+        let mut rig = rig(hint.clone(), Arc::new(Unwatched), false);
+        init(&mut rig, &log);
         let ex = Executor::spawn(
             move || Ok(Box::new(Shared(l2)) as Box<dyn InputDriver>),
             rig,
@@ -1019,6 +1158,233 @@ mod tests {
             takeover: Arc::new(Takeover::default()),
             watch,
             glide,
+            keep_off: Default::default(),
+        }
+    }
+
+    mod keep_off {
+        use super::*;
+        use crate::keep_off::Windows;
+
+        type At = Option<(i32, i32)>;
+        struct Fake<F>(Arc<Mutex<DryRunDriver>>, F);
+        impl<F> Windows for Fake<F>
+        where
+            F: Fn(&DryRunDriver, At) -> anyhow::Result<Vec<u32>> + Send + Sync,
+        {
+            fn at(&self, at: (i32, i32)) -> anyhow::Result<Vec<u32>> {
+                (self.1)(&self.0.lock().unwrap(), Some(at))
+            }
+            fn focused(&self) -> anyhow::Result<Vec<u32>> {
+                (self.1)(&self.0.lock().unwrap(), None)
+            }
+        }
+
+        fn desk(
+            pids: &[u32],
+            glide: bool,
+            who: impl Fn(&DryRunDriver, At) -> anyhow::Result<Vec<u32>> + Send + Sync + 'static,
+        ) -> Setup {
+            setup_with(|rig, log| {
+                log.lock().unwrap().pos = Some(Point::new(10, 20));
+                rig.keep_off = KeepOff::fake(pids, Fake(log.clone(), who));
+                rig.glide = glide;
+            })
+        }
+
+        fn click(at: Option<Point>) -> Action {
+            Action::Click {
+                at,
+                button: MouseButton::Left,
+                count: 2,
+                modifiers: vec![],
+            }
+        }
+
+        fn drag() -> Action {
+            Action::Drag {
+                from: Point::new(10, 20),
+                to: Point::new(130, 20),
+                modifiers: vec![],
+            }
+        }
+
+        fn scroll() -> Action {
+            Action::Scroll {
+                at: None,
+                direction: ScrollDirection::Up,
+                amount: 3,
+            }
+        }
+
+        fn key() -> Action {
+            Action::Key {
+                combo: "return".into(),
+                repeat: 3,
+            }
+        }
+
+        fn hold() -> Action {
+            Action::HoldKey {
+                combo: "shift+a".into(),
+                duration_ms: 10,
+            }
+        }
+
+        #[tokio::test]
+        async fn nothing_goes_to_a_protected_or_unknown_window() {
+            let button = MouseButton::Left;
+            let to = Point::new(10, 20);
+            for unknown in [false, true] {
+                let (ex, log, mut rx, _) = desk(&[7, 8], false, move |_, at| {
+                    if unknown {
+                        anyhow::bail!("no API")
+                    }
+                    Ok(if at.is_some() { vec![8] } else { vec![1, 7] })
+                });
+                for a in [
+                    click(Some(to)),
+                    click(None),
+                    Action::MouseMove { to },
+                    Action::MouseDown { button },
+                    Action::MouseUp { button },
+                    drag(),
+                    scroll(),
+                    Action::TypeText { text: "x".into() },
+                    key(),
+                    hold(),
+                ] {
+                    ex.submit(a.kind().into(), a, None);
+                    let r = rx.recv().await.unwrap();
+                    assert_eq!(r.status, ActionStatus::Failed, "{r:?}");
+                    let why = if unknown {
+                        "cannot determine"
+                    } else {
+                        "protected PID"
+                    };
+                    assert!(r.error.unwrap().contains(why));
+                    assert!(log.lock().unwrap().log.is_empty());
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn looks_in_os_units_and_accepts_a_known_desktop() {
+            let (ex, log, mut rx, _) = desk(&[7], false, |_, at| {
+                Ok(match at {
+                    Some((-90, 60)) => vec![7],
+                    Some((-80, 60)) => vec![],
+                    _ => vec![2],
+                })
+            });
+            for (action, status) in [
+                (click(Some(Point::new(10, 20))), ActionStatus::Failed),
+                (click(Some(Point::new(20, 20))), ActionStatus::Done),
+                (key(), ActionStatus::Done),
+            ] {
+                ex.submit("a".into(), action, None);
+                assert_eq!(rx.recv().await.unwrap().status, status);
+            }
+            assert_eq!(log.lock().unwrap().log.len(), 6);
+        }
+
+        #[tokio::test]
+        async fn no_option_never_asks() {
+            let (ex, _, mut rx, _) = desk(&[], false, |_, _| panic!("unexpected probe"));
+            for action in [click(None), scroll(), key()] {
+                ex.submit("a".into(), action, None);
+                assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+            }
+        }
+
+        #[tokio::test]
+        async fn stops_between_injections_and_releases_held_keys() {
+            for (action, expected) in [
+                (click(None), vec!["button left click"]),
+                (scroll(), vec!["scroll 0 -1"]),
+                (key(), vec!["key return click"]),
+                (
+                    Action::TypeText {
+                        text: "字".repeat(100),
+                    },
+                    vec!["text 字"],
+                ),
+                (hold(), vec!["key shift press", "key shift release"]),
+            ] {
+                let (ex, log, mut rx, _) = desk(&[7], false, |d, _| {
+                    Ok(vec![if d.log.is_empty() { 2 } else { 7 }])
+                });
+                ex.submit(action.kind().into(), action, None);
+                let r = rx.recv().await.unwrap();
+                assert_eq!(r.status, ActionStatus::Failed, "{r:?}");
+                assert_eq!(log.lock().unwrap().log, expected);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_window_comes_up_during_the_glide() {
+            let (ex, log, mut rx, _) = desk(&[7], true, |d, _| {
+                Ok(vec![if d.pos == Some(Point::new(10, 20)) {
+                    2
+                } else {
+                    7
+                }])
+            });
+            ex.submit("glide".into(), click(Some(Point::new(70, 40))), None);
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Failed);
+            assert!(log.lock().unwrap().log.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_window_comes_up_on_the_way_or_at_the_drop() {
+            for drop in [false, true] {
+                let (ex, log, mut rx, _) = desk(&[7], false, move |d, at| {
+                    let on_way = at == Some((-60, 60));
+                    let covered = d.pos == Some(Point::new(260, 40)) && at == Some((30, 60));
+                    Ok(vec![if (drop && covered) || (!drop && on_way) {
+                        7
+                    } else {
+                        2
+                    }])
+                });
+                ex.submit("drag".into(), drag(), None);
+                assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Failed);
+                let d = log.lock().unwrap();
+                assert_eq!(d.log[1], "button left press");
+                assert_eq!(d.log.last().unwrap(), "button left release");
+                assert_eq!(
+                    d.pos,
+                    Some(if drop {
+                        Point::new(20, 40)
+                    } else {
+                        Point::new(60, 40)
+                    })
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_mouse_down_also_releases_somewhere_safe() {
+            let (ex, log, mut rx, _) = desk(&[7], false, |d, at| {
+                Ok(vec![if !d.log.is_empty() && at == Some((-95, 50)) {
+                    7
+                } else {
+                    2
+                }])
+            });
+            ex.submit(
+                "down".into(),
+                Action::MouseDown {
+                    button: MouseButton::Left,
+                },
+                None,
+            );
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+            ex.quit().await;
+            assert_eq!(
+                log.lock().unwrap().log,
+                ["button left press", "move 0 0", "button left release"]
+            );
         }
     }
 
