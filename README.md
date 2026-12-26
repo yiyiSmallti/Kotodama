@@ -203,6 +203,7 @@ flowchart LR
 | [Python 模型模板](model_server/README.md) | 几行代码写一个模型服务 |
 | [架构与低延迟设计](docs/architecture.md) | 各个 crate 的分工和关键取舍 |
 | [录制与训练数据](docs/training.md) | 录制格式、统计和导出 |
+| [窗口 App 设计](docs/app.md) | App 的结构、JSON 通信和安全规则（开发中） |
 | [开发与发布](docs/development.md) | 从源码运行、测试、打包和签名 |
 
 ## 许可
