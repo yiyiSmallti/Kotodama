@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use kotodama_client::ClientSettings;
-pub use kotodama_client::Screen;
+pub use kotodama_client::{Mouse, Overlay, Screen};
 use kotodama_gateway::GatewaySettings;
 use kotodama_proto::config_file;
 use serde::Deserialize;
@@ -92,6 +92,13 @@ impl File {
         })
     }
 
+    fn check(&self) -> Result<(), Error> {
+        if read(&self.path)? != self.original {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     fn save(&mut self, text: String) -> Result<(), Error> {
         let path = target(&self.path)?;
         let dir = path.parent().ok_or(Error::Settings("missing file name"))?;
@@ -104,9 +111,7 @@ impl File {
             Err(e) => return Err(e.into()),
         }
         tmp.as_file().sync_all()?;
-        if read(&self.path)? != self.original {
-            return Err(Error::Conflict);
-        }
+        self.check()?;
         if self.original.is_some() {
             tmp.persist(path).map_err(|e| e.error)?;
         } else {
@@ -194,20 +199,29 @@ fn parse(text: &str, path: &Path) -> Result<(ClientSettings, GatewaySettings, bo
     resolved
         .safety_policy()
         .map_err(|_| Error::Settings("invalid gateway safety policy or policy_file"))?;
-    let remote = if gateway.model == "mock" {
-        false
-    } else {
-        let bad = || Error::Settings("gateway.model must be mock or a ws:// or wss:// URL");
-        gateway.backend().map_err(|_| bad())?;
-        let url = Url::parse(&gateway.model).map_err(|_| bad())?;
-        match url.host() {
-            Some(Host::Domain(name)) => name.trim_end_matches('.') != "localhost",
-            Some(Host::Ipv4(ip)) => !ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => !ip.is_loopback(),
-            None => return Err(Error::Settings("missing gateway.model host")),
-        }
-    };
+    let remote = remote_model(&gateway.model)?;
     Ok((client, gateway, remote))
+}
+
+/// The editor and the start prompt must agree about where the stream goes.
+pub fn remote_model(model: &str) -> Result<bool, Error> {
+    if model == "mock" {
+        return Ok(false);
+    }
+    let bad = || Error::Settings("gateway.model must be mock or a ws:// or wss:// URL");
+    let rest = model
+        .strip_prefix("ws://")
+        .or_else(|| model.strip_prefix("wss://"))
+        .ok_or_else(bad)?;
+    if rest.starts_with('/') || rest.contains(['#', '\\']) || rest.contains(char::is_whitespace) {
+        return Err(bad());
+    }
+    match Url::parse(model).map_err(|_| bad())?.host() {
+        Some(Host::Domain(name)) => Ok(name.trim_end_matches('.') != "localhost"),
+        Some(Host::Ipv4(ip)) => Ok(!ip.is_loopback()),
+        Some(Host::Ipv6(ip)) => Ok(!ip.is_loopback()),
+        None => Err(bad()),
+    }
 }
 
 impl Settings {
@@ -264,6 +278,7 @@ impl Settings {
 pub struct Preferences {
     pub hotkey: String,
     pub launch_at_login: bool,
+    pub show_main: bool,
     pub window_size: Option<[u32; 2]>,
 }
 
@@ -277,6 +292,7 @@ impl Default for Preferences {
             }
             .into(),
             launch_at_login: false,
+            show_main: true,
             window_size: None,
         }
     }
@@ -307,6 +323,11 @@ impl AppSettings {
         })
     }
 
+    /// Check before writing a related file. Save checks again just before replacing.
+    pub fn check(&self) -> Result<(), Error> {
+        self.file.check()
+    }
+
     pub fn preferences(&self) -> &Preferences {
         &self.preferences
     }
@@ -321,7 +342,10 @@ impl AppSettings {
         }
         let mut text = self.file.text()?.to_owned();
         for (key, value) in edits {
-            if !matches!(*key, "hotkey" | "launch_at_login" | "window_size") {
+            if !matches!(
+                *key,
+                "hotkey" | "launch_at_login" | "show_main" | "window_size"
+            ) {
                 return Err(Error::Settings("unknown app preference"));
             }
             set(&mut text, key, value)?;

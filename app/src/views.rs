@@ -3,25 +3,29 @@ use nsh_base::{ButtonElement, button, input, switch};
 use nsh_core::prelude::*;
 
 use crate::session::{Editor, Start, Ui};
+use crate::settings;
 use crate::words::{self, Page, UNSAFE};
 
-const BACK: AdaptiveColor = AdaptiveColor::rgb(0xf6f6f7, 0x232325);
-const PAPER: AdaptiveColor = AdaptiveColor::rgb(0xffffff, 0x19191b);
-const INK: AdaptiveColor = AdaptiveColor::rgb(0x202124, 0xf0f0f3);
-const MUTED: AdaptiveColor = AdaptiveColor::rgb(0x60636c, 0xb1b3bc);
-const RULE: AdaptiveColor = AdaptiveColor::rgb(0xdcdde1, 0x434348);
-const BLUE: AdaptiveColor = AdaptiveColor::rgb(0x1763c7, 0x79b4ff);
-const WARN: AdaptiveColor = AdaptiveColor::rgb(0xa13418, 0xffab8b);
+pub(crate) const BACK: AdaptiveColor = AdaptiveColor::rgb(0xf6f6f7, 0x232325);
+pub(crate) const PAPER: AdaptiveColor = AdaptiveColor::rgb(0xffffff, 0x19191b);
+pub(crate) const INK: AdaptiveColor = AdaptiveColor::rgb(0x202124, 0xf0f0f3);
+pub(crate) const MUTED: AdaptiveColor = AdaptiveColor::rgb(0x60636c, 0xb1b3bc);
+pub(crate) const RULE: AdaptiveColor = AdaptiveColor::rgb(0xdcdde1, 0x434348);
+pub(crate) const BLUE: AdaptiveColor = AdaptiveColor::rgb(0x1763c7, 0x79b4ff);
+pub(crate) const WARN: AdaptiveColor = AdaptiveColor::rgb(0xa13418, 0xffab8b);
 
-fn label(content: impl IntoReactive<SharedString>) -> Text {
+pub(crate) fn label(content: impl IntoReactive<SharedString>) -> Text {
     text(content).text_color(INK).text_size(px(13.0))
 }
 
-fn row() -> View {
+pub(crate) fn row() -> View {
     view().flex_row().items_center().gap_2()
 }
 
-fn control(title: impl IntoReactive<SharedString>, press: impl Fn() + 'static) -> ButtonElement {
+pub(crate) fn control(
+    title: impl IntoReactive<SharedString>,
+    press: impl Fn() + 'static,
+) -> ButtonElement {
     button()
         .on_press(press)
         .items_center()
@@ -39,7 +43,7 @@ fn control(title: impl IntoReactive<SharedString>, press: impl Fn() + 'static) -
         .child(label(title).text_center())
 }
 
-fn status(ui: Ui) -> impl IntoElement {
+fn status(ui: Ui) -> View {
     view()
         .gap_1()
         .child(
@@ -70,7 +74,7 @@ fn status(ui: Ui) -> impl IntoElement {
                 })),
         )
         .child(when(
-            move || ui.safety.get().allow_all,
+            move || ui.unsafe_all(),
             || label(UNSAFE).text_color(WARN),
         ))
 }
@@ -311,39 +315,11 @@ fn history(ui: Ui, page: Signal<Page>) -> impl IntoElement {
     )
 }
 
-fn permissions(ui: Ui) -> impl IntoElement {
-    let denied = computed(move || ui.state.get().permissions.clone());
-    dynamic(move || {
-        let p = denied.get();
-        [
-            (p.screen, "屏幕录制", "ScreenCapture"),
-            (p.accessibility, "辅助功能", "Accessibility"),
-            (p.microphone, "麦克风", "Microphone"),
-        ]
-        .into_iter()
-        .filter(|(granted, _, _)| *granted == Some(false))
-        .map(|(_, name, pane)| {
-            row()
-                .child(label(format!("未允许{name}")).flex_1())
-                .child(
-                    control("打开系统设置", move || {
-                        let url = format!(
-                            "x-apple.systempreferences:com.apple.preference.security?Privacy_{pane}"
-                        );
-                        spawn(async move {
-                            if !open_url(url).await {
-                                ui.error.set(Some(format!(
-                                    "请在系统设置的「隐私与安全性」中允许{name}"
-                                )));
-                            }
-                        });
-                    })
-                    .accessibility_label(format!("打开{name}设置")),
-                )
-                .into_element()
-        })
-        .collect::<Vec<_>>()
-    })
+fn needs_permission(ui: Ui) -> bool {
+    let s = ui.state.get();
+    let mut safety = ui.running_safety.get();
+    safety.live = s.mode == Mode::Live;
+    crate::permissions::missing(&safety, &s.permissions)
 }
 
 fn questions(ui: Ui) -> impl IntoElement {
@@ -412,10 +388,16 @@ fn questions(ui: Ui) -> impl IntoElement {
                     .child(
                         row()
                             .child(control("拒绝", move || {
-                                ui.session.get().tool_reply(number, false)
+                                ui.session.get().send(Command::ToolReply {
+                                    number,
+                                    approved: false,
+                                })
                             }))
                             .child(control("允许", move || {
-                                ui.session.get().tool_reply(number, true)
+                                ui.session.get().send(Command::ToolReply {
+                                    number,
+                                    approved: true,
+                                })
                             })),
                     )
                     .into_element(),
@@ -435,7 +417,10 @@ pub fn main(ui: Ui) -> impl IntoElement {
         .child(
             row()
                 .justify_between()
-                .child(status(ui))
+                .child(status(ui).flex_1())
+                .child(control("设置…", move || {
+                    settings::show(ui, settings::Page::General)
+                }))
                 .child(control("退出", move || ui.quit())),
         )
         .child(toolbar(ui))
@@ -447,23 +432,34 @@ pub fn main(ui: Ui) -> impl IntoElement {
             error(ui).map(|message| {
                 row()
                     .child(label(message).text_color(WARN).number_of_lines(2).flex_1())
-                    .child(control("查看日志", move || page.set(Page::Logs)))
+                    .child(if ui.blocked.get() {
+                        control("查看权限", move || {
+                            settings::show(ui, settings::Page::Permissions)
+                        })
+                    } else {
+                        control("查看日志", move || page.set(Page::Logs))
+                    })
             })
         }))
         .child(history(ui, page))
         .child(when(
             move || {
                 let s = ui.state.get();
-                let p = &s.permissions;
-                !s.tools.is_empty()
-                    || !s.confirmations.is_empty()
-                    || [p.screen, p.accessibility, p.microphone].contains(&Some(false))
+                !s.tools.is_empty() || !s.confirmations.is_empty() || needs_permission(ui)
             },
             move || {
-                scroll()
-                    .max_h(px(220.0))
-                    .focusable(true)
-                    .child(view().gap_2().child(questions(ui)).child(permissions(ui)))
+                scroll().max_h(px(220.0)).focusable(true).child(
+                    view().gap_2().child(questions(ui)).child(when(
+                        move || needs_permission(ui),
+                        move || {
+                            row()
+                                .child(label("会话缺少权限").text_color(WARN).flex_1())
+                                .child(control("查看权限", move || {
+                                    settings::show(ui, settings::Page::Permissions)
+                                }))
+                        },
+                    )),
+                )
             },
         ))
         .child(composer(ui, Editor::Main))

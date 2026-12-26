@@ -12,7 +12,6 @@ use tokio::sync::mpsc::{self as channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::{sleep_until, timeout, Instant};
 
 use crate::settings::Settings;
-use crate::state::ToolEvent;
 use crate::{Command, Event, Mode, State};
 
 const START: Duration = Duration::from_secs(10);
@@ -40,7 +39,6 @@ impl Programs {
 enum Request {
     Start(Mode),
     Send(Command),
-    ToolReply { number: u64, approved: bool },
 }
 
 /// The last handle closes the command channel, including during startup or backoff.
@@ -90,10 +88,6 @@ impl Session {
 
     pub fn send(&self, command: Command) {
         let _ = self.requests.send(Request::Send(command));
-    }
-
-    pub fn tool_reply(&self, number: u64, approved: bool) {
-        let _ = self.requests.send(Request::ToolReply { number, approved });
     }
 }
 
@@ -253,8 +247,8 @@ impl Worker {
                     match request {
                         None | Some(Request::Send(Command::Quit)) => return Ok(None),
                         Some(Request::Start(_)) => {}
-                        Some(r) if connected.is_some() => self.write(client.as_mut().unwrap(), r).await?,
-                        Some(r @ Request::Send(Command::Say { .. })) => pending.push(r),
+                        Some(Request::Send(cmd)) if connected.is_some() => self.write(client.as_mut().unwrap(), cmd).await?,
+                        Some(Request::Send(cmd @ Command::Say { .. })) => pending.push(cmd),
                         _ => {}
                     }
                     continue;
@@ -310,7 +304,10 @@ impl Worker {
     fn apply(&self, who: &str, output: Output) {
         self.update(|s| match output {
             Output::Log(line) => s.log(format!("{who}: {line}")),
-            Output::Tool(tool) if who == CLIENT => s.tool(tool),
+            Output::Event(Event::Hello { version, .. }) if who == CLIENT => {
+                s.client_version = Some(version);
+            }
+            Output::Event(Event::Hello { version, .. }) => s.gateway_version = Some(version),
             Output::Event(Event::Ended { .. }) => {}
             Output::Event(e)
                 if who == CLIENT
@@ -322,22 +319,15 @@ impl Worker {
         });
     }
 
-    async fn write(&self, child: &mut Child, request: Request) -> Result<(), Failure> {
-        let mut line = match &request {
-            Request::Send(cmd) => serde_json::to_vec(cmd).unwrap(),
-            Request::ToolReply { number, approved } => serde_json::to_vec(&serde_json::json!({
-                "type": "tool_reply", "number": number, "approved": approved,
-            }))
-            .unwrap(),
-            Request::Start(_) => return Ok(()),
-        };
+    async fn write(&self, child: &mut Child, command: Command) -> Result<(), Failure> {
+        let mut line = serde_json::to_vec(&command).unwrap();
         line.push(b'\n');
         let input = child.stdin.as_mut().unwrap();
         timeout(Duration::from_secs(1), input.write_all(&line))
             .await
             .map_err(|_| Failure::Lost("client isn't reading commands".into()))?
             .map_err(|e| Failure::Lost(format!("writing to client: {e}")))?;
-        if let Request::Send(Command::Say { text }) = request {
+        if let Command::Say { text } = command {
             self.update(|s| s.said(text));
         }
         Ok(())
@@ -372,25 +362,34 @@ impl Secrets {
         getrandom::fill(&mut bytes)
             .map_err(|e| Failure::Fatal(format!("OS random source: {e}")))?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let mut redact = Vec::new();
+        let (mut redact, mut passwords) = (Vec::new(), Vec::new());
         // There is no separate API key field. URLs can contain credentials.
         for address in [&settings.gateway().model, &settings.client().gateway] {
             if let Ok(url) = url::Url::parse(address) {
                 redact.push(address.clone());
-                redact.extend(url.password().map(String::from));
+                redact.push(url.as_str().into());
+                redact.push(url.username().into());
+                if url.path() != "/" {
+                    redact.push(url.path().into());
+                }
+                redact.extend(url.query().map(String::from));
                 redact.extend(url.query_pairs().map(|(_, value)| value.into_owned()));
+                // Hiding every "1" or "/ws" would only spoil the log. A password always goes.
+                redact.retain(|part| part.len() >= 6);
+                passwords.extend(url.password().map(String::from));
             }
         }
+        redact.append(&mut passwords);
+        redact.retain(|part| !part.is_empty());
+        redact.sort_by_key(|part| std::cmp::Reverse(part.len()));
+        redact.dedup();
         Ok(Arc::new(Self { token, redact }))
     }
 
     fn clean(&self, line: &str) -> String {
         let mut line = line.replace(&self.token, "[redacted]");
         for secret in &self.redact {
-            // Hiding every "1" would only spoil the log.
-            if secret.len() >= 6 {
-                line = line.replace(secret, "[redacted]");
-            }
+            line = line.replace(secret, "[redacted]");
         }
         line
     }
@@ -399,7 +398,6 @@ impl Secrets {
 enum Output {
     Log(String),
     Event(Event),
-    Tool(ToolEvent),
     Protocol(String),
     Eof,
 }
@@ -461,20 +459,15 @@ async fn read(
             let line = line.replace(&secrets.token, "[redacted]");
             if !hello {
                 match serde_json::from_str::<Event>(&line) {
-                    Ok(Event::Hello {
-                        v: kotodama_proto::app::VERSION,
-                        ..
-                    }) => {
+                    Ok(Event::Hello { v, version }) if v == kotodama_proto::app::VERSION => {
                         hello = true;
-                        continue;
+                        Output::Event(Event::Hello { v, version })
                     }
                     Ok(Event::Hello { v, .. }) => {
                         Output::Protocol(format!("unsupported protocol version {v}"))
                     }
                     _ => Output::Protocol("expected hello".into()),
                 }
-            } else if let Ok(tool) = serde_json::from_str::<ToolEvent>(&line) {
-                Output::Tool(tool)
             } else {
                 match serde_json::from_str(&line) {
                     Ok(Event::Unknown) => continue,
@@ -542,12 +535,40 @@ mod tests {
 {{"type":"ended","error":"{message}"}}"#
         );
         read(events.as_bytes(), CLIENT, true, secrets.clone(), tx).await;
-        for _ in 0..2 {
-            let line = match rx.recv().await.unwrap().1 {
-                Output::Log(line) | Output::Event(Event::Ended { error: Some(line) }) => line,
-                _ => panic!("missing diagnostic"),
-            };
-            assert!(!line.contains(&secrets.token) && !line.contains("-key"));
+        let Output::Log(log) = rx.recv().await.unwrap().1 else {
+            panic!("missing log")
+        };
+        assert!(!log.contains(&secrets.token) && !log.contains("-key"));
+        assert!(matches!(
+            rx.recv().await.unwrap().1,
+            Output::Event(Event::Hello { .. })
+        ));
+        let Output::Event(Event::Ended { error }) = rx.recv().await.unwrap().1 else {
+            panic!("missing ended event")
+        };
+        assert_eq!(error, Some(log));
+    }
+
+    #[test]
+    fn address_parts_are_private_but_not_every_short_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        std::fs::write(
+            &path,
+            "[gateway]\nmodel='wss://someone:xyz@example.org/private?key=foobar&v=1'",
+        )
+        .unwrap();
+        let settings = Settings::load(&path).unwrap();
+        let secrets = Secrets::new(&settings).ok().unwrap();
+        for fragment in [
+            "someone",
+            "xyz",
+            "/private",
+            "foobar",
+            &settings.gateway().model,
+        ] {
+            assert_eq!(secrets.clean(fragment), "[redacted]");
         }
+        assert_eq!(secrets.clean("took 11 ms"), "took 11 ms");
     }
 }

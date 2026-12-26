@@ -1507,6 +1507,7 @@ dependencies = [
 name = "kotodama-app"
 version = "0.1.12"
 dependencies = [
+ "block2",
  "kotodama-app-core",
  "kotodama-proto",
  "nsh-base",
@@ -1514,6 +1515,8 @@ dependencies = [
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "objc2",
+ "tempfile",
  "url",
  "windows-sys 0.61.2",
 ]

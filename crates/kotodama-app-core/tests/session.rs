@@ -78,15 +78,13 @@ impl App {
     }
 
     fn real() -> Self {
-        // Temporary: check and drop the first two arguments until the CLI
-        // has --keep-off-pid. exec keeps the PID we recorded for the test.
+        // exec keeps the PID recorded by script. Forward every argument unchanged.
         let client = format!(
             r#"
 test "$1" = --keep-off-pid
 test "$2" = {}
-shift 2
-test "$3" = --dry-run
-test "$4 $5 $6" = "--json --quit-on-eof --config"
+test "$5" = --dry-run
+test "$6 $7 $8" = "--json --quit-on-eof --config"
 exec '{}' "$@"
 "#,
             process::id(),
@@ -170,6 +168,11 @@ fn talk_to_mock_and_stop() {
     app.stop();
     assert_eq!(s.conversation[0].text, "say hello");
     assert!(s.session_id.is_some());
+    assert_eq!(s.client_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        s.gateway_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(s.retry, 0);
     assert!(app
         .session
@@ -312,7 +315,10 @@ echo 'client quit' >&2
 "#,
     );
     app.wait(|s| s.status() == Status::WaitingForConfirmation);
-    app.session.tool_reply(42, false);
+    app.session.send(Command::ToolReply {
+        number: 42,
+        approved: false,
+    });
     app.wait(|s| s.status() == Status::Idle);
     app.stop();
     let state = app.session.snapshot();

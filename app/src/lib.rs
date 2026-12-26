@@ -1,6 +1,8 @@
 //! Kotodama's desktop windows.
 
+mod permissions;
 mod session;
+mod settings;
 mod views;
 #[cfg(windows)]
 mod windows;
@@ -107,7 +109,7 @@ fn menu(ui: Ui) {
             s.mic_available,
             s.mic_on,
             ui.ending.get(),
-            ui.safety.get().allow_all,
+            ui.unsafe_all(),
         )
     });
     let icon = ImageSrc::svg_markup(
@@ -125,7 +127,7 @@ fn menu(ui: Ui) {
                 .disabled(ending)
                 .on_select(move || {
                     ui.toggle();
-                    if ui.confirm.get().is_some() || ui.error.get().is_some() {
+                    if ui.confirm.get().is_some() {
                         show_main(ui);
                     }
                 }),
@@ -139,7 +141,7 @@ fn menu(ui: Ui) {
                 .on_select(move || ui.mic()),
             MenuItem::separator(),
             MenuItem::new("打开主窗口").on_select(move || show_main(ui)),
-            MenuItem::new("设置…").disabled(true),
+            MenuItem::new("设置…").on_select(move || settings::show(ui, settings::Page::General)),
             MenuItem::separator(),
             MenuItem::new("退出").on_select(move || ui.quit()),
         ]);
@@ -176,12 +178,9 @@ pub fn App() -> impl IntoElement {
         async {}
     });
     menu(ui);
-    let key = ui.prefs.get().hotkey;
-    if !key.is_empty() {
-        let registered = desktop::register_global_shortcut(&key, move || quick(ui));
-        spawn(async move { ui.shortcut_failed.set(!registered.await) });
-    }
-    main_window(ui)
+    let prefs = ui.prefs.get();
+    ui.settings.register(ui, prefs.hotkey);
+    main_window(ui).open(prefs.show_main)
 }
 
 #[cfg(test)]

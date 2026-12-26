@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 
 use kotodama_proto::{Action, ActionStatus};
-use serde::Deserialize;
 
 use crate::{Event, Permission};
 
@@ -35,21 +34,13 @@ pub struct Confirmation {
     pub no: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ToolConfirmation {
     pub number: u64,
     pub name: String,
     pub args: serde_json::Value,
     pub root: String,
     pub timeout_s: u64,
-}
-
-// The workspace tool messages aren't in kotodama-proto::app yet.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum ToolEvent {
-    ToolConfirm(ToolConfirmation),
-    ToolSettled { number: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +76,8 @@ pub struct State {
     phase: Status,
     pub mode: Mode,
     pub retry: usize,
+    pub client_version: Option<String>,
+    pub gateway_version: Option<String>,
     pub session_id: Option<String>,
     pub error: Option<String>,
     pub permissions: Permissions,
@@ -191,16 +184,6 @@ impl State {
         }
     }
 
-    pub(crate) fn tool(&mut self, event: ToolEvent) {
-        match event {
-            ToolEvent::ToolConfirm(tool) => {
-                self.tools.retain(|t| t.number != tool.number);
-                self.tools.push(tool);
-            }
-            ToolEvent::ToolSettled { number } => self.tools.retain(|t| t.number != number),
-        }
-    }
-
     pub(crate) fn event(&mut self, event: Event) {
         match event {
             Event::Connected { session_id } => {
@@ -231,6 +214,23 @@ impl State {
                 });
             }
             Event::Settled { action_id } => self.confirmations.retain(|q| q.action_id != action_id),
+            Event::ToolConfirm {
+                number,
+                name,
+                args,
+                root,
+                timeout_s,
+            } => {
+                self.tools.retain(|t| t.number != number);
+                self.tools.push(ToolConfirmation {
+                    number,
+                    name,
+                    args,
+                    root,
+                    timeout_s,
+                });
+            }
+            Event::ToolSettled { number } => self.tools.retain(|t| t.number != number),
             Event::Action { action_id, action } => push(
                 &mut self.actions,
                 ActionEntry {
@@ -342,17 +342,17 @@ mod tests {
         assert_eq!(s.status(), Status::WaitingForConfirmation);
         event(&mut s, r#"{"type":"settled","action_id":"a"}"#);
         assert_eq!(s.confirmations[0].action_id, "b");
-        s.tool(serde_json::from_str(TOOL).unwrap());
+        event(&mut s, TOOL);
         event(&mut s, r#"{"type":"settled","action_id":"b"}"#);
         assert!(s.confirmations.is_empty());
         assert_eq!(s.tools[0].args["path"], "a");
         assert_eq!(s.status(), Status::WaitingForConfirmation);
-        s.tool(serde_json::from_str(r#"{"type":"tool_settled","number":7}"#).unwrap());
+        event(&mut s, r#"{"type":"tool_settled","number":7}"#);
         assert_eq!(s.status(), Status::Working);
         s.event(Event::Working { on: false });
         assert_eq!(s.status(), Status::Idle);
         s.event(question("c"));
-        s.tool(serde_json::from_str(TOOL).unwrap());
+        event(&mut s, TOOL);
         event(&mut s, r#"{"type":"ended","error":"gone"}"#);
         assert_eq!(s.status(), Status::Failed);
         assert_eq!(s.logs.back().unwrap(), "gone");

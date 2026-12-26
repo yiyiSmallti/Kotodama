@@ -10,6 +10,8 @@ use kotodama_app_core::{Command, Mode, Programs, Session, State, Status};
 use nsh_core::element::desktop::{WindowRef, quit};
 use nsh_core::prelude::*;
 
+use crate::permissions;
+use crate::settings::{self as editor, Form, Page};
 use crate::words::Controls;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,12 +24,13 @@ pub enum Editor {
 pub struct Safety {
     pub live: bool,
     pub screen: bool,
+    pub mic: bool,
     pub allow_all: bool,
     pub remote: Option<String>,
 }
 
 // URLs may carry credentials in the user info, path or query.
-fn destination(model: &str) -> String {
+pub fn destination(model: &str) -> String {
     url::Url::parse(model)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| "远程模型".into())
@@ -36,15 +39,20 @@ fn destination(model: &str) -> String {
 impl Safety {
     fn load(path: &Path) -> Result<Self, settings::Error> {
         let file = Settings::load(path)?;
+        Ok(Self::from_file(&file))
+    }
+
+    pub fn from_file(file: &Settings) -> Self {
         let remote = file
             .remote_model()
             .then(|| destination(&file.gateway().model));
-        Ok(Self {
+        Self {
             live: file.client().live,
+            mic: file.client().mic && file.client().audio_file.is_none(),
             screen: file.client().screen == Screen::Native,
             allow_all: file.gateway().unsafe_allow_all,
             remote,
-        })
+        }
     }
 
     fn mode(&self, confirmed: bool) -> Option<Mode> {
@@ -102,12 +110,18 @@ impl Pending {
 #[derive(Clone, Copy)]
 pub struct Ui {
     pub session: Stored<Session>,
-    config: Stored<PathBuf>,
+    pub config: Stored<PathBuf>,
+    pub settings: Form,
+    pub restart_needed: Signal<bool>,
+    restarting: Stored<bool>,
+    relaunch: Stored<bool>,
     pub prefs: Stored<Preferences>,
     pub safety: Signal<Safety>,
+    pub running_safety: Stored<Safety>,
     pub state: Signal<Arc<State>>,
     pub controls: Memo<Controls>,
     pub error: Signal<Option<String>>,
+    pub blocked: Signal<bool>,
     pub shortcut_failed: Signal<bool>,
     pub confirm: Signal<Option<Start>>,
     main: Signal<String>,
@@ -135,7 +149,7 @@ fn config_path() -> io::Result<PathBuf> {
 
 impl Ui {
     pub fn new() -> io::Result<Self> {
-        let config = config_path()?;
+        let config = std::path::absolute(config_path()?)?;
         let mut programs = Programs::beside_app()?;
         if let Some(path) = env::var_os("KOTODAMA_CLIENT") {
             programs.client = path.into();
@@ -158,8 +172,13 @@ impl Ui {
         let ui = Self {
             session: stored(session),
             config: stored(config),
+            settings: Form::new(),
+            restart_needed: signal(false),
+            restarting: stored(false),
+            relaunch: stored(false),
             prefs: stored(prefs.map(|p| p.preferences().clone()).unwrap_or_default()),
             safety: signal(safety),
+            running_safety: stored(Safety::default()),
             state,
             controls: computed(move || {
                 let s = state.get();
@@ -171,6 +190,7 @@ impl Ui {
             }),
             error,
             shortcut_failed: signal(false),
+            blocked: signal(false),
             confirm: signal(None),
             main: signal(String::new()),
             quick: signal(String::new()),
@@ -200,6 +220,11 @@ impl Ui {
             Editor::Main => self.main,
             Editor::Quick => self.quick,
         }
+    }
+
+    pub fn unsafe_all(self) -> bool {
+        self.safety.get().allow_all
+            || self.controls.get().running && self.running_safety.get().allow_all
     }
 
     pub fn mode(self) -> Mode {
@@ -240,8 +265,17 @@ impl Ui {
         }
         if stopped {
             self.ending.set(false);
-            if self.quitting.get() {
+            self.restart_needed.set(false);
+            if self.relaunch.get() {
+                nsh_core::element::desktop::restart();
+            } else if self.quitting.get() {
                 quit();
+            } else if self.restarting.replace(false) {
+                // Re-read the file and take the normal confirmation path.
+                self.start(Start::Session, false);
+                if self.confirm.get().is_some() {
+                    crate::show_main(self);
+                }
             }
         }
     }
@@ -300,22 +334,32 @@ impl Ui {
             }
         };
         self.error.set(None);
+        self.blocked.set(false);
         if !controls.running {
             let safety = match Safety::load(&self.config.get()) {
                 Ok(safety) => safety,
                 Err(e) => {
                     self.confirm.set(None);
                     self.error.set(Some(format!("配置有误 · {e}")));
+                    editor::show(self, Page::Advanced);
                     return;
                 }
             };
             let approved =
                 confirmed && self.confirm.get() == Some(request) && safety == self.safety.get();
             self.safety.set(safety.clone());
+            if let Err(message) = permissions::check(&safety) {
+                self.confirm.set(None);
+                self.error.set(Some(message.into()));
+                self.blocked.set(true);
+                editor::show(self, Page::Permissions);
+                return;
+            }
             let Some(mode) = safety.mode(approved) else {
                 self.confirm.set(Some(request));
                 return;
             };
+            self.running_safety.replace(safety);
             self.starting.set(Some(mode));
             session.start(mode);
         }
@@ -336,6 +380,19 @@ impl Ui {
             self.ending.set(true);
             self.session.get().stop();
         }
+    }
+
+    pub fn restart(self) {
+        if self.controls.get().running && !self.ending.get() {
+            self.restarting.replace(true);
+            self.end();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn relaunch(self) {
+        self.relaunch.replace(true);
+        self.quit();
     }
 
     pub fn quit(self) {
