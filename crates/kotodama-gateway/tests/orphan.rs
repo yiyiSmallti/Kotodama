@@ -23,6 +23,7 @@ fn gateway(dir: &Path, addr: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_kotodama-gateway"));
     c.args(["--listen", addr, "--model", "mock", "--config"])
         .arg(config)
+        .env_remove("KOTODAMA_TOKEN")
         .arg("--record")
         .arg(dir.join("sessions"));
     c

@@ -1,3 +1,6 @@
+mod app;
+
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +17,7 @@ use kotodama_client::watch::{Unwatched, Watch};
 use kotodama_client::{
     run, ClientIo, ClientSettings, DriverFactory, Mouse, Overlay, Screen, UserInput,
 };
+use kotodama_proto::app::{Event, Events};
 use kotodama_proto::{GatewayMsg, Point};
 use tokio::sync::mpsc;
 
@@ -101,6 +105,9 @@ struct Args {
     /// The opposite, which is the default.
     #[arg(long, conflicts_with = "no_kill_switch")]
     kill_switch: bool,
+    /// Read commands and write events as one JSON object per line.
+    #[arg(long)]
+    json: bool,
     /// Quit when standard input closes, also with the overlay open. For a program that starts this
     /// one: if it holds the other end of the pipe, its end is ours, too, even if it crashes.
     #[arg(long)]
@@ -348,7 +355,7 @@ fn answer(line: &str) -> Option<bool> {
 }
 
 /// Prints what the gateway says.
-async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>, pending: Arc<Pending>) {
+async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>) {
     while let Some(m) = events.recv().await {
         match m {
             GatewayMsg::Welcome { session_id, .. } => eprintln!(
@@ -377,10 +384,8 @@ async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>, pending: Arc<Pe
                     "CONFIRM {action_id}: {} ({reason}) — approve? [y/N]",
                     serde_json::to_string(&action).unwrap_or_default()
                 );
-                pending.set(Some(action_id));
             }
             GatewayMsg::Cancel { reason, .. } => {
-                pending.set(None);
                 eprintln!("cancelled queued actions ({reason})")
             }
             GatewayMsg::Vad { speaking, .. } => {
@@ -406,42 +411,58 @@ enum Eof {
     QuitForSure,
 }
 
+fn terminal(line: &str, pending: &Pending) -> Option<UserInput> {
+    Some(match line.trim() {
+        "/stop" => UserInput::Stop,
+        "/quit" => UserInput::Quit,
+        l if l.starts_with("/allow-tool ") || l.starts_with("/deny-tool ") => {
+            UserInput::WorkspaceReply {
+                number: l.split_once(' ')?.1.parse().ok()?,
+                approved: l.starts_with("/allow-tool "),
+            }
+        }
+        l => match answer(l).and_then(|a| Some((pending.current()?, a))) {
+            Some((action_id, approved)) => UserInput::Confirm {
+                action_id,
+                approved,
+            },
+            None if l.is_empty() => return None,
+            None => UserInput::Text(l.into()),
+        },
+    })
+}
+
 /// Hears what the user types.
-fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, eof: Eof) {
-    for line in std::io::stdin().lines() {
+fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, eof: Eof, events: Events) {
+    for line in std::io::stdin().lock().split(b'\n') {
         let Ok(line) = line else { break };
-        let line = line.trim();
-        let input = match line {
-            "/stop" => UserInput::Stop,
-            "/quit" => UserInput::Quit,
-            l if l.starts_with("/allow-tool ") || l.starts_with("/deny-tool ") => {
-                let Some(number) = l.split_once(' ').and_then(|(_, n)| n.parse().ok()) else {
+        let input = if events.enabled() {
+            match app::input(&line) {
+                Ok(input) => input,
+                Err(e) => {
+                    events.send(Event::Error {
+                        message: e.to_string(),
+                    });
                     continue;
-                };
-                UserInput::WorkspaceReply {
-                    number,
-                    approved: l.starts_with("/allow-tool "),
                 }
             }
-            l => match answer(l).and_then(|a| Some((pending.take()?, a))) {
-                Some((action_id, approved)) => UserInput::Confirm {
-                    action_id,
-                    approved,
-                },
-                // Anything else is said to the model, which settles the question, too.
-                None if l.is_empty() => continue,
-                None => UserInput::Text(l.into()),
-            },
+        } else {
+            let Ok(line) = std::str::from_utf8(&line) else {
+                break;
+            };
+            terminal(line, &pending)
         };
+        let Some(input) = input else { continue };
         let last = input == UserInput::Quit;
         if user.blocking_send(input).is_err() || last {
             return;
         }
     }
     if eof == Eof::QuitForSure {
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
             std::thread::sleep(LAST_WORDS);
             tracing::warn!("the session does not end; leaving anyway");
+            events.end(Some("session timed out after EOF".into()));
             std::process::exit(1);
         });
     }
@@ -452,15 +473,17 @@ fn listen(user: mpsc::Sender<UserInput>, pending: Arc<Pending>, eof: Eof) {
 
 /// Ends the session in order when somebody presses Ctrl+C, closes the terminal or logs out: the
 /// model may have borrowed something of the user's just then. Whoever insists need not wait.
-fn quit_when_told(user: &mpsc::Sender<UserInput>) {
+fn quit_when_told(user: &mpsc::Sender<UserInput>, events: &Events) {
     macro_rules! on {
         ($signal:expr) => {
             if let Ok(mut signal) = $signal {
                 let user = user.clone();
+                let events = events.clone();
                 tokio::spawn(async move {
                     signal.recv().await;
                     let _ = user.send(UserInput::Quit).await;
                     signal.recv().await;
+                    events.end(Some("interrupted".into()));
                     std::process::exit(130);
                 });
             }
@@ -485,17 +508,48 @@ fn quit_when_told(user: &mpsc::Sender<UserInput>) {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Still single-threaded, even before the native libraries start.
+    let token = unsafe { kotodama_proto::app::take_token() };
     #[cfg(feature = "native")]
     kotodama_client::hand::prepare();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-    let cli = Args::parse();
+    let cli = match Args::try_parse() {
+        Ok(args) => args,
+        // Even help and version text must stay off the event pipe.
+        Err(e) if !e.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
+            eprint!("{e}");
+            return Ok(());
+        }
+        Err(e) => e.exit(),
+    };
+    let mut filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if matches!(token, Ok(Some(_))) {
+        // Tungstenite traces the entire request, even sensitive headers.
+        filter = filter.add_directive("tungstenite::handshake::client=off".parse().unwrap());
+    }
+    let log = tracing_subscriber::fmt().with_env_filter(filter);
+    let events = if cli.json {
+        log.with_writer(std::io::stderr).init();
+        Events::stdout(env!("CARGO_PKG_VERSION"))
+    } else {
+        log.init();
+        Events::default()
+    };
+    let result = token
+        .map_err(anyhow::Error::msg)
+        .and_then(|token| start(cli, &events, token));
+    events.end(result.as_ref().err().map(|e| format!("{e:#}")));
+    result
+}
+
+fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()> {
     let (args, config_path) = settings(&cli)?;
     if cli.print_config {
-        print!("{}", args.to_toml());
+        if cli.json {
+            eprint!("{}", args.to_toml());
+        } else {
+            print!("{}", args.to_toml());
+        }
         return Ok(());
     }
     match &config_path {
@@ -506,6 +560,10 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new().context("starting the runtime")?;
     let _here = rt.enter();
 
+    #[cfg(target_os = "macos")]
+    if cli.json {
+        app::permissions(events);
+    }
     let mut screen = open_screen(&args)?;
     let stage = open_overlay(&args, &mut screen)?;
     let mut cfg = args.client_config();
@@ -545,6 +603,17 @@ fn main() -> anyhow::Result<()> {
         Some(s) => s.watch(geometry, own_pointer, audio.is_some()),
         None => Arc::new(Unwatched),
     };
+    let watch: Arc<dyn Watch> = if cli.json {
+        let app = app::App {
+            island: watch,
+            events: events.clone(),
+            mic: audio.is_some(),
+        };
+        app.listening(true);
+        Arc::new(app)
+    } else {
+        watch
+    };
     let (_speaker, player) = if args.speaker {
         speaker(watch.clone())
     } else {
@@ -569,27 +638,33 @@ fn main() -> anyhow::Result<()> {
 
     let (user, user_rx) = mpsc::channel(64);
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let pending = Arc::new(Pending::default());
-    rt.spawn(report(ev_rx, pending.clone()));
+    let io = ClientIo::new(user_rx, ev_tx);
+    if cli.json {
+        drop(ev_rx);
+    } else {
+        rt.spawn(report(ev_rx));
+    }
     {
         // Reading cannot be interrupted, so nobody waits for this thread.
-        let (user, pending) = (user.clone(), pending.clone());
+        let (user, pending) = (user.clone(), io.pending.clone());
         let eof = match (cli.quit_on_eof, &stage) {
             (true, _) => Eof::QuitForSure,
             (false, None) => Eof::Quit,
             (false, Some(_)) => Eof::Ignore,
         };
-        std::thread::spawn(move || listen(user, pending, eof));
+        let events = events.clone();
+        std::thread::spawn(move || listen(user, pending, eof, events));
     }
-    quit_when_told(&user);
+    quit_when_told(&user, events);
 
     let io = ClientIo {
+        token,
         audio,
         player,
         takeover_probe,
         takeovers: Some(trip_tx),
         watch: watch.clone(),
-        ..ClientIo::new(user_rx, ev_tx)
+        ..io
     };
     let client = rt.spawn(async move {
         let r = run(cfg, screen.source, make_driver, io).await;
@@ -598,11 +673,7 @@ fn main() -> anyhow::Result<()> {
     });
     if let Some(stage) = stage {
         let act = |input: UserInput| {
-            // Somebody may have answered in the terminal just before.
-            let late = matches!(&input, UserInput::Confirm { action_id, .. } if !pending.settle(action_id));
-            if !late {
-                let _ = user.blocking_send(input);
-            }
+            let _ = user.blocking_send(input);
         };
         if let Err(e) = stage.run(act) {
             tracing::warn!("{e:#}; the session goes on in the terminal");

@@ -51,6 +51,8 @@ pub struct Question {
 pub enum Msg {
     /// Whether there is a microphone to listen with.
     Mic(bool),
+    /// A muted microphone can still be switched back on here.
+    Listening(bool),
     /// The person started or stopped to talk.
     Hearing(bool),
     /// Somebody said this. Partial texts hold everything said so far.
@@ -384,6 +386,7 @@ impl Scene {
                 self.has_mic = there;
                 self.listening = there;
             }
+            Msg::Listening(on) => self.listening = self.has_mic && on,
             Msg::Hearing(on) => {
                 self.told = (self.hearing && !on).then_some(now);
                 self.hearing = on;
@@ -1123,6 +1126,17 @@ mod tests {
         assert_eq!(p.click([720.0, 16.0]), None);
         p.run(0.1);
         assert_eq!(*p.s.body(), caption("没接麦克风"));
+    }
+
+    #[test]
+    fn the_next_click_uses_the_setting_from_the_app() {
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Listening(false));
+        assert_eq!(p.click([720.0, 16.0]), Some(Reply::Listen(true)));
+        p.s.tell(Msg::Mic(false));
+        p.s.tell(Msg::Listening(true));
+        assert!(!p.s.listening());
+        assert_eq!(p.click([720.0, 16.0]), None);
     }
 
     #[test]

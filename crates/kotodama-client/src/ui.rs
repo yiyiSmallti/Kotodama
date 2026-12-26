@@ -15,8 +15,12 @@ use crate::UserInput;
 pub struct Pending(Mutex<Option<String>>);
 
 impl Pending {
-    pub fn set(&self, id: Option<String>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    pub fn set(&self, id: Option<String>) -> Option<String> {
+        std::mem::replace(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), id)
+    }
+
+    pub fn current(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn take(&self) -> Option<String> {
@@ -259,7 +263,7 @@ mod shown {
         fn answered(&self, id: &str) {
             self.handle.tell(Msg::Settled(id.into()));
         }
-        fn tripped(&self) {
+        fn tripped(&self, _: crate::takeover::Trip) {
             self.handle.tell(Msg::Taken);
         }
         fn spared(&self) {
@@ -268,6 +272,9 @@ mod shown {
         }
         fn ended(&self) {
             self.handle.tell(Msg::Quit);
+        }
+        fn listening(&self, on: bool) {
+            self.handle.tell(Msg::Listening(on));
         }
         fn mic(&self, level: f32) {
             self.handle.mic(level);

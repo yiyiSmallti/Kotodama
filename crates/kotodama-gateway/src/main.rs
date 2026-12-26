@@ -1,7 +1,9 @@
+use std::io::BufRead;
 use std::path::PathBuf;
 
 use clap::Parser;
-use kotodama_gateway::{serve_until, GatewaySettings};
+use kotodama_gateway::{server::serve_with_token, GatewaySettings};
+use kotodama_proto::app::{Event, Events};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -51,6 +53,9 @@ struct Args {
     /// Delay between outputs of the mock model [default: 30].
     #[arg(long)]
     mock_step_ms: Option<u64>,
+    /// Write events as one JSON object per line.
+    #[arg(long)]
+    json: bool,
     /// Quit when standard input closes. For a program that starts this one: if it holds the other
     /// end of the pipe, its end is ours, too, even if it crashes.
     #[arg(long)]
@@ -58,11 +63,26 @@ struct Args {
 }
 
 /// Waits for the end of standard input.
-async fn eof() {
+async fn eof(events: Events) {
     let (tell, ended) = oneshot::channel();
     // Not with tokio: a read that cannot be interrupted would keep the runtime from shutting down.
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let mut input = std::io::stdin().lock();
+        if events.enabled() {
+            // There are no gateway commands yet. Ignore any future ones.
+            for line in input.split(b'\n') {
+                let Ok(line) = line else { break };
+                if !matches!(serde_json::from_slice::<serde_json::Value>(&line),
+                    Ok(v) if v.get("type").is_some_and(|t| t.is_string()))
+                {
+                    events.send(Event::Error {
+                        message: "expected a JSON object with a type".into(),
+                    });
+                }
+            }
+        } else {
+            let _ = std::io::copy(&mut input, &mut std::io::sink());
+        }
         let _ = tell.send(());
     });
     let _ = ended.await;
@@ -101,34 +121,68 @@ fn settings(args: &Args) -> anyhow::Result<(GatewaySettings, Option<PathBuf>)> {
     Ok((s, path))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-    let args = Args::parse();
+fn main() -> anyhow::Result<()> {
+    // Before Tokio starts its workers.
+    let token = unsafe { kotodama_proto::app::take_token() };
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        // Even help and version text must stay off the event pipe.
+        Err(e) if !e.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
+            eprint!("{e}");
+            return Ok(());
+        }
+        Err(e) => e.exit(),
+    };
+    let log = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+    );
+    let events = if args.json {
+        log.with_writer(std::io::stderr).init();
+        Events::stdout(env!("CARGO_PKG_VERSION"))
+    } else {
+        log.init();
+        Events::default()
+    };
+    let result = token
+        .map_err(anyhow::Error::msg)
+        .and_then(|token| tokio::runtime::Runtime::new()?.block_on(start(args, &events, token)));
+    events.end(result.as_ref().err().map(|e| format!("{e:#}")));
+    result
+}
+
+async fn start(args: Args, events: &Events, token: Option<String>) -> anyhow::Result<()> {
     let (s, path) = settings(&args)?;
     if args.print_config {
-        print!("{}", s.to_toml());
+        if args.json {
+            eprint!("{}", s.to_toml());
+        } else {
+            print!("{}", s.to_toml());
+        }
         return Ok(());
     }
     if let Some(p) = &path {
         tracing::info!("config: {}", p.display());
     }
-    let cfg = s.session_config()?;
+    let mut cfg = s.session_config()?;
+    cfg.events = events.clone();
 
     let listener = TcpListener::bind(&s.listen).await?;
+    if args.json {
+        events.send(Event::Listening {
+            addr: listener.local_addr()?.to_string(),
+        });
+    }
     let stop = async {
+        if args.quit_on_eof || args.json {
+            eof(events.clone()).await;
+        }
         if !args.quit_on_eof {
             std::future::pending::<()>().await;
         }
-        eof().await;
         tracing::info!("standard input closed: stopping");
     };
     tokio::select! {
-        r = serve_until(listener, cfg, stop) => r,
+        r = serve_with_token(listener, cfg, stop, token) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
     }
 }

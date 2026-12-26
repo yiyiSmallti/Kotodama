@@ -6,6 +6,7 @@
 //! * [`geometry`] – screen <-> stream coordinate mapping
 
 pub mod action;
+pub mod app;
 pub mod config_file;
 pub mod control;
 pub mod geometry;

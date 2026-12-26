@@ -1,6 +1,8 @@
 //! Lets a user interface see what happens while it happens.
 
-use kotodama_proto::{GatewayMsg, Point};
+use kotodama_proto::{ActionResult, GatewayMsg, Point};
+
+use crate::takeover::Trip;
 
 /// Hears about everything at the moment it occurs, for whoever shows it.
 ///
@@ -8,6 +10,8 @@ use kotodama_proto::{GatewayMsg, Point};
 /// they must return at once; only [`Watch::make_way`] may take a moment. Points
 /// are pixels of the captured screen.
 pub trait Watch: Send + Sync {
+    /// The microphone was switched here or on the island.
+    fn listening(&self, _on: bool) {}
     /// How loud the user is, 0 to 1.
     fn mic(&self, _level: f32) {}
     /// How loud the model's voice is, and whether it is still talking (it may
@@ -15,6 +19,8 @@ pub trait Watch: Send + Sync {
     fn voice(&self, _level: f32, _sounding: bool) {}
     /// The model has something to do, or nothing left.
     fn working(&self, _on: bool) {}
+    /// A local action finished or was refused.
+    fn result(&self, _result: &ActionResult) {}
     /// The model put the pointer here,
     fn moved(&self, _to: Point) {}
     /// pressed a mouse button here,
@@ -30,13 +36,13 @@ pub trait Watch: Send + Sync {
     fn passed(&self) {}
     /// The gateway says this.
     fn told(&self, _m: &GatewayMsg) {}
-    /// The user typed something for the model,
+    /// The user typed something for the model.
     fn sent(&self) {}
-    /// answered this question,
+    /// This question no longer needs an answer.
     fn answered(&self, _action_id: &str) {}
-    /// or stopped it with the kill switch;
-    fn tripped(&self) {}
-    /// or they pressed Esc, and may have meant something else by it. It takes
+    /// The user stopped it with the kill switch.
+    fn tripped(&self, _trip: Trip) {}
+    /// They pressed Esc, and may have meant something else by it. It takes
     /// a second one to stop the model.
     fn spared(&self) {}
     /// The session is over.

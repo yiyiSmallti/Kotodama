@@ -63,6 +63,7 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "ibu
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2", optional = true }
+objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "CFArray",
@@ -103,7 +104,6 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 tokio-rustls = { version = "0.26", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSApplication",

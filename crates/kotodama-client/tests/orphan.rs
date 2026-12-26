@@ -21,6 +21,7 @@ fn stands_in_for_the_app() {
         .args(["--screen", "synthetic", "--quit-on-eof", "--gateway", &url])
         .arg("--config")
         .arg(config.path())
+        .env_remove("KOTODAMA_TOKEN")
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();

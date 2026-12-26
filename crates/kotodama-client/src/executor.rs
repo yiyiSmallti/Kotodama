@@ -869,6 +869,8 @@ impl Executor {
                         ts_us: hands.rig.clock.now_us(),
                         after_frame_seq: Some(hint.next_seq.load(Ordering::SeqCst)),
                     };
+                    // The network loop may already be shutting down.
+                    hands.rig.watch.result(&r);
                     let sent = results.send(r).is_ok();
                     ld.done();
                     if !sent {
