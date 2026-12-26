@@ -33,6 +33,21 @@ pub enum Status {
     Failed,
 }
 
+/// The executor may go idle between steps. Only TurnDone ends a model turn,
+/// and even that says nothing about whether the user's goal was achieved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turn {
+    #[default]
+    Ready,
+    Waiting,
+    Replying,
+    Ended,
+    Stopped,
+    Interrupted,
+    NeedsUser,
+    Failed,
+}
+
 /// The gateway owns the clock and the allowance. Zero means unlimited.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -101,6 +116,7 @@ pub struct Permissions {
 #[derive(Clone, Debug, Default)]
 pub struct State {
     phase: Status,
+    pub turn: Turn,
     pub mode: Mode,
     pub dock: Dock,
     pub retry: usize,
@@ -133,6 +149,9 @@ pub struct State {
     pub sent: u64,
     pub conversation: VecDeque<Line>,
     pub actions: VecDeque<ActionEntry>,
+    /// Acknowledged interaction steps for this connection. Not a claim that
+    /// the application accepted the change or that the task is complete.
+    pub input_steps: u64,
     pub logs: VecDeque<String>,
 }
 
@@ -176,6 +195,13 @@ impl State {
         match command {
             Command::ContinueBudget => self.budget_paused() && !self.continuing,
             Command::Listen { on: true } => !self.budget_paused() && self.can_listen(),
+            Command::Confirm { action_id, .. } => {
+                !self.budget_paused()
+                    && self.confirmations.iter().any(|q| q.action_id == *action_id)
+            }
+            Command::ToolReply { number, .. } => {
+                !self.budget_paused() && self.tools.iter().any(|t| t.number == *number)
+            }
             Command::Quit | Command::Stop | Command::Listen { on: false } => true,
             _ => !self.budget_paused(),
         }
@@ -189,6 +215,19 @@ impl State {
         } else {
             Status::WaitingForConfirmation
         }
+    }
+
+    /// This only offers a shortcut. It never extends a budget or grants an
+    /// approval. The direct backend rechecks the retained task on receipt.
+    pub fn can_retry_task(&self) -> bool {
+        self.turn == Turn::Failed
+            && self.session_id.is_some()
+            && self.status() == Status::Idle
+            && !self.speaking
+            && self
+                .error
+                .as_deref()
+                .is_some_and(|s| s.starts_with(kotodama_proto::DIRECT_TASK_PAUSED))
     }
 
     pub(crate) fn starting(&mut self, requested: Mode, retry: usize) -> Mode {
@@ -242,6 +281,12 @@ impl State {
         // A write to the client can race a budget pause. Only a gateway
         // acknowledgement changes the mode shown by the UI.
         self.sent += 1;
+        // /clear only removes annotations. It can run during another turn.
+        if text.trim() != "/clear" {
+            self.conversation.retain(|line| line.is_final);
+            self.error = None;
+            self.turn = Turn::Waiting;
+        }
         push(
             &mut self.conversation,
             Line {
@@ -273,6 +318,15 @@ impl State {
     pub(crate) fn event(&mut self, event: Event) {
         if matches!(
             event,
+            Event::Error { .. } | Event::ModelFailed { .. } | Event::TurnDone
+        ) {
+            // A step that was denied, aborted or superseded never becomes
+            // an answer and must not be replaced by another turn's text.
+            self.conversation
+                .retain(|line| line.is_final || line.speaker != Speaker::Model);
+        }
+        if matches!(
+            event,
             Event::Cancelled { .. } | Event::Stopped { .. } | Event::Usage { paused: true, .. }
         ) {
             // Partial transcripts are previews of this turn. Once interrupted,
@@ -292,6 +346,14 @@ impl State {
                 | Event::Permission { granted: false, .. }
         ) {
             self.cancel_mic_resume();
+        }
+        if matches!(&event, Event::Stopped { .. } | Event::Cancelled { .. })
+            && self
+                .error
+                .as_deref()
+                .is_some_and(|s| s.starts_with(kotodama_proto::DIRECT_TASK_PAUSED))
+        {
+            self.error = None;
         }
         match event {
             Event::Preferences {
@@ -352,8 +414,25 @@ impl State {
             Event::Working { on } => {
                 self.phase = if on { Status::Working } else { Status::Idle };
             }
-            Event::UserText { text, is_final } => self.words(Speaker::User, text, is_final),
-            Event::ModelText { text, is_final } => self.words(Speaker::Model, text, is_final),
+            Event::UserText { text, is_final } => {
+                self.error = None;
+                self.turn = Turn::Waiting;
+                self.words(Speaker::User, text, is_final);
+            }
+            Event::ModelText { text, is_final } => {
+                if !matches!(
+                    self.turn,
+                    Turn::Failed | Turn::NeedsUser | Turn::Stopped | Turn::Interrupted
+                ) {
+                    self.turn = Turn::Replying;
+                }
+                self.words(Speaker::Model, text, is_final);
+            }
+            Event::TurnDone => {
+                if matches!(self.turn, Turn::Waiting | Turn::Replying) {
+                    self.turn = Turn::Ended;
+                }
+            }
             Event::Confirm {
                 action_id,
                 action,
@@ -410,25 +489,56 @@ impl State {
                     .rev()
                     .find(|a| a.action_id == action_id)
                 {
+                    if a.status.is_none()
+                        && status == ActionStatus::Done
+                        && !matches!(a.action, Action::Wait { .. } | Action::MouseMove { .. })
+                    {
+                        self.input_steps = self.input_steps.saturating_add(1);
+                    }
                     a.status = Some(status);
                     a.error = error;
                 }
             }
             Event::Mic { available, on } => {
                 self.mic_available = available;
-                self.mic_on = on && !self.budget_paused();
+                self.mic_on = available && on && !self.budget_paused();
+                self.speaking &= self.mic_on;
             }
-            Event::Hearing { speaking } => self.speaking = speaking && !self.budget_paused(),
+            Event::Hearing { speaking } => {
+                self.speaking = self.mic_on && speaking && !self.budget_paused();
+            }
             Event::Permission { name, granted } => match name {
                 Permission::Screen => self.permissions.screen = Some(granted),
                 Permission::Accessibility => self.permissions.accessibility = Some(granted),
-                Permission::Microphone => self.permissions.microphone = Some(granted),
+                Permission::Microphone => {
+                    self.permissions.microphone = Some(granted);
+                    if !granted {
+                        self.speaking = false;
+                    }
+                }
             },
-            Event::Stopped { by } => self.log(format!("stopped by {by:?}")),
+            Event::Stopped { by } => {
+                self.turn = Turn::Stopped;
+                self.log(format!("stopped by {by:?}"));
+            }
             Event::EscapeOnce => self.log("Press Esc again to stop".into()),
-            Event::Cancelled { reason } => self.log(format!("cancelled: {reason}")),
-            Event::Escalated { reason } => self.log(format!("escalated: {reason}")),
+            Event::Cancelled { reason } => {
+                self.turn = match reason.as_str() {
+                    // A typed correction is already in the transcript when
+                    // the gateway cancels the preceding request.
+                    "new_user_text" | "mode_change" => Turn::Waiting,
+                    "barge_in" | "budget" => Turn::Ready,
+                    "user_stop" | "physical_takeover" | "muted" => Turn::Stopped,
+                    _ => Turn::Interrupted,
+                };
+                self.log(format!("cancelled: {reason}"));
+            }
+            Event::Escalated { reason } => {
+                self.turn = Turn::NeedsUser;
+                self.log(format!("escalated: {reason}"));
+            }
             Event::Error { message } | Event::ModelFailed { message } => {
+                self.turn = Turn::Failed;
                 self.continuing = false;
                 self.error = Some(message.clone());
                 self.log(message);
@@ -445,6 +555,121 @@ mod tests {
 
     fn event(state: &mut State, json: &str) {
         state.event(serde_json::from_str(json).unwrap());
+    }
+
+    #[test]
+    fn retry_shortcut_never_grants_budget_or_revives_stopped_work() {
+        let mut s = State::default();
+        s.event(Event::Connected {
+            session_id: "test".into(),
+        });
+        let pause = format!(
+            "{}请检查当前画面后继续。\nTechnical detail",
+            kotodama_proto::DIRECT_TASK_PAUSED
+        );
+        s.event(Event::Error {
+            message: "No permission".into(),
+        });
+        assert!(!s.can_retry_task());
+        s.event(Event::ModelFailed {
+            message: pause.clone(),
+        });
+        s.event(Event::TurnDone);
+        assert!(s.can_retry_task());
+        assert!(s.logs.back().unwrap().contains("Technical detail"));
+        assert!(!kotodama_proto::direct_pause_summary(&pause)
+            .unwrap()
+            .contains("Technical"));
+        s.speaking = true;
+        assert!(!s.can_retry_task());
+        s.speaking = false;
+        event(
+            &mut s,
+            r#"{"type":"usage","elapsed_s":12,"budget_s":12,"actions":1,"paused":true}"#,
+        );
+        assert!(!s.can_retry_task());
+        event(
+            &mut s,
+            r#"{"type":"usage","elapsed_s":12,"budget_s":24,"actions":1,"paused":false}"#,
+        );
+        assert!(s.can_retry_task());
+        s.event(Event::Cancelled {
+            reason: "user_stop".into(),
+        });
+        assert!(!s.can_retry_task());
+        assert!(s.error.is_none());
+        s.event(Event::ModelFailed { message: pause });
+        s.said("新任务".into());
+        assert!(!s.can_retry_task());
+    }
+
+    #[test]
+    fn progress_replaces_previous_step_and_is_not_left_as_a_final_answer() {
+        let mut s = State::default();
+        s.said("prepare".into());
+        for text in ["step one", "step two"] {
+            s.event(Event::ModelText {
+                text: text.into(),
+                is_final: false,
+            });
+        }
+        assert_eq!(s.conversation.len(), 2);
+        assert_eq!(s.conversation.back().unwrap().text, "step two");
+        s.event(Event::TurnDone);
+        assert_eq!(s.conversation.len(), 1);
+        s.event(Event::ModelText {
+            text: "complete".into(),
+            is_final: true,
+        });
+        s.event(Event::TurnDone);
+        assert_eq!(s.conversation.back().unwrap().text, "complete");
+    }
+
+    #[test]
+    fn progress_only_counts_matching_completed_inputs_once() {
+        let mut s = State::default();
+        s.starting(Mode::DryRun, 0);
+        for (id, action, status) in [
+            (
+                "first",
+                Action::TypeText {
+                    text: "short".into(),
+                },
+                ActionStatus::Done,
+            ),
+            (
+                "delay",
+                Action::Wait { duration_ms: 10 },
+                ActionStatus::Done,
+            ),
+            (
+                "rejected",
+                Action::TypeText {
+                    text: "ignored".into(),
+                },
+                ActionStatus::Blocked,
+            ),
+        ] {
+            s.event(Event::Action {
+                action_id: id.into(),
+                action,
+            });
+            for _ in 0..2 {
+                s.event(Event::ActionResult {
+                    action_id: id.into(),
+                    status,
+                    error: None,
+                });
+            }
+        }
+        s.event(Event::ActionResult {
+            action_id: "missing".into(),
+            status: ActionStatus::Done,
+            error: None,
+        });
+        assert_eq!(s.input_steps, 1);
+        s.starting(Mode::DryRun, 1);
+        assert_eq!(s.input_steps, 0);
     }
 
     fn question(id: &str) -> Event {
@@ -714,6 +939,86 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "correction", "updated", "next"]
         );
+    }
+
+    #[test]
+    fn only_the_turn_boundary_ends_a_reply_and_does_not_resolve_an_approval() {
+        let mut s = State::default();
+        event(&mut s, r#"{"type":"connected","session_id":"a"}"#);
+        s.said("看看".into());
+        assert_eq!(s.turn, Turn::Waiting);
+        event(
+            &mut s,
+            r#"{"type":"model_text","text":"先打开","final":true}"#,
+        );
+        s.event(Event::Working { on: true });
+        s.event(Event::Working { on: false });
+        assert_eq!(s.turn, Turn::Replying);
+        s.event(question("a"));
+        let answer = Command::Confirm {
+            action_id: "a".into(),
+            approved: true,
+        };
+        assert!(s.accepts(&answer));
+        s.event(Event::TurnDone);
+        assert_eq!(s.turn, Turn::Ended);
+        assert_eq!(s.status(), Status::WaitingForConfirmation);
+        s.event(Event::Settled {
+            action_id: "a".into(),
+        });
+        assert!(!s.accepts(&answer));
+        event(&mut s, TOOL);
+        let reply = Command::ToolReply {
+            number: 7,
+            approved: false,
+        };
+        assert!(s.accepts(&reply));
+        s.event(Event::ToolSettled { number: 7 });
+        assert!(!s.accepts(&reply));
+    }
+
+    #[test]
+    fn a_late_boundary_cannot_turn_a_stop_or_error_into_a_normal_end() {
+        let mut s = State::default();
+        s.said("one".into());
+        s.event(Event::Cancelled {
+            reason: "user_stop".into(),
+        });
+        s.event(Event::TurnDone);
+        assert_eq!(s.turn, Turn::Stopped);
+        s.said("two".into());
+        s.event(Event::Cancelled {
+            reason: "new_user_text".into(),
+        });
+        assert_eq!(s.turn, Turn::Waiting);
+        s.event(Event::Error {
+            message: "busy".into(),
+        });
+        s.event(Event::TurnDone);
+        assert_eq!(s.turn, Turn::Failed);
+        s.said("three".into());
+        s.event(Event::Escalated {
+            reason: "manual".into(),
+        });
+        s.event(Event::TurnDone);
+        assert_eq!(s.turn, Turn::NeedsUser);
+    }
+
+    #[test]
+    fn a_muted_or_missing_device_cannot_display_late_speech() {
+        let mut s = State::default();
+        for (available, on) in [(true, false), (false, true)] {
+            s.event(Event::Mic {
+                available: true,
+                on: true,
+            });
+            s.event(Event::Hearing { speaking: true });
+            assert!(s.speaking);
+            s.event(Event::Mic { available, on });
+            assert!(!s.speaking);
+            s.event(Event::Hearing { speaking: true });
+            assert!(!s.speaking && !s.mic_on);
+        }
     }
 
     #[test]

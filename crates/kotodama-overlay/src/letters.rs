@@ -5,7 +5,7 @@ use cosmic_text::{
 };
 
 use crate::paint::Bitmap;
-use crate::scene::{Body, Page, Rect};
+use crate::scene::{Body, Page, Rect, STOP_SIZE};
 
 /// Fonts that suit Chinese and Latin letters alike, best first.
 const FAMILIES: &[&str] = if cfg!(target_os = "macos") {
@@ -77,6 +77,8 @@ pub struct Letters {
     page: Page,
     lines: Vec<Line>,
     painted: Option<Option<bool>>,
+    /// Independent of the subtitle's colour, wrapping and fade.
+    pub stop_label: Bitmap,
 }
 
 impl Letters {
@@ -90,7 +92,7 @@ impl Letters {
                 .any(|f| f.families.iter().any(|(n, _)| n == name))
         };
         let family = FAMILIES.iter().copied().find(|n| has(n));
-        Self {
+        let mut letters = Self {
             fonts,
             glyphs: SwashCache::new(),
             family,
@@ -98,7 +100,26 @@ impl Letters {
             page: Page::default(),
             lines: Vec::new(),
             painted: None,
+            stop_label: Bitmap::default(),
+        };
+        let (text, w, h) = letters.set("停手", LABEL, LINE, 600, STOP_SIZE[0]);
+        let [width, height] = STOP_SIZE;
+        letters.stop_label.clear(
+            (width * scale).ceil() as u32,
+            (height * scale).ceil() as u32,
+        );
+        // The square on the left and the text are centred as a group.
+        Line {
+            text,
+            color: ON_YES,
+            at: [(width + 14.0 - w) * scale / 2.0, (height - h) * scale / 2.0],
         }
+        .draw(
+            &mut letters.fonts,
+            &mut letters.glyphs,
+            &mut letters.stop_label,
+        );
+        letters
     }
 
     pub fn family(&self) -> &str {

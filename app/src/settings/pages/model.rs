@@ -127,6 +127,35 @@ fn choices(d: Signal<Draft>, names: &[String], close: impl Fn() + Copy + 'static
         .child(scroll().max_h(px(154.)).focusable(true).child(list))
 }
 
+fn speech(d: Signal<Draft>) -> View {
+    let language = |title, code: &'static str| {
+        choice(
+            title,
+            move || d.with(|s| s.speech_language == code),
+            move || d.update(|s| s.speech_language = code.into()),
+        )
+        .accessibility_label(format!("直连听写 · {title}"))
+        .min_h(px(30.))
+        .flex_1()
+    };
+    group()
+        .child(heading("直连听写"))
+        .child(trough()
+            .child(language("自动", "auto"))
+            .child(language("简体中文", "zh-CN"))
+            .child(language("繁体中文", "zh-TW"))
+            .child(language("英语", "en-US"))
+            .child(language("关闭", "off")))
+        .child(hint(move || d.with(|s| match s.speech_language.as_str() {
+            "off" => "直连会话只接受键入指令。麦克风可在「屏幕与声音」中关闭。",
+            "auto" => "自动使用 Mac 系统语言。若已配置 KOTODAMA_TRANSCRIPTION_MODEL，将优先把音频发到直连接口。",
+            _ => "指定语言后仅在 Mac 上听写。模型接收转写文字和画面，不接收原始音频。",
+        })))
+        .child(when(move || d.with(|s| s.speech_language != "off"), || {
+            hint("本机听写需 macOS 26 或更高版本和已安装的语言资源。缺少资源时可改用键入。")
+        }))
+}
+
 fn direct(f: Form) -> View {
     let d = f.draft;
     let (local_base, local_model) = direct_defaults();
@@ -182,6 +211,27 @@ fn direct(f: Form) -> View {
             ),
         ))
         .child(dynamic(move || local.get().map(|base| discovery(d, base))))
+        .child(
+            row()
+                .flex_wrap()
+                .child(
+                    control("Magpie · GLM-5.3-Flash", move || {
+                        d.update(|s| {
+                            s.api_base = "http://127.0.0.1:3425/v1".into();
+                            s.api_model = "glm/glm-5.3-flash".into();
+                            if cfg!(target_os = "macos") && s.speech_language != "off" {
+                                s.speech_language = "zh-CN".into();
+                            }
+                        });
+                    })
+                    .accessibility_label("使用 Magpie 的 GLM-5.3-Flash"),
+                )
+                .child(
+                    hint("使用本机 Magpie 服务，可能转发到云端。")
+                        .flex_1()
+                        .min_w_0(),
+                ),
+        )
         .child(hint("需要支持图片输入的视觉模型和兼容 OpenAI 的接口。"))
 }
 
@@ -250,10 +300,12 @@ fn disclosure(s: &Draft) -> Text {
         Ok(false) if s.connection == Connection::Local => hint(
             "只在你请求定位文字时运行本机文字识别（OCR），画面不会发往远程模型。无需 API 密钥，不支持语音输入。",
         ),
-        Ok(false) => hint("模型服务位于本机。保存后，下次会话使用此连接。"),
+        Ok(false) => {
+            hint("连接到本机服务。它可能将画面、消息和常驻指令转发给上游模型。保存后下次会话生效。")
+        }
         Ok(true) => {
             let (endpoint, data) = if s.connection == Connection::Direct {
-                (&s.api_base, "画面、消息、常驻指令和用于转写的音频")
+                (&s.api_base, "画面、消息和常驻指令")
             } else {
                 (&s.websocket, "画面、消息、常驻指令和已启用的音频")
             };
@@ -299,6 +351,10 @@ pub(super) fn page(f: Form) -> View {
             move || direct(f),
         ))
         .child(when(
+            move || cfg!(target_os = "macos") && mode.get() == Connection::Direct,
+            move || speech(d),
+        ))
+        .child(when(
             move || mode.get() == Connection::WebSocket,
             move || websocket(f),
         ))
@@ -320,10 +376,10 @@ pub(super) fn page(f: Form) -> View {
                 .child(when(move || mode.get() == Connection::Local, || {
                     hint("macOS 和 Windows 使用系统自带的文字识别。Linux 需在系统中安装 Tesseract。")
                 }))
-                .child(when(move || mode.get() == Connection::Direct, || {
+                .child(when(move || mode.get() == Connection::Direct, move || {
                     view().gap_2()
                         .child(hint("可选密钥仅从环境变量 KOTODAMA_API_KEY 读取，只通过 HTTPS 发送。请勿把密钥填入地址。"))
-                        .child(hint("设置环境变量 KOTODAMA_TRANSCRIPTION_MODEL 后，启用的音频也会发到同一接口转写。"))
+                        .child(when(move || d.with(|s| s.speech_language == "auto"), || hint("设置环境变量 KOTODAMA_TRANSCRIPTION_MODEL 后，自动模式会把启用的音频发到同一接口转写。")))
                 })),
         )
 }

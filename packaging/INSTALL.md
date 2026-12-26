@@ -29,6 +29,7 @@ macOS 的 `~/Library/Application Support/kotodama/`、Windows 的 `%APPDATA%\kot
 | `kotodama` | 桌面客户端：推屏幕和麦克风，执行模型的动作 |
 | `kotodama-gateway` | 网关：连接客户端和你的实时模型服务 |
 | `kotodama-train` | 把录制的会话导出成训练数据 |
+| `kotodama-speech` | 仅 macOS 包附带。直连本机听写助手，请保留在网关旁 |
 | `kotodama.toml` | 配置文件，放在可执行文件旁边就会被读到 |
 | `policy.example.toml` | 安全策略的全部字段 |
 | `virtual-mouse.md` | 虚拟鼠标：你和模型怎么同时用一台电脑，各系统有哪些限制 |
@@ -48,6 +49,12 @@ macOS 的 `~/Library/Application Support/kotodama/`、Windows 的 `%APPDATA%\kot
 
 模型有自己的指针，不动你的光标，你可以同时在别的窗口里干活。想让它停手，按 Esc；你自己正在打字、点鼠标时按两次。
 屏幕顶部中间的小岛显示它在听、在想还是在做，要你同意的动作在那里点；平时点一下它，可以关掉或打开麦克风。
+
+## Mac 本机听写
+
+macOS 26 及以上且已安装对应的系统语音资源时，直连网关可在本机转写。可用 `./kotodama-speech --check zh-CN` 检查。指定 `speech_language = "zh-CN"`、`"zh-TW"` 或 `"en-US"` 时不向模型 API 传音频，识别后的文字和截图仍会发给模型。默认 `"auto"` 优先使用已设置的 `KOTODAMA_TRANSCRIPTION_MODEL`，此时音频交给同一 API。未设置时，Mac 在本机使用系统首选语言。无需转写可选 `"off"`。
+
+Mac App 中选择“模型 → 直连 API”即可设置。若已运行本机 Magpie，可点“Magpie · GLM-5.3-Flash”填入连接信息。模型推理是否在本机取决于所选服务。使用语音需单独开启麦克风。开启“说话打断模型”时可以中途直接改口。在浮层或输入框点“停手”将保留会话。
 
 ## 加密连接（wss）
 

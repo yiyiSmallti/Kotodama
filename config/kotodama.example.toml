@@ -56,7 +56,12 @@ model = "mock"             # 默认 "mock"。也可选 "local"、"direct" 或实
 # 直连使用兼容 OpenAI Chat Completions 的视觉模型。远程须用 HTTPS，HTTP 仅限本机回环。
 # 仅本机回环 HTTP 地址可在 App 中点“检测本机模型”，从基址下的 /models 获取模型名称。
 # 仅 HTTPS 直连会发送环境变量 KOTODAMA_API_KEY。不要把密钥写入文件、地址或指令。
-# 如需直连语音转写，设置环境变量 KOTODAMA_TRANSCRIPTION_MODEL，音频将发送到同一基址。
+# Mac 本机 Magpie 预设为 http://127.0.0.1:3425/v1 和 glm/glm-5.3-flash，服务可能转发至云端。
+# macOS 26+ 可指定 zh-CN、zh-TW 或 en-US，用已安装的语言在 Mac 上听写。
+# auto 优先使用已设置的 KOTODAMA_TRANSCRIPTION_MODEL，音频将发送到同一 API。
+# 未设置该环境变量时，auto 在 Mac 上使用系统首选语言听写，其他平台可键入。
+# off 只关闭直连转写，要停止采集还需关闭麦克风。
+speech_language = "auto"
 # WebSocket 连接远程模型建议使用 wss://，地址会按原文保存。
 api_base = "http://127.0.0.1:11434/v1"  # 仅直连使用，不带凭据、查询参数或片段
 api_model = "qwen3-vl:8b"  # 直连服务提供的视觉模型名称

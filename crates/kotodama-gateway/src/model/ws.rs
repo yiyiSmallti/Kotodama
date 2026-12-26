@@ -39,6 +39,7 @@ pub async fn spawn(url: &str, start: ModelInput, end: BackendEnd) -> anyhow::Res
                             sink.send(Message::Text(serde_json::to_string(&c)?.into())).await?;
                             if end { break; }
                         }
+                        Some(ModelIn::ContinueDecision(_)) => continue,
                         Some(ModelIn::Audio(a)) => sink.send(Message::Binary(MediaPacket::AudioIn(a).encode().into())).await?,
                         Some(ModelIn::Crop(f)) => sink.send(Message::Binary(MediaPacket::Crop(f).encode().into())).await?,
                         None => break,

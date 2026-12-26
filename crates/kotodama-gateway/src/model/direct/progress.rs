@@ -1,0 +1,206 @@
+//! Per-task counters and a local guard for repeated clicks. Only the counters
+//! are sent to the provider. No screenshots, model prose or input values here.
+
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use kotodama_proto::{Action, ActionStatus, MouseButton, Point, VideoFrame};
+use serde::Serialize;
+
+use super::Dialogue;
+
+#[derive(Default, Serialize)]
+pub(super) struct Milestone {
+    done: u32,
+    unknown: u32,
+    last_step: u32,
+}
+
+#[derive(Clone)]
+struct Click {
+    at: Point,
+    button: MouseButton,
+    count: u32,
+    modifiers: Vec<String>,
+}
+
+impl Click {
+    fn same_target(&self, other: &Self) -> bool {
+        const JITTER_PX: u32 = 2;
+        self.at.x.abs_diff(other.at.x) <= JITTER_PX
+            && self.at.y.abs_diff(other.at.y) <= JITTER_PX
+            && self.button == other.button
+            && self.count == other.count
+            && self.modifiers == other.modifiers
+    }
+}
+
+struct Pending {
+    kind: &'static str,
+    label: &'static str,
+    click: Option<Click>,
+}
+
+// The destination is the next entry's source, or the current screen for
+// the newest entry. Keep at most two round trips, entirely local.
+struct Transition {
+    from: u64,
+    click: Click,
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    pub(super) milestones: BTreeMap<&'static str, Milestone>,
+    step: u32,
+    screen: Option<u64>,
+    pending: Option<Pending>,
+    repeated: Option<(Click, u8)>,
+    completed_click: Option<Click>,
+    transitions: Vec<Transition>,
+}
+
+impl Progress {
+    // Fingerprint the image selected for inference, not the latest frame at
+    // dispatch. Frame sequence and timestamps can change on an idle desktop.
+    pub(super) fn observe(&mut self, image: &VideoFrame) {
+        let mut hasher = DefaultHasher::new();
+        (image.width, image.height, &image.jpeg).hash(&mut hasher);
+        let screen = hasher.finish();
+        let previous = self.screen.replace(screen);
+        let completed = self.completed_click.take();
+        if previous == Some(screen) {
+            // A retry of inference is not a step. A click that left this
+            // screen unchanged belongs to the separate same-screen guard.
+            if completed.is_some() {
+                self.transitions.clear();
+            }
+            return;
+        }
+        self.repeated = None;
+        if let (Some(from), Some(click)) = (previous, completed) {
+            if self.transitions.len() == 4 {
+                self.transitions.remove(0);
+            }
+            self.transitions.push(Transition { from, click });
+        } else {
+            // A frame change with no completed click breaks the chain.
+            self.transitions.clear();
+        }
+    }
+
+    pub(super) fn repeated_screen_cycles(&self) -> u8 {
+        // A single review (A-B-A) is normal. Warn on A-B-A-B, then require
+        // matching clicks in both directions for two complete round trips.
+        let [prefix @ .., a, b, again] = self.transitions.as_slice() else {
+            return 0;
+        };
+        if a.from != again.from || self.screen != Some(b.from) || !a.click.same_target(&again.click)
+        {
+            return 0;
+        }
+        match prefix {
+            [start] if start.from == b.from && start.click.same_target(&b.click) => 2,
+            _ => 1,
+        }
+    }
+
+    pub(super) fn unchanged_clicks(&self) -> u8 {
+        self.repeated.as_ref().map_or(0, |(_, count)| *count)
+    }
+}
+
+impl Dialogue {
+    // A general format error is eligible for a fresh observation only on
+    // a run of ordinary, acknowledged clicks. Unknown outcomes, a different
+    // input kind or a classified submission all break this condition.
+    pub fn only_completed_clicks(&self) -> bool {
+        let progress = &self.progress;
+        progress.step > 0
+            && progress.pending.is_none()
+            && progress
+                .milestones
+                .get("click")
+                .is_some_and(|entry| entry.done == progress.step && entry.unknown == 0)
+    }
+
+    /// After validation, before emitting any part of an actionable reply.
+    pub fn before_action(&mut self, action: &Action, intent: &str) -> Result<(), &'static str> {
+        let click = match action {
+            Action::Click {
+                at: Some(at),
+                button,
+                count,
+                modifiers,
+            } => Some(Click {
+                at: *at,
+                button: *button,
+                count: *count,
+                modifiers: modifiers.clone(),
+            }),
+            _ => None,
+        };
+        if let (Some(next), Some((first, n))) = (&click, &self.progress.repeated) {
+            if *n >= 2 && first.same_target(next) {
+                return Err("画面未变，已停止重复点击。请检查目标或说明下一步。 Stopped repeated clicks on an unchanged screen.");
+            }
+        }
+        if let (Some(next), Some(start)) = (&click, self.progress.transitions.first()) {
+            if self.progress.repeated_screen_cycles() == 2 && start.click.same_target(next) {
+                return Err("已在相同的两个页面间往返两次，已停止重复切页。请说明下一步。 Stopped repeated page switching. What should I do next?");
+            }
+        }
+        // Model-supplied intent is untrusted. Aggregate only fixed categories,
+        // never store arbitrary strings, key combos or the text being typed.
+        let kind = action.kind();
+        let label = match (action, intent) {
+            (Action::Click { .. } | Action::Key { .. }, "send_message") => "send_message",
+            (Action::Click { .. } | Action::Key { .. }, "permanent_delete") => "permanent_delete",
+            (Action::Click { .. } | Action::Key { .. }, "purchase") => "purchase",
+            (Action::Click { .. } | Action::Key { .. }, "submit_form") => "submit_form",
+            (Action::Click { .. } | Action::Key { .. }, "share") => "share",
+            _ => kind,
+        };
+        self.progress.pending = Some(Pending { kind, label, click });
+        Ok(())
+    }
+
+    /// Consume once, only for the matching dispatch. None means interrupted
+    /// with an unknown outcome, not a successful input.
+    pub fn action_result(&mut self, status: Option<ActionStatus>) {
+        let progress = &mut self.progress;
+        let Some(pending) = progress.pending.take() else {
+            return;
+        };
+        progress.completed_click = pending
+            .click
+            .as_ref()
+            .filter(|_| status == Some(ActionStatus::Done))
+            .cloned();
+        if progress.completed_click.is_none() {
+            progress.transitions.clear();
+        }
+        if !matches!(status, Some(ActionStatus::Done) | None) {
+            return;
+        }
+        progress.step = progress.step.saturating_add(1);
+        if matches!(pending.kind, "wait" | "mouse_move") {
+            return;
+        }
+        let entry = progress.milestones.entry(pending.label).or_default();
+        entry.last_step = progress.step;
+        if status.is_none() {
+            entry.unknown = entry.unknown.saturating_add(1);
+            return;
+        }
+        entry.done = entry.done.saturating_add(1);
+        // Anchor the tolerance to the first completed click. Comparing only
+        // adjacent points would let small offsets drift onto another control.
+        progress.repeated = match (progress.repeated.take(), pending.click) {
+            (Some((first, n)), Some(next)) if first.same_target(&next) => {
+                Some((first, n.saturating_add(1)))
+            }
+            (_, Some(next)) => Some((next, 1)),
+            (_, None) => None,
+        };
+    }
+}

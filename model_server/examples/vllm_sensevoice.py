@@ -491,7 +491,8 @@ class VisionAgent(Session):
                 else:
                     await self.work(self.state.goal, history)
             if self._working is asyncio.current_task() and not self.state.stop and not self._resume:
-                self.conversation.remember(self.state.goal, self._answer, mask=self.masked)
+                self.conversation.remember(self.state.goal, self._answer, mask=self.masked,
+                                           read_only=self.state.read_only)
             if (self._working is asyncio.current_task() and self.state.stop and self.state.journal
                     and not self.state.timed and not self._resume):
                 self._paused = self.state

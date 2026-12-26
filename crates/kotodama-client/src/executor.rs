@@ -41,9 +41,22 @@ pub struct FrameHint {
     /// `seq + 1` of the first frame showing the latest large screen change
     /// (0 = none yet). Actions decided on an earlier frame are stale.
     pub change_mark: AtomicU64,
+    // Serialize the action boundary with assigning frame numbers, never with
+    // screen capture or JPEG encoding. Both timestamps use the session clock.
+    pub(crate) finished_us: Mutex<Option<u64>>,
 }
 
 impl FrameHint {
+    fn finish(&self, clock: SessionClock, status: ActionStatus) -> (u64, u32) {
+        let mut last = self.finished_us.lock().unwrap();
+        let ts_us = clock.now_us();
+        *last = Some(ts_us);
+        if matches!(status, ActionStatus::Done | ActionStatus::Stale) {
+            self.force.store(true, Ordering::SeqCst);
+        }
+        (ts_us, self.next_seq.load(Ordering::SeqCst))
+    }
+
     /// Records that the frame about to get `next_seq` shows a large change.
     pub fn mark_large_change(&self) {
         let seq = self.next_seq.load(Ordering::SeqCst) as u64;
@@ -116,6 +129,10 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+pub(crate) fn interrupted(why: impl Into<String>) -> anyhow::Error {
+    Refused(ActionStatus::Cancelled, why.into()).into()
+}
 
 /// An action waits this long for the user to pause.
 const PATIENCE_US: u64 = 12_000_000;
@@ -312,15 +329,14 @@ impl Ctx<'_> {
         if self.cancelled() {
             return no("cancelled before running");
         }
-        if self.rig.takeover.held(self.rig.clock.now_us()) {
+        // A poller trip may race submission even with a zero hold period.
+        if self.rig.takeover.held(self.rig.clock.now_us()) || self.rig.takeover.awaiting_cancel() {
             return no("the user took over the mouse/keyboard");
         }
         if let Some((seen, at)) = self
             .frame_seq
             .and_then(|s| Some((s, hint.changed_since(s)?)))
         {
-            // Make sure the model gets to see what changed.
-            hint.force.store(true, Ordering::SeqCst);
             let why = format!(
                 "screen changed substantially at frame {at}, after frame {seen} the action was planned on"
             );
@@ -365,7 +381,6 @@ impl Ctx<'_> {
             self.check()?;
             self.rig.takeover.began(self.rig.clock.now_us());
         }
-        self.frame_seq = None;
         r
     }
 
@@ -467,6 +482,8 @@ impl Ctx<'_> {
 
     fn keyboard(&mut self) -> anyhow::Result<()> {
         self.my_turn()?;
+        // Taking focus and typing may themselves change the screen.
+        self.frame_seq = None;
         self.driver.face()?;
         // After a click the keyboard may still be on its way from one window to the other. This
         // only waits: every key is checked again.
@@ -505,6 +522,7 @@ impl Ctx<'_> {
                 c.pointer()?;
                 c.check()?;
                 c.driver.click(b, 1)?;
+                c.frame_seq = None;
             }
             Ok(())
         })
@@ -522,6 +540,8 @@ impl Ctx<'_> {
             // A driver can still refuse while waiting for the user's mouse.
             // A failed press gives us no button to release on cancellation.
             c.driver.button(b, Dir::Press)?;
+            // The drag itself may change the screen. Always allow its cleanup.
+            c.frame_seq = None;
             *c.down = Some(HeldButton { button: b, from });
             if let Some(p) = at {
                 c.rig.watch.pressed(p);
@@ -693,6 +713,7 @@ impl Ctx<'_> {
                         c.pointer()?;
                         c.check()?;
                         c.driver.scroll(dx.signum(), dy.signum())?;
+                        c.frame_seq = None;
                     }
                     Ok(())
                 })
@@ -766,16 +787,28 @@ impl Ctx<'_> {
                 let keys = parse_combo(combo)?;
                 let d = Duration::from_millis(*duration_ms);
                 self.keyboard()?;
+                let begun = self.rig.clock.now_us();
                 self.rig.watch.typed();
                 self.with_keys(&keys, |c| {
-                    let (start, begun) = (Instant::now(), c.rig.clock.now_us());
-                    let on = |c: &Self| !c.cancelled() && !c.rig.takeover.stirred(begun);
-                    while start.elapsed() < d && on(c) {
+                    let start = Instant::now();
+                    loop {
+                        c.check()?;
+                        if c.rig.takeover.stirred(begun) {
+                            return Err(interrupted(format!(
+                                "user interrupted key hold after {} ms",
+                                start.elapsed().as_millis()
+                            )));
+                        }
+                        if start.elapsed() >= d {
+                            return Ok(());
+                        }
                         c.rig.keep_off.keyboard()?;
+                        // Recheck the target and propagate repeat errors before
+                        // returning the held keys, even without a kill switch.
+                        c.driver.face()?;
                         c.driver.rest(c.user());
                         c.timing.pause(LOOK.min(d.saturating_sub(start.elapsed())));
                     }
-                    Ok(())
                 })
             }
             Action::Wait { duration_ms } => {
@@ -963,7 +996,9 @@ impl Hands {
             ctx.run(&job.action)
         })();
         let cancelled = ctx.cancelled();
-        if res.is_err() && self.rig.keep_off.enabled() && self.down.is_some() {
+        // Even a stale MouseUp must release our own button. A rejected
+        // MouseDown never transferred ownership, so there is nothing to undo.
+        if (res.is_err() || cancelled) && self.down.is_some() {
             self.let_go();
         }
         if !idle {
@@ -1076,15 +1111,13 @@ impl Executor {
                     let (status, error) = hands.run(&job);
                     debug!(id = %job.id, kind = job.action.kind(), ?status, "action finished");
                     let hint = &hands.rig.hint;
-                    if status == ActionStatus::Done {
-                        hint.force.store(true, Ordering::SeqCst);
-                    }
+                    let (ts_us, after) = hint.finish(hands.rig.clock, status);
                     let r = ActionResult {
                         action_id: job.id,
                         status,
                         error,
-                        ts_us: hands.rig.clock.now_us(),
-                        after_frame_seq: Some(hint.next_seq.load(Ordering::SeqCst)),
+                        ts_us,
+                        after_frame_seq: Some(after),
                     };
                     // The network loop may already be shutting down.
                     hands.rig.watch.result(&r);
@@ -1766,6 +1799,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn screen_changes_while_the_overlay_moves_out_of_the_way() {
+        struct Cover(Arc<FrameHint>);
+        impl Watch for Cover {
+            fn make_way(&self, _: Point) -> bool {
+                self.0.mark_large_change();
+                true
+            }
+        }
+        for apart in [true, false] {
+            let (ex, log, mut rx, hint) = setup_with(|r, _| {
+                r.takeover = Arc::new(Takeover::new(apart));
+                r.watch = Arc::new(Cover(r.hint.clone()));
+            });
+            hint.next_seq.store(8, Ordering::SeqCst);
+            ex.submit(
+                "click".into(),
+                Action::Click {
+                    at: Some(Point::new(2, 3)),
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: vec![],
+                },
+                Some(7),
+            );
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Stale);
+            assert_eq!(log.lock().unwrap().log, ["move 4 6"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_user_click_interrupts_a_hold_even_if_the_button_is_back_up() {
+        use crate::takeover::Detector;
+        let takeover = Arc::new(Takeover::new(true));
+        let (ex, log, mut rx, _) = setup_with(|r, _| r.takeover = takeover.clone());
+        ex.submit(
+            "hold".into(),
+            Action::HoldKey {
+                combo: "shift+down".into(),
+                duration_ms: 30_000,
+            },
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while log.lock().unwrap().log.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            let mut detector = Detector::default();
+            let mut s = InputSample::default();
+            for down in [true, false] {
+                s.theirs.button = down;
+                detector.poll(s, 3_000_000, &takeover, true, &Default::default());
+            }
+            let r = rx.recv().await.unwrap();
+            assert_eq!(r.status, ActionStatus::Cancelled);
+            assert!(r.error.unwrap().contains("hold"));
+            assert_eq!(
+                log.lock().unwrap().log,
+                [
+                    "key shift press",
+                    "key down press",
+                    "key down release",
+                    "key shift release"
+                ]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn stale_frame_guard() {
         let (ex, log, mut rx, hint) = setup();
         // Frames 0..=4 sent; frame 5 shows a dialog popping up.
@@ -1989,6 +2092,22 @@ mod tests {
         assert_eq!(g.at(0.5), Point::new(200, 460));
         let g = Glide::new(Point::new(400, 500), Point::new(0, 500));
         assert_eq!(g.at(0.5), Point::new(200, 460));
+    }
+
+    #[tokio::test]
+    async fn a_stale_release_never_leaves_the_mouse_down() {
+        let (ex, log, mut rx, hint) = setup();
+        let button = MouseButton::Left;
+        ex.submit("down".into(), Action::MouseDown { button }, Some(4));
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        hint.next_seq.store(5, Ordering::SeqCst);
+        hint.mark_large_change();
+        ex.submit("up".into(), Action::MouseUp { button }, Some(4));
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Stale);
+        assert_eq!(
+            log.lock().unwrap().log,
+            ["button left press", "button left release"]
+        );
     }
 
     #[tokio::test]

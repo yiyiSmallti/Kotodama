@@ -1,8 +1,8 @@
 {
   "name": "Kotodama",
   "id": "dev.kotodama.app",
-  "version": "0.1.14",
-  "build": 3,
+  "version": "0.1.15",
+  "build": 4,
   "nsh": "=0.11.0",
   "icon": "icon.svg",
   "rust": ".",
@@ -14,11 +14,11 @@
     "activationPolicy": "accessory",
     "infoPlist": {
       "LSMinimumSystemVersion": "14.0",
-      "NSMicrophoneUsageDescription": "Kotodama 使用麦克风将你的语音发送给所选模型。"
+      "NSMicrophoneUsageDescription": "Kotodama 使用麦克风接收语音指令。根据你的设置，在 Mac 上听写或将音频交给所选服务。"
     },
     "infoPlistStrings": {
-      "zh-Hans": { "NSMicrophoneUsageDescription": "Kotodama 使用麦克风将你的语音发送给所选模型。" },
-      "en": { "NSMicrophoneUsageDescription": "Kotodama uses the microphone to send your voice to the selected model." }
+      "zh-Hans": { "NSMicrophoneUsageDescription": "Kotodama 使用麦克风接收语音指令。根据你的设置，在 Mac 上听写或将音频交给所选服务。" },
+      "en": { "NSMicrophoneUsageDescription": "Kotodama uses your microphone for spoken requests. Your settings determine whether audio is transcribed on this Mac or sent to your chosen service." }
     },
     "entitlements": { "com.apple.security.device.audio-input": true }
   }

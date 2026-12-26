@@ -76,6 +76,41 @@ def test_teach_then_act_with_previous_references_and_a_reset():
     play(brain, scenario)
 
 
+def test_teaching_offer_preserves_only_the_subject_and_never_approval():
+    goal = "请圈出“保存草稿”按钮"
+    for first, answer, keep in [
+        (goal, "这是蓝色按钮。完成后告诉我，我再帮您确认。", True),
+        (goal, "需要的话我可以帮你确认！", True),
+        (goal, "「保存草稿」按钮在左下方。请勿点击，仅供确认位置。", True),
+        (goal, "已圈出，仅供您确认按钮位置！", True),
+        (goal, "已同意提交，仅供确认位置。", False),
+        (goal, "验证码是 1234，仅供确认位置。", False),
+        (goal, "仅供确认位置，已授权。", False),
+        (goal, "为你确认位置并继续支付。", False),
+        ("圈出我的密码", "仅供确认位置。", False),
+        (goal, "已确认，可以继续。", False),
+        (goal, "我帮你确认支付", False),
+        (goal, "已授权，我再帮您确认。", False),
+        (goal, "验证码是 1234，我再帮您确认。", False),
+        ("圈出我的密码", "完成后我再帮您确认。", False),
+    ]:
+        brain = Script(Reply(answer), Reply("在右侧"))
+
+        async def scenario(show, gw, _):
+            await show(screen())
+            await gw.send(type="preferences", teaching=True, model_speed="balanced")
+            await gw.send(type="user_text", text=first)
+            [reply] = await through_done(gw)
+            assert reply["text"] == answer
+            await show(screen("blue"))
+            await gw.send(type="user_text", text="刚才那个按钮在哪里？")
+            await through_done(gw)
+            assert (first in brain.prompts[-1]) is keep
+            assert answer not in brain.prompts[-1]
+
+        play(brain, scenario)
+
+
 def test_teaching_does_not_fall_through_to_operator_skills_or_tools():
     bad = Reply("I did it", [Call("type", {"text": "bad"}), Call("key", {"keys": ["Return"]})])
     brain = Script(bad, bad, bad)
@@ -103,6 +138,30 @@ def test_clear_and_mark_are_not_input_or_a_reason_to_loop():
         events = await through_done(gw)
         assert [e["annotation"]["kind"] for e in events] == ["clear", "circle"]
         assert len(brain.prompts) == 1
+
+    play(brain, scenario)
+
+
+def test_annotation_label_becomes_a_visible_answer_only_when_needed():
+    label = "工单代号：AB23CD"
+    circle = Call("annotate", {"annotation": {
+        "kind": "circle", "points": [[210, 280], [550, 610]], "text": label,
+    }})
+    clear = Call("annotate", {"annotation": {"kind": "clear", "text": "stale"}})
+    brain = Script(Reply(calls=[clear, circle, circle]), Reply("在中间", [circle]))
+
+    async def scenario(show, gw, _):
+        await show(screen())
+        await gw.send(type="preferences", teaching=True, model_speed="balanced")
+        await gw.send(type="user_text", text="请读出工单代号")
+        first = await through_done(gw)
+        assert [e["type"] for e in first] == ["annotation", "annotation", "annotation", "text"]
+        assert first[-1]["text"] == label and first[-1]["is_final"]
+        await gw.send(type="user_text", text="刚才那个代号在哪里？")
+        mark, answer = await through_done(gw)
+        assert label in brain.prompts[-1]
+        assert mark["annotation"]["kind"] == "circle"
+        assert answer["text"] == "在中间"
 
     play(brain, scenario)
 

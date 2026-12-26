@@ -175,6 +175,9 @@ python examples/vllm_sensevoice.py --llm https://api.anthropic.com --model <Clau
 自己用 vLLM 跑时最好打开它的工具解析，例如 Qwen4 用 `--tool-call-parser qwen4 --reasoning-parser qwen4`，
 Qwen3-VL 用 `hermes`。UI-TARS、豆包和 GLM-4.5V 桌面版直接加 `--tools prompt`。
 
+GLM-5.3-Flash 建议保留默认的 `--tools auto`。当服务端不接受原生工具，或手动选用
+`--tools prompt` 时，桥接会要求这个模型用单行 JSON 表达调用，避免部分网关处理 XML 标记后返回空回复。
+
 读不懂或者没写完的调用不会执行，它后面的也不会。
 
 **坐标**（`--coords`，默认 `auto`）

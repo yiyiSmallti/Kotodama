@@ -178,6 +178,7 @@ pub enum QuickCommand {
     Teaching(bool),
     Speed(ModelSpeed),
     Clear,
+    RetryTask,
 }
 
 impl QuickCommand {
@@ -189,6 +190,61 @@ impl QuickCommand {
             Self::Speed(ModelSpeed::Balanced) => "/speed balanced",
             Self::Speed(ModelSpeed::Thorough) => "/speed thorough",
             Self::Clear => "/clear",
+            Self::RetryTask => "继续执行",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum VoiceRoute {
+    #[default]
+    Mock,
+    TextOnly,
+    DictationOff,
+    DirectLocal,
+    Provider,
+}
+
+impl VoiceRoute {
+    // Match the gateway's choice. An explicit Mac language takes precedence
+    // over an API transcription model, even when the latter is configured.
+    fn for_model(model: &str, language: &str, api_transcription: bool, mac: bool) -> Self {
+        match (model, language) {
+            ("mock", _) => Self::Mock,
+            ("local", _) => Self::TextOnly,
+            ("direct", "off") => Self::DictationOff,
+            ("direct", "auto") if api_transcription => Self::Provider,
+            ("direct", _) if mac => Self::DirectLocal,
+            ("direct", _) => Self::DictationOff,
+            _ => Self::Provider,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VoiceEntry {
+    Speak,
+    Model,
+    Devices,
+    AudioFile,
+}
+
+impl VoiceEntry {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Speak => "开始说话",
+            Self::Model => "设置模型",
+            Self::Devices => "设置麦克风",
+            Self::AudioFile => "查看音频设置",
+        }
+    }
+
+    fn page(self) -> Option<Page> {
+        match self {
+            Self::Speak => None,
+            Self::Model => Some(Page::Model),
+            Self::Devices => Some(Page::Devices),
+            Self::AudioFile => Some(Page::Devices),
         }
     }
 }
@@ -196,8 +252,13 @@ impl QuickCommand {
 #[derive(Clone, Default, PartialEq)]
 pub struct Safety {
     pub live: bool,
+    pub direct: bool,
     pub screen: bool,
     pub mic: bool,
+    pub audio_file: bool,
+    pub voice: VoiceRoute,
+    /// Include loopback origins too. A local proxy can forward a request.
+    pub audio_endpoint: Option<String>,
     pub allow_all: bool,
     /// The island should be there to ask.
     pub island: bool,
@@ -227,7 +288,19 @@ impl Safety {
         let marks = screen && file.client().overlay != Overlay::Off;
         Self {
             live: file.client().live,
+            direct: file.gateway().model == "direct",
             mic: file.client().mic && file.client().audio_file.is_none(),
+            audio_file: file.client().audio_file.is_some(),
+            voice: VoiceRoute::for_model(
+                &file.gateway().model,
+                &file.gateway().speech_language,
+                env::var("KOTODAMA_TRANSCRIPTION_MODEL").is_ok_and(|v| !v.is_empty()),
+                cfg!(target_os = "macos"),
+            ),
+            audio_endpoint: (file.client().mic || file.client().audio_file.is_some())
+                .then(|| file.model_endpoint())
+                .filter(|uri| !matches!(*uri, "local" | "mock"))
+                .map(destination),
             screen,
             allow_all: file.gateway().unsafe_allow_all,
             island: cfg!(any(target_os = "macos", windows)) && marks,
@@ -241,8 +314,61 @@ impl Safety {
         }
     }
 
+    pub fn voice_entry(&self) -> VoiceEntry {
+        if self.audio_file {
+            VoiceEntry::AudioFile
+        } else if matches!(
+            self.voice,
+            VoiceRoute::Mock | VoiceRoute::TextOnly | VoiceRoute::DictationOff
+        ) {
+            VoiceEntry::Model
+        } else if !self.mic {
+            VoiceEntry::Devices
+        } else {
+            VoiceEntry::Speak
+        }
+    }
+
+    pub fn audio_notice(&self) -> Option<String> {
+        let source = if self.mic {
+            "会话启动即开麦，即使你只发送文字。"
+        } else if self.audio_file {
+            "开始即读取配置的音频文件，不使用麦克风。"
+        } else {
+            return None;
+        };
+        let route = match (self.voice, &self.remote) {
+            (VoiceRoute::Mock | VoiceRoute::TextOnly, _) => "当前模型不支持语音指令。".to_owned(),
+            (VoiceRoute::DictationOff, _) => "语音转写未开启。".to_owned(),
+            (VoiceRoute::DirectLocal, Some(_)) => {
+                "使用本机听写，音频留在本机，转写文字会发送给模型。".to_owned()
+            }
+            (VoiceRoute::DirectLocal, None) => {
+                "使用本机听写，音频留在本机。本机模型服务可能转发文字和画面。".to_owned()
+            }
+            (VoiceRoute::Provider, Some(host)) => {
+                format!("音频会发送到 {host}，请确认你信任此服务。")
+            }
+            (VoiceRoute::Provider, None) => format!(
+                "音频会发送到 {}，本机服务也可能转发到云端。",
+                self.audio_endpoint.as_deref().unwrap_or("本机服务")
+            ),
+        };
+        Some(format!("{source}{route}"))
+    }
+
+    fn retry_allowed(&self, current: &Self) -> bool {
+        // A replacement client starts its audio source unmuted. In
+        // particular, never treat a previous mute as permission to reopen it.
+        !self.mic && !self.audio_file && self == current
+    }
+
     fn mode(&self, confirmed: bool) -> Option<Mode> {
-        if !confirmed && (self.live || self.screen || self.remote.is_some()) {
+        // The client opens configured audio at startup, before Connected.
+        // Sending Listen(false) later could already have leaked samples.
+        if !confirmed
+            && (self.live || self.screen || self.remote.is_some() || self.mic || self.audio_file)
+        {
             None
         } else if self.live {
             Some(Mode::Live)
@@ -252,9 +378,10 @@ impl Safety {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Start {
-    Session,
+    Session(Editor),
+    Speak(Editor),
     Send(Editor),
 }
 
@@ -262,8 +389,7 @@ impl Start {
     /// Whose window asks for the confirmation.
     pub fn editor(self) -> Editor {
         match self {
-            Self::Session => Editor::Quick,
-            Self::Send(editor) => editor,
+            Self::Session(editor) | Self::Speak(editor) | Self::Send(editor) => editor,
         }
     }
 }
@@ -329,7 +455,7 @@ pub struct Ui {
     quick: Signal<String>,
     pub popup: Stored<Option<WindowRef>>,
     /// The input box came up by itself, and leaves so.
-    pub uninvited: Stored<bool>,
+    pub uninvited: Signal<bool>,
     pending: Signal<Option<Pending>>,
     starting: Signal<Option<Mode>>,
     pub ending: Signal<bool>,
@@ -361,6 +487,23 @@ impl Ui {
             programs.gateway = path.into();
         }
         let (session, mut changed) = Session::new(programs, config.clone())?;
+        let ui = Self::from_session(config, session);
+        spawn(async move {
+            // Wait off the engine thread, then pick up the latest snapshot.
+            while let Ok((rx, Ok(()))) = blocking(move || {
+                let result = changed.recv();
+                (changed, result)
+            })
+            .await
+            {
+                changed = rx;
+                batch(|| ui.refresh());
+            }
+        });
+        Ok(ui)
+    }
+
+    fn from_session(config: PathBuf, session: Session) -> Self {
         let error = signal(None);
         let config = stored(config);
         let prefs = UiPreferences::load(config, error);
@@ -370,7 +513,7 @@ impl Ui {
         });
         let state = signal_with(session.snapshot(), SignalEquals::Never);
         let starting = signal(None);
-        let ui = Self {
+        Self {
             session: stored(session),
             config,
             settings: Form::new(),
@@ -397,25 +540,28 @@ impl Ui {
             main: signal(String::new()),
             quick: signal(String::new()),
             popup: stored(None),
-            uninvited: stored(false),
+            uninvited: signal(false),
             pending: signal(None),
             starting,
             ending: signal(false),
             quitting: stored(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        // A private empty directory, no notification loop and no usable
+        // child programs. Rendering never reads a user's preferences.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("kotodama.toml");
+        let programs = Programs {
+            client: dir.path().join("no-client"),
+            gateway: dir.path().join("no-gateway"),
         };
-        spawn(async move {
-            // Wait off the engine thread, then pick up the latest snapshot.
-            while let Ok((rx, Ok(()))) = blocking(move || {
-                let result = changed.recv();
-                (changed, result)
-            })
-            .await
-            {
-                changed = rx;
-                batch(|| ui.refresh());
-            }
-        });
-        Ok(ui)
+        let (session, _) = Session::new(programs, config.clone()).unwrap();
+        let ui = Self::from_session(config, session);
+        cleanup(move || drop(dir));
+        ui
     }
 
     pub fn draft(self, editor: Editor) -> Signal<String> {
@@ -432,7 +578,20 @@ impl Ui {
         }
         // Saving a model change does not replace the running session.
         if controls.running {
-            self.running_safety.get().example.unwrap_or("说点什么…")
+            let s = self.state.get();
+            if s.mic_on
+                || matches!(
+                    s.turn,
+                    kotodama_app_core::Turn::Waiting | kotodama_app_core::Turn::Replying
+                )
+            {
+                "随时打字纠正，回车发送"
+            } else {
+                self.running_safety
+                    .get()
+                    .example
+                    .unwrap_or("输入下一条消息…")
+            }
         } else {
             self.safety.get().example.unwrap_or(match editor {
                 Editor::Quick => "说点什么，回车开始会话",
@@ -467,6 +626,26 @@ impl Ui {
         }
         self.starting.set(None);
         self.state.set(s.clone());
+        // Ask the worker to stop during its reconnect backoff. This UI-side
+        // check cannot replace a check at process launch if the UI stalls.
+        let retrying = s.retry > 0
+            && (s.retry != old.retry
+                || (old.session_id.is_some() && s.session_id != old.session_id));
+        if retrying
+            && !self.ending.get()
+            && !matches!(s.status(), Status::Failed | Status::NotRunning)
+        {
+            let running = self.running_safety.get();
+            if running.mic
+                || running.audio_file
+                || !Safety::load(&self.config.get()).is_ok_and(|new| running.retry_allowed(&new))
+            {
+                self.end();
+                self.error.set(Some(
+                    "连接已中断，请重新开始会话并确认设备与模型设置。".into(),
+                ));
+            }
+        }
         // Notifications coalesce. The worker records an accepted mic request
         // until the gateway confirms this exact pause has ended.
         if let Some(id) = s
@@ -496,9 +675,8 @@ impl Ui {
                     if let Some(editor) = p.editor {
                         self.draft(editor).set(String::new());
                     }
-                    if p.editor == Some(Editor::Quick) {
-                        self.close_quick();
-                    }
+                    // Keep the invited editor open for the reply and a
+                    // correction. Never reopen or refocus it on delivery.
                 }
             }
             self.pending.set(None);
@@ -512,7 +690,7 @@ impl Ui {
                 quit();
             } else if self.restarting.replace(false) {
                 // Re-read the file and take the normal confirmation path.
-                self.start(Start::Session, false);
+                self.start(Start::Session(Editor::Quick), false);
             }
         }
     }
@@ -560,12 +738,25 @@ impl Ui {
             && self.pending.with(Option::is_none)
     }
 
+    pub fn offers_retry(self) -> bool {
+        self.running_safety.get().direct && self.state.get().can_retry_task()
+    }
+
     pub fn command(self, command: QuickCommand) {
         let Some(s) = self.connected() else { return };
         if !self.can_command() || s.budget_paused() {
             return;
         }
-        if command == QuickCommand::Teaching(false) && !self.permitted(&s) {
+        if command == QuickCommand::RetryTask
+            && (!self.offers_retry() || !s.can_retry_task() || s.sent != self.state.get().sent)
+        {
+            return;
+        }
+        if matches!(
+            command,
+            QuickCommand::Teaching(false) | QuickCommand::RetryTask
+        ) && !self.permitted(&s)
+        {
             return;
         }
         let text = command.text().to_owned();
@@ -575,7 +766,7 @@ impl Ui {
             sent: s.sent,
             retry: s.retry,
         }));
-        // A slash command is only text, even while an approval card is open.
+        // A toolbar command is only text. It cannot approve an operation.
         self.session.get().send(Command::Say { text });
     }
 
@@ -604,7 +795,9 @@ impl Ui {
 
     /// Explicit voice continuation only. Ordinary Continue stays muted.
     pub fn resume_listening(self) {
-        self.resume(true);
+        if self.has_mic() {
+            self.resume(true);
+        }
     }
 
     fn resume(self, listen: bool) {
@@ -622,16 +815,24 @@ impl Ui {
         }
     }
 
-    pub fn toggle(self) {
-        if self.controls.get().running {
-            self.end();
+    pub fn voice_entry(self, editor: Editor, entry: VoiceEntry) {
+        if self.controls.get().running || self.ending.get() || self.confirm.get().is_some() {
+            return;
+        }
+        if let Some(page) = entry.page() {
+            editor::show(self, page);
         } else {
-            self.start(Start::Session, false);
+            self.start(Start::Speak(editor), false);
         }
     }
 
     pub fn start(self, request: Start, confirmed: bool) {
-        if self.ending.get() || self.starting.get().is_some() || self.quitting.get() {
+        if self.ending.get()
+            || self.starting.get().is_some()
+            || self.quitting.get()
+            || (confirmed && self.confirm.get() != Some(request))
+            || (!confirmed && self.confirm.get().is_some())
+        {
             return;
         }
         let session = self.session.get();
@@ -644,8 +845,8 @@ impl Ui {
             return;
         }
         let draft = match request {
-            Start::Session if controls.running => return,
-            Start::Session => None,
+            Start::Session(_) | Start::Speak(_) if controls.running => return,
+            Start::Session(_) | Start::Speak(_) => None,
             Start::Send(editor) => {
                 let text = self.draft(editor).get();
                 if self.pending.with(Option::is_some) || !controls.can_send(&text, false) {
@@ -666,9 +867,15 @@ impl Ui {
                     return;
                 }
             };
-            let approved =
-                confirmed && self.confirm.get() == Some(request) && safety == self.safety.get();
+            let approved = confirmed && safety == self.safety.get();
             self.safety.set(safety.clone());
+            if matches!(request, Start::Speak(_))
+                && let Some(page) = safety.voice_entry().page()
+            {
+                self.confirm.set(None);
+                editor::show(self, page);
+                return;
+            }
             if let Err(message) = permissions::check(&safety) {
                 self.confirm.set(None);
                 self.error.set(Some(message.into()));
@@ -678,7 +885,9 @@ impl Ui {
             }
             let Some(mode) = safety.mode(approved) else {
                 self.confirm.set(Some(request));
-                if request.editor() == Editor::Quick {
+                if request.editor() == Editor::Quick
+                    && (self.popup.get().is_none() || self.uninvited.get())
+                {
                     crate::quick(self);
                 }
                 return;
@@ -727,14 +936,37 @@ impl Ui {
         self.end();
     }
 
-    pub fn mic(self) {
-        if self.controls.get().paused {
-            self.resume_listening();
-            return;
-        }
+    pub fn has_mic(self) -> bool {
+        self.state.get().mic_available && self.running_safety.get().mic
+    }
+
+    pub fn needs_voice_setup(self) -> bool {
+        let c = self.controls.get();
+        c.connected
+            && !c.paused
+            && (self.restart_needed.get()
+                || !self.has_mic()
+                || self.running_safety.get().voice_entry() != VoiceEntry::Speak)
+    }
+
+    /// Apply the choice the control displayed. A stale mute click must
+    /// never unmute a microphone just switched off from another window.
+    pub fn set_mic(self, on: bool) {
         let Some(s) = self.connected() else { return };
-        if s.mic_available && !s.budget_paused() && (s.mic_on || self.permitted(&s)) {
-            self.session.get().send(Command::Listen { on: !s.mic_on });
+        if self.has_mic()
+            && s.mic_available
+            && !s.budget_paused()
+            && s.mic_on != on
+            && (!on || self.permitted(&s))
+        {
+            self.session.get().send(Command::Listen { on });
+        }
+    }
+
+    pub fn reply(self, session_id: &Option<String>, retry: usize, command: Command) {
+        let Some(s) = self.connected() else { return };
+        if s.session_id == *session_id && s.retry == retry && !s.budget_paused() {
+            self.session.get().send(command);
         }
     }
 
@@ -746,6 +978,76 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaking_is_an_explicit_start_and_never_submits_a_draft() {
+        for editor in [Editor::Main, Editor::Quick] {
+            assert_eq!(Start::Speak(editor).editor(), editor);
+            assert_ne!(Start::Speak(editor), Start::Send(editor));
+            assert_ne!(Start::Speak(editor), Start::Session(editor));
+        }
+        let mut safety = Safety::default();
+        assert_eq!(safety.voice_entry(), VoiceEntry::Model);
+        safety.voice = VoiceRoute::DirectLocal;
+        assert_eq!(safety.voice_entry(), VoiceEntry::Devices);
+        safety.mic = true;
+        assert_eq!(safety.voice_entry(), VoiceEntry::Speak);
+        assert_eq!(safety.mode(false), None);
+        assert_eq!(safety.mode(true), Some(Mode::DryRun));
+        assert!(safety.audio_notice().unwrap().contains("本机听写"));
+        safety.mic = false;
+        safety.audio_file = true;
+        assert_eq!(safety.voice_entry(), VoiceEntry::AudioFile);
+        assert_eq!(safety.mode(false), None);
+        assert!(safety.audio_notice().unwrap().contains("不使用麦克风"));
+    }
+
+    #[test]
+    fn a_retry_requires_unchanged_settings_and_no_audio_source() {
+        let mut s = Safety::default();
+        assert!(s.retry_allowed(&s));
+        let old = s.clone();
+        s.mic = true;
+        assert!(!old.retry_allowed(&s));
+        assert!(!s.retry_allowed(&s));
+        s.mic = false;
+        s.audio_file = true;
+        assert!(!s.retry_allowed(&s));
+        s.audio_file = false;
+        s.remote = Some("https://example.test".into());
+        assert!(!old.retry_allowed(&s));
+    }
+
+    #[test]
+    fn speech_disclosure_tracks_the_gateway_and_never_prints_a_private_url() {
+        use VoiceRoute::*;
+        for (model, lang, api, mac, expected) in [
+            ("mock", "auto", true, true, Mock),
+            ("local", "auto", true, true, TextOnly),
+            ("direct", "off", true, true, DictationOff),
+            ("direct", "auto", true, true, Provider),
+            ("direct", "auto", false, true, DirectLocal),
+            ("direct", "zh-CN", true, true, DirectLocal),
+            ("direct", "auto", false, false, DictationOff),
+            ("wss://example.test", "off", false, true, Provider),
+        ] {
+            assert_eq!(VoiceRoute::for_model(model, lang, api, mac), expected);
+        }
+        let mut safety = Safety {
+            mic: true,
+            voice: Provider,
+            remote: Some(destination("wss://example.test:8443/private?secret=1234")),
+            ..Default::default()
+        };
+        let message = safety.audio_notice().unwrap();
+        assert!(message.contains("音频会发送到 wss://example.test:8443"));
+        assert!(!message.contains("private") && !message.contains("secret"));
+        let shown = safety.clone();
+        safety.voice = DirectLocal;
+        assert!(safety != shown);
+        let text = safety.audio_notice().unwrap();
+        assert!(text.contains("音频留在本机") && text.contains("转写文字会发送给模型"));
+    }
 
     #[test]
     fn only_an_explicit_confirmation_of_a_live_file_can_start_live() {
@@ -797,11 +1099,12 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_is_only_slash_commands_and_never_owns_a_draft() {
+    fn toolbar_sends_only_bound_commands_and_never_owns_a_draft() {
         for (cmd, text) in [
             (QuickCommand::Teaching(true), "/teach"),
             (QuickCommand::Teaching(false), "/act"),
             (QuickCommand::Clear, "/clear"),
+            (QuickCommand::RetryTask, "继续执行"),
             (QuickCommand::Speed(ModelSpeed::Fast), "/speed fast"),
             (QuickCommand::Speed(ModelSpeed::Thorough), "/speed thorough"),
             (QuickCommand::Speed(ModelSpeed::Balanced), "/speed balanced"),

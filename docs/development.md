@@ -106,6 +106,20 @@ python packaging/test_local_ocr.py
 KOTODAMA_OVERLAY_PREVIEW=/tmp/kotodama-overlay.jpg cargo test --locked -p kotodama-overlay --lib preview::render_fixture
 ```
 
+### 测试 Mac 本机听写
+
+Mac 命令行包和 App 均附带 `kotodama-speech`。从源码调试时，先构建网关，再将听写助手放在网关旁。以下测试需要 macOS 26 及以上、已安装的简体中文听写资源、Tingting 语音和 Python 开发依赖。测试只使用合成音频和临时的本机 Chat Completions 测试服务，不开麦、不播放声音、不下载语言包。
+
+```bash
+cargo build --locked -p kotodama-gateway
+packaging/build-speech.sh target/debug/kotodama-speech
+codesign --force --sign - target/debug/kotodama-speech
+target/debug/kotodama-speech --check zh-CN
+python packaging/test_mac_speech.py --gateway target/debug/kotodama-gateway --require-language
+```
+
+脚本会检查句中临时字幕、完整转写、只请求一次模型、本机识别停手以及没有向模型上传音频。运行正式包验收时，可将 `--gateway` 指向 `Kotodama.app/Contents/Helpers/kotodama-gateway`。
+
 ## 窗口 App 打包
 
 在目标系统上准备 Bash、jq、[NSH 0.11.0](https://github.com/longbridge/nsh/releases/tag/v0.11.0) 和上面的 Rust 编译环境。
@@ -113,14 +127,14 @@ KOTODAMA_OVERLAY_PREVIEW=/tmp/kotodama-overlay.jpg cargo test --locked -p kotoda
 
 | 平台 | 准备 |
 |---|---|
-| macOS | Xcode 命令行工具，`rustup target add aarch64-apple-darwin x86_64-apple-darwin` |
+| macOS | Xcode 和 macOS SDK 26 或更新版本，可用 `packaging/build-speech.sh --check-sdk` 检查。运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin` |
 | Windows x86_64 | Git Bash、MSVC、Inno Setup 6，解包测试用的 [innounp 2](https://github.com/jrathlev/InnoUnpacker-Windows-GUI/releases/tag/ui_2_2_14) 放在 `PATH` 上 |
 | Ubuntu 24.04 x86_64 | 上面的客户端开发包、`libgtk-4-dev`、`dpkg-deb` 和 [appimagetool](https://github.com/AppImage/appimagetool/releases/tag/1.9.1)（放到 `PATH` 或设 `NSH_APPIMAGETOOL`） |
 
 在仓库根目录执行 `packaging/app.sh`。脚本先用和命令行包相同的 `native,mic,speaker,overlay` 特性编译客户端，
 再用 NSH 构建窗口 App。`app/icon.svg` 是图标源文件，打包时自动转换。产物在 `dist/`，以 `kotodama-app-v` 开头。
 
-- macOS 生成通用 ZIP，先签两个子程序，再签 App。只有客户端和 App 有麦克风权限。
+- macOS 生成通用 ZIP，先签客户端、网关和本机听写助手，再签 App。只有客户端和 App 有麦克风权限。App 的最低系统版本为 macOS 14，本机听写要求 macOS 26 或更高版本。
   不设 `MACOS_SIGN_IDENTITY` 就用 ad hoc 签名。设为 Developer ID 时启用安全时间戳。本地脚本不提交公证。
 - Windows 生成当前用户的安装程序。Linux 用同一份 NSH AppDir 生成 AppImage 和 Debian 包，
   Debian 包和启动命令都叫 `kotodama-app`，不占用命令行的 `kotodama`。

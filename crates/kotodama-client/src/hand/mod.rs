@@ -162,6 +162,7 @@ trait Seat {
     /// So long a menu may take to come up after a key, if it has to be waited for.
     const OPENS: Duration = Duration::ZERO;
 
+    fn start_action(&mut self, _timing: &ActionTiming) {}
     fn protect(&mut self, keep_off: KeepOff);
     fn cursor(&mut self) -> Result<Way>;
     /// Whether a button of the mouse is down, whoever holds it.
@@ -985,16 +986,17 @@ impl<S: Seat> Borrow<S> {
             }
         }
         let alert = self.aftermath.is_some() || self.kept;
-        if alert && self.looked.elapsed() >= GLANCE {
+        // Don't adopt a newly focused window while a key is held. The hold
+        // loop checks its original target and must release before any handoff.
+        if self.keys == 0 && alert && self.looked.elapsed() >= GLANCE {
             self.look(user)?;
         }
         self.aftermath = self.aftermath.filter(|t| now < *t);
-        let mut typed = false;
         if self.kept {
             // Keys that cannot be caught make them busy, too. Where a click leads is not for us to
             // say: into the model's window, or into one that is about to get the keyboard.
             let began = user.busy && !self.busy && !user.clicks;
-            typed = self.caught(user.stops)? == Caught::Something || !self.guarded && began;
+            let typed = self.caught(user.stops)? == Caught::Something || !self.guarded && began;
             let theirs = self.theirs.is_none_or(|w| Some(w) == self.seen);
             // While the model is about to click, the keyboard is still where it was. And a key that
             // it holds would go on in the user's window; it will be up in a moment.
@@ -1002,9 +1004,6 @@ impl<S: Seat> Borrow<S> {
             if typed && self.keys == 0 || !self.acts && over {
                 self.hand_back(typed)?;
             }
-        }
-        if self.keys > 0 && !typed {
-            self.seat.repeat()?;
         }
         if self.untidy && self.acted.elapsed() >= LINGER {
             self.untidy = !self.seat.tidy()?;
@@ -1031,6 +1030,7 @@ impl<S: Seat> Borrow<S> {
 
 impl<S: Seat> InputDriver for Borrow<S> {
     fn start_action(&mut self, timing: ActionTiming) {
+        self.seat.start_action(&timing);
         self.timing = timing;
     }
 
@@ -1165,6 +1165,14 @@ impl<S: Seat> InputDriver for Borrow<S> {
     }
 
     fn face(&mut self) -> Result<()> {
+        if self.keys > 0 {
+            // rest() cannot propagate errors. The hold loop calls face()
+            // before each rest so that a failed repeat ends the hold.
+            if self.caught(true)? != Caught::Nothing {
+                return Err(crate::executor::interrupted("user interrupted key hold"));
+            }
+            return self.seat.repeat();
+        }
         self.enter()?;
         self.seat.plain(true)
     }

@@ -22,6 +22,7 @@ use super::audio::Recording;
 pub struct Config {
     pub base: String,
     pub model: String,
+    pub speech_language: String,
 }
 
 // Even invalid configurations may be logged by a caller. Never print URLs.
@@ -35,9 +36,28 @@ const INVALID_BASE: &str =
     "Use an HTTPS API base or loopback HTTP without credentials, query or fragment";
 const INVALID_KEY: &str = "Invalid KOTODAMA_API_KEY";
 const INVALID_REPLY: &str = "The direct model returned an invalid or incomplete response";
+const UNAVAILABLE: &str =
+    "Cannot reach the direct model. Check the API base, TLS and server availability.";
+const RATE_LIMIT: &str = "Direct model rate limit reached. Try again later.";
+const SERVER_ERROR: &str = "Direct model service temporarily unavailable.";
+
+pub(super) fn recoverable(message: &str) -> bool {
+    matches!(
+        message,
+        INVALID_REPLY | UNAVAILABLE | RATE_LIMIT | SERVER_ERROR
+    )
+}
 
 impl Config {
+    pub fn valid_speech_language(language: &str) -> bool {
+        matches!(language, "auto" | "zh-CN" | "zh-TW" | "en-US" | "off")
+    }
+
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            Self::valid_speech_language(&self.speech_language),
+            "speech_language must be auto, zh-CN, zh-TW, en-US or off"
+        );
         self.endpoint().map(|_| ())
     }
 
@@ -87,6 +107,13 @@ pub(super) fn valid_model(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.contains(char::is_control) && name.len() <= 512
 }
 
+pub(super) fn is_flash(model: &str) -> bool {
+    model
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("glm-5.3-flash"))
+}
+
 pub(super) enum Request {
     Vision {
         system: String,
@@ -94,6 +121,8 @@ pub(super) enum Request {
         image: Arc<VideoFrame>,
         tokens: u32,
         speed: ModelSpeed,
+        #[cfg(target_os = "macos")]
+        check_number: bool,
     },
     Transcribe(Recording),
 }
@@ -114,6 +143,13 @@ impl Request {
             } => {
                 let mut data = String::from("data:image/jpeg;base64,");
                 STANDARD.encode_string(&image.jpeg, &mut data);
+                // GLM counts reasoning against the same completion ceiling
+                // as the action JSON. Leave space for it even on a short turn.
+                let tokens = if is_flash(model) {
+                    tokens.saturating_mul(4)
+                } else {
+                    *tokens
+                };
                 let mut body = json!({
                     "model": model, "stream": false, "max_tokens": tokens,
                     "messages": [
@@ -194,6 +230,12 @@ impl Provider {
         usage: &mut Vec<u64>,
     ) -> super::Outcome<String> {
         let key = self.key()?;
+        #[cfg(target_os = "macos")]
+        let request = if live.strong_count() != 0 {
+            super::readback::annotate(request)
+        } else {
+            return Err("Request cancelled");
+        };
         let text = self.perform(request, live, usage, |path, content_type, body| {
             let mut post = self
                 .agent
@@ -202,9 +244,7 @@ impl Provider {
             if let Some(key) = &key {
                 post = post.header("Authorization", bearer(key)?);
             }
-            let mut response = post.send(body).map_err(|_| {
-                "Cannot reach the direct model. Check the API base, TLS and server availability."
-            })?;
+            let mut response = post.send(body).map_err(|_| UNAVAILABLE)?;
             let status = response.status().as_u16();
             let bytes = response
                 .body_mut()
@@ -263,7 +303,8 @@ impl Provider {
                 300..=399 => return Err("Direct model redirects are disabled. Configure the final API base."),
                 401 | 403 => return Err("Direct model authorization failed. Check the HTTPS endpoint and KOTODAMA_API_KEY."),
                 404 => return Err("Direct model or endpoint not found. Check the API base and model name."),
-                429 => return Err("Direct model rate limit reached. Try again later."),
+                429 => return Err(RATE_LIMIT),
+                500..=599 => return Err(SERVER_ERROR),
                 _ => return Err("Direct model request failed. Check model and media support."),
             }
             let text = content(&json, matches!(request, Request::Transcribe(_)))?;
@@ -327,6 +368,7 @@ mod tests {
         Config {
             base: base.into(),
             model: "vision:8b".into(),
+            speech_language: "auto".into(),
         }
     }
 
@@ -335,6 +377,8 @@ mod tests {
             system: "standing".into(),
             user: "看这里".into(),
             tokens: 500,
+            #[cfg(target_os = "macos")]
+            check_number: false,
             speed,
             image: Arc::new(VideoFrame {
                 seq: 1,
@@ -391,6 +435,21 @@ mod tests {
         let mut bad = config("https://example.test");
         bad.model = "  ".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn flash_completion_budget_includes_reasoning_without_changing_other_models() {
+        for (model, expected) in [
+            ("glm/glm-5.3-flash", 2000),
+            ("GLM-5.3-Flash", 2000),
+            ("not-glm-5.3-flash", 500),
+            ("other", 500),
+        ] {
+            let (_, _, bytes) = vision(ModelSpeed::Balanced).encode(model, None).unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["max_tokens"], expected);
+            assert_eq!(body["model"], model);
+        }
     }
 
     #[test]

@@ -208,7 +208,7 @@ def check_wire(downstream, approved):
             elif event["type"] == "caption_style":
                 colors.append((event["text_color"], event["background"]))
     check(colors == [([255, 255, 255], [0, 0, 255]), (None, None)], f"Unexpected captions: {colors}")
-    check(marks == [MARK, {"kind": "clear", "ttl_ms": 0}], f"Unexpected guidance: {marks}")
+    check(marks == [MARK, MARK, {"kind": "clear", "ttl_ms": 0}], f"Unexpected guidance: {marks}")
     # Also catch an unwanted action that the paused client would silently drop.
     check(actions == [approved], f"Expected only approved action {approved}, got {actions}")
 
@@ -228,6 +228,10 @@ def exercise(client, model, check_budget):
     ask("Show the target", fast=True, text="看这里", annotations=[MARK],
         action=CLICK, intent="send_message")
     client.done("看这里")
+    # An unused intent may be explicitly null in a read-only vision response.
+    ask("Point to the button", fast=True, text="已标出", annotations=[MARK],
+        action=None, intent=None)
+    client.done("已标出")
     client.say("/clear")
     client.expect("turn_done")
     client.say("/act")
@@ -268,7 +272,7 @@ def exercise(client, model, check_budget):
     stale(billed=7, text="STALE", action=CLICK, annotations=[MARK])
     client.expect("token_usage", tokens=7, budget_tokens=10)
     corrected(text="Other control", action=CLICK, intent="submit_form")
-    client.expect("model_text", final=True, text="Other control")
+    client.expect("model_text", final=False, text="Other control")
     pending = client.confirmation()
     client.send("stop")
     client.expect("settled", action_id=pending)
@@ -290,7 +294,8 @@ def exercise(client, model, check_budget):
         client.done("Resumed")
 
     # An action from a response that exhausts the allowance must never run.
-    ask("Still there?", action=CLICK, intent="navigate", billed=3)
+    ask("Still there?", text="A blocked step must not appear as an answer.",
+        action=CLICK, intent="navigate", billed=3)
     client.expect("token_usage", tokens=10, budget_tokens=10)
     client.expect("cancelled", reason="budget")
     pause = client.expect("usage", paused=True, actions=1)

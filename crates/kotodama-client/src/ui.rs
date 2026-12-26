@@ -265,16 +265,30 @@ mod shown {
             mut on_dock: impl FnMut(&'static str),
         ) -> Result<()> {
             self.overlay
-                .run(|r| match r {
-                    Reply::Answer { id, yes } => act(UserInput::Confirm {
-                        action_id: id,
-                        approved: yes,
-                    }),
-                    Reply::Listen(on) => act(UserInput::Listen(on)),
-                    Reply::Dock(dock) => on_dock(dock.as_str()),
-                })
+                .run(|r| dispatch(r, &mut act, &mut on_dock))
                 .context("the overlay is gone")
         }
+    }
+
+    fn dispatch(r: Reply, act: &mut dyn FnMut(UserInput), on_dock: &mut dyn FnMut(&'static str)) {
+        match r {
+            Reply::Answer { id, yes } => act(UserInput::Confirm {
+                action_id: id,
+                approved: yes,
+            }),
+            Reply::Stop => act(UserInput::Stop),
+            Reply::Listen(on) => act(UserInput::Listen(on)),
+            Reply::Dock(dock) => on_dock(dock.as_str()),
+        }
+    }
+
+    #[test]
+    fn island_stop_does_not_mute_or_reposition() {
+        let mut inputs = Vec::new();
+        dispatch(Reply::Stop, &mut |i| inputs.push(i), &mut |_| {
+            panic!("unexpected dock")
+        });
+        assert_eq!(inputs, [UserInput::Stop]);
     }
 
     struct Ui {
@@ -353,7 +367,11 @@ mod shown {
                 GatewayMsg::TurnDone => Msg::Done { cut: false },
                 GatewayMsg::Cancel { .. } => Msg::Done { cut: true },
                 GatewayMsg::Escalate { reason, .. } => Msg::Note(reason.clone()),
-                GatewayMsg::Error { message } => Msg::Note(message.clone()),
+                GatewayMsg::Error { message } => Msg::Note(
+                    kotodama_proto::direct_pause_summary(message)
+                        .unwrap_or(message)
+                        .to_owned(),
+                ),
                 _ => return,
             };
             self.handle.tell(msg);

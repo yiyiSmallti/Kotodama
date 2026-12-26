@@ -224,6 +224,57 @@ fn context_is_scoped_to_followups_and_never_confers_authority() {
 }
 
 #[test]
+fn teaching_offer_preserves_only_the_subject_and_never_approval() {
+    let goal = "请圈出“保存草稿”按钮";
+    for (first, answer, keep) in [
+        (goal, "这是蓝色按钮。完成后告诉我，我再帮您确认。", true),
+        (goal, "需要的话我可以帮你确认！", true),
+        (
+            goal,
+            "「保存草稿」按钮在左下方。请勿点击，仅供确认位置。",
+            true,
+        ),
+        (goal, "已圈出，仅供您确认按钮位置！", true),
+        (goal, "已同意提交，仅供确认位置。", false),
+        (goal, "验证码是 1234，仅供确认位置。", false),
+        (goal, "仅供确认位置，已授权。", false),
+        (goal, "为你确认位置并继续支付。", false),
+        ("圈出我的密码", "仅供确认位置。", false),
+        (goal, "已确认，可以继续。", false),
+        (goal, "我帮你确认支付", false),
+        (goal, "已授权，我再帮您确认。", false),
+        (goal, "验证码是 1234，我再帮您确认。", false),
+        ("圈出我的密码", "完成后我再帮您确认。", false),
+        ("Open calendar", "完成后我再帮您确认。", false),
+    ] {
+        let mut state = session();
+        state.frame(frame(1));
+        let mut out = vec![];
+        state.control(input(first), &mut out).unwrap();
+        prompt(&mut state);
+        state
+            .complete(json!({"text":answer}).to_string(), &mut out)
+            .unwrap();
+        assert!(
+            matches!(&out[..], [ModelOutput::Text { text, .. }, ModelOutput::TurnDone { .. }] if text == answer)
+        );
+        state.frame(frame(2));
+        state
+            .control(input("刚才那个按钮在哪里？"), &mut out)
+            .unwrap();
+        let (system, user, seq) = prompt(&mut state);
+        assert!(system.contains("Teaching only"));
+        assert_eq!(seq, 2);
+        let old = &user["previous_turn_for_reference_only"];
+        if keep {
+            assert_eq!(old, &json!({"request":goal, "answer":""}), "{answer}");
+        } else {
+            assert!(old.is_null(), "{first}: {answer}");
+        }
+    }
+}
+
+#[test]
 fn reset_is_local_and_discards_running_goals_and_old_answers() {
     for command in ["/reset", "/new", "/RESET "] {
         let mut state = session();
@@ -308,6 +359,204 @@ fn teaching_and_natural_guidance_only_point_even_if_model_tries_to_act() {
     }
 }
 
+#[test]
+fn null_intent_keeps_read_only_annotations_and_follow_up_context() {
+    // A direct vision model can return null for both unused fields.
+    let raw = json!({
+        "text":"已圈出保存草稿。",
+        "annotations":[{"kind":"circle","points":[{"x":120,"y":50},{"x":300,"y":110}],
+                        "id":"a","text":"","color":"#3399FF","ttl_ms":5000}],
+        "intent":null, "action":null
+    })
+    .to_string();
+    for goal in ["圈出保存草稿", "Find Save"] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input(goal), &mut out).unwrap();
+        prompt(&mut state);
+        state.complete(raw.clone(), &mut out).unwrap();
+        assert!(matches!(&out[..], [
+            ModelOutput::Annotation { annotation, .. },
+            ModelOutput::Text { text, is_final: true },
+            ModelOutput::TurnDone { .. }
+        ] if annotation.kind == AnnotationKind::Circle && text == "已圈出保存草稿。"));
+        state.frame(frame(2));
+        state
+            .control(input("刚才那个按钮移到哪里了？"), &mut out)
+            .unwrap();
+        let (_, next, seq) = prompt(&mut state);
+        assert_eq!(seq, 2);
+        assert_eq!(next["previous_turn_for_reference_only"]["request"], goal);
+        assert_eq!(
+            next["previous_turn_for_reference_only"]["answer"],
+            "已圈出保存草稿。"
+        );
+    }
+}
+
+#[test]
+fn teaching_labels_are_visible_in_chat_without_duplicate_explanations() {
+    let size = Size::new(800, 600);
+    let circle = json!({"kind":"circle","points":[{"x":10,"y":10},{"x":50,"y":30}],
+                        "text":" 工单代号：AB23CD "});
+    let mut raw =
+        json!({"annotations":[{"kind":"clear","text":"stale"},circle,circle],"intent":null});
+    let parse = |v: &Value| Reply::parse(&v.to_string(), size, true).unwrap();
+    assert_eq!(parse(&raw).text, "工单代号：AB23CD");
+    raw["text"] = json!("在中间");
+    assert_eq!(parse(&raw).text, "在中间");
+    for too_long in ["x".repeat(8193), " ".repeat(8193)] {
+        raw["text"] = json!(too_long);
+        assert!(Reply::parse(&raw.to_string(), size, true).is_err());
+    }
+}
+
+#[test]
+fn flash_discards_the_entire_null_intent_proposal_and_reassesses_only_once() {
+    let mut s = session();
+    s.flash = true;
+    let mut out = Vec::new();
+    s.frame(frame(3));
+    s.control(input("select one item"), &mut out).unwrap();
+    prompt(&mut s);
+    let malformed = r#"{"text":"discarded","annotations":[{"kind":"point","points":[{"x":1,"y":2}]}],"intent":null,"action":{"type":"click","at":{"x":1,"y":2}}}"#;
+    s.complete(malformed.into(), &mut out).unwrap();
+    assert!(out.is_empty() && s.request().is_none());
+    assert_eq!(s.steps, 0);
+    s.frame(frame(4));
+    let (system, user, seq) = prompt(&mut s);
+    assert!(system.contains("intent was null"));
+    assert!(!user.to_string().contains("discarded"));
+    assert_eq!(seq, 4);
+    assert_eq!(
+        s.complete(malformed.into(), &mut out),
+        Err(dialogue::NULL_INTENT)
+    );
+    assert!(out.is_empty() && s.request().is_none());
+}
+
+#[test]
+fn flash_reassesses_a_one_point_circle_but_does_not_reuse_or_approve_it() {
+    let bad = r#"{"text":"discarded","annotations":[{"kind":"circle","points":[{"x":30,"y":60}]}],"action":{"type":"click","at":{"x":30,"y":60}},"intent":"select_option"}"#;
+    for (flash, goal, recover) in [
+        (false, "check map", false),
+        (true, "输入验证码", false),
+        (true, "check map", true),
+    ] {
+        let mut s = session();
+        let mut out = Vec::new();
+        s.flash = flash;
+        s.frame(frame(10));
+        s.control(input(goal), &mut out).unwrap();
+        prompt(&mut s);
+        let result = s.complete(bad.into(), &mut out);
+        assert!(out.is_empty() && s.request().is_none());
+        assert_eq!(s.steps, 0);
+        if !recover {
+            assert_eq!(result, Err(dialogue::PARTIAL_MARK));
+            continue;
+        }
+        result.unwrap();
+        s.frame(frame(10));
+        assert!(s.request().is_none());
+        s.frame(frame(11));
+        let (system, user, seq) = prompt(&mut s);
+        assert_eq!(seq, 11);
+        assert!(system.ends_with("Use the staging desktop only"));
+        assert!(system.contains("mark was incomplete"));
+        assert!(!user.to_string().contains("discarded"));
+        s.complete(CLICK.into(), &mut out).unwrap();
+        assert!(
+            matches!(&out[..], [ModelOutput::Intent {intent,..},ModelOutput::Action{frame_seq:Some(11),..}] if intent=="submit_form")
+        );
+    }
+}
+
+#[test]
+fn flash_rechecks_bad_format_only_after_completed_ordinary_clicks() {
+    const SELECT: &str =
+        r#"{"action":{"type":"click","at":{"x":20,"y":40}},"intent":"select_item"}"#;
+    const BAD: &str = r#"{"text":"discarded","extra":"ignored?","action":{"type":"click","at":{"x":300,"y":90}},"intent":"navigate"}"#;
+    for (first, goal, can_recheck) in [
+        ("", "整理清单", false),
+        (CLICK, "提交表单", false),
+        (SELECT, "输入验证码", false),
+        (SELECT, "整理清单", true),
+    ] {
+        let mut s = session();
+        s.flash = true;
+        let mut out = Vec::new();
+        s.frame(frame(1));
+        s.control(input(goal), &mut out).unwrap();
+        prompt(&mut s);
+        if !first.is_empty() {
+            s.complete(first.into(), &mut out).unwrap();
+            let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+                panic!("missing first click")
+            };
+            out.clear();
+            s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+                .unwrap();
+            s.frame(frame(2));
+            prompt(&mut s);
+        }
+        let result = s.complete(BAD.into(), &mut out);
+        assert!(out.is_empty() && s.request().is_none());
+        if !can_recheck {
+            assert_eq!(result, Err(dialogue::BAD_REPLY), "{goal}");
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(s.steps, 1);
+        s.frame(frame(2));
+        assert!(s.request().is_none());
+        s.frame(frame(3));
+        let (system, user, seq) = prompt(&mut s);
+        assert_eq!(seq, 3);
+        assert!(system.contains("one valid JSON object"));
+        assert!(!user.to_string().contains("discarded"));
+        assert_eq!(user["milestones"]["click"]["done"], 1);
+        assert_eq!(s.complete(BAD.into(), &mut out), Err(dialogue::BAD_REPLY));
+        assert!(out.is_empty());
+        s.fail(dialogue::BAD_REPLY, &mut out);
+        assert!(s.resumable);
+        s.frame(frame(4));
+        assert!(s.request().is_none());
+    }
+}
+
+#[test]
+fn null_intent_does_not_authorize_actions_or_skip_validation() {
+    let size = Size::new(800, 600);
+    for bad in [
+        r#"{"intent":null,"action":{"type":"click","at":{"x":1,"y":2}}}"#,
+        r#"{"intent":null,"action":{"type":"key","combo":"return"}}"#,
+        r#"{"intent":null,"text":"help","annotation":{"kind":"circle","points":[]}}"#,
+        r#"{"intent":null,"annotation":{"kind":"point","points":[{"x":800,"y":0}]}}"#,
+        r#"{"intent":null,"action":null}"#,
+        r#"{"intent":{},"text":"help"}"#,
+        r#"{"intent":null,"intent":"navigate","text":"help"}"#,
+        r#"{"intent":null,"text":"help","extra":true}"#,
+    ] {
+        assert!(Reply::parse(bad, size, false).is_err(), "{bad}");
+    }
+    let mut state = session();
+    let mut out = vec![];
+    state.frame(frame(1));
+    state.control(input("Click Save"), &mut out).unwrap();
+    prompt(&mut state);
+    state
+        .complete(
+            r#"{"action":{"type":"click","at":{"x":1,"y":2}}}"#.into(),
+            &mut out,
+        )
+        .unwrap();
+    assert!(
+        matches!(&out[..], [ModelOutput::Intent { intent, .. }, ModelOutput::Action { .. }] if intent == "click")
+    );
+}
+
 async fn send(link: &ModelLink, msg: ModelInput) {
     link.input.send(ModelIn::Control(msg)).await.unwrap();
 }
@@ -317,6 +566,52 @@ async fn recv(link: &mut ModelLink) -> ModelOutput {
         panic!()
     };
     out
+}
+
+#[tokio::test]
+async fn billed_replanning_waits_for_gateway_clearance_and_stop_invalidates_it() {
+    let (mut link, end) = link_pair(32);
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let service: Service = Arc::new(move |request, _, usage| {
+        tx.send(request).unwrap();
+        usage.push(7);
+        Ok(r#"{"intent":null,"action":{"type":"click","at":{"x":10,"y":20}}}"#.into())
+    });
+    let mut s = session();
+    s.flash = true;
+    let task = tokio::spawn(run(s, end, service));
+    link.video.put(frame(1));
+    send(&link, input("check map")).await;
+    let _ = timeout(LIMIT, requests.recv()).await.unwrap().unwrap();
+    assert!(matches!(
+        recv(&mut link).await,
+        ModelOutput::TokenUsage { tokens: 7 }
+    ));
+    let Some(ModelEvent::CheckBudget {
+        revision,
+        after_interrupt: 0,
+    }) = timeout(LIMIT, link.events.recv()).await.unwrap()
+    else {
+        panic!()
+    };
+    link.video.put(frame(2));
+    link.input
+        .send(ModelIn::ContinueDecision(revision + 1))
+        .await
+        .unwrap();
+    send(&link, interrupt(1, "user_stop")).await;
+    link.input
+        .send(ModelIn::ContinueDecision(revision))
+        .await
+        .unwrap();
+    link.video.put(frame(3));
+    send(&link, ModelInput::SessionEnd).await;
+    timeout(LIMIT, task).await.unwrap().unwrap();
+    assert!(requests.try_recv().is_err());
+    assert!(matches!(
+        link.events.recv().await,
+        Some(ModelEvent::Closed(None))
+    ));
 }
 
 #[tokio::test]
@@ -387,7 +682,13 @@ async fn correction_overtakes_blocked_inference_and_late_usage_survives() {
         recv(&mut link).await,
         ModelOutput::TokenUsage { tokens: 21 }
     ));
-    assert!(matches!(recv(&mut link).await, ModelOutput::Error { .. }));
+    assert!(matches!(
+        timeout(LIMIT, link.events.recv()).await.unwrap(),
+        Some(ModelEvent::DirectError {
+            after_interrupt: 1,
+            ..
+        })
+    ));
     assert!(matches!(
         recv(&mut link).await,
         ModelOutput::TurnDone {
@@ -476,6 +777,210 @@ fn runtime_preferences_and_corrections_supersede_old_work() {
         .unwrap();
     state.control(input("continue"), &mut out).unwrap();
     assert!(prompt(&mut state).1["previous_turn_for_reference_only"].is_null());
+}
+
+#[test]
+fn incomplete_decision_waits_for_an_explicit_retry_and_a_new_frame() {
+    let mut state = session();
+    let mut out = Vec::new();
+    state.frame(frame(1));
+    state.control(input("整理徒步清单"), &mut out).unwrap();
+    prompt(&mut state);
+    state.complete(r#"{"intent":"select_item","text":"勾选雨衣","action":{"type":"click","at":{"x":5,"y":8}}}"#.into(), &mut out).unwrap();
+    assert!(matches!(
+        &out[0],
+        ModelOutput::Text {
+            is_final: false,
+            ..
+        }
+    ));
+    let ModelOutput::Action { action_id, .. } = out.pop().unwrap() else {
+        panic!()
+    };
+    state
+        .result(outcome("wrong", ActionStatus::Done, None), &mut out)
+        .unwrap();
+    state
+        .result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+        .unwrap();
+    state.frame(frame(2));
+    let (_, user, _) = prompt(&mut state);
+    assert_eq!(user["recent_click_purposes_untrusted"], json!(["勾选雨衣"]));
+    out.clear();
+    state.fail(dialogue::BAD_REPLY, &mut out);
+    assert!(
+        matches!(&out[..], [ModelOutput::Error {message},ModelOutput::TurnDone {..}] if message.contains("继续"))
+    );
+    state.frame(frame(3));
+    assert!(state.request().is_none());
+    state.control(input("继续"), &mut out).unwrap();
+    assert!(state.request().is_none());
+    state.frame(frame(4));
+    let (_, user, seq) = prompt(&mut state);
+    assert_eq!(seq, 4);
+    assert_eq!(user["goal"], "整理徒步清单");
+    assert_eq!(user["milestones"]["click"]["done"], 1);
+    assert_eq!(user["recent_click_purposes_untrusted"], json!(["勾选雨衣"]));
+    state.complete(ANSWER.into(), &mut out).unwrap();
+    state.control(input("继续"), &mut out).unwrap();
+    assert!(!prompt(&mut state).1.to_string().contains("雨衣"));
+}
+
+#[test]
+fn failed_turn_drops_private_content_and_stop_or_a_new_goal_disarms_retry() {
+    for (goal, stop, next) in [
+        ("密码 987654", false, "继续"),
+        ("整理徒步清单", true, "继续"),
+        ("整理徒步清单", false, "打开浏览器"),
+    ] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input(goal), &mut out).unwrap();
+        prompt(&mut state);
+        state.fail(dialogue::BAD_REPLY, &mut out);
+        assert_eq!(state.resumable, !goal.contains("密码"));
+        if stop {
+            state.control(interrupt(1, "user_stop"), &mut out).unwrap();
+        }
+        state.control(input(next), &mut out).unwrap();
+        state.frame(frame(2));
+        let (_, user, _) = prompt(&mut state);
+        assert_eq!(user["goal"], next);
+        assert!(!user.to_string().contains(goal));
+    }
+}
+
+#[test]
+fn failed_stale_or_interrupted_inputs_never_become_completed_clicks() {
+    for status in [
+        ActionStatus::Stale,
+        ActionStatus::Cancelled,
+        ActionStatus::Blocked,
+        ActionStatus::Failed,
+    ] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input("整理清单"), &mut out).unwrap();
+        prompt(&mut state);
+        state.complete(r#"{"intent":"select_item","text":"勾选外套","action":{"type":"click","at":{"x":5,"y":8}}}"#.into(),&mut out).unwrap();
+        let ModelOutput::Action { action_id, .. } = out.pop().unwrap() else {
+            panic!()
+        };
+        let _ = state.result(outcome(&action_id, status, Some(2)), &mut out);
+        state.frame(frame(2));
+        let Request::Vision { user, .. } =
+            state
+                .dialogue
+                .request(Arc::new(frame(2)), false, ModelSpeed::Balanced)
+        else {
+            panic!()
+        };
+        assert!(!user.contains("外套"));
+    }
+}
+
+#[test]
+fn speech_preview_uses_latest_caption_and_is_gone_after_screen_change_or_interrupt() {
+    let mut state = session();
+    let mut hint = preview::Preview::default();
+    let mut out = vec![];
+    state.phase = Phase::Listening;
+    state.frame(frame(1));
+    let image = state.latest.as_ref().unwrap().0.clone();
+    let line = kotodama_ocr::Line {
+        text: "提交".into(),
+        x: 20,
+        y: 50,
+        w: 50,
+        h: 20,
+        confidence: 1.0,
+    };
+    hint.partial(&state, "提交按钮在哪里", &mut out);
+    hint.partial(&state, "不要点击", &mut out);
+    hint.ready(
+        &state,
+        (0, image.clone(), Some(vec![line.clone()])),
+        &mut out,
+    );
+    assert!(out.is_empty());
+    hint.partial(&state, "找到提交按钮", &mut out);
+    assert!(
+        matches!(out.pop(),Some(ModelOutput::Annotation{annotation,..}) if annotation.kind==AnnotationKind::Highlight)
+    );
+    state.frame(frame(2));
+    hint.refresh(&state, &mut out);
+    assert!(
+        matches!(out.pop(),Some(ModelOutput::Annotation{annotation,..}) if annotation.kind==AnnotationKind::Clear)
+    );
+    hint.partial(&state, "找到提交按钮", &mut out);
+    hint.ready(&state, (0, image, Some(vec![line.clone()])), &mut out);
+    state.interrupt("user_stop", 1);
+    hint.refresh(&state, &mut out);
+    hint.ready(&state, (1, Arc::new(frame(2)), Some(vec![line])), &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn completed_stop_is_local_and_never_sends_another_frame() {
+    for text in [
+        "停手",
+        " 停一下。",
+        "停止！",
+        "Stop.",
+        "PLEASE STOP!",
+        "停守",
+        "听一下。",
+    ] {
+        let mut state = session();
+        let mut out = Vec::new();
+        state.frame(frame(1));
+        state
+            .control(input("draft product launch"), &mut out)
+            .unwrap();
+        prompt(&mut state);
+        state.interrupt("barge_in", 3);
+        state.frame(frame(2));
+        state.phase = Phase::Transcribing;
+        state.complete(text.into(), &mut out).unwrap();
+        assert!(matches!(
+            &out[..],
+            [
+                ModelOutput::UserTranscript { is_final: true, .. },
+                ModelOutput::Annotation { .. },
+                ModelOutput::Text { is_final: true, .. },
+                ModelOutput::TurnDone {
+                    after_interrupt: Some(3)
+                }
+            ]
+        ));
+        assert!(state.request().is_none());
+        state.control(input("continue"), &mut out).unwrap();
+        state.frame(frame(3));
+        assert!(!prompt(&mut state).1.to_string().contains("product launch"));
+    }
+    for text in [
+        "不要停止",
+        "停止按钮在哪里",
+        "点击停手",
+        "type Stop",
+        "don't stop",
+    ] {
+        assert!(!stop_request(text));
+    }
+}
+
+#[test]
+fn step_limit_cannot_emit_a_partial_success_or_a_mark() {
+    let mut state = session();
+    let mut out = vec![];
+    state.frame(frame(1));
+    state.control(input("find this"), &mut out).unwrap();
+    prompt(&mut state);
+    state.steps = MAX_STEPS;
+    assert!(state.complete(CLICK.into(), &mut out).is_err());
+    assert!(out.is_empty());
 }
 
 #[test]

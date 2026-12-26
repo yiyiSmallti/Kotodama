@@ -22,6 +22,8 @@ use tracing::debug;
 
 use super::set::Set;
 use super::{minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, SETTLE};
+use crate::executor::interrupted;
+use crate::input::ActionTiming;
 use crate::keep_off::{KeepOff, Windows};
 use guard::Guard;
 use keys::{kind, layout, modifier, named, shifted, IDLE, RETURN, TAB};
@@ -48,8 +50,6 @@ const DOUBLE: Duration = Duration::from_millis(500);
 /// A key that is held repeats itself after a while.
 const REPEAT: Duration = Duration::from_millis(500);
 const REPEATS: Duration = Duration::from_millis(33);
-/// How long we may believe that the same window still has the keyboard.
-const SURE: Duration = Duration::from_millis(20);
 /// All that changes what a key does.
 const ALL: Flags = Flags(
     Flags::MaskShift.0 | Flags::MaskControl.0 | Flags::MaskAlternate.0 | Flags::MaskCommand.0,
@@ -94,10 +94,12 @@ unsafe impl Send for Source {}
 
 pub struct Desk {
     keep_off: KeepOff,
+    timing: ActionTiming,
     source: Source,
     guard: Guard,
-    /// The window that had the keyboard when we last looked, and when that was.
+    /// Last observation and the original target across yields in one action.
     front: Option<Win>,
+    target: Option<Win>,
     looked: Instant,
     /// The menus that were open before the last click, and those that came up after it.
     before: Vec<u32>,
@@ -284,9 +286,11 @@ impl Desk {
         }
         Ok(Self {
             keep_off: KeepOff::default(),
+            timing: ActionTiming::default(),
             source: Source(source),
             guard: Guard::new(),
             front: None,
+            target: None,
             looked: Instant::now(),
             before: Vec::new(),
             came: Vec::new(),
@@ -368,12 +372,28 @@ impl Desk {
         };
         self.keep_off.owner(w.pid as u32)?;
         if self.focus()? != Some(w) {
+            ensure!(!self.timing.cancelled(), "cancelled");
             self.activate(w, false)?;
             let start = Instant::now();
             while self.focus()? != Some(w) && start.elapsed() < SETTLE {
+                ensure!(!self.timing.cancelled(), "cancelled");
                 sleep(Duration::from_millis(2));
             }
+            if self.under(to)? != Some(w) {
+                return Err(interrupted("click target changed during activation"));
+            }
+            // Ordinary windows can consume a first click just to activate.
+            // Floating palettes, menus and the Dock need not take focus.
+            if self.front != Some(w) && shown().iter().any(|s| s.win == w && s.level == 0) {
+                return Err(interrupted("click target did not take focus"));
+            }
         }
+        Ok(())
+    }
+
+    fn check_key_target(&mut self) -> Result<()> {
+        check_focus(self.target, self.focus()?)?;
+        ensure!(!self.timing.cancelled(), "cancelled");
         Ok(())
     }
 
@@ -416,9 +436,21 @@ fn place((x, y): Way) -> CGPoint {
     CGPoint::new(x.into(), y.into())
 }
 
+fn check_focus(target: Option<Win>, now: Option<Win>) -> Result<()> {
+    if target.is_none() || now != target {
+        return Err(interrupted("keyboard focus changed during input"));
+    }
+    Ok(())
+}
+
 impl Seat for Desk {
     type Window = Win;
     type Key = Key;
+
+    fn start_action(&mut self, timing: &ActionTiming) {
+        self.timing = timing.clone();
+        self.target = None;
+    }
 
     fn protect(&mut self, keep_off: KeepOff) {
         self.keep_off = keep_off;
@@ -438,7 +470,8 @@ impl Seat for Desk {
             all | f | Flags::from_bits_retain(side)
         });
         let mut at = self.cursor()?;
-        if what.iter().any(|a| matches!(a, Act::Down(_))) {
+        let presses = what.iter().any(|a| matches!(a, Act::Down(_)));
+        if presses {
             let to = what.iter().find_map(|a| match a {
                 Act::Go(to) => Some(*to),
                 _ => None,
@@ -452,6 +485,12 @@ impl Seat for Desk {
         }
         // Activation can take a while and may itself uncover a different window.
         super::check_mouse(what, &self.keep_off)?;
+        if presses {
+            if self.button.is_none() && button_down() {
+                return Err(interrupted("user took the mouse during activation"));
+            }
+            ensure!(!self.timing.cancelled(), "cancelled");
+        }
         let mut way = (0, 0);
         for a in what {
             match *a {
@@ -496,6 +535,15 @@ impl Seat for Desk {
         Ok(all.iter().any(open) || word && sys::composes())
     }
 
+    fn plain(&mut self, on: bool) -> Result<()> {
+        // Pin before the first stroke, including when it yields to the user.
+        // Only start_action, not a pause between chunks, clears this target.
+        if on && self.target.is_none() {
+            self.target = self.front;
+        }
+        Ok(())
+    }
+
     fn find(&mut self, key: &str) -> Result<Key> {
         let mut all = key.chars();
         let text = all.next().filter(|_| all.next().is_none());
@@ -521,20 +569,17 @@ impl Seat for Desk {
     }
 
     fn strike(&mut self, keys: &[(Key, bool)], first: bool) -> Result<bool> {
-        if keys.iter().any(|k| k.1) {
-            let was = self.front;
-            let moved = match self.looked.elapsed() < SURE {
-                true => sys::front() != was.map(|w| w.pid),
-                false => self.focus()? != was,
-            };
-            if moved || self.guard.holds() && !first {
-                return Ok(false);
-            }
+        if keys.iter().any(|k| k.1) && self.guard.holds() && !first {
+            return Ok(false);
         }
         let held = self.held.len();
         for &(key, down) in keys {
             if down {
-                if let Err(e) = self.keep_off.keyboard() {
+                if let Err(e) = self
+                    .keep_off
+                    .keyboard()
+                    .and_then(|_| self.check_key_target())
+                {
                     // Part of a chord may already be down.
                     while self.held.len() > held {
                         let k = self.held.pop().unwrap();
@@ -560,8 +605,11 @@ impl Seat for Desk {
         let due = self.due.is_some_and(|t| t <= Instant::now());
         if let (true, Some(key)) = (due, self.held.last().copied()) {
             self.keep_off.keyboard()?;
+            self.check_key_target()?;
             self.press(key, true, true)?;
             self.due = Some(Instant::now() + REPEATS);
+        } else if self.looked.elapsed() >= super::GLANCE {
+            self.check_key_target()?;
         }
         Ok(())
     }
@@ -645,6 +693,16 @@ impl Seat for Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_window_in_the_same_app_is_not_the_key_target() {
+        let target = Some(Win { pid: 5, id: 17 });
+        assert!(check_focus(target, target).is_ok());
+        assert!(check_focus(target, Some(Win { pid: 5, id: 18 })).is_err());
+        assert!(check_focus(target, Some(Win { pid: 6, id: 17 })).is_err());
+        assert!(check_focus(target, None).is_err());
+        assert!(check_focus(None, None).is_err());
+    }
 
     #[test]
     fn whatever_floats_may_let_the_mouse_through() {

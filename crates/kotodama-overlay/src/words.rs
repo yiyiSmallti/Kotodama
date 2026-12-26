@@ -197,7 +197,13 @@ impl Words {
         self.note = None;
     }
 
-    fn drop_its(&mut self) {
+    pub fn streaming(&self) -> bool {
+        self.its.back().is_some_and(|s| !s.done)
+    }
+
+    /// An interruption can arrive after the next user transcript or a
+    /// local stop notice. Discard only the model's pending pages.
+    pub fn drop_its(&mut self) {
         self.its.clear();
         self.since = None;
     }

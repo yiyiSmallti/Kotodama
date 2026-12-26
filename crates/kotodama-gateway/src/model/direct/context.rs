@@ -160,6 +160,157 @@ pub(super) fn guidance(text: &str) -> bool {
         )
 }
 
+// A request to wait for permission applies even if this is the first message.
+pub(super) fn action_on_hold(text: &str) -> bool {
+    any(
+        text,
+        &[
+            "等我确认",
+            "等我同意",
+            "等我批准",
+            "等我允许",
+            "等我说",
+            "先问我",
+            "先征得",
+            "确认才",
+            "批准才",
+            "同意才",
+            "不要帮我",
+            "别帮我",
+            "不用帮我",
+            "先别改",
+            "先别点",
+        ],
+    ) || text
+        .rsplit_once('再')
+        .is_some_and(|(before, _)| any(before, &["确认", "同意", "批准", "允许", "等我"]))
+        || any(
+            &text.to_ascii_lowercase().replace('’', "'"),
+            &[
+                "wait for my confirmation",
+                "wait for my approval",
+                "wait for me to",
+                "until i ",
+                "after i confirm",
+                "ask me first",
+                "only with my permission",
+                "don't modify",
+                "do not modify",
+            ],
+        )
+}
+
+// Only used to leave read-only mode during a correction. Reject qualifications
+// anywhere in the request before looking for a direct, leading instruction.
+pub(super) fn explicit_action_request(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase().replace('’', "'");
+    if lower.contains(['不', '别', '勿', '没', '再', '等', '若'])
+        || any(
+            &lower,
+            &[
+                "禁止",
+                "暂缓",
+                "稍后",
+                "如果",
+                "之前",
+                "以后",
+                "先问",
+                "除非",
+                "才能",
+                "才可以",
+            ],
+        )
+        || lower
+            .split(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+            .any(|word| {
+                matches!(
+                    word,
+                    "no" | "not"
+                        | "never"
+                        | "don't"
+                        | "wait"
+                        | "later"
+                        | "unless"
+                        | "until"
+                        | "if"
+                        | "when"
+                        | "once"
+                        | "before"
+                        | "after"
+                        | "without"
+                        | "hold"
+                        | "ask"
+                )
+            })
+    {
+        return false;
+    }
+    // A time word alone (e.g. 现在按钮是灰色的) is not delegation. Consume
+    // leading request words only, never action verbs inside quoted labels.
+    let mut cmd = lower.as_str();
+    let mut delegated = false;
+    while let Some(prefix) = [
+        "现在可以",
+        "现在",
+        "请你",
+        "请",
+        "麻烦你",
+        "麻烦",
+        "你能",
+        "你可以",
+        "能否",
+        "可以",
+        "能",
+        "你来",
+        "你帮我",
+        "你替我",
+        "你直接",
+        "直接",
+        "帮我",
+        "替我",
+        "代我",
+        "马上",
+        "now ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+    ]
+    .into_iter()
+    .find(|p| cmd.starts_with(p))
+    {
+        delegated |= !matches!(
+            prefix,
+            "现在" | "你能" | "你可以" | "能否" | "可以" | "能" | "now "
+        );
+        cmd = cmd[prefix.len()..].trim_start_matches([' ', '，', ',']);
+    }
+    if cmd.starts_with("按钮") || cmd.starts_with("选项") {
+        return false;
+    }
+    if let Some(target) = cmd.strip_prefix('把') {
+        let clause = target.split(['，', ',', '。']).next().unwrap_or_default();
+        return delegated
+            && (any(clause, &["移到", "改成", "拖到"])
+                || ["点一下", "选中", "打开", "关闭", "勾选"]
+                    .iter()
+                    .any(|verb| clause.ends_with(verb)));
+    }
+    let verbs = [
+        "点", "打开", "开启", "关闭", "关掉", "选", "勾选", "改", "修改", "移动", "拖", "操作",
+        "执行", "按", "填写", "输入", "保存",
+    ];
+    let english = [
+        "click", "open", "close", "select", "check", "press", "move", "drag", "edit", "change",
+        "type", "save",
+    ];
+    (delegated && verbs.iter().any(|verb| cmd.starts_with(verb)))
+        || cmd
+            .split_whitespace()
+            .next()
+            .is_some_and(|verb| english.contains(&verb))
+}
+
 pub(super) fn follow_up(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if [
@@ -181,7 +332,11 @@ pub(super) fn follow_up(text: &str) -> bool {
     question(&lower)
         || matches!(
             text.trim_end_matches(['。', '？', '?', '！', '!']),
-            "能帮我打开吗"
+            "还有呢"
+                | "这一步呢"
+                | "这里呢"
+                | "下一个"
+                | "能帮我打开吗"
                 | "帮我打开"
                 | "帮我开启"
                 | "帮我关掉"
@@ -225,6 +380,55 @@ pub(super) fn follow_up(text: &str) -> bool {
         || text.replace("其它", "").contains('它')
 }
 
+// Used only to choose what to evict from older, non-sensitive corrections.
+// This is not a permission check. A more recent correction always takes priority.
+pub(super) fn constraint(text: &str) -> bool {
+    any(
+        text,
+        &[
+            "不要",
+            "不能",
+            "禁止",
+            "不许",
+            "不得",
+            "不准",
+            "别",
+            "只",
+            "必须",
+            "务必",
+            "保留",
+            "保持",
+            "避免",
+            "最多",
+            "至少",
+            "不超过",
+            "始终",
+            "仅限",
+            "限制",
+        ],
+    ) || text
+        .to_ascii_lowercase()
+        .replace('’', "'")
+        .split(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+        .any(|word| {
+            matches!(
+                word,
+                "not"
+                    | "no"
+                    | "never"
+                    | "don't"
+                    | "only"
+                    | "must"
+                    | "keep"
+                    | "preserve"
+                    | "avoid"
+                    | "without"
+                    | "always"
+                    | "limit"
+            )
+        })
+}
+
 pub(super) fn acknowledgement(text: &str) -> bool {
     matches!(
         text.trim()
@@ -233,6 +437,23 @@ pub(super) fn acknowledgement(text: &str) -> bool {
             .as_str(),
         "yes" | "ok" | "okay" | "go ahead" | "do it" | "是" | "好" | "好的" | "可以"
     )
+}
+
+// A closing offer to check the result or a note about pointing out a
+// location conveys no approval. Only match these complete endings. The
+// caller still checks the prefix and drops the entire teaching answer.
+pub(super) fn before_check_offer(answer: &str) -> Option<&str> {
+    let end = answer.trim_end().trim_end_matches(['。', '！', '.', '!']);
+    end.strip_suffix("帮你确认")
+        .or_else(|| end.strip_suffix("帮您确认"))
+        .or_else(|| {
+            let prefix = end
+                .strip_suffix("确认位置")
+                .or_else(|| end.strip_suffix("确认按钮位置"))?;
+            ["仅供", "仅供你", "仅供您"]
+                .into_iter()
+                .find_map(|intro| prefix.strip_suffix(intro))
+        })
 }
 
 // Drop both sides if either side is sensitive. This deliberately errs on

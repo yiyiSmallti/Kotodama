@@ -210,6 +210,11 @@ fn parse(text: &str, path: &Path) -> Result<(ClientSettings, GatewaySettings, bo
     if gateway.budget_tokens > MAX_BUDGET_TOKENS {
         return Err(Error::Settings("会话 Token 预算应在 0 到 10 亿之间"));
     }
+    if !DirectConfig::valid_speech_language(&gateway.speech_language) {
+        return Err(Error::Settings(
+            "请在直连听写设置中选择支持的语言或关闭听写",
+        ));
+    }
     if gateway.model == "direct" && !valid_api_model(&gateway.api_model) {
         return Err(Error::Settings(
             "请填写直连模型名称，去掉首尾空格和换行，最多 512 字节",
@@ -239,6 +244,7 @@ pub fn valid_api_model(name: &str) -> bool {
     DirectConfig {
         base: direct_defaults().0.into(),
         model: name.into(),
+        speech_language: "auto".into(),
     }
     .validate()
     .is_ok()
@@ -254,6 +260,7 @@ pub fn remote_model_with_base(model: &str, api_base: &str) -> Result<bool, Error
         DirectConfig {
             base: api_base.into(),
             model: direct_defaults().1.into(),
+            speech_language: "auto".into(),
         }
         .validate()
         .map_err(|_| Error::Settings(reason))?;
@@ -520,6 +527,7 @@ mod tests {
                 ("gateway.model", "direct".into()),
                 ("gateway.api_base", endpoint.into()),
                 ("gateway.api_model", "vision:8b".into()),
+                ("gateway.speech_language", "zh-CN".into()),
                 ("gateway.teaching", true.into()),
                 ("gateway.model_speed", "thorough".into()),
                 ("gateway.budget_minutes", 1440.into()),
@@ -532,6 +540,7 @@ mod tests {
         assert_eq!(saved.model_endpoint(), endpoint);
         assert!(saved.remote_model() && saved.gateway().teaching);
         assert_eq!(saved.gateway().api_model, "vision:8b");
+        assert_eq!(saved.gateway().speech_language, "zh-CN");
         assert_eq!(saved.gateway().budget_minutes, 1440);
         assert_eq!(saved.gateway().budget_tokens, MAX_BUDGET_TOKENS);
         assert_eq!(saved.gateway().model_speed, ModelSpeed::Thorough);
@@ -543,6 +552,7 @@ mod tests {
         for (key, invalid_value) in [
             ("gateway.api_base", "http://private.example.test".into()),
             ("gateway.api_model", "   ".into()),
+            ("gateway.speech_language", "unsupported".into()),
             ("gateway.api_model", "private\nname".into()),
             ("gateway.budget_minutes", 1441.into()),
             ("gateway.budget_minutes", (-1).into()),
