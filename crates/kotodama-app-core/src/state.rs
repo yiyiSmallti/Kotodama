@@ -25,7 +25,7 @@ pub enum Status {
     Failed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Confirmation {
     pub action_id: String,
     pub action: Action,
@@ -35,7 +35,7 @@ pub struct Confirmation {
     pub no: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ToolConfirmation {
     pub number: u64,
     pub name: String,
@@ -73,7 +73,7 @@ pub struct ActionEntry {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Permissions {
     pub screen: Option<bool>,
     pub accessibility: Option<bool>,
@@ -93,6 +93,9 @@ pub struct State {
     pub speaking: bool,
     pub confirmations: Vec<Confirmation>,
     pub tools: Vec<ToolConfirmation>,
+    /// Say commands written to the client. Unlike the transcript, this
+    /// survives restarts and cannot be advanced by speech recognition.
+    pub sent: u64,
     pub conversation: VecDeque<Line>,
     pub actions: VecDeque<ActionEntry>,
     pub logs: VecDeque<String>,
@@ -125,6 +128,7 @@ impl State {
             phase: Status::Starting,
             mode,
             retry,
+            sent: self.sent,
             conversation: std::mem::take(&mut self.conversation),
             actions: std::mem::take(&mut self.actions),
             logs: std::mem::take(&mut self.logs),
@@ -134,7 +138,8 @@ impl State {
     }
 
     pub(crate) fn end(&mut self, error: Option<String>) {
-        self.phase = if error.is_some() {
+        self.phase = if let Some(message) = &error {
+            self.log(message.clone());
             Status::Failed
         } else {
             Status::NotRunning
@@ -157,6 +162,7 @@ impl State {
     }
 
     pub(crate) fn said(&mut self, text: String) {
+        self.sent += 1;
         push(
             &mut self.conversation,
             Line {
@@ -263,7 +269,10 @@ impl State {
             Event::EscapeOnce => self.log("Press Esc again to stop".into()),
             Event::Cancelled { reason } => self.log(format!("cancelled: {reason}")),
             Event::Escalated { reason } => self.log(format!("escalated: {reason}")),
-            Event::Error { message } | Event::ModelFailed { message } => self.log(message),
+            Event::Error { message } | Event::ModelFailed { message } => {
+                self.error = Some(message.clone());
+                self.log(message);
+            }
             Event::Ended { error } => self.end(error),
             _ => {}
         }
@@ -303,6 +312,17 @@ mod tests {
         assert_eq!(texts, ["hi", "hal", "again"]);
         s.starting(Mode::DryRun, 0);
         assert!(s.conversation.is_empty());
+        assert_eq!(s.sent, 1);
+    }
+
+    #[test]
+    fn a_nonfatal_error_is_visible_without_ending_the_session() {
+        let mut s = State::default();
+        event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+        event(&mut s, r#"{"type":"error","message":"busy"}"#);
+        assert_eq!(s.status(), Status::Idle);
+        assert_eq!(s.error.as_deref(), Some("busy"));
+        assert_eq!(s.logs.back().unwrap(), "busy");
     }
 
     #[test]
@@ -335,6 +355,7 @@ mod tests {
         s.tool(serde_json::from_str(TOOL).unwrap());
         event(&mut s, r#"{"type":"ended","error":"gone"}"#);
         assert_eq!(s.status(), Status::Failed);
+        assert_eq!(s.logs.back().unwrap(), "gone");
         assert!(s.confirmations.is_empty() && s.tools.is_empty());
         assert_eq!(s.error.as_deref(), Some("gone"));
         assert_eq!(s.starting(Mode::Live, 1), Mode::DryRun);
@@ -360,6 +381,7 @@ mod tests {
         }
         let words: Vec<_> = s.conversation.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(words, ["ab", "xyz", "more"]);
+        assert_eq!(s.sent, 0);
         assert!(s.conversation.iter().all(|l| l.is_final));
         assert_eq!(s.permissions.accessibility, Some(false));
         assert_eq!(s.permissions.microphone, None);

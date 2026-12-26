@@ -31,6 +31,26 @@ Linux 编译这些特性需要系统库：
 
 `--audio-file x.wav` 可以用一个 16-bit WAV 文件代替麦克风，方便测语音检测和打断。
 
+### 窗口 App
+
+`app/` 是独立的 Cargo 工作区。NSH 0.11.0 需要 Rust 1.97 或更新版本，Linux 还需要 GTK 4 的开发包。
+从仓库根目录用临时配置启动，默认使用 mock 模型、合成画面和演练模式：
+
+```bash
+cargo build --locked -p kotodama-client -p kotodama-gateway
+dir=$(mktemp -d)
+printf '[client]\nscreen="synthetic"\nlive=false\nmic=false\nspeaker=false\nkill_switch=false\n[gateway]\nmodel="mock"\n' > "$dir/kotodama.toml"
+export KOTODAMA_CLIENT="$PWD/target/debug/kotodama"
+export KOTODAMA_GATEWAY="$PWD/target/debug/kotodama-gateway"
+cd app
+cargo run --locked -- --config "$dir/kotodama.toml"
+```
+
+未指定程序时，App 在自身可执行文件旁找客户端和网关。客户端需要支持 `--keep-off-pid` 才能启动会话。
+配置路径也可用 `KOTODAMA_CONFIG` 指定，默认用用户配置目录里的 `kotodama.toml`。
+同目录的 `app.toml` 中可设 `hotkey = "Ctrl+Option+K"`（其他系统用 `Ctrl+Alt+K`）。
+在 `app/` 下单独运行 `cargo test --locked --workspace`。
+
 ### 由别的程序启动
 
 别的程序（例如窗口 App）启动客户端或网关时，请加上 `--quit-on-eof`，并把子进程的标准输入接成管道，一直握着不关。

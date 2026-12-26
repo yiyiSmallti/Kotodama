@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use kotodama_client::ClientSettings;
+pub use kotodama_client::Screen;
 use kotodama_gateway::GatewaySettings;
 use kotodama_proto::config_file;
 use serde::Deserialize;

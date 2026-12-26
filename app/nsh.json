@@ -1,0 +1,10 @@
+{
+  "name": "Kotodama",
+  "id": "dev.kotodama.app",
+  "version": "0.1.12",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "singleInstance": true,
+  "macos": { "activationPolicy": "accessory" }
+}
