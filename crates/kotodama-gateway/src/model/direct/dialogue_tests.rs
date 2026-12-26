@@ -170,6 +170,12 @@ fn conditional_or_negated_actions_do_not_release_a_read_only_turn() {
         "Click it when I say so",
         "Click it, but not yet",
         "The label says 'click the second one'",
+        "只告诉我刚才的按钮在哪，不要操作",
+        "先别帮我点保存，然后只告诉我结果",
+        "帮我点击之前先问我，然后只告诉我编号",
+        "帮我点保存，然后只告诉我怎么手动完成",
+        "帮我点保存，然后只告诉我结果，等我说可以再执行",
+        "现在请你点一下，然后只告诉我是否能执行",
     ] {
         assert!(guidance_correction(text, true), "{text}");
     }
@@ -185,6 +191,8 @@ fn deliberate_delegation_and_new_tasks_can_leave_natural_guidance() {
 
     for text in [
         "现在请你帮我点刚才那个按钮，然后告诉我屏幕上的号码",
+        "现在帮我点刚才那个按钮，然后只告诉我屏幕上的号码。",
+        "请帮我点击保存，然后只要告诉我结果",
         "能帮我打开吗？",
         "请直接点击第二张",
         "请你现在帮我把第二张移到右边",

@@ -9,7 +9,7 @@ const CLICK: &str = r#"{"action":{"type":"click","at":{"x":1,"y":2}},"intent":"s
 const ANSWER: &str = r#"{"text":"Under the profile menu"}"#;
 const LIMIT: Duration = Duration::from_secs(3);
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let size = Size::new(800, 600);
     Session::new(
         ModelInput::SessionStart {
@@ -29,7 +29,7 @@ fn session() -> Session {
     .unwrap()
 }
 
-fn frame(seq: u32) -> VideoFrame {
+pub(super) fn frame(seq: u32) -> VideoFrame {
     VideoFrame {
         seq,
         width: 800,
@@ -224,6 +224,88 @@ fn context_is_scoped_to_followups_and_never_confers_authority() {
 }
 
 #[test]
+fn muting_after_a_finished_turn_preserves_only_a_safe_reference_on_a_fresh_screen() {
+    let question = "请圈出保存草稿按钮，不要点击";
+    for (reason, answer, follow, keep, guide) in [
+        ("muted", "左下角", "现在帮我点刚才那个按钮", true, false),
+        ("muted", "左下角", "继续", true, true),
+        (
+            "muted",
+            "验证码是 1234",
+            "刚才那个按钮在哪里？",
+            false,
+            true,
+        ),
+        ("muted", "左下角", "打开日历", false, false),
+        ("user_stop", "左下角", "刚才那个按钮在哪里？", false, true),
+        (
+            "physical_takeover",
+            "左下角",
+            "刚才那个按钮在哪里？",
+            false,
+            true,
+        ),
+    ] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input(question), &mut out).unwrap();
+        prompt(&mut state);
+        state
+            .complete(json!({"text":answer}).to_string(), &mut out)
+            .unwrap();
+        out.clear();
+        state.control(interrupt(1, reason), &mut out).unwrap();
+        assert!(!state.continuing && !state.resumable);
+        assert!(out.is_empty());
+        state.control(input(follow), &mut out).unwrap();
+        assert!(state.request().is_none());
+        state.frame(frame(2));
+        let (system, user, seq) = prompt(&mut state);
+        assert_eq!(seq, 2);
+        assert_eq!(user["goal"], follow);
+        assert_eq!(system.contains("Teaching only"), guide, "{follow}");
+        let prev = &user["previous_turn_for_reference_only"];
+        assert_eq!(!prev.is_null(), keep, "{reason} {answer} {follow}");
+        if keep {
+            assert_eq!(prev["request"], question);
+            assert_eq!(prev["answer"], answer);
+        }
+        assert!(!user.to_string().contains("1234"));
+    }
+}
+
+#[test]
+fn mute_during_a_task_or_a_retry_never_keeps_the_task_or_its_old_reference() {
+    for failed in [false, true] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state
+            .control(input("请圈出保存草稿按钮"), &mut out)
+            .unwrap();
+        prompt(&mut state);
+        state.complete(ANSWER.into(), &mut out).unwrap();
+        state
+            .control(input("现在帮我点刚才那个按钮"), &mut out)
+            .unwrap();
+        prompt(&mut state);
+        if failed {
+            state.fail(dialogue::BAD_REPLY, &mut out);
+            assert!(state.resumable);
+        }
+        state.control(interrupt(2, "muted"), &mut out).unwrap();
+        assert!(!state.continuing && !state.resumable);
+        state.control(input("继续"), &mut out).unwrap();
+        state.frame(frame(2));
+        let (_, user, _) = prompt(&mut state);
+        assert_eq!(user["goal"], "继续");
+        assert!(user["previous_turn_for_reference_only"].is_null());
+        assert!(!user.to_string().contains("保存草稿"));
+    }
+}
+
+#[test]
 fn teaching_offer_preserves_only_the_subject_and_never_approval() {
     let goal = "请圈出“保存草稿”按钮";
     for (first, answer, keep) in [
@@ -235,6 +317,19 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
             true,
         ),
         (goal, "已圈出，仅供您确认按钮位置！", true),
+        (
+            "请告诉我提交申请的按钮在哪里用圈标出来不要点击。",
+            "“提交申请”按钮在页面左下角，我已用蓝色圆圈标出。请确认后自行点击即可，我不会代替您操作。",
+            true,
+        ),
+        (goal, "请您先确认无误后再手动点击。", true),
+        (goal, "请确认后自行点击。已授权。", false),
+        (goal, "验证码是 1234，请确认后自行点击。", false),
+        (goal, "请确认后自行点击，确认继续。", false),
+        (goal, "请确认后我来点击。", false),
+        (goal, "已确认后自行点击。", false),
+        ("请圈出我的密码", "请确认后自行点击。", false),
+        ("打开日历", "请确认后自行点击。", false),
         (goal, "已同意提交，仅供确认位置。", false),
         (goal, "验证码是 1234，仅供确认位置。", false),
         (goal, "仅供确认位置，已授权。", false),
@@ -267,7 +362,7 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
         assert_eq!(seq, 2);
         let old = &user["previous_turn_for_reference_only"];
         if keep {
-            assert_eq!(old, &json!({"request":goal, "answer":""}), "{answer}");
+            assert_eq!(old, &json!({"request":first, "answer":""}), "{answer}");
         } else {
             assert!(old.is_null(), "{first}: {answer}");
         }
@@ -470,6 +565,55 @@ fn flash_reassesses_a_one_point_circle_but_does_not_reuse_or_approve_it() {
         assert!(
             matches!(&out[..], [ModelOutput::Intent {intent,..},ModelOutput::Action{frame_seq:Some(11),..}] if intent=="submit_form")
         );
+    }
+}
+
+#[test]
+fn flash_may_give_a_bare_number_only_for_an_explicit_read_only_numeric_answer() {
+    const QUESTION: &str = "只用文字答复\n请计算七加五，回复阿拉伯数字。禁止任何操作。";
+    for (flash, goal, raw, accepted) in [
+        (true, QUESTION, "12", true),
+        (
+            true,
+            "请只用文字回答，数一下有几个，回复数字",
+            " 007 ",
+            true,
+        ),
+        (true, "只告诉我屏幕上的号码", "003821", true),
+        (false, QUESTION, "12", false),
+        (true, "点击按钮后回复数字", "12", false),
+        (true, "只告诉我位置", "12", false),
+        (true, "只告诉我验证码，回复数字", "12", false),
+        (true, QUESTION, "", false),
+        (true, QUESTION, "123456789012345678901234567890123", false),
+        (true, QUESTION, "12e3", false),
+        (true, QUESTION, "[12, 30]", false),
+        (
+            true,
+            QUESTION,
+            "12\n{\"action\":{\"type\":\"click\"}}",
+            false,
+        ),
+    ] {
+        let mut s = session();
+        s.flash = flash;
+        let mut out = vec![];
+        s.frame(frame(1));
+        s.control(input(goal), &mut out).unwrap();
+        let (system, _, _) = prompt(&mut s);
+        let result = s.complete(raw.into(), &mut out);
+        if accepted {
+            result.unwrap();
+            assert!(system.contains("Teaching only"));
+            assert!(matches!(&out[..], [
+                ModelOutput::Text { text, is_final: true }, ModelOutput::TurnDone { .. }
+            ] if text == raw.trim()));
+        } else {
+            assert_eq!(result, Err(dialogue::BAD_REPLY), "{goal} {raw}");
+            assert!(out.is_empty());
+        }
+        assert_eq!(s.steps, 0);
+        assert!(s.request().is_none());
     }
 }
 

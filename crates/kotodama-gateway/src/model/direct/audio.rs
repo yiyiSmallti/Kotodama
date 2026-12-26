@@ -85,6 +85,15 @@ impl Speech {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub fn has_local_lead_in(&self) -> bool {
+        self.language.is_some()
+            && !self.invalid
+            && self.format == Some((16000, 1))
+            && !self.speaking
+            && !self.samples.is_empty()
+    }
+
     pub fn start(&mut self) {
         self.speaking = true;
         if let Some(language) = &self.language {
@@ -211,9 +220,12 @@ mod tests {
         };
         let mut speech = Speech::configured("zh-CN", Some("api-transcription".into()));
         assert!(speech.model.is_none());
+        assert!(!speech.has_local_lead_in());
         speech.push(chunk(8000));
+        assert!(speech.has_local_lead_in());
         assert_eq!(speech.samples.len(), 16000 / 3);
         speech.start();
+        assert!(!speech.has_local_lead_in());
         speech.push(chunk(320));
         assert!(speech.samples.is_empty());
         assert_eq!(speech.streamed, 16000 / 3 + 320);
@@ -221,11 +233,17 @@ mod tests {
         assert!(speech.has_stream());
         speech.clear();
         assert!(!speech.has_stream());
+        assert!(!speech.has_local_lead_in());
         assert_eq!(speech.streamed, 0);
         speech.start();
         speech.push(chunk(16000 * 60 + 1));
         assert!(speech.end().is_err());
         assert!(!speech.has_stream());
+        for language in ["off", "auto"] {
+            let mut remote = Speech::configured(language, Some("api-transcription".into()));
+            remote.push(chunk(320));
+            assert!(!remote.has_local_lead_in());
+        }
     }
 
     #[test]

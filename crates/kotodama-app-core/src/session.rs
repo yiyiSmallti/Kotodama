@@ -103,9 +103,9 @@ impl Session {
         if matches!(command, Command::ContinueBudget) {
             self.continue_budget(&state, false);
         } else if state.accepts(&command) {
-            // Stop must also defeat a permission reply already in the
-            // worker's queue. The worker publishes the resulting snapshot.
-            if state.resume_mic
+            // Stop must also defeat a continuation or a permission reply
+            // already in the worker's queue.
+            if (state.budget_paused() || state.resume_mic)
                 && matches!(
                     command,
                     Command::Stop | Command::Quit | Command::Listen { on: false }
@@ -441,6 +441,14 @@ impl Worker {
             }
             Output::Event(Event::Hello { version, .. }) => s.gateway_version = Some(version),
             Output::Event(Event::Ended { .. }) => {}
+            // A retained direct failure is also delivered as Error on the
+            // client pipe, in order with pauses, stops and turn boundaries.
+            // Its independent gateway copy can arrive after the next request.
+            Output::Event(Event::ModelFailed { message })
+                if who == GATEWAY && kotodama_proto::direct_pause_summary(&message).is_some() =>
+            {
+                s.log(message)
+            }
             Output::Event(e)
                 if who == CLIENT
                     || matches!(e, Event::Error { .. } | Event::ModelFailed { .. }) =>
@@ -496,9 +504,13 @@ impl Worker {
                 s.continuing = true;
                 s.resume_mic = resume_mic;
             }),
-            Command::Stop | Command::Listen { .. } | Command::Quit => {
-                self.update(State::cancel_mic_resume)
+            // Both controls send Stop. The automatic mute at a budget
+            // boundary is only a Mic event and must leave the turn intact.
+            Command::Stop => self.update(|s| s.stop_turn("user_stop")),
+            Command::Listen { on: false } => {
+                self.update(|s| s.stop_turn(kotodama_proto::STOP_MUTED))
             }
+            Command::Listen { on: true } | Command::Quit => self.update(State::cancel_mic_resume),
             _ => {}
         }
         Ok(())
@@ -734,6 +746,137 @@ mod tests {
             .into_iter::<Command>()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stop_echo_cannot_swallow_a_fast_typed_follow_up() {
+        for (stop, reason) in [
+            (Command::Stop, "user_stop"),
+            (Command::Listen { on: false }, kotodama_proto::STOP_MUTED),
+        ] {
+            let (mut worker, session) = connected();
+            worker.update(|s| s.said("任务一".into()));
+            let next = Command::Say {
+                text: "任务二".into(),
+            };
+            session.send(stop.clone());
+            session.send(next.clone());
+            assert_eq!(flush(&mut worker).await, [stop, next]);
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::Cancelled {
+                    reason: reason.into(),
+                }),
+            );
+            assert_eq!(session.snapshot().turn, crate::Turn::Waiting);
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::ModelText {
+                    text: "新回复".into(),
+                    is_final: true,
+                }),
+            );
+            worker.apply(CLIENT, Output::Event(Event::TurnDone));
+            let s = session.snapshot();
+            assert_eq!(s.turn, crate::Turn::Ended);
+            assert_eq!(s.conversation.back().unwrap().text, "新回复");
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_old_output_until_all_local_stops_are_acknowledged() {
+        let (mut worker, session) = connected();
+        worker.update(|s| s.said("old".into()));
+        session.send(Command::Stop);
+        session.send(Command::Listen { on: false });
+        session.send(Command::Say {
+            text: "next".into(),
+        });
+        assert_eq!(flush(&mut worker).await.len(), 3);
+        let send = |e| worker.apply(CLIENT, Output::Event(e));
+        send(Event::Cancelled {
+            reason: "user_stop".into(),
+        });
+        send(Event::UserText {
+            text: "old words".into(),
+            is_final: true,
+        });
+        send(Event::ModelText {
+            text: "old answer".into(),
+            is_final: true,
+        });
+        send(Event::Cancelled {
+            reason: "barge_in".into(),
+        });
+        send(Event::Error {
+            message: format!("{}暂停", kotodama_proto::DIRECT_TASK_PAUSED),
+        });
+        send(Event::TurnDone);
+        send(Event::Cancelled {
+            reason: kotodama_proto::STOP_MUTED.into(),
+        });
+        let s = session.snapshot();
+        assert_eq!(s.turn, crate::Turn::Waiting);
+        assert_eq!(s.conversation.len(), 2);
+        assert!(s.error.is_none());
+        send(Event::Cancelled {
+            reason: "user_stop".into(),
+        });
+        assert_eq!(session.snapshot().turn, crate::Turn::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_late_gateway_copy_cannot_offer_the_previous_task_again() {
+        let (mut worker, session) = connected();
+        let message = format!(
+            "{}请检查后继续。\nHTTP 503",
+            kotodama_proto::DIRECT_TASK_PAUSED
+        );
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Error {
+                message: message.clone(),
+            }),
+        );
+        worker.apply(CLIENT, Output::Event(Event::TurnDone));
+        assert!(session.snapshot().can_retry_task());
+        let retry = Command::Say {
+            text: "继续执行".into(),
+        };
+        session.send(retry.clone());
+        assert_eq!(flush(&mut worker).await, [retry]);
+        worker.apply(GATEWAY, Output::Event(Event::ModelFailed { message }));
+        let s = session.snapshot();
+        assert_eq!(s.turn, crate::Turn::Waiting);
+        assert!(!s.can_retry_task() && s.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_checkpoint_disarms_queued_continuation_before_the_cancel_echo() {
+        for stop in [Command::Stop, Command::Listen { on: false }] {
+            let (mut worker, session) = connected();
+            worker.update(|s| s.said("检查清单".into()));
+            worker.apply(CLIENT, usage(true));
+            let paused = session.snapshot();
+            session.continue_budget(&paused, true);
+            session.send(stop.clone());
+            assert_eq!(flush(&mut worker).await, [stop]);
+            assert_eq!(session.snapshot().turn, crate::Turn::Stopped);
+            session.continue_budget(&paused, false);
+            assert!(flush(&mut worker).await.is_empty());
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::Cancelled {
+                    reason: "budget".into(),
+                }),
+            );
+            session.continue_budget(&session.snapshot(), false);
+            assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+            worker.apply(CLIENT, usage(false));
+            let s = session.snapshot();
+            assert_eq!(s.turn, crate::Turn::Stopped);
+            assert!(!s.budget_paused() && s.mic_resume_ready().is_none());
+        }
     }
 
     #[tokio::test]

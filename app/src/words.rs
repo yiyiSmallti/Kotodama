@@ -148,10 +148,26 @@ pub fn checkpoint(s: &State) -> bool {
     s.budget_paused() && !time_exhausted(s) && !tokens_exhausted(s)
 }
 
+pub fn resume_label(s: &State, voice: bool) -> &'static str {
+    match (checkpoint(s), s.turn == Turn::Stopped, voice) {
+        (true, true, false) => "恢复会话",
+        (true, true, true) => "恢复会话并打开麦克风",
+        (true, false, false) => "继续任务",
+        (true, false, true) => "继续任务并打开麦克风",
+        (false, true, false) => "追加额度并恢复会话",
+        (false, true, true) => "追加额度并恢复会话，同时打开麦克风",
+        (false, false, false) => "追加额度并继续",
+        (false, false, true) => "追加额度并继续，同时打开麦克风",
+    }
+}
+
 /// Only exhausted limits are extended. The cumulative limit can already
 /// include previous extensions or an overshoot on the last model reply.
 pub fn extension(s: &State) -> String {
     if checkpoint(s) {
+        if s.turn == Turn::Stopped {
+            return "已停手。恢复会话后等待新指令，不会重启刚才的任务，也不追加额度。".into();
+        }
         return "会话已在用量达到 50% 时暂停。继续将使用剩余额度，不追加额度。".into();
     }
     let mut extra = Vec::new();
@@ -161,7 +177,14 @@ pub fn extension(s: &State) -> String {
     if s.extension_tokens > 0 && tokens_exhausted(s) {
         extra.push(format!("{} Token", grouped(s.extension_tokens)));
     }
-    if extra.is_empty() {
+    if s.turn == Turn::Stopped {
+        let amount = if extra.is_empty() {
+            "一份已用尽的额度".into()
+        } else {
+            extra.join(" 和 ")
+        };
+        format!("已停手。恢复会话将追加{amount}，随后等待新指令。")
+    } else if extra.is_empty() {
         "会话已暂停。继续时仅为已用完的项目追加一份原定额度。".into()
     } else {
         format!("会话已暂停。继续将追加 {}。", extra.join(" 和 "))
@@ -458,6 +481,11 @@ mod tests {
         });
         assert!(checkpoint(&s));
         assert!(extension(&s).contains("50%") && extension(&s).contains("不追加额度"));
+        s.turn = Turn::Stopped;
+        assert_eq!(resume_label(&s, false), "恢复会话");
+        assert_eq!(resume_label(&s, true), "恢复会话并打开麦克风");
+        assert!(extension(&s).contains("等待新指令"));
+        s.turn = Turn::Ready;
         s.token_usage = Some(TokenUsage {
             tokens: 101,
             budget_tokens: 100,

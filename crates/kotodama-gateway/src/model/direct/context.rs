@@ -49,9 +49,42 @@ fn question(text: &str) -> bool {
     )
 }
 
+// In "帮我点击保存，然后只告诉我结果", 只 limits the report, not the
+// preceding explicit delegation. Keep ambiguous or qualified requests read-only.
+fn explanation_only(text: &str) -> bool {
+    let phrases = ["只告诉", "只要告诉"];
+    if !any(text, &phrases) {
+        return false;
+    }
+    let Some((task, report)) = text.split_once("然后") else {
+        return true;
+    };
+    if any(task, &phrases) || !explicit_action_request(text) || !explicit_action_request(task) {
+        return true;
+    }
+    let report = report.trim().trim_end_matches(['。', '.', '!', '！']);
+    let Some(result) = report
+        .strip_prefix("只告诉我")
+        .or_else(|| report.strip_prefix("只要告诉我"))
+    else {
+        return true;
+    };
+    let result = result
+        .strip_prefix("屏幕上的")
+        .or_else(|| result.strip_prefix("页面上的"))
+        .unwrap_or(result);
+    !matches!(
+        result,
+        "结果" | "最终结果" | "状态" | "回执" | "编号" | "号码" | "回执号" | "回执号码" | "代号"
+    )
+}
+
 pub(super) fn guidance(text: &str) -> bool {
     let lower = text.to_ascii_lowercase().replace('’', "'");
+    let request = text.strip_prefix('请').unwrap_or(text);
     question(&lower)
+        || request.starts_with("只用文字答复")
+        || request.starts_with("只用文字回答")
         || any(
             text,
             &[
@@ -91,6 +124,10 @@ pub(super) fn guidance(text: &str) -> bool {
                 "不要替我",
                 "不许操作",
                 "禁止操作",
+                "禁止任何操作",
+                "不要做任何操作",
+                "不要进行任何操作",
+                "不要实际操作",
             ],
         )
         || any(
@@ -107,10 +144,8 @@ pub(super) fn guidance(text: &str) -> bool {
                 "do not touch",
             ],
         )
-        || any(
-            text,
-            &["教我", "只教", "只要告诉", "只告诉", "先别动", "先别操作"],
-        )
+        || any(text, &["教我", "只教", "先别动", "先别操作"])
+        || explanation_only(text)
         || any(
             text,
             &[
@@ -200,7 +235,7 @@ pub(super) fn action_on_hold(text: &str) -> bool {
         )
 }
 
-// Only used to leave read-only mode during a correction. Reject qualifications
+// Require a direct delegation before leaving guidance. Reject qualifications
 // anywhere in the request before looking for a direct, leading instruction.
 pub(super) fn explicit_action_request(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase().replace('’', "'");
@@ -311,7 +346,7 @@ pub(super) fn explicit_action_request(text: &str) -> bool {
             .is_some_and(|verb| english.contains(&verb))
 }
 
-pub(super) fn follow_up(text: &str) -> bool {
+pub(crate) fn follow_up(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if [
         "new task",
@@ -440,9 +475,8 @@ pub(super) fn acknowledgement(text: &str) -> bool {
 }
 
 // A closing offer to check the result or a note about pointing out a
-// location conveys no approval. Only match these complete endings. The
-// caller still checks the prefix and drops the entire teaching answer.
-pub(super) fn before_check_offer(answer: &str) -> Option<&str> {
+// location conveys no approval. Only match these complete endings.
+fn before_check_offer(answer: &str) -> Option<&str> {
     let end = answer.trim_end().trim_end_matches(['。', '！', '.', '!']);
     end.strip_suffix("帮你确认")
         .or_else(|| end.strip_suffix("帮您确认"))
@@ -454,6 +488,32 @@ pub(super) fn before_check_offer(answer: &str) -> Option<&str> {
                 .into_iter()
                 .find_map(|intro| prefix.strip_suffix(intro))
         })
+}
+
+// Some teaching replies ask the user to check and click for themselves.
+// Retain only the user's subject. Screen both sides of the matched 确认
+// so another confirmation or sensitive material still vetoes the reference.
+pub(super) fn subject_only(answer: &str) -> bool {
+    if let Some(prefix) = before_check_offer(answer) {
+        return !private(prefix);
+    }
+    let Some((prefix, suffix)) = answer.split_once("确认") else {
+        return false;
+    };
+    let Some(next) = suffix
+        .strip_prefix("无误")
+        .unwrap_or(suffix)
+        .strip_prefix('后')
+    else {
+        return false;
+    };
+    let next = next.strip_prefix('再').unwrap_or(next);
+    ["请", "请您", "请先", "请您先"]
+        .iter()
+        .any(|s| prefix.ends_with(s))
+        && (next.starts_with("自行点击") || next.starts_with("手动点击"))
+        && !private(prefix)
+        && !private(suffix)
 }
 
 // Drop both sides if either side is sensitive. This deliberately errs on

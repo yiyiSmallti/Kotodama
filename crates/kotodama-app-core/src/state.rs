@@ -42,6 +42,8 @@ pub enum Turn {
     Waiting,
     Replying,
     Ended,
+    /// An explicit stop disarmed the turn. Continuing a budget pause can
+    /// restore the session, but it cannot restart this work.
     Stopped,
     Interrupted,
     NeedsUser,
@@ -134,6 +136,9 @@ pub struct State {
     /// with the same session ID or multiple pauses in one session.
     pub(crate) resume_id: u64,
     pub(crate) resume_mic: bool,
+    // Each local Stop gets one Cancel on the ordered client event pipe.
+    // A new Say can be written before those echoes have reached the app.
+    pending_stops: Vec<&'static str>,
     /// Preferences requested in this session, independent of any unsaved settings.
     pub teaching: bool,
     pub model_speed: ModelSpeed,
@@ -217,17 +222,22 @@ impl State {
         }
     }
 
+    // A retained task outlives temporary UI gates such as a budget pause.
+    fn has_retry_notice(&self) -> bool {
+        self.error
+            .as_deref()
+            .and_then(kotodama_proto::direct_pause_summary)
+            .is_some()
+    }
+
     /// This only offers a shortcut. It never extends a budget or grants an
     /// approval. The direct backend rechecks the retained task on receipt.
     pub fn can_retry_task(&self) -> bool {
         self.turn == Turn::Failed
+            && self.has_retry_notice()
             && self.session_id.is_some()
             && self.status() == Status::Idle
             && !self.speaking
-            && self
-                .error
-                .as_deref()
-                .is_some_and(|s| s.starts_with(kotodama_proto::DIRECT_TASK_PAUSED))
     }
 
     pub(crate) fn starting(&mut self, requested: Mode, retry: usize) -> Mode {
@@ -260,6 +270,7 @@ impl State {
         };
         self.error = error;
         self.session_id = None;
+        self.pending_stops.clear();
         self.continuing = false;
         self.cancel_mic_resume();
         self.mic_available = false;
@@ -281,8 +292,14 @@ impl State {
         // A write to the client can race a budget pause. Only a gateway
         // acknowledgement changes the mode shown by the UI.
         self.sent += 1;
-        // /clear only removes annotations. It can run during another turn.
-        if text.trim() != "/clear" {
+        // /clear only removes annotations. Only exact gateway preference
+        // commands can also preserve a retry. Speech is planner input.
+        let cmd = text.trim();
+        let preference = matches!(
+            cmd,
+            "/teach" | "/act" | "/speed fast" | "/speed balanced" | "/speed thorough"
+        );
+        if cmd != "/clear" && !(preference && self.has_retry_notice()) {
             self.conversation.retain(|line| line.is_final);
             self.error = None;
             self.turn = Turn::Waiting;
@@ -295,6 +312,23 @@ impl State {
                 is_final: true,
             },
         );
+    }
+
+    pub(crate) fn stop_turn(&mut self, reason: &'static str) {
+        self.pending_stops.push(reason);
+        self.confirmations.clear();
+        self.tools.clear();
+        self.interrupt(Turn::Stopped);
+    }
+
+    fn interrupt(&mut self, next: Turn) {
+        self.cancel_mic_resume();
+        // Never let a late answer replace a preview from the interrupted turn.
+        self.conversation.retain(|line| line.is_final);
+        if next != Turn::Failed && self.has_retry_notice() {
+            self.error = None;
+        }
+        self.turn = next;
     }
 
     fn words(&mut self, speaker: Speaker, text: String, is_final: bool) {
@@ -316,6 +350,33 @@ impl State {
     }
 
     pub(crate) fn event(&mut self, event: Event) {
+        if !self.pending_stops.is_empty() {
+            // The user may already have submitted a new task. Everything
+            // before the matching Cancel still belongs to the old one.
+            // Keep session state, budget readings and action receipts live.
+            match &event {
+                Event::Cancelled { reason } => {
+                    if let Some(i) = self.pending_stops.iter().position(|r| *r == reason) {
+                        self.pending_stops.swap_remove(i);
+                    }
+                    self.log(format!("cancelled: {reason}"));
+                    return;
+                }
+                Event::UserText { .. }
+                | Event::ModelText { .. }
+                | Event::Confirm { .. }
+                | Event::ToolConfirm { .. }
+                | Event::Escalated { .. }
+                | Event::TurnDone => return,
+                Event::Error { message } | Event::ModelFailed { message }
+                    if kotodama_proto::direct_pause_summary(message).is_some() =>
+                {
+                    self.log(message.clone());
+                    return;
+                }
+                _ => {}
+            }
+        }
         if matches!(
             event,
             Event::Error { .. } | Event::ModelFailed { .. } | Event::TurnDone
@@ -327,33 +388,12 @@ impl State {
         }
         if matches!(
             event,
-            Event::Cancelled { .. } | Event::Stopped { .. } | Event::Usage { paused: true, .. }
-        ) {
-            // Partial transcripts are previews of this turn. Once interrupted,
-            // neither the next utterance nor a late budget answer should
-            // overwrite a bubble above the user's correction.
-            self.conversation.retain(|line| line.is_final);
-        }
-        if matches!(
-            event,
             Event::Connected { .. }
                 | Event::Usage { paused: true, .. }
-                | Event::Stopped { .. }
-                | Event::Cancelled { .. }
-                | Event::Error { .. }
-                | Event::ModelFailed { .. }
                 | Event::Mic { .. }
                 | Event::Permission { granted: false, .. }
         ) {
             self.cancel_mic_resume();
-        }
-        if matches!(&event, Event::Stopped { .. } | Event::Cancelled { .. })
-            && self
-                .error
-                .as_deref()
-                .is_some_and(|s| s.starts_with(kotodama_proto::DIRECT_TASK_PAUSED))
-        {
-            self.error = None;
         }
         match event {
             Event::Preferences {
@@ -398,6 +438,7 @@ impl State {
                 });
                 self.continuing = false;
                 if paused {
+                    self.conversation.retain(|line| line.is_final);
                     self.confirmations.clear();
                     self.tools.clear();
                     self.mic_on = false;
@@ -405,8 +446,13 @@ impl State {
                     self.phase = Status::Idle;
                 }
             }
-            Event::Confirm { .. } | Event::ToolConfirm { .. } | Event::Working { on: true }
-                if self.budget_paused() => {}
+            Event::Confirm { .. }
+            | Event::ToolConfirm { .. }
+            | Event::Working { on: true }
+            | Event::UserText { .. }
+            | Event::ModelText {
+                is_final: false, ..
+            } if self.budget_paused() => {}
             Event::Connected { session_id } => {
                 self.session_id = Some(session_id);
                 self.phase = Status::Idle;
@@ -419,10 +465,13 @@ impl State {
                 self.turn = Turn::Waiting;
                 self.words(Speaker::User, text, is_final);
             }
+            Event::ModelText { .. }
+                if self.turn == Turn::Stopped
+                    || self.budget_paused() && self.turn == Turn::Ended => {}
             Event::ModelText { text, is_final } => {
                 if !matches!(
                     self.turn,
-                    Turn::Failed | Turn::NeedsUser | Turn::Stopped | Turn::Interrupted
+                    Turn::Failed | Turn::NeedsUser | Turn::Interrupted
                 ) {
                     self.turn = Turn::Replying;
                 }
@@ -518,27 +567,45 @@ impl State {
                 }
             },
             Event::Stopped { by } => {
-                self.turn = Turn::Stopped;
+                self.stop_turn("physical_takeover");
                 self.log(format!("stopped by {by:?}"));
             }
             Event::EscapeOnce => self.log("Press Esc again to stop".into()),
             Event::Cancelled { reason } => {
-                self.turn = match reason.as_str() {
-                    // A typed correction is already in the transcript when
-                    // the gateway cancels the preceding request.
+                let next = match reason.as_str() {
+                    // Stop can win the race with the budget interrupt. A
+                    // matching TurnDone may still end an unfinished turn.
+                    "budget" => self.turn,
+                    _ if self.turn == Turn::Stopped => Turn::Stopped,
+                    "mode_change" if self.has_retry_notice() => self.turn,
+                    // A typed correction is already in the transcript.
                     "new_user_text" | "mode_change" => Turn::Waiting,
-                    "barge_in" | "budget" => Turn::Ready,
-                    "user_stop" | "physical_takeover" | "muted" => Turn::Stopped,
+                    "barge_in" => Turn::Ready,
+                    "user_stop" | "physical_takeover" | kotodama_proto::STOP_MUTED => Turn::Stopped,
                     _ => Turn::Interrupted,
                 };
+                self.interrupt(next);
                 self.log(format!("cancelled: {reason}"));
             }
             Event::Escalated { reason } => {
-                self.turn = Turn::NeedsUser;
+                if self.turn != Turn::Stopped {
+                    self.turn = Turn::NeedsUser;
+                }
                 self.log(format!("escalated: {reason}"));
             }
             Event::Error { message } | Event::ModelFailed { message } => {
-                self.turn = Turn::Failed;
+                // A late direct pause cannot re-arm stopped work or reject
+                // a subsequent request to resume just the session.
+                if self.turn == Turn::Stopped
+                    && kotodama_proto::direct_pause_summary(&message).is_some()
+                {
+                    self.log(message);
+                    return;
+                }
+                self.cancel_mic_resume();
+                if self.turn != Turn::Stopped {
+                    self.turn = Turn::Failed;
+                }
                 self.continuing = false;
                 self.error = Some(message.clone());
                 self.log(message);
@@ -555,6 +622,101 @@ mod tests {
 
     fn event(state: &mut State, json: &str) {
         state.event(serde_json::from_str(json).unwrap());
+    }
+
+    fn cancel(reason: &str) -> Event {
+        Event::Cancelled {
+            reason: reason.into(),
+        }
+    }
+
+    fn checkpoint(paused: bool) -> Event {
+        Event::Usage {
+            elapsed_s: 30,
+            budget_s: 60,
+            actions: 2,
+            paused,
+        }
+    }
+
+    #[test]
+    fn retained_failure_survives_preference_replies_and_annotation_clear() {
+        use ModelSpeed::{Balanced, Fast, Thorough};
+
+        for detail in ["HTTP 503", "invalid model reply"] {
+            let mut s = State::default();
+            event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+            let message = format!(
+                "{}请检查后继续。\n{detail}",
+                kotodama_proto::DIRECT_TASK_PAUSED
+            );
+            s.event(Event::Error {
+                message: message.clone(),
+            });
+            s.event(Event::TurnDone);
+            for (cmd, teaching, speed) in [
+                ("/teach", true, Balanced),
+                ("/speed fast", true, Fast),
+                ("/speed thorough", true, Thorough),
+                (" /act ", false, Thorough),
+                ("/speed balanced", false, Balanced),
+                ("/clear", false, Balanced),
+            ] {
+                let previous = (s.teaching, s.model_speed);
+                s.said(cmd.into());
+                assert!(s.can_retry_task());
+                assert_eq!((s.teaching, s.model_speed), previous);
+                if teaching != s.teaching {
+                    s.event(cancel("mode_change"));
+                    assert!(s.can_retry_task());
+                }
+                if cmd != "/clear" {
+                    s.event(Event::Preferences {
+                        teaching,
+                        model_speed: speed,
+                    });
+                    s.event(Event::ModelText {
+                        text: "已切换".into(),
+                        is_final: true,
+                    });
+                }
+                s.event(Event::TurnDone);
+                assert_eq!((s.teaching, s.model_speed), (teaching, speed));
+                assert_eq!(s.mode, Mode::DryRun);
+                assert_eq!(s.error.as_ref(), Some(&message));
+                assert!(s.can_retry_task());
+            }
+            assert_eq!(s.sent, 6);
+            s.event(question("review"));
+            s.said("/teach".into());
+            s.event(cancel("mode_change"));
+            assert!(!s.can_retry_task());
+            assert_eq!(s.confirmations[0].action_id, "review");
+            s.event(Event::Settled {
+                action_id: "review".into(),
+            });
+            assert!(s.can_retry_task());
+
+            for text in [
+                "继续执行",
+                "新任务",
+                "/reset",
+                "/speed faster",
+                "/teach x",
+                "/clear x",
+            ] {
+                let mut next = s.clone();
+                next.said(text.into());
+                assert_eq!(next.turn, Turn::Waiting);
+                assert!(next.error.is_none() && !next.can_retry_task());
+            }
+            // A transcript is planner input, even when it looks like a control.
+            s.event(Event::UserText {
+                text: "/act".into(),
+                is_final: true,
+            });
+            assert!(s.error.is_none() && !s.can_retry_task());
+        }
     }
 
     #[test]
@@ -583,6 +745,7 @@ mod tests {
         s.speaking = true;
         assert!(!s.can_retry_task());
         s.speaking = false;
+        s.event(cancel("budget"));
         event(
             &mut s,
             r#"{"type":"usage","elapsed_s":12,"budget_s":12,"actions":1,"paused":true}"#,
@@ -599,8 +762,118 @@ mod tests {
         assert!(!s.can_retry_task());
         assert!(s.error.is_none());
         s.event(Event::ModelFailed { message: pause });
+        assert!(!s.can_retry_task() && s.error.is_none());
         s.said("新任务".into());
+        assert_eq!(s.turn, Turn::Waiting);
         assert!(!s.can_retry_task());
+    }
+
+    #[test]
+    fn checkpoint_auto_mute_keeps_the_turn_until_a_matching_boundary() {
+        for (answer, done) in [(false, false), (false, true), (true, true)] {
+            let mut s = State::default();
+            event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+            event(&mut s, r#"{"type":"mic","available":true,"on":true}"#);
+            s.said("检查清单".into());
+            s.event(cancel("budget"));
+            event(&mut s, r#"{"type":"mic","available":true,"on":false}"#);
+            s.event(checkpoint(true));
+            assert!(s.budget_paused() && !s.mic_on);
+            assert_eq!(s.turn, Turn::Waiting);
+            if answer {
+                event(
+                    &mut s,
+                    r#"{"type":"model_text","text":"已检查","final":true}"#,
+                );
+                assert_eq!(s.conversation.back().unwrap().text, "已检查");
+                assert_eq!(s.turn, Turn::Replying);
+            }
+            if done {
+                s.event(Event::TurnDone);
+                event(
+                    &mut s,
+                    r#"{"type":"model_text","text":"过期","final":true}"#,
+                );
+                assert_eq!(s.turn, Turn::Ended);
+                assert_ne!(s.conversation.back().unwrap().text, "过期");
+            }
+            assert!(s.budget_paused() && s.accepts(&Command::ContinueBudget));
+            s.event(checkpoint(false));
+            assert_eq!(s.turn, if done { Turn::Ended } else { Turn::Waiting });
+            assert!(!s.mic_on);
+            s.event(Event::TurnDone);
+            assert_eq!(s.turn, Turn::Ended);
+        }
+    }
+
+    #[test]
+    fn a_billed_failure_still_needs_explicit_retry_after_unpause() {
+        let mut s = State::default();
+        event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+        s.said("整理清单".into());
+        s.event(cancel("budget"));
+        s.event(checkpoint(true));
+        s.event(Event::Error {
+            message: kotodama_proto::DIRECT_TASK_PAUSED.into(),
+        });
+        s.event(Event::TurnDone);
+        assert!(s.budget_paused() && !s.can_retry_task());
+        s.event(checkpoint(false));
+        assert!(s.can_retry_task());
+        assert_eq!(s.sent, 1);
+    }
+
+    #[test]
+    fn stopped_checkpoint_only_resumes_the_session_in_either_event_order() {
+        for stop in [
+            cancel("user_stop"),
+            cancel("physical_takeover"),
+            cancel("muted"),
+            Event::Stopped {
+                by: kotodama_proto::app::StopBy::Escape,
+            },
+        ] {
+            for stop_first in [true, false] {
+                let mut s = State::default();
+                event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+                s.said("检查清单".into());
+                if stop_first {
+                    s.event(stop.clone());
+                }
+                s.event(cancel("budget"));
+                s.event(checkpoint(true));
+                if !stop_first {
+                    s.event(stop.clone());
+                }
+                assert_eq!(s.turn, Turn::Stopped);
+                event(&mut s, r#"{"type":"mic","available":true,"on":false}"#);
+                event(
+                    &mut s,
+                    r#"{"type":"user_text","text":"旧转写","final":true}"#,
+                );
+                event(
+                    &mut s,
+                    r#"{"type":"model_text","text":"旧回复","final":true}"#,
+                );
+                s.event(Event::TurnDone);
+                s.event(Event::Error {
+                    message: kotodama_proto::DIRECT_TASK_PAUSED.into(),
+                });
+                s.event(Event::TokenUsage {
+                    tokens: 101,
+                    budget_tokens: 100,
+                });
+                assert_eq!(s.turn, Turn::Stopped);
+                assert_eq!(s.conversation.len(), 1);
+                assert!(s.error.is_none() && s.budget_paused());
+                assert!(s.accepts(&Command::ContinueBudget));
+                s.event(checkpoint(false));
+                assert_eq!(s.turn, Turn::Stopped);
+                assert!(!s.can_retry_task() && !s.mic_on);
+                s.said("新任务".into());
+                assert_eq!(s.turn, Turn::Waiting);
+            }
+        }
     }
 
     #[test]
@@ -684,6 +957,30 @@ mod tests {
     }
 
     const TOOL: &str = r#"{"type":"tool_confirm","number":7,"name":"write","args":{"path":"a"},"root":"dir","timeout_s":30}"#;
+
+    #[test]
+    fn a_physical_stop_discards_old_approvals_but_not_the_next_request() {
+        let mut s = State::default();
+        s.event(question("old"));
+        event(&mut s, TOOL);
+        s.event(Event::Stopped {
+            by: kotodama_proto::app::StopBy::Escape,
+        });
+        s.said("next".into());
+        s.event(question("late"));
+        event(&mut s, TOOL);
+        s.event(checkpoint(false));
+        assert!(s.confirmations.is_empty() && s.tools.is_empty());
+        assert_eq!(s.usage.unwrap().actions, 2);
+        s.event(cancel("physical_takeover"));
+        assert_eq!(s.turn, Turn::Waiting);
+        s.event(question("new"));
+        assert_eq!(s.confirmations[0].action_id, "new");
+        s.stop_turn("user_stop");
+        s.starting(Mode::DryRun, 1);
+        s.event(question("reconnected"));
+        assert_eq!(s.confirmations[0].action_id, "reconnected");
+    }
 
     #[test]
     fn dock_moves_only_on_a_known_anchor_and_resets_for_a_new_island() {
