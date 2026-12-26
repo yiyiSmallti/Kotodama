@@ -136,6 +136,9 @@ pub struct State {
     /// with the same session ID or multiple pauses in one session.
     pub(crate) resume_id: u64,
     pub(crate) resume_mic: bool,
+    // Each local Stop gets one Cancel on the ordered client event pipe.
+    // A new Say can be written before those echoes have reached the app.
+    pending_stops: Vec<&'static str>,
     /// Preferences requested in this session, independent of any unsaved settings.
     pub teaching: bool,
     pub model_speed: ModelSpeed,
@@ -267,6 +270,7 @@ impl State {
         };
         self.error = error;
         self.session_id = None;
+        self.pending_stops.clear();
         self.continuing = false;
         self.cancel_mic_resume();
         self.mic_available = false;
@@ -310,7 +314,10 @@ impl State {
         );
     }
 
-    pub(crate) fn stop_turn(&mut self) {
+    pub(crate) fn stop_turn(&mut self, reason: &'static str) {
+        self.pending_stops.push(reason);
+        self.confirmations.clear();
+        self.tools.clear();
         self.interrupt(Turn::Stopped);
     }
 
@@ -343,6 +350,33 @@ impl State {
     }
 
     pub(crate) fn event(&mut self, event: Event) {
+        if !self.pending_stops.is_empty() {
+            // The user may already have submitted a new task. Everything
+            // before the matching Cancel still belongs to the old one.
+            // Keep session state, budget readings and action receipts live.
+            match &event {
+                Event::Cancelled { reason } => {
+                    if let Some(i) = self.pending_stops.iter().position(|r| *r == reason) {
+                        self.pending_stops.swap_remove(i);
+                    }
+                    self.log(format!("cancelled: {reason}"));
+                    return;
+                }
+                Event::UserText { .. }
+                | Event::ModelText { .. }
+                | Event::Confirm { .. }
+                | Event::ToolConfirm { .. }
+                | Event::Escalated { .. }
+                | Event::TurnDone => return,
+                Event::Error { message } | Event::ModelFailed { message }
+                    if kotodama_proto::direct_pause_summary(message).is_some() =>
+                {
+                    self.log(message.clone());
+                    return;
+                }
+                _ => {}
+            }
+        }
         if matches!(
             event,
             Event::Error { .. } | Event::ModelFailed { .. } | Event::TurnDone
@@ -533,7 +567,7 @@ impl State {
                 }
             },
             Event::Stopped { by } => {
-                self.stop_turn();
+                self.stop_turn("physical_takeover");
                 self.log(format!("stopped by {by:?}"));
             }
             Event::EscapeOnce => self.log("Press Esc again to stop".into()),
@@ -923,6 +957,30 @@ mod tests {
     }
 
     const TOOL: &str = r#"{"type":"tool_confirm","number":7,"name":"write","args":{"path":"a"},"root":"dir","timeout_s":30}"#;
+
+    #[test]
+    fn a_physical_stop_discards_old_approvals_but_not_the_next_request() {
+        let mut s = State::default();
+        s.event(question("old"));
+        event(&mut s, TOOL);
+        s.event(Event::Stopped {
+            by: kotodama_proto::app::StopBy::Escape,
+        });
+        s.said("next".into());
+        s.event(question("late"));
+        event(&mut s, TOOL);
+        s.event(checkpoint(false));
+        assert!(s.confirmations.is_empty() && s.tools.is_empty());
+        assert_eq!(s.usage.unwrap().actions, 2);
+        s.event(cancel("physical_takeover"));
+        assert_eq!(s.turn, Turn::Waiting);
+        s.event(question("new"));
+        assert_eq!(s.confirmations[0].action_id, "new");
+        s.stop_turn("user_stop");
+        s.starting(Mode::DryRun, 1);
+        s.event(question("reconnected"));
+        assert_eq!(s.confirmations[0].action_id, "reconnected");
+    }
 
     #[test]
     fn dock_moves_only_on_a_known_anchor_and_resets_for_a_new_island() {

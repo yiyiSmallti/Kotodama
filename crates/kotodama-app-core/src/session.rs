@@ -506,7 +506,10 @@ impl Worker {
             }),
             // Both controls send Stop. The automatic mute at a budget
             // boundary is only a Mic event and must leave the turn intact.
-            Command::Stop | Command::Listen { on: false } => self.update(State::stop_turn),
+            Command::Stop => self.update(|s| s.stop_turn("user_stop")),
+            Command::Listen { on: false } => {
+                self.update(|s| s.stop_turn(kotodama_proto::STOP_MUTED))
+            }
             Command::Listen { on: true } | Command::Quit => self.update(State::cancel_mic_resume),
             _ => {}
         }
@@ -743,6 +746,83 @@ mod tests {
             .into_iter::<Command>()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stop_echo_cannot_swallow_a_fast_typed_follow_up() {
+        for (stop, reason) in [
+            (Command::Stop, "user_stop"),
+            (Command::Listen { on: false }, kotodama_proto::STOP_MUTED),
+        ] {
+            let (mut worker, session) = connected();
+            worker.update(|s| s.said("任务一".into()));
+            let next = Command::Say {
+                text: "任务二".into(),
+            };
+            session.send(stop.clone());
+            session.send(next.clone());
+            assert_eq!(flush(&mut worker).await, [stop, next]);
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::Cancelled {
+                    reason: reason.into(),
+                }),
+            );
+            assert_eq!(session.snapshot().turn, crate::Turn::Waiting);
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::ModelText {
+                    text: "新回复".into(),
+                    is_final: true,
+                }),
+            );
+            worker.apply(CLIENT, Output::Event(Event::TurnDone));
+            let s = session.snapshot();
+            assert_eq!(s.turn, crate::Turn::Ended);
+            assert_eq!(s.conversation.back().unwrap().text, "新回复");
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_old_output_until_all_local_stops_are_acknowledged() {
+        let (mut worker, session) = connected();
+        worker.update(|s| s.said("old".into()));
+        session.send(Command::Stop);
+        session.send(Command::Listen { on: false });
+        session.send(Command::Say {
+            text: "next".into(),
+        });
+        assert_eq!(flush(&mut worker).await.len(), 3);
+        let send = |e| worker.apply(CLIENT, Output::Event(e));
+        send(Event::Cancelled {
+            reason: "user_stop".into(),
+        });
+        send(Event::UserText {
+            text: "old words".into(),
+            is_final: true,
+        });
+        send(Event::ModelText {
+            text: "old answer".into(),
+            is_final: true,
+        });
+        send(Event::Cancelled {
+            reason: "barge_in".into(),
+        });
+        send(Event::Error {
+            message: format!("{}暂停", kotodama_proto::DIRECT_TASK_PAUSED),
+        });
+        send(Event::TurnDone);
+        send(Event::Cancelled {
+            reason: kotodama_proto::STOP_MUTED.into(),
+        });
+        let s = session.snapshot();
+        assert_eq!(s.turn, crate::Turn::Waiting);
+        assert_eq!(s.conversation.len(), 2);
+        assert!(s.error.is_none());
+        send(Event::Cancelled {
+            reason: "user_stop".into(),
+        });
+        assert_eq!(session.snapshot().turn, crate::Turn::Stopped);
     }
 
     #[tokio::test]
