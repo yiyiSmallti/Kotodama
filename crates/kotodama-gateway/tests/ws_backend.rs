@@ -15,6 +15,9 @@ use tokio_tungstenite::tungstenite::Message;
 /// What the fake model saw.
 #[derive(Debug)]
 enum Seen {
+    Preferences(bool, ModelSpeed),
+    Resume,
+    WorkspaceDenied,
     Start(StreamConfig),
     Frame(u32),
     Dropped(u32),
@@ -66,6 +69,14 @@ async fn fake_model() -> (
                     ModelInput::Crop(info) => Seen::Crop(info),
                     ModelInput::Interrupt { interrupt_id, .. } => Seen::Interrupt(interrupt_id),
                     ModelInput::SpeechEnd { .. } => Seen::SpeechEnd,
+                    ModelInput::Preferences {
+                        teaching,
+                        model_speed,
+                    } => Seen::Preferences(teaching, model_speed),
+                    ModelInput::ResumeBudget => Seen::Resume,
+                    ModelInput::WorkspaceResult { result, .. } if result.get("error").is_some() => {
+                        Seen::WorkspaceDenied
+                    }
                     _ => continue,
                 },
                 Message::Binary(b) => match MediaPacket::decode(&b).unwrap() {
@@ -805,4 +816,660 @@ async fn unreachable_model_is_reported_to_client() {
     assert!(
         matches!(serde_json::from_str::<GatewayMsg>(&t).unwrap(), GatewayMsg::Error { message } if message.contains("model backend unavailable"))
     );
+}
+
+fn wire(value: serde_json::Value) -> Message {
+    Message::Text(value.to_string().into())
+}
+
+async fn collaboration_client(
+    url: String,
+    budget: u64,
+    token_budget: u64,
+    checkpoints: bool,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use serde_json::json;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut cfg = SessionConfig::new(BackendConfig::Ws { url });
+    cfg.budget_seconds = budget;
+    cfg.budget_tokens = token_budget;
+    cfg.budget_checkpoints = checkpoints;
+    tokio::spawn(serve(listener, cfg));
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+        .await
+        .unwrap();
+    let size = json!({"width":100,"height":100});
+    client
+        .send(wire(json!({"type":"hello","protocol":1,"stream":{
+            "geometry":{"screen":size,"stream":size},"max_fps":8.0,"idle_fps":1.0
+        }})))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Welcome { .. })
+    ));
+    client
+}
+
+#[tokio::test]
+async fn teach_even_an_uncooperative_model_cannot_use_the_desktop_or_tools() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut client = collaboration_client(url, 0, 0, false).await;
+    let typed = |text: &str| wire(json!({"type":"user_text","text":text,"ts_us":0}));
+    let click = |id: &str, revision: u64| {
+        wire(
+            json!({"type":"action","action_id":id,"action":{"type":"click","at":{"x":10,"y":10}},"after_interrupt":revision}),
+        )
+    };
+    let mark = |x, revision| {
+        wire(
+            json!({"type":"annotation","annotation":{"kind":"point","points":[{"x":x,"y":10}]},"after_interrupt":revision}),
+        )
+    };
+    client
+        .send(wire(json!({"type":"workspace_tools","tools":["write"]})))
+        .await
+        .unwrap();
+    client.send(typed("/teach")).await.unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Cancel { .. })
+    ));
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::Preferences {
+            teaching: true,
+            model_speed: ModelSpeed::Balanced
+        }
+    );
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::AssistantText { .. })
+    ));
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::TurnDone
+    );
+    next_seen(&mut seen, |s| {
+        matches!(s, Seen::Preferences(true, ModelSpeed::Balanced))
+    })
+    .await;
+    client.send(typed("where?")).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s,Seen::Text(t) if t=="where?")).await;
+    say.send(click("bad", 1)).unwrap();
+    next_seen(
+        &mut seen,
+        |s| matches!(s,Seen::Result(r) if r.action_id=="bad" && r.status==ActionStatus::Blocked),
+    )
+    .await;
+    say.send(wire(json!({"type":"workspace_call","req_id":"bad-tool","name":"write","args":{},"after_interrupt":1}))).unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::WorkspaceDenied)).await;
+    say.send(mark(0, 0)).unwrap();
+    say.send(mark(100, 1)).unwrap();
+    say.send(mark(81, 1)).unwrap();
+    assert!(
+        matches!(next_client(&mut client).await,Ok(GatewayMsg::Annotation{annotation}) if annotation.points==vec![Point::new(81,10)])
+    );
+    client.send(typed("/clear")).await.unwrap();
+    assert!(
+        matches!(next_client(&mut client).await,Ok(GatewayMsg::Annotation{annotation}) if annotation.kind==AnnotationKind::Clear)
+    );
+    client.send(typed("/act")).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Preferences(false, _))).await;
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Cancel { .. })
+    ));
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::Preferences {
+            teaching: false,
+            model_speed: ModelSpeed::Balanced
+        }
+    );
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::AssistantText { .. })
+    ));
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::TurnDone
+    );
+    client.send(typed("/speed fast")).await.unwrap();
+    next_seen(&mut seen, |s| {
+        matches!(s, Seen::Preferences(false, ModelSpeed::Fast))
+    })
+    .await;
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::Preferences {
+            teaching: false,
+            model_speed: ModelSpeed::Fast
+        }
+    );
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::AssistantText { .. })
+    ));
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::TurnDone
+    );
+    client.send(typed("next")).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s,Seen::Text(t) if t=="next")).await;
+    say.send(wire(
+        json!({"type":"intent","intent":"send_message","after_interrupt":2}),
+    ))
+    .unwrap();
+    say.send(click("review", 2)).unwrap();
+    assert!(
+        matches!(next_client(&mut client).await,Ok(GatewayMsg::ConfirmAction{reason,..}) if reason.contains("send"))
+    );
+    client
+        .send(wire(
+            json!({"type":"confirm_reply","action_id":"review","approved":false}),
+        ))
+        .await
+        .unwrap();
+    next_seen(
+        &mut seen,
+        |s| matches!(s,Seen::Result(r) if r.action_id=="review" && r.status==ActionStatus::Blocked),
+    )
+    .await;
+    say.send(click("ordinary", 2)).unwrap();
+    assert!(
+        matches!(next_client(&mut client).await,Ok(GatewayMsg::Action{action_id,..}) if action_id=="ordinary")
+    );
+    client.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn late_final_transcript_cannot_clear_submission_risk_after_correction() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut client = collaboration_client(url, 0, 0, false).await;
+    let typed = |text: &str| wire(json!({"type":"user_text","text":text,"ts_us":0}));
+    client.send(typed("提交申请")).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Text(t) if t == "提交申请")).await;
+    client.send(typed("改用第二个地址")).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Interrupt(1))).await;
+    next_seen(
+        &mut seen,
+        |s| matches!(s, Seen::Text(t) if t == "改用第二个地址"),
+    )
+    .await;
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Cancel { reason, .. }) if reason == "new_user_text"
+    ));
+
+    // Transcripts have no generation. Even a late slash command is not a typed reset.
+    for text in ["打开首页", "/reset"] {
+        say.send(wire(
+            json!({"type":"user_transcript","text":text,"is_final":true}),
+        ))
+        .unwrap();
+        assert_eq!(
+            next_client(&mut client).await.unwrap(),
+            GatewayMsg::UserTranscript {
+                text: text.into(),
+                is_final: true
+            }
+        );
+    }
+    say.send(wire(
+        json!({"type":"intent","intent":"navigate","after_interrupt":1}),
+    ))
+    .unwrap();
+    say.send(wire(json!({
+        "type":"action","action_id":"submit","after_interrupt":1,
+        "action":{"type":"click","at":{"x":10,"y":10}}
+    })))
+    .unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::ConfirmAction { action_id, action: Action::Click { .. }, reason })
+            if action_id == "submit" && reason.contains("submit")
+    ));
+    client
+        .send(wire(
+            json!({"type":"confirm_reply","action_id":"submit","approved":false}),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_seen(&mut seen, |_| true).await,
+        Seen::Result(r) if r.action_id == "submit" && r.status == ActionStatus::Blocked
+    ));
+    client.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn natural_language_guidance_blocks_uncooperative_workspace_writes_and_clicks() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut client = collaboration_client(url, 0, 0, false).await;
+    let typed = |text: &str| wire(json!({"type":"user_text","text":text,"ts_us":0}));
+    let navigate = || wire(json!({"type":"intent","intent":"navigate","after_interrupt":0}));
+    let write = |id: &str| {
+        wire(json!({
+            "type":"workspace_call","req_id":id,"name":"write","after_interrupt":0,
+            "args":{"path":"notes.txt","content":"draft"}
+        }))
+    };
+    client
+        .send(wire(json!({"type":"workspace_tools","tools":["write"]})))
+        .await
+        .unwrap();
+    let request = "只告诉我保存按钮在哪里，不要操作";
+    client.send(typed(request)).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Text(t) if t == request)).await;
+
+    say.send(navigate()).unwrap();
+    say.send(write("denied")).unwrap();
+    say.send(navigate()).unwrap();
+    say.send(wire(json!({
+        "type":"action","action_id":"click","after_interrupt":0,
+        "action":{"type":"click","at":{"x":10,"y":10}}
+    })))
+    .unwrap();
+    // The annotation must be the first client event, with neither a tool nor an action before it.
+    say.send(wire(json!({
+        "type":"annotation","after_interrupt":0,
+        "annotation":{"kind":"point","points":[{"x":10,"y":10}]}
+    })))
+    .unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Annotation { annotation }) if annotation.points == [Point::new(10, 10)]
+    ));
+    assert!(matches!(
+        next_seen(&mut seen, |_| true).await,
+        Seen::WorkspaceDenied
+    ));
+    assert!(matches!(
+        next_seen(&mut seen, |_| true).await,
+        Seen::Result(r) if r.action_id == "click" && r.status == ActionStatus::Blocked
+    ));
+
+    // The same advertised tool is available to the next ordinary turn.
+    say.send(wire(json!({"type":"turn_done","after_interrupt":0})))
+        .unwrap();
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::TurnDone
+    );
+    client.send(typed("保存草稿")).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Text(t) if t == "保存草稿")).await;
+    say.send(write("ordinary")).unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::WorkspaceCall { req_id, name, .. }) if req_id == "ordinary" && name == "write"
+    ));
+    client.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn budget_requires_explicit_resume_and_rejects_stale_work() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut client = collaboration_client(url, 2, 0, false).await;
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage { paused: false, .. })
+    ));
+    let typed = |text: &str| wire(json!({"type":"user_text","text":text,"ts_us":0}));
+    client.send(typed("long task")).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s,Seen::Text(t) if t=="long task")).await;
+    assert!(
+        matches!(next_client(&mut client).await,Ok(GatewayMsg::Cancel{reason,..}) if reason=="budget")
+    );
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage {
+            paused: true,
+            budget_s: 2,
+            ..
+        })
+    ));
+    next_seen(&mut seen, |s| matches!(s, Seen::Interrupt(1))).await;
+    client.send(typed("continue_budget")).await.unwrap();
+    client
+        .send(Message::Binary(
+            MediaPacket::Video(VideoFrame {
+                seq: 2,
+                ts_us: 0,
+                width: 100,
+                height: 100,
+                jpeg: vec![1],
+            })
+            .encode()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    client
+        .send(wire(json!({"type":"ping","ts_us":1234})))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Pong { ts_us: 1234 })
+    ));
+    client
+        .send(wire(json!({"type":"continue_budget"})))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage {
+            paused: false,
+            budget_s: 4,
+            ..
+        })
+    ));
+    assert!(matches!(next_seen(&mut seen, |_| true).await, Seen::Resume));
+    say.send(wire(
+        json!({"type":"action","action_id":"late","action":{"type":"click"},"after_interrupt":0}),
+    ))
+    .unwrap();
+    assert!(
+        matches!(next_seen(&mut seen, |_|true).await,Seen::Result(r) if r.status==ActionStatus::Cancelled)
+    );
+    client.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn provider_tokens_pause_before_following_action_and_include_late_usage() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut client = collaboration_client(url, 0, 200, false).await;
+    let tokens = |tokens, budget_tokens| {
+        Ok(GatewayMsg::TokenUsage {
+            tokens,
+            budget_tokens,
+        })
+    };
+    assert_eq!(next_client(&mut client).await, tokens(0, 200));
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage { paused: false, .. })
+    ));
+    client
+        .send(wire(json!({"type":"user_text","text":"search","ts_us":0})))
+        .await
+        .unwrap();
+    next_seen(&mut seen, |m| matches!(m, Seen::Text(_))).await;
+    for n in [100, 120] {
+        say.send(wire(json!({"type":"token_usage","tokens":n})))
+            .unwrap();
+    }
+    say.send(wire(json!({"type":"action","action_id":"not-approved","action":{"type":"click","at":{"x":8,"y":9}},"after_interrupt":0}))).unwrap();
+    say.send(wire(json!({"type":"token_usage","tokens":6})))
+        .unwrap();
+    assert_eq!(next_client(&mut client).await, tokens(100, 200));
+    assert_eq!(next_client(&mut client).await, tokens(220, 200));
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Cancel { .. })
+    ));
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage {
+            paused: true,
+            actions: 0,
+            ..
+        })
+    ));
+    assert_eq!(next_client(&mut client).await, tokens(226, 200));
+    next_seen(&mut seen, |m| matches!(m, Seen::Interrupt(1))).await;
+    client
+        .send(wire(json!({"type":"continue_budget"})))
+        .await
+        .unwrap();
+    assert_eq!(next_client(&mut client).await, tokens(226, 426));
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage {
+            paused: false,
+            actions: 0,
+            ..
+        })
+    ));
+    next_seen(&mut seen, |m| matches!(m, Seen::Resume)).await;
+    client.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn token_charge_before_a_final_answer_preserves_it_once_without_resuming_the_finished_turn() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut client = collaboration_client(url, 0, 10, false).await;
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::TokenUsage { tokens: 0, .. })
+    ));
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage { paused: false, .. })
+    ));
+    let typed = |text: &str| wire(json!({"type":"user_text","text":text,"ts_us":0}));
+    client.send(typed("read label")).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Text(_))).await;
+    for event in [
+        json!({"type":"token_usage","tokens":11}),
+        json!({"type":"text","text":"incomplete","is_final":false}),
+        json!({"type":"text","text":"the label is Save","is_final":true}),
+        json!({"type":"text","text":"unexpected additional output","is_final":true}),
+        json!({"type":"turn_done","after_interrupt":0}),
+        json!({"type":"text","text":"another turn","is_final":true}),
+        json!({"type":"token_usage","tokens":1}),
+    ] {
+        say.send(wire(event)).unwrap();
+    }
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::TokenUsage { tokens: 11, .. })
+    ));
+    assert!(
+        matches!(next_client(&mut client).await, Ok(GatewayMsg::Cancel {reason, ..}) if reason == "budget")
+    );
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage { paused: true, .. })
+    ));
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::AssistantText {
+            text: "the label is Save".into(),
+            is_final: true
+        }
+    );
+    assert_eq!(
+        next_client(&mut client).await.unwrap(),
+        GatewayMsg::TurnDone
+    );
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::TokenUsage { tokens: 12, .. })
+    ));
+    next_seen(&mut seen, |s| matches!(s, Seen::Interrupt(1))).await;
+    client.send(typed("/teach")).await.unwrap();
+    client
+        .send(wire(json!({"type":"continue_budget"})))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::TokenUsage {
+            tokens: 12,
+            budget_tokens: 22
+        })
+    ));
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::Usage { paused: false, .. })
+    ));
+    client.send(typed("next task")).await.unwrap();
+    assert!(matches!(next_seen(&mut seen, |_|true).await, Seen::Text(t) if t=="next task"));
+    client.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn optional_checkpoint_resumes_without_granting_an_extra_allowance() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut c = collaboration_client(url, 0, 100, true).await;
+    assert!(matches!(
+        next_client(&mut c).await,
+        Ok(GatewayMsg::TokenUsage { tokens: 0, .. })
+    ));
+    assert!(matches!(
+        next_client(&mut c).await,
+        Ok(GatewayMsg::Usage { paused: false, .. })
+    ));
+    c.send(wire(
+        json!({"type":"user_text","text":"read file","ts_us":0}),
+    ))
+    .await
+    .unwrap();
+    next_seen(&mut seen, |m| matches!(m, Seen::Text(_))).await;
+    say.send(wire(json!({"type":"token_usage","tokens":31})))
+        .unwrap();
+    assert!(matches!(
+        next_client(&mut c).await,
+        Ok(GatewayMsg::TokenUsage { tokens: 31, .. })
+    ));
+    assert!(matches!(
+        next_client(&mut c).await,
+        Ok(GatewayMsg::Usage { paused: false, .. })
+    ));
+    assert_eq!(
+        next_client(&mut c).await.unwrap(),
+        GatewayMsg::BudgetNotice {
+            tokens: true,
+            percent: 30
+        }
+    );
+    for (delta, total, limit, revision) in [(20, 51, 100, 1), (52, 103, 203, 2)] {
+        say.send(wire(json!({"type":"token_usage","tokens":delta})))
+            .unwrap();
+        assert_eq!(
+            next_client(&mut c).await.unwrap(),
+            GatewayMsg::TokenUsage {
+                tokens: total,
+                budget_tokens: 100
+            }
+        );
+        assert!(
+            matches!(next_client(&mut c).await, Ok(GatewayMsg::Cancel{reason,..}) if reason=="budget")
+        );
+        assert!(matches!(
+            next_client(&mut c).await,
+            Ok(GatewayMsg::Usage { paused: true, .. })
+        ));
+        assert!(matches!(next_seen(&mut seen, |_|true).await,Seen::Interrupt(id) if id==revision));
+        c.send(wire(json!({"type":"continue_budget"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_client(&mut c).await.unwrap(),
+            GatewayMsg::TokenUsage {
+                tokens: total,
+                budget_tokens: limit
+            }
+        );
+        assert!(matches!(
+            next_client(&mut c).await,
+            Ok(GatewayMsg::Usage { paused: false, .. })
+        ));
+        assert!(matches!(next_seen(&mut seen, |_| true).await, Seen::Resume));
+    }
+    c.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn caption_color_requests_change_only_the_subtitles_and_cannot_dispatch_a_click() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut c = collaboration_client(url, 0, 0, false).await;
+    next_seen(&mut seen, |m| matches!(m, Seen::Start(_))).await;
+    let typed = |text: &str| wire(json!({"type":"user_text","text":text,"ts_us":0}));
+    for (text, fg, bg) in [
+        ("把字幕背景改成蓝色", Some([255; 3]), Some([0, 0, 255])),
+        ("/caption reset", None, None),
+    ] {
+        c.send(typed(text)).await.unwrap();
+        assert_eq!(
+            next_client(&mut c).await.unwrap(),
+            GatewayMsg::CaptionStyle {
+                text_color: fg,
+                background: bg
+            }
+        );
+        assert!(matches!(
+            next_client(&mut c).await,
+            Ok(GatewayMsg::AssistantText { is_final: true, .. })
+        ));
+        assert_eq!(next_client(&mut c).await.unwrap(), GatewayMsg::TurnDone);
+    }
+    // No typed colour command was forwarded to the model.
+    c.send(typed("read title")).await.unwrap();
+    assert!(matches!(next_seen(&mut seen, |_|true).await,Seen::Text(text) if text=="read title"));
+    say.send(wire(json!({"type":"turn_done","after_interrupt":0})))
+        .unwrap();
+    assert_eq!(next_client(&mut c).await.unwrap(), GatewayMsg::TurnDone);
+    for seq in 0..80 {
+        let amp = if (20..40).contains(&seq) { 3000 } else { 30 };
+        let a = AudioChunk {
+            seq,
+            ts_us: seq as u64 * 20000,
+            sample_rate: 16000,
+            channels: 1,
+            samples: (0..320)
+                .map(|i| if (i / 8) % 2 == 0 { amp } else { -amp })
+                .collect(),
+        };
+        c.send(Message::Binary(MediaPacket::AudioIn(a).encode().into()))
+            .await
+            .unwrap();
+    }
+    next_seen(&mut seen, |m| matches!(m, Seen::SpeechEnd)).await;
+    for speech in [true, false] {
+        assert!(
+            matches!(next_client(&mut c).await,Ok(GatewayMsg::Vad{speaking,..}) if speaking==speech)
+        );
+    }
+    say.send(wire(
+        json!({"type":"user_transcript","text":"make captions red","is_final":true}),
+    ))
+    .unwrap();
+    say.send(wire(json!({"type":"action","action_id":"late-click","action":{"type":"click","at":{"x":8,"y":9}},"after_interrupt":0}))).unwrap();
+    assert!(matches!(
+        next_client(&mut c).await,
+        Ok(GatewayMsg::UserTranscript { .. })
+    ));
+    assert!(matches!(
+        next_client(&mut c).await,
+        Ok(GatewayMsg::Cancel { .. })
+    ));
+    assert_eq!(
+        next_client(&mut c).await.unwrap(),
+        GatewayMsg::CaptionStyle {
+            text_color: Some([255, 0, 0]),
+            background: Some([0; 3])
+        }
+    );
+    assert!(matches!(
+        next_client(&mut c).await,
+        Ok(GatewayMsg::AssistantText { is_final: true, .. })
+    ));
+    assert_eq!(next_client(&mut c).await.unwrap(), GatewayMsg::TurnDone);
+    assert!(
+        matches!(next_seen(&mut seen, |s|matches!(s,Seen::Result(_))).await,Seen::Result(r) if r.status==ActionStatus::Cancelled)
+    );
+    c.close(None).await.unwrap();
 }

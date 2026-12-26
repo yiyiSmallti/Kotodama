@@ -39,7 +39,7 @@ const BUTTON: f32 = 22.0;
 const BESIDE: f32 = 10.0;
 const LABEL: f32 = 12.0;
 
-const TEXT: [u8; 3] = [0xf2, 0xf4, 0xf7];
+pub(crate) const TEXT: [u8; 3] = [0xf2, 0xf4, 0xf7];
 const YES: [u8; 3] = [0xee, 0xf1, 0xf5];
 const ON_YES: [u8; 3] = [0x0c, 0x0d, 0x10];
 
@@ -49,6 +49,24 @@ struct Line {
     color: [u8; 3],
     /// Top left corner, device pixels.
     at: [f32; 2],
+}
+
+impl Line {
+    fn draw(&mut self, fonts: &mut FontSystem, glyphs: &mut SwashCache, out: &mut Bitmap) {
+        let [x0, y0] = self.at.map(|v| v.round() as i32);
+        let [r, g, b] = self.color;
+        self.text
+            .draw(fonts, glyphs, Color::rgb(r, g, b), |x, y, w, h, c| {
+                for y in y0 + y..y0 + y + h as i32 {
+                    for x in x0 + x..x0 + x + w as i32 {
+                        if (0..out.w as i32).contains(&x) && (0..out.h as i32).contains(&y) {
+                            let [r, g, b, a] = c.as_rgba();
+                            out.lay(x as u32, y as u32, [r, g, b], a as f32 / 255.0);
+                        }
+                    }
+                }
+            });
+    }
 }
 
 pub struct Letters {
@@ -85,6 +103,37 @@ impl Letters {
 
     pub fn family(&self) -> &str {
         self.family.unwrap_or("sans-serif")
+    }
+
+    /// A bounded, padded note. Share fonts and glyphs without replacing the
+    /// island's layout or invalidating the hover state of an approval.
+    pub fn note(&mut self, text: &str, screen: [u32; 2]) -> Bitmap {
+        let s = self.scale;
+        let [width, height] = screen.map(|v| v as f32 / s);
+        let room = (width - 36.0).clamp(SIZE, 290.0);
+        let lines = ((height - 28.0) / LINE).floor().clamp(1.0, 8.0);
+        let text = text.trim();
+        let mut layout = self.set(text, SIZE, LINE, 500, room);
+        if layout.2 > lines * LINE {
+            // Keep whole UTF-8 characters, including for explicit line breaks.
+            let ends: Vec<_> = text.char_indices().map(|(i, _)| i).collect();
+            let mut fit = |end| self.set(&format!("{}…", &text[..end]), SIZE, LINE, 500, room);
+            let n = ends.partition_point(|&end| fit(end).2 <= lines * LINE);
+            layout = fit(ends[n.saturating_sub(1)]);
+        }
+        let (text, w, h) = layout;
+        let mut out = Bitmap::default();
+        out.clear(
+            ((w + 22.0) * s).ceil() as u32,
+            ((h + 12.0) * s).ceil() as u32,
+        );
+        Line {
+            text,
+            color: TEXT,
+            at: [11.0 * s, 6.0 * s],
+        }
+        .draw(&mut self.fonts, &mut self.glyphs, &mut out);
+        out
     }
 
     /// Lays out `text` no wider than `widest`; returns it with its size in logical pixels.
@@ -202,23 +251,7 @@ impl Letters {
             pill(out, self.page.yes, s, yes, 1.0);
         }
         for l in &mut self.lines {
-            let [x0, y0] = l.at.map(|v| v.round() as i32);
-            let [r, g, b] = l.color;
-            l.text.draw(
-                &mut self.fonts,
-                &mut self.glyphs,
-                Color::rgb(r, g, b),
-                |x, y, w, h, c| {
-                    for y in y0 + y..y0 + y + h as i32 {
-                        for x in x0 + x..x0 + x + w as i32 {
-                            if (0..out.w as i32).contains(&x) && (0..out.h as i32).contains(&y) {
-                                let [r, g, b, a] = c.as_rgba();
-                                out.lay(x as u32, y as u32, [r, g, b], a as f32 / 255.0);
-                            }
-                        }
-                    }
-                },
-            );
+            l.draw(&mut self.fonts, &mut self.glyphs, out);
         }
         true
     }

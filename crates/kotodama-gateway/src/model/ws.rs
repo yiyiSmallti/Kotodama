@@ -77,7 +77,11 @@ pub async fn spawn(url: &str, start: ModelInput, end: BackendEnd) -> anyhow::Res
                             return;
                         }
                     }
-                    Err(e) => warn!("model sent unparseable message: {e}: {t}"),
+                    Err(e) => warn!(
+                        "bad model message at line {} column {}",
+                        e.line(),
+                        e.column()
+                    ),
                 },
                 Ok(Message::Binary(b)) => match MediaPacket::decode(&b) {
                     Ok(MediaPacket::AudioOut(a)) => {

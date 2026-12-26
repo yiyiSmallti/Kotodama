@@ -48,6 +48,7 @@ pub struct Desk {
     compositor: Atom,
     /// Where on the monitor the island takes clicks, and where in its window that is.
     caught: Option<([i32; 4], [i32; 2])>,
+    pressed: bool,
     /// Some other window came up; ours belong on top.
     buried: bool,
     looked: Instant,
@@ -127,10 +128,13 @@ impl Desk {
                 .border_pixel(0)
                 .colormap(colors)
                 .override_redirect(1);
-            if i == Sheet::Isle as usize {
+            if i == Sheet::Dismiss as usize {
+                look = look.event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE);
+            } else if i == Sheet::Isle as usize {
                 // It grows round its middle, and what it shows stays where it is.
                 look = look.bit_gravity(Gravity::NORTH).event_mask(
                     EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
                         | EventMask::ENTER_WINDOW
                         | EventMask::LEAVE_WINDOW
                         | EventMask::POINTER_MOTION,
@@ -150,8 +154,10 @@ impl Desk {
                 &look,
             )?
             .check()?;
-            // Clicks go through.
-            conn.xfixes_set_window_shape_region(win.id, SK::INPUT, 0, 0, none)?;
+            // Only the tiny button uses its own window as the input region.
+            if i != Sheet::Dismiss as usize {
+                conn.xfixes_set_window_shape_region(win.id, SK::INPUT, 0, 0, none)?;
+            }
             conn.change_property32(
                 PropMode::REPLACE,
                 win.id,
@@ -192,6 +198,7 @@ impl Desk {
             density,
             compositor,
             caught: None,
+            pressed: false,
             buried: false,
             looked: Instant::now(),
             raises: Raises::default(),
@@ -221,19 +228,48 @@ impl Desk {
         false
     }
 
-    pub fn pump(&mut self, out: &mut Vec<Event>) -> Result<()> {
+    pub fn pump(&mut self, out: &mut Vec<Event>, track: bool) -> Result<Option<[i32; 2]>> {
         let isle = self.wins[Sheet::Isle as usize].id;
+        let close = self.wins[Sheet::Dismiss as usize].id;
+        let place = self.place;
+        let pixels = |x: i16, y: i16| [i32::from(x) - place.x, i32::from(y) - place.y];
         while let Some(e) = self.conn.poll_for_event()? {
             let mine = |w: Window| self.wins.iter().any(|m| m.id == w);
             match e {
+                X::ButtonPress(e) | X::ButtonRelease(e)
+                    if e.event == close && e.detail == 1 && e.response_type & 0x80 == 0 =>
+                {
+                    out.push(Event::Dismiss {
+                        at: pixels(e.root_x, e.root_y),
+                        down: e.response_type == BUTTON_PRESS_EVENT,
+                    });
+                }
                 X::ButtonPress(e) if e.event == isle && e.detail == 1 => {
-                    out.push(Event::Click(self.logical(e.root_x, e.root_y)));
+                    // X implicitly grabs the pointer until release.
+                    self.pressed = true;
+                    out.push(Event::Down(self.logical(e.root_x, e.root_y)));
+                }
+                X::ButtonRelease(e) if e.event == isle && e.detail == 1 => {
+                    self.pressed = false;
+                    out.push(Event::Up(self.logical(e.root_x, e.root_y)));
+                }
+                X::ButtonPress(e) if e.event == isle && e.detail == 3 && !self.pressed => {
+                    out.push(Event::Clear);
                 }
                 X::EnterNotify(e) if e.event == isle => {
                     out.push(Event::Over(Some(self.logical(e.root_x, e.root_y))));
                 }
                 X::MotionNotify(e) if e.event == isle => {
-                    out.push(Event::Over(Some(self.logical(e.root_x, e.root_y))));
+                    let at = self.logical(e.root_x, e.root_y);
+                    if self.pressed && !e.state.contains(KeyButMask::BUTTON1) {
+                        self.pressed = false;
+                        out.push(Event::Cancel);
+                    }
+                    if self.pressed {
+                        out.push(Event::Drag(at));
+                    } else {
+                        out.push(Event::Over(Some(at)));
+                    }
                 }
                 X::LeaveNotify(e) if e.event == isle => out.push(Event::Over(None)),
                 X::XfixesSelectionNotify(e) if e.selection == self.compositor => {
@@ -249,7 +285,13 @@ impl Desk {
         if self.buried && !self.lost {
             self.surface()?;
         }
-        Ok(())
+        // Click-through drawings receive no MotionNotify. Only query while
+        // guidance is visible, without subscribing to other windows' input.
+        if track && !self.lost {
+            let p = self.conn.query_pointer(self.root)?.reply()?;
+            return Ok(p.same_screen.then(|| pixels(p.root_x, p.root_y)));
+        }
+        Ok(None)
     }
 
     /// Sleeps for at most `nap`.
@@ -372,7 +414,13 @@ impl Desk {
         if w.shown {
             w.shown = false;
             self.conn.unmap_window(w.id)?;
-            self.conn.flush()?;
+            if sheet == Sheet::Dismiss {
+                // Unmapping also releases an implicit button grab. Wait for
+                // the server before letting the client inject an event.
+                self.conn.sync()?;
+            } else {
+                self.conn.flush()?;
+            }
         }
         Ok(())
     }
@@ -385,6 +433,10 @@ impl Desk {
             .map(|r| cover(r, self.density))
             .map(|r| (r, [r[0] - isle.at[0], r[1] - isle.at[1]]));
         if want != self.caught {
+            if want.is_none() && self.pressed {
+                self.conn.ungrab_pointer(x11rb::CURRENT_TIME)?;
+                self.pressed = false;
+            }
             let shape = want.map(|([_, _, w, h], [x, y])| Rectangle {
                 x: x as i16,
                 y: y as i16,

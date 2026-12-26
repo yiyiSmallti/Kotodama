@@ -36,19 +36,25 @@ run(MyAgent, port=9000)
 | `on_speech_start` / `on_speech_end` | 网关 VAD 判断用户开口 / 说完 |
 | `on_text(text)` | 用户打字输入 |
 | `on_action_result(r)` | 动作结果：`done` / `failed` / `cancelled` / `blocked` / `stale` |
-| `on_interrupt(reason)` | `barge_in` / `user_stop` / `new_user_text` / `physical_takeover`，此时这一轮已经被取消 |
+| `on_interrupt(reason)` | 收到 `barge_in`、`user_stop`、`new_user_text`、`physical_takeover`、`mode_change` 或 `budget` 等中断。此时这一轮已取消，`budget` 还会清空 `latest_frame` |
+| `on_resume_budget()` | 收到网关的 `resume_budget`，用户已追加额度。基类只发 `turn_done()`，自定义服务要自行保存和恢复任务 |
 
 | 输出 | 说明 |
 |---|---|
 | `act(action, frame_seq=None, crop=None)` | `frame_seq` 默认填最新帧，客户端借此做过期帧检查（画面大变时返回 `stale`，不会盲点）。还会自动带上 `after_interrupt`：发出后、到达网关前用户插了话的动作会回 `cancelled`，不会执行。绕过 `act` 自己用 `send` 发 action 的话，要自己填 |
 | `request_crop(x, y, w, h)` | 要一块原图 1:1 的高清裁剪，返回 `Crop`；之后 `act(..., crop=crop)` 可以直接用裁剪图里的像素坐标 |
+| `annotate(annotation)` | 在客户端浮层标注，坐标用视频帧像素，例如 `{"kind":"point","points":[{"x":120,"y":80}],"ttl_ms":1500}`。不发送鼠标或键盘输入 |
+| `intent(intent)` | 在相关动作前单独发送用途提示，如 `send_message`。网关可据此加强审查，提示不授予权限。它和 `annotate` 都自动带上 `after_interrupt` |
+| `token_usage(tokens)` | 自定义模型可上报服务商给出的单次请求 token 数。使用内置 `Model` 时由服务自动上报，避免重复计数 |
 | `say` / `transcript` / `speak(pcm)` | 文字回复 / 用户语音的识别结果 / 模型语音（s16le） |
 | `escalate(reason, context)` | 交给更慢的规划器或人来处理 |
 | `turn_done()` | 这一轮说完、做完，每一轮都要调用。同样会自动带上 `after_interrupt` |
 
+用 `start_turn()` 启动的旧轮次及其子任务在被打断或替换后，即使迟到的推理仍返回结果，也不能再通过 `send()` 或 `speak()` 发出普通消息和语音。已完成请求的 `token_usage` 仍可上报。
+
 ## 例子
 
-安装 Release 提供的 wheel 后，可在源码目录外运行 `python -m kotodama_model.examples.vllm_sensevoice --help`。
+安装包含此示例的 wheel 后，可在源码目录外运行 `python -m kotodama_model.examples.vllm_sensevoice --help`。下文的 Python 命令在 `model_server/` 目录中运行。
 只用文字输入时安装 `llm` 可选依赖并传 `--asr none`，使用语音识别时安装 `bridge` 可选依赖。
 
 - `examples/echo_agent.py`：不需要模型，只认几条打字命令（`click X Y`、`zoom X Y W H CX CY`、`escalate 原因`），用来联调。
@@ -62,6 +68,78 @@ vllm serve <你的 VL 模型> --port 8000 --enable-auto-tool-choice --tool-call-
 python examples/vllm_sensevoice.py --llm http://127.0.0.1:8000/v1 --model <served-model-name>
 cargo run --release -p kotodama-gateway -- --model ws://127.0.0.1:9000 --record sessions
 ```
+
+上例的 `--record sessions` 会录制会话，不需要录制时省略。
+
+### 实时协作
+
+准备好视觉模型接口后，分别启动 Python 桥接、支持协作消息的网关和客户端。将 `MODEL` 换成接口公布的模型名。示例先开启教学模式，客户端也只演练动作。
+
+```bash
+# 模型服务，已有视觉模型接口，SenseVoice 在本机 CPU 上运行
+python examples/vllm_sensevoice.py --llm http://127.0.0.1:8000/v1 --model MODEL \
+  --asr iic/SenseVoiceSmall --asr-device cpu --stream-speech --live-vision
+
+# 网关，任一已设额度用完就暂停
+kotodama-gateway --model ws://127.0.0.1:9000 --teaching --model-speed balanced \
+  --budget-minutes 15 --budget-tokens 50000
+
+# 客户端，需要 native、mic 和 overlay 功能及相应的录屏和麦克风权限
+kotodama --screen native --mic --overlay on --dry-run
+```
+
+#### 语音和画面
+
+| 需要什么 | 如何部署 |
+|---|---|
+| 只打字 | Python 用 `llm` 依赖和 `--asr none`，客户端关闭麦克风。禁用识别时，语音预览和提前移动都不会运行 |
+| 说完再识别 | Python 用 `bridge` 依赖，默认 `--asr iic/SenseVoiceSmall --asr-device cuda:0`。可把模型名换成本地模型目录，或用 `--asr-device cpu`。客户端用 `--mic`，也可改用 `--audio-file sample.wav` 发送 16 位 PCM WAV |
+| 边说边看识别结果 | Python 加 `--stream-speech`。两次识别一致的开头可用于看图定位，每段话最多尝试 6 次预览，只显示临时指示点。说完再识别整段，普通任务只使用最终文本 |
+| 说完前允许移动指针 | 额外加 `--early-move`，必须配合 `--stream-speech`。仅在非教学模式、没有正在执行或被插话打断待续的任务时，才考虑连续两次识别一致的单独移动指令，如“把鼠标移到搜索框”。每段至多发一次移动，不提前点击、拖动或输入 |
+| 推理时跟进画面变化 | Python 加 `--live-vision`，纯文字输入也可用。前台看屏或语音预览时，检测到明显变化会放弃旧结果、重新看图。为避免动画导致反复取消，会保护紧接着的一次推理。该开关不控制 Guide 和高清裁剪 |
+
+三个实时开关默认都关闭。SenseVoice 在运行 Python 桥接的机器上识别语音，视觉模型可以部署在其他机器上。开启 `--stream-speech` 后，SenseVoice 会反复识别已收到的音频，预览会把部分转写和画面发给视觉模型，可能增加计算量、请求数和费用。该示例没有内置语音合成。
+
+**提前移动会发送实际的动作请求**，改口不会撤销已执行的移动。最终转写仍为同一移动指令时，即便没收到成功回执也不重发。只需要提示时保持教学模式，省略 `--early-move`。
+
+#### 教学和会话控制
+
+可在客户端终端逐行输入下列命令。网关的模式和速度命令要用文字发送，忙碌时切换可能中断当前轮。上面示例即使退出教学模式仍是 `--dry-run`，要实际操作需另用 `--live` 启动客户端，并遵守网关审批。
+
+| 命令 | 作用 |
+|---|---|
+| `/teach`、`/act` | 开启或退出教学模式，默认关闭。教学时只标注或解释，禁用桌面动作和工作区工具。也可单独问“教我怎么导出”，这类中英文提示只按关键词识别本轮，要求全程只读时请显式开启教学模式 |
+| `/clear` | 只清除浮层标注，保留对话和任务 |
+| `/new`、`/reset` | 单独发送时清空本连接的对话上下文并请求清除标注。带目标时，如 `/new 打开日历`，直接另起任务。两种用法都不会删除 `--memory` 目录 |
+| `/resume` | 恢复同一连接中有恢复点的暂停任务。没有恢复点时会提示。普通追问如“刚才那个呢”只引用近期对话，不能恢复执行进度 |
+| `/continue-budget` | 网关因额度用完而暂停时，在客户端终端明确追加额度。有被暂停的工作时，桥接层等新画面再继续 |
+| `/speed fast`、`/speed balanced`、`/speed thorough` | 设置当前会话的模型推理偏好，对应网关启动参数 `--model-speed`。客户端的 `--action-speed` 单独控制鼠标键盘节奏 |
+
+例如先发 `/teach`，再问“请指出图例位置”。等回答后发 `/act`，再说“帮我把它挪到右边”。桥接层默认只在识别到追问时带上近期对话，最多 4 轮，每轮请求和回答各取前 240 个字符。旧内容只帮助理解“它”指什么，不能代替当前画面或用户批准。详见[追问、插话与恢复](../docs/memory.md#追问插话与恢复)。
+
+#### 跟随画面逐步指导
+
+发送 `/guide 教我给图表添加图例`，模型会先解释并标出当前步骤，等你操作、画面发生变化后再看下一步。启用 `--live-vision` 后，“一步一步教我……”和 “walk me through…” 也会进入此流程。静止时不会反复请求模型。每轮最多给出 8 步提示，每步等待画面变化最多 45 秒。模型判断已经完成、需要澄清或你按下停止时结束。本轮始终只读，追加预算也不会让指导变成实际点击。
+
+#### 会话额度与用量上报
+
+在网关设置 `--budget-minutes`（0 至 1440）或 `--budget-tokens`（0 至 1000000000），也可在 `kotodama.toml` 的 `[gateway]` 下填写 `budget_minutes` 和 `budget_tokens`。两项默认均为 0，各自表示不限。时长按连接分钟数计，包含空闲时间，扣除暂停时间。任一上限达到就暂停，继续时只给已用完的项目按原设值追加额度。
+
+**token 用量只取服务商返回的数值**。每次模型 API 调用完成且能取得有效的正整数总量时，Python 桥接向网关发送一次增量，例如 `{"type":"token_usage","tokens":1234}`。网关按会话累计，服务商未返回可用数据时不估算。若所有请求都缺少用量，单设 token 额度无法触发暂停。
+
+最后一次请求可能超出剩余额度，不能据此保证费用上限。`--max-tokens` 和 `--guide-max-tokens` 另行限制单次回复。支持的返回字段和续用规则见[会话用量](../docs/memory.md#哪些用量会让会话暂停)。
+
+#### 自定义教学和标注
+
+自定义服务收到 `preferences` 后，可读取 `self.teaching` 和 `self.model_speed`。教学模式下 `Session.act()` 和 `workspace_call()` 会抛出 `ValueError`。模型可用以下 `computer_use` 参数高亮一个区域，桥接层按 `--coords` 转为视频帧像素后调用 `annotate`。
+
+```json
+{"action":"annotate","annotation":{"kind":"highlight","points":[[100,80],[260,140]],"id":"legend","color":"#4080FF","ttl_ms":3000}}
+```
+
+- `point` 和 `note` 用一个点，`note` 需要文字。`circle` 和 `highlight` 用两个对角点，`arrow` 用起点和终点，`draw` 用 2 到 128 个点。
+- 同一 `id` 会替换旧标注，`clear` 不带点，省略 `id` 时清除全部。文字最多 256 个字符，`id` 最多 64 个 UTF-8 字节。可选颜色为 `#RRGGBB`，`ttl_ms` 最大 3600000，省略或为 0 时不设自动过期。
+- 显示标注需要客户端浮层，建议同时给出文字说明。普通操作模式也支持标注，单个标注不会让后续动作自动转为只读。
 
 ### 接不同的模型
 
@@ -104,12 +182,13 @@ Qwen3-VL 用 `hermes`。UI-TARS、豆包和 GLM-4.5V 桌面版直接加 `--tools
 Claude、GPT、GLM-5、Qwen2.5-VL、UI-TARS-1.5 按图片像素，其余按 0..1000，看模型名判断。给模型起了别的名字、
 点的位置整体偏移，或者记录里总出现 `is outside 0..1000` 时，自己指定 `--coords pixel` 或 `--coords 1000`。
 
-会思考的模型反应慢，可以用 `--reasoning-effort` 调低（取值看模型）。`--max-tokens` 包含思考的部分，
-回复被截断时，里面的动作一个都不执行。
+默认的 `balanced` 沿用前台的 `--reasoning-effort` 和 Guide 的 `--guide-effort`，未配置就不传。`fast` 和 `thorough` 分别尝试 `low` 和 `high`。接口用 400 或 422 明确拒绝这类偏好时，桥接层用原配置重试，成功后记住该组合不兼容。模型可能忽略偏好，实际耗时取决于服务。`--max-tokens` 包含思考的部分，回复被截断时，里面的动作一个都不执行。
+
+通过 `run()` 或 `server()` 建立的连接会自动为 `kotodama_model.llm.Model` 绑定当前会话的速度偏好和用量上报回调。调用模型或 `guide_turn` 时显式传入的 `model_speed="fast"` 等参数优先，不会改写共享模型的默认值。在模板以外使用 `Model` 时，可用 `model_speed(...)` 和 `report_usage(异步回调)` 两个上下文管理器为当前任务和子任务设置偏好和回调。
 
 ### 反应更快、越用越熟
 
-模型看一次画面再回答要几秒。下面几个开关让它跟得上、记得住，默认都关着，可以一起用。原理和取舍见
+条件动作、Guide 和持久化记忆默认关闭，可以按任务需要选择。原理和取舍见
 [长期记忆和远程指导](../docs/memory.md)。
 
 | 开关 | 作用 |
@@ -132,7 +211,7 @@ python examples/vllm_sensevoice.py --llm <小模型地址> --model <小模型> -
 
 - 试用长任务实验模式时，将上面命令中的 `--reflex` 换成 `--guide-mode director`。大模型先看材料和桌面，指定当前子任务、验收条件和可用动作。小模型可在授权范围内连续导航、执行预设输入，遇到分支、异常或完成时交回大模型核验。此模式会等待决策，不使用实时反射。需要抢时机的任务请用 `plan` 配合 `--reflex`。
 - `director` 在复杂选材任务中仍可能选错文件，或在首项交付后超时。复制后的哈希校验只能证明目标与选定来源一致。请按原始要求复核文件内容。
-- 本轮工作记忆默认开启。只读 `zoom` 和 `checkpoint` 可保留屏幕上的事实。插话会补充当前目标，输入 `/new 打开日历` 可直接切换到新任务。正常完成或手动停止后清空本轮状态。
+- 本轮工作记忆默认开启。只读 `zoom` 和 `checkpoint` 可保留屏幕上的事实。插话会补充当前目标，输入 `/new 打开日历` 可直接切换到新任务。任务结束后，符合条件的问答仍可供同一连接内追问。
 - `plan` 模式会在内存中共享并压缩任务历史。普通交付任务每六次操作或阶段转换后可暂停反思，前台也可用 `checkpoint` 的 `reflect` 提问。因步数上限或无法核验暂停后，在同一连接内发送 `/resume` 或“继续”可根据新画面重新规划。另起任务或断线即清除。历史关键帧可能被再次发送给 Guide。
 - 操作后要看到新帧才能报告成功。`plan` 模式下，大模型还会检查最终结果，单次最多等待 20 秒。无法验证时发出 `escalate`。`turn_done` 只表示结束本轮。详见[长任务规划](../docs/memory.md#长任务规划)。
 - 同一个动作做了两次、画面都没变化时，第三次不会执行，模型要换个办法。这一条不用开关。

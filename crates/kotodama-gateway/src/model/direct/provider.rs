@@ -1,0 +1,490 @@
+//! Blocking HTTP boundary. Only this module ever handles a bearer token.
+
+use std::{
+    fmt,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Weak,
+    },
+    time::Duration,
+};
+
+use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use kotodama_proto::{ModelSpeed, VideoFrame};
+use serde_json::{json, Value};
+use ureq::{http::HeaderValue, tls::TlsConfig, Agent};
+use url::{Host, Url};
+
+use super::audio::Recording;
+
+#[derive(Clone)]
+pub struct Config {
+    pub base: String,
+    pub model: String,
+}
+
+// Even invalid configurations may be logged by a caller. Never print URLs.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectConfig").finish_non_exhaustive()
+    }
+}
+
+const INVALID_BASE: &str =
+    "Use an HTTPS API base or loopback HTTP without credentials, query or fragment";
+const INVALID_KEY: &str = "Invalid KOTODAMA_API_KEY";
+const INVALID_REPLY: &str = "The direct model returned an invalid or incomplete response";
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        self.endpoint().map(|_| ())
+    }
+
+    fn endpoint(&self) -> Result<String> {
+        ensure!(valid_model(&self.model), "Invalid direct model name");
+        let invalid = || anyhow::anyhow!(INVALID_BASE);
+        let rest = self
+            .base
+            .strip_prefix("https://")
+            .or_else(|| self.base.strip_prefix("http://"))
+            .ok_or_else(invalid)?;
+        let authority = rest.split('/').next().unwrap_or_default();
+        ensure!(
+            !authority.is_empty()
+                && !authority.contains(['@', '%'])
+                && !rest.contains(['?', '#', '\\'])
+                && !rest.contains(char::is_whitespace)
+                && !rest.contains(char::is_control),
+            INVALID_BASE
+        );
+        let mut url = Url::parse(&self.base).map_err(|_| invalid())?;
+        ensure!(url.port() != Some(0), INVALID_BASE);
+        // Pass the same canonical host to the HTTP client that we validated.
+        // Resolve plaintext localhost ourselves, never via a proxy or DNS.
+        if url.scheme() == "http" {
+            match url.host().ok_or_else(invalid)? {
+                Host::Domain("localhost" | "localhost.") => url
+                    .set_ip_host(std::net::Ipv4Addr::LOCALHOST.into())
+                    .map_err(|_| invalid())?,
+                Host::Ipv4(ip) if ip.is_loopback() => (),
+                Host::Ipv6(ip) if ip.is_loopback() => (),
+                _ => return Err(invalid()),
+            }
+        }
+        if url.path() == "/" {
+            url.set_path("/v1");
+        }
+        let base = url.as_str().trim_end_matches('/');
+        Ok(base
+            .strip_suffix("/chat/completions")
+            .unwrap_or(base)
+            .to_owned())
+    }
+}
+
+pub(super) fn valid_model(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.contains(char::is_control) && name.len() <= 512
+}
+
+pub(super) enum Request {
+    Vision {
+        system: String,
+        user: String,
+        image: Arc<VideoFrame>,
+        tokens: u32,
+        speed: ModelSpeed,
+    },
+    Transcribe(Recording),
+}
+
+impl Request {
+    fn encode(
+        &self,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<(&'static str, &'static str, Vec<u8>), &'static str> {
+        match self {
+            Self::Vision {
+                system,
+                user,
+                image,
+                tokens,
+                ..
+            } => {
+                let mut data = String::from("data:image/jpeg;base64,");
+                STANDARD.encode_string(&image.jpeg, &mut data);
+                let mut body = json!({
+                    "model": model, "stream": false, "max_tokens": tokens,
+                    "messages": [
+                        {"role":"system", "content":system},
+                        {"role":"user","content":[
+                            {"type":"text","text":user},
+                            {"type":"image_url","image_url":{"url":data}}
+                        ]}
+                    ]
+                });
+                if let Some(effort) = effort {
+                    body["reasoning_effort"] = effort.into();
+                }
+                Ok((
+                    "chat/completions",
+                    "application/json",
+                    serde_json::to_vec(&body).map_err(|_| "Cannot encode vision request")?,
+                ))
+            }
+            Self::Transcribe(recording) => {
+                let (content_type, body) = recording.multipart()?;
+                Ok(("audio/transcriptions", content_type, body))
+            }
+        }
+    }
+}
+
+pub(super) struct Provider {
+    base: String,
+    model: String,
+    agent: Agent,
+    unsupported: AtomicU8,
+}
+
+impl Provider {
+    pub fn new(config: &Config) -> Result<Self> {
+        let base = config.endpoint()?;
+        let tls = TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .build();
+        let agent = Agent::config_builder()
+            .tls_config(tls)
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(8)))
+            .timeout_global(Some(Duration::from_secs(90)))
+            .build()
+            .new_agent();
+        Ok(Self {
+            base,
+            model: config.model.clone(),
+            agent,
+            unsupported: AtomicU8::new(0),
+        })
+    }
+
+    // Read only for a configured HTTPS origin, never for the default local
+    // Ollama server. The key is not a field, a URL component or a prompt.
+    fn key(&self) -> Result<Option<String>, &'static str> {
+        if !self.base.starts_with("https://") {
+            return Ok(None);
+        }
+        match std::env::var("KOTODAMA_API_KEY") {
+            Ok(key) if key.is_empty() => Ok(None),
+            Ok(key) => Ok(Some(key)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err(INVALID_KEY),
+        }
+    }
+
+    pub fn call(
+        &self,
+        request: Request,
+        live: &Weak<()>,
+        usage: &mut Vec<u64>,
+    ) -> super::Outcome<String> {
+        let key = self.key()?;
+        let text = self.perform(request, live, usage, |path, content_type, body| {
+            let mut post = self
+                .agent
+                .post(format!("{}/{path}", self.base))
+                .header("Content-Type", content_type);
+            if let Some(key) = &key {
+                post = post.header("Authorization", bearer(key)?);
+            }
+            let mut response = post.send(body).map_err(|_| {
+                "Cannot reach the direct model. Check the API base, TLS and server availability."
+            })?;
+            let status = response.status().as_u16();
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(256 * 1024)
+                .read_to_vec()
+                .map_err(|_| INVALID_REPLY)?;
+            let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            Ok((status, json))
+        })?;
+        if key.as_ref().is_some_and(|k| text.contains(k)) {
+            return Err(INVALID_REPLY);
+        }
+        Ok(text)
+    }
+
+    fn perform(
+        &self,
+        request: Request,
+        live: &Weak<()>,
+        usage: &mut Vec<u64>,
+        mut send: impl FnMut(&str, &str, Vec<u8>) -> super::Outcome<(u16, Value)>,
+    ) -> super::Outcome<String> {
+        let (effort, bit) = match request {
+            Request::Vision {
+                speed: ModelSpeed::Fast,
+                ..
+            } => (Some("low"), 1),
+            Request::Vision {
+                speed: ModelSpeed::Thorough,
+                ..
+            } => (Some("high"), 2),
+            _ => (None, 0),
+        };
+        let mut effort = effort.filter(|_| self.unsupported.load(Ordering::Relaxed) & bit == 0);
+        let mut fallback = false;
+        loop {
+            let (path, content_type, body) = request.encode(&self.model, effort)?;
+            // An interrupt also prevents queued work and compatibility retries.
+            if live.strong_count() == 0 {
+                return Err("Request cancelled");
+            }
+            let (status, json) = send(path, content_type, body)?;
+            if let Some(tokens) = reported_tokens(&json["usage"]) {
+                usage.push(tokens);
+            }
+            // Retry only explicit rejections of this optional parameter. A
+            // generic failure or a possibly accepted request is never replayed.
+            match status {
+                200..=299 => (),
+                400 | 422 if effort.is_some() && rejects_effort(&json) => {
+                    effort = None;
+                    fallback = true;
+                    continue;
+                }
+                300..=399 => return Err("Direct model redirects are disabled. Configure the final API base."),
+                401 | 403 => return Err("Direct model authorization failed. Check the HTTPS endpoint and KOTODAMA_API_KEY."),
+                404 => return Err("Direct model or endpoint not found. Check the API base and model name."),
+                429 => return Err("Direct model rate limit reached. Try again later."),
+                _ => return Err("Direct model request failed. Check model and media support."),
+            }
+            let text = content(&json, matches!(request, Request::Transcribe(_)))?;
+            if fallback {
+                self.unsupported.fetch_or(bit, Ordering::Relaxed);
+            }
+            return Ok(text);
+        }
+    }
+}
+
+fn rejects_effort(body: &Value) -> bool {
+    let error = body
+        .get("error")
+        .or_else(|| body.get("detail"))
+        .unwrap_or(body)
+        .to_string()
+        .to_ascii_lowercase();
+    error.contains("reasoning_effort") || error.contains("reasoning effort")
+}
+
+fn reported_tokens(usage: &Value) -> Option<u64> {
+    let pair = |a: &str, b: &str| usage[a].as_u64()?.checked_add(usage[b].as_u64()?);
+    usage["total_tokens"]
+        .as_u64()
+        .or_else(|| pair("input_tokens", "output_tokens"))
+        .or_else(|| pair("prompt_tokens", "completion_tokens"))
+}
+
+fn bearer(key: &str) -> Result<HeaderValue, &'static str> {
+    if key.is_empty() || key.len() > 8192 || !key.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(INVALID_KEY);
+    }
+    let mut value = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| INVALID_KEY)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn content(body: &Value, transcription: bool) -> Result<String, &'static str> {
+    let text = if transcription {
+        &body["text"]
+    } else {
+        let choice = &body["choices"][0];
+        if !choice["finish_reason"].is_null() && choice["finish_reason"] != "stop" {
+            return Err(INVALID_REPLY);
+        }
+        &choice["message"]["content"]
+    };
+    text.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 32768)
+        .map(str::to_owned)
+        .ok_or(INVALID_REPLY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(base: &str) -> Config {
+        Config {
+            base: base.into(),
+            model: "vision:8b".into(),
+        }
+    }
+
+    fn vision(speed: ModelSpeed) -> Request {
+        Request::Vision {
+            system: "standing".into(),
+            user: "看这里".into(),
+            tokens: 500,
+            speed,
+            image: Arc::new(VideoFrame {
+                seq: 1,
+                ts_us: 0,
+                width: 1,
+                height: 1,
+                jpeg: vec![255, 216, 255, 217],
+            }),
+        }
+    }
+
+    #[test]
+    fn canonical_destinations_no_redirects_proxies_or_plaintext_keys() {
+        for (base, canonical) in [
+            ("http://127.0.0.1:11434/v1/", "http://127.0.0.1:11434/v1"),
+            ("http://LOCALHOST:8080", "http://127.0.0.1:8080/v1"),
+            ("http://[::1]/v1", "http://[::1]/v1"),
+            (
+                "https://example.test/compatible/v1/chat/completions",
+                "https://example.test/compatible/v1",
+            ),
+        ] {
+            let provider = Provider::new(&config(base)).unwrap();
+            assert_eq!(provider.base, canonical);
+            assert_eq!(provider.agent.config().max_redirects(), 0);
+            assert!(provider.agent.config().proxy().is_none());
+            if base.starts_with("http:") {
+                assert!(provider.key().unwrap().is_none());
+            }
+        }
+        for base in [
+            "http://localhost.example.test",
+            "http://10.0.0.1",
+            "http://[::2]",
+            "http://localhost@other.test",
+            "https://private@example.test",
+            "https://@host",
+            "https:///private",
+            "https://example.test:bad",
+            "https://example.test/?q=private",
+            "https://example.test#private",
+            "https://localhost\\@private",
+            "file:///private",
+            "http://127.0.0.1\n.bad",
+        ] {
+            let cfg = config(base);
+            let error = cfg.validate().unwrap_err();
+            assert!(!format!("{cfg:?} {error:?}").contains("private"));
+        }
+        let header = bearer("example-test-value").unwrap();
+        assert!(header.is_sensitive());
+        assert!(!format!("{header:?}").contains("example-test-value"));
+        assert!(bearer("example\r\nx: header").is_err());
+        let mut bad = config("https://example.test");
+        bad.model = "  ".into();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn multimodal_body_and_adaptive_effort_charge_each_http_response_once() {
+        let provider = Provider::new(&config("https://example.test/v1")).unwrap();
+        let live = Arc::new(());
+        let mut usage = vec![];
+        let mut calls = vec![];
+        for speed in [
+            ModelSpeed::Fast,
+            ModelSpeed::Fast,
+            ModelSpeed::Balanced,
+            ModelSpeed::Thorough,
+        ] {
+            let answer = provider.perform(vision(speed), &Arc::downgrade(&live), &mut usage, |path, mime, bytes| {
+                assert_eq!(path, "chat/completions");
+                assert_eq!(mime, "application/json");
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["messages"][0]["role"], "system");
+                assert_eq!(body["messages"][1]["content"][0]["text"], "看这里");
+                assert_eq!(body["messages"][1]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,/9j/2Q==");
+                calls.push(body["reasoning_effort"].clone());
+                if calls.len() == 1 {
+                    return Ok((422, json!({"error":{"message":"reasoning_effort not supported"},"usage":{"total_tokens":1}})));
+                }
+                Ok((200, json!({"choices":[{"message":{"content":"answer"}}],
+                    "usage":{"total_tokens":9,"input_tokens":6,"output_tokens":2}})))
+            }).unwrap();
+            assert_eq!(answer, "answer");
+        }
+        assert_eq!(
+            calls,
+            vec![
+                json!("low"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                json!("high")
+            ]
+        );
+        assert_eq!(usage, [1, 9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn errors_and_cancellation_never_replay_or_estimate_tokens() {
+        assert_eq!(
+            reported_tokens(&json!({"input_tokens":6,"output_tokens":2})),
+            Some(8)
+        );
+        assert_eq!(
+            reported_tokens(&json!({"prompt_tokens":5,"completion_tokens":7})),
+            Some(12)
+        );
+        assert_eq!(reported_tokens(&json!({"total_tokens":0})), Some(0));
+        for usage in [
+            Value::Null,
+            json!({"input_tokens":6}),
+            json!({"total_tokens":-1}),
+            json!({"input_tokens":u64::MAX,"output_tokens":1}),
+        ] {
+            assert_eq!(reported_tokens(&usage), None);
+        }
+        let provider = Provider::new(&config("https://example.test/v1")).unwrap();
+        for status in [200, 302, 400, 401, 429, 500] {
+            let mut usage = vec![];
+            let live = Arc::new(());
+            let error = provider
+                .perform(
+                    vision(ModelSpeed::Fast),
+                    &Arc::downgrade(&live),
+                    &mut usage,
+                    |_, _, _| {
+                        Ok((
+                            status,
+                            json!({"usage":{"input_tokens":5,"output_tokens":4},"error":"private",
+                    "choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}),
+                        ))
+                    },
+                )
+                .unwrap_err();
+            assert!(!error.contains("private"));
+            assert_eq!(usage, [9]);
+        }
+        let mut usage = vec![];
+        let mut live = Some(Arc::new(()));
+        let weak = Arc::downgrade(live.as_ref().unwrap());
+        let result = provider.perform(vision(ModelSpeed::Fast), &weak, &mut usage, |_, _, _| {
+            assert!(live.take().is_some());
+            Ok((
+                400,
+                json!({"error":"unsupported reasoning_effort", "usage":{"total_tokens":12}}),
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(usage, [12]);
+    }
+}

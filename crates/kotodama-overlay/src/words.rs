@@ -11,6 +11,17 @@ const ROOM: f32 = 54.0;
 const HEARD: f64 = 0.6;
 /// Rest after the last word.
 const AFTER: f64 = 0.9;
+/// A usage reminder expires even if the island has more important things to show.
+const REMINDER: f64 = 20.0;
+
+/// Notices can have the exact same words as a transcript. Keep their origin
+/// all the way through layout so only actual speech uses subtitle colours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    User,
+    Model,
+    Notice,
+}
 
 /// Width of a character, measured in Chinese ones.
 fn width(c: char) -> f32 {
@@ -87,6 +98,8 @@ pub struct Words {
     mine: Option<(String, f64)>,
     its: VecDeque<Saying>,
     note: Option<(String, f64)>,
+    /// Latest time and token thresholds, with independent expirations.
+    budget: [Option<(u8, f64)>; 2],
     /// When the piece on show appeared.
     since: Option<f64>,
     hearing: bool,
@@ -153,6 +166,30 @@ impl Words {
         self.note = Some((text.to_string(), now + secs));
     }
 
+    pub fn budget_notice(&mut self, now: f64, tokens: bool, percent: u8) {
+        if (1..=100).contains(&percent) {
+            self.budget[usize::from(tokens)] = Some((percent, now + REMINDER));
+        }
+    }
+
+    pub fn clear_budget(&mut self) {
+        self.budget = [None; 2];
+    }
+
+    /// Only consulted when nothing else is on the island. A new threshold
+    /// replaces the last one for that allowance instead of queueing old news.
+    pub fn reminder(&self, now: f64) -> Option<String> {
+        match self
+            .budget
+            .map(|b| b.filter(|&(_, end)| now < end).map(|(p, _)| p))
+        {
+            [Some(t), Some(n)] => Some(format!("时长预算已用 {t}% · Token 预算已用 {n}%")),
+            [Some(t), None] => Some(format!("时长预算已用 {t}%")),
+            [None, Some(n)] => Some(format!("Token 预算已用 {n}%")),
+            [None, None] => None,
+        }
+    }
+
     /// Forgets everything that was said.
     pub fn clear(&mut self) {
         self.drop_its();
@@ -165,8 +202,8 @@ impl Words {
         self.since = None;
     }
 
-    /// What stands there now, and whether the person said it.
-    pub fn step(&mut self, now: f64, sounding: bool) -> Option<(&str, bool)> {
+    /// What stands there now, and where it came from.
+    pub fn step(&mut self, now: f64, sounding: bool) -> Option<(&str, Source)> {
         if sounding {
             self.voice = now;
         }
@@ -184,13 +221,13 @@ impl Words {
             self.turn_pages(now);
         }
         if let Some((text, _)) = &self.note {
-            return Some((text, false));
+            return Some((text, Source::Notice));
         }
         if let Some((text, _)) = &self.mine {
-            return Some((text, true));
+            return Some((text, Source::User));
         }
         let s = self.its.front()?;
-        Some((&s.pieces[s.at], false))
+        Some((&s.pieces[s.at], Source::Model))
     }
 
     fn turn_pages(&mut self, now: f64) {
@@ -262,16 +299,16 @@ mod tests {
         w.hearing(1.0, true);
         assert_eq!(w.step(1.0, false), None);
         w.mine(1.2, "把这张");
-        assert_eq!(w.step(1.2, false), Some(("把这张", true)));
+        assert_eq!(w.step(1.2, false), Some(("把这张", Source::User)));
         w.mine(2.0, "把这张发票填进去");
         w.hearing(2.1, false);
         w.its("好，", false);
-        assert_eq!(w.step(2.2, false), Some(("把这张发票填进去", true)));
+        assert_eq!(w.step(2.2, false), Some(("把这张发票填进去", Source::User)));
         w.its("好，先填日期。", true);
-        assert_eq!(w.step(2.7, false), Some(("好，先填日期。", false)));
+        assert_eq!(w.step(2.7, false), Some(("好，先填日期。", Source::Model)));
         // A transcript that turns up late does not push the answer away.
         w.mine(2.8, "把这张发票填进去。");
-        assert_eq!(w.step(2.9, false), Some(("好，先填日期。", false)));
+        assert_eq!(w.step(2.9, false), Some(("好，先填日期。", Source::Model)));
         // It stays while the voice still speaks, and a moment longer.
         assert!(w.step(9.0, true).is_some());
         assert!(w.step(9.5, false).is_some());
@@ -289,7 +326,7 @@ mod tests {
         let (a, b) = ("先把日期填好。".repeat(7), "再把金额填好。".repeat(5));
         w.its(&format!("{a}{b}"), false);
         w.its("完了。", true); // still the same saying: partial texts replace each other
-        assert_eq!(w.step(0.0, false), Some(("完了。", false)));
+        assert_eq!(w.step(0.0, false), Some(("完了。", Source::Model)));
         w.clear();
         w.its(&format!("{a}{b}"), true);
         w.its("完了。", true);
@@ -310,11 +347,29 @@ mod tests {
     }
 
     #[test]
+    fn usage_thresholds_expire_independently_after_twenty_seconds() {
+        let mut w = Words::default();
+        w.budget_notice(0.0, false, 10);
+        w.budget_notice(3.0, false, 20);
+        w.budget_notice(10.0, true, 30);
+        w.budget_notice(15.0, true, 255);
+        assert_eq!(
+            w.reminder(22.99).as_deref(),
+            Some("时长预算已用 20% · Token 预算已用 30%")
+        );
+        assert_eq!(w.reminder(23.0).as_deref(), Some("Token 预算已用 30%"));
+        assert!(w.reminder(30.0).is_none());
+    }
+
+    #[test]
     fn a_note_covers_the_rest_for_a_while() {
         let mut w = Words::default();
         w.its("我在填金额。", false);
         w.note(0.0, "你来，我停手了。", 2.0);
-        assert_eq!(w.step(1.0, false), Some(("你来，我停手了。", false)));
+        assert_eq!(
+            w.step(1.0, false),
+            Some(("你来，我停手了。", Source::Notice))
+        );
         w.clear();
         assert_eq!(w.step(1.0, false), None);
     }

@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
-use kotodama_proto::{Action, ActionStatus};
+use kotodama_proto::{Action, ActionStatus, ModelSpeed};
 
-use crate::{Event, Permission};
+use crate::{Command, Event, Permission};
 
 const HISTORY: usize = 500;
 
@@ -14,6 +14,14 @@ pub enum Mode {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dock {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Status {
     #[default]
     NotRunning,
@@ -21,7 +29,26 @@ pub enum Status {
     Idle,
     Working,
     WaitingForConfirmation,
+    Paused,
     Failed,
+}
+
+/// The gateway owns the clock and the allowance. Zero means unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub elapsed_s: u64,
+    pub budget_s: u64,
+    pub actions: u64,
+    pub paused: bool,
+}
+
+/// Cumulative provider totals arrive separately from the session timer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    /// Zero until the provider reports usage.
+    pub tokens: u64,
+    /// Zero when the session has no token limit.
+    pub budget_tokens: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,10 +102,25 @@ pub struct Permissions {
 pub struct State {
     phase: Status,
     pub mode: Mode,
+    pub dock: Dock,
     pub retry: usize,
     pub client_version: Option<String>,
     pub gateway_version: Option<String>,
     pub session_id: Option<String>,
+    /// Keep the last reading in history until the next session starts.
+    pub usage: Option<Usage>,
+    pub token_usage: Option<TokenUsage>,
+    /// The original allowance added to each exhausted limit on continuation.
+    pub extension_minutes: u32,
+    pub extension_tokens: u64,
+    pub continuing: bool,
+    /// Identifies a single opportunity to continue, even across retries
+    /// with the same session ID or multiple pauses in one session.
+    pub(crate) resume_id: u64,
+    pub(crate) resume_mic: bool,
+    /// Preferences requested in this session, independent of any unsaved settings.
+    pub teaching: bool,
+    pub model_speed: ModelSpeed,
     pub error: Option<String>,
     pub permissions: Permissions,
     pub mic_available: bool,
@@ -102,8 +144,47 @@ fn push<T>(history: &mut VecDeque<T>, item: T) {
 }
 
 impl State {
+    pub fn budget_paused(&self) -> bool {
+        self.session_id.is_some() && self.usage.is_some_and(|u| u.paused)
+    }
+
+    pub(crate) fn cancel_mic_resume(&mut self) {
+        self.resume_id = self.resume_id.wrapping_add(1);
+        self.resume_mic = false;
+    }
+
+    pub(crate) fn can_listen(&self) -> bool {
+        self.session_id.is_some()
+            && self.mic_available
+            && !self.mic_on
+            && self.permissions.microphone != Some(false)
+    }
+
+    /// Only a successful write of a voice continuation can arm this.
+    /// The app must check live permissions again once the client unpauses.
+    pub fn mic_resume_ready(&self) -> Option<u64> {
+        (self.resume_mic
+            && !self.continuing
+            && self.usage.is_some_and(|u| !u.paused)
+            && self.can_listen())
+        .then_some(self.resume_id)
+    }
+
+    /// Recheck at the pipe as well as in the UI. A paused client discards
+    /// input, so writing a draft then would falsely acknowledge its delivery.
+    pub(crate) fn accepts(&self, command: &Command) -> bool {
+        match command {
+            Command::ContinueBudget => self.budget_paused() && !self.continuing,
+            Command::Listen { on: true } => !self.budget_paused() && self.can_listen(),
+            Command::Quit | Command::Stop | Command::Listen { on: false } => true,
+            _ => !self.budget_paused(),
+        }
+    }
+
     pub fn status(&self) -> Status {
-        if self.confirmations.is_empty() && self.tools.is_empty() {
+        if self.budget_paused() {
+            Status::Paused
+        } else if self.confirmations.is_empty() && self.tools.is_empty() {
             self.phase
         } else {
             Status::WaitingForConfirmation
@@ -121,6 +202,7 @@ impl State {
             phase: Status::Starting,
             mode,
             retry,
+            resume_id: self.resume_id,
             sent: self.sent,
             conversation: std::mem::take(&mut self.conversation),
             actions: std::mem::take(&mut self.actions),
@@ -139,6 +221,8 @@ impl State {
         };
         self.error = error;
         self.session_id = None;
+        self.continuing = false;
+        self.cancel_mic_resume();
         self.mic_available = false;
         self.mic_on = false;
         self.speaking = false;
@@ -155,6 +239,8 @@ impl State {
     }
 
     pub(crate) fn said(&mut self, text: String) {
+        // A write to the client can race a budget pause. Only a gateway
+        // acknowledgement changes the mode shown by the UI.
         self.sent += 1;
         push(
             &mut self.conversation,
@@ -185,7 +271,80 @@ impl State {
     }
 
     pub(crate) fn event(&mut self, event: Event) {
+        if matches!(
+            event,
+            Event::Cancelled { .. } | Event::Stopped { .. } | Event::Usage { paused: true, .. }
+        ) {
+            // Partial transcripts are previews of this turn. Once interrupted,
+            // neither the next utterance nor a late budget answer should
+            // overwrite a bubble above the user's correction.
+            self.conversation.retain(|line| line.is_final);
+        }
+        if matches!(
+            event,
+            Event::Connected { .. }
+                | Event::Usage { paused: true, .. }
+                | Event::Stopped { .. }
+                | Event::Cancelled { .. }
+                | Event::Error { .. }
+                | Event::ModelFailed { .. }
+                | Event::Mic { .. }
+                | Event::Permission { granted: false, .. }
+        ) {
+            self.cancel_mic_resume();
+        }
         match event {
+            Event::Preferences {
+                teaching,
+                model_speed,
+            } => {
+                self.teaching = teaching;
+                self.model_speed = model_speed;
+            }
+            Event::Dock { position } => {
+                self.dock = match position.as_str() {
+                    "left" => Dock::Left,
+                    "center" => Dock::Center,
+                    "right" => Dock::Right,
+                    _ => return,
+                };
+            }
+            Event::BudgetNotice { tokens, percent } => {
+                let resource = if tokens { "Token" } else { "时长" };
+                self.log(format!("会话{resource}已用 {percent}%"));
+            }
+            Event::TokenUsage {
+                tokens,
+                budget_tokens,
+            } => {
+                self.token_usage = Some(TokenUsage {
+                    tokens,
+                    budget_tokens,
+                });
+            }
+            Event::Usage {
+                elapsed_s,
+                budget_s,
+                actions,
+                paused,
+            } => {
+                self.usage = Some(Usage {
+                    elapsed_s,
+                    budget_s,
+                    actions,
+                    paused,
+                });
+                self.continuing = false;
+                if paused {
+                    self.confirmations.clear();
+                    self.tools.clear();
+                    self.mic_on = false;
+                    self.speaking = false;
+                    self.phase = Status::Idle;
+                }
+            }
+            Event::Confirm { .. } | Event::ToolConfirm { .. } | Event::Working { on: true }
+                if self.budget_paused() => {}
             Event::Connected { session_id } => {
                 self.session_id = Some(session_id);
                 self.phase = Status::Idle;
@@ -257,9 +416,9 @@ impl State {
             }
             Event::Mic { available, on } => {
                 self.mic_available = available;
-                self.mic_on = on;
+                self.mic_on = on && !self.budget_paused();
             }
-            Event::Hearing { speaking } => self.speaking = speaking,
+            Event::Hearing { speaking } => self.speaking = speaking && !self.budget_paused(),
             Event::Permission { name, granted } => match name {
                 Permission::Screen => self.permissions.screen = Some(granted),
                 Permission::Accessibility => self.permissions.accessibility = Some(granted),
@@ -270,6 +429,7 @@ impl State {
             Event::Cancelled { reason } => self.log(format!("cancelled: {reason}")),
             Event::Escalated { reason } => self.log(format!("escalated: {reason}")),
             Event::Error { message } | Event::ModelFailed { message } => {
+                self.continuing = false;
                 self.error = Some(message.clone());
                 self.log(message);
             }
@@ -299,6 +459,178 @@ mod tests {
     }
 
     const TOOL: &str = r#"{"type":"tool_confirm","number":7,"name":"write","args":{"path":"a"},"root":"dir","timeout_s":30}"#;
+
+    #[test]
+    fn dock_moves_only_on_a_known_anchor_and_resets_for_a_new_island() {
+        let mut s = State::default();
+        assert_eq!(s.dock, Dock::Center);
+        for (position, expected) in [
+            ("left", Dock::Left),
+            ("center", Dock::Center),
+            ("right", Dock::Right),
+            ("other", Dock::Right),
+        ] {
+            event(
+                &mut s,
+                &format!(r#"{{"type":"dock","position":"{position}"}}"#),
+            );
+            assert_eq!(s.dock, expected);
+        }
+        assert_eq!(s.sent, 0);
+        s.starting(Mode::DryRun, 0);
+        assert_eq!(s.dock, Dock::Center);
+    }
+
+    #[test]
+    fn budget_notices_only_add_log_entries() {
+        let mut s = State::default();
+        event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+        event(
+            &mut s,
+            r#"{"type":"usage","elapsed_s":12,"budget_s":60,"actions":3,"paused":false}"#,
+        );
+        let usage = s.usage;
+        event(
+            &mut s,
+            r#"{"type":"budget_notice","tokens":false,"percent":20}"#,
+        );
+        event(
+            &mut s,
+            r#"{"type":"budget_notice","tokens":true,"percent":70}"#,
+        );
+        assert!(s.logs[0].contains("时长") && s.logs[0].contains("20%"));
+        assert!(s.logs[1].contains("Token") && s.logs[1].contains("70%"));
+        assert_eq!(s.status(), Status::Idle);
+        assert_eq!(s.usage, usage);
+        assert!(s.token_usage.is_none() && s.conversation.is_empty());
+    }
+
+    #[test]
+    fn token_totals_do_not_add_up_twice_or_change_the_pause_state() {
+        let mut s = State::default();
+        event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+        event(
+            &mut s,
+            r#"{"type":"token_usage","tokens":0,"budget_tokens":1500}"#,
+        );
+        assert!(s.usage.is_none());
+        assert_eq!(s.token_usage.unwrap().budget_tokens, 1500);
+        for tokens in [900, 900, 1510] {
+            s.event(Event::TokenUsage {
+                tokens,
+                budget_tokens: 1500,
+            });
+            assert_eq!(s.token_usage.unwrap().tokens, tokens);
+        }
+        // Only the gateway's pause flag can pause or resume work.
+        assert_eq!(s.status(), Status::Idle);
+        event(
+            &mut s,
+            r#"{"type":"usage","elapsed_s":12,"budget_s":0,"actions":1,"paused":true}"#,
+        );
+        assert_eq!(s.token_usage.unwrap().tokens, 1510);
+        s.continuing = true;
+        s.event(Event::TokenUsage {
+            tokens: 1510,
+            budget_tokens: 3000,
+        });
+        assert!(s.continuing && s.budget_paused());
+        assert_eq!(s.usage.unwrap().elapsed_s, 12);
+        event(
+            &mut s,
+            r#"{"type":"usage","elapsed_s":12,"budget_s":0,"actions":1,"paused":false}"#,
+        );
+        assert_eq!(s.status(), Status::Idle);
+        assert_eq!(s.token_usage.unwrap().budget_tokens, 3000);
+        s.end(None);
+        assert_eq!(s.token_usage.unwrap().tokens, 1510);
+        s.starting(Mode::DryRun, 0);
+        assert!(s.token_usage.is_none());
+    }
+
+    #[test]
+    fn budget_waits_for_a_gateway_reading_and_drops_stale_approvals() {
+        let mut s = State::default();
+        event(&mut s, r#"{"type":"connected","session_id":"a"}"#);
+        event(&mut s, r#"{"type":"mic","available":true,"on":true}"#);
+        event(
+            &mut s,
+            r#"{"type":"usage","elapsed_s":55,"budget_s":60,"actions":8,"paused":false}"#,
+        );
+        assert!(!s.accepts(&Command::ContinueBudget));
+        s.event(question("old"));
+        event(&mut s, TOOL);
+        event(
+            &mut s,
+            r#"{"type":"usage","elapsed_s":60,"budget_s":60,"actions":9,"paused":true}"#,
+        );
+        assert_eq!(s.status(), Status::Paused);
+        assert_eq!(s.usage.unwrap().actions, 9);
+        assert!(s.mic_available && !s.mic_on);
+        assert!(s.accepts(&Command::Stop) && s.accepts(&Command::Quit));
+        assert!(s.accepts(&Command::ContinueBudget));
+        assert!(!s.accepts(&Command::Say {
+            text: "/act".into()
+        }));
+        assert!(!s.accepts(&Command::Listen { on: true }));
+        assert!(!s.accepts(&Command::Confirm {
+            action_id: "old".into(),
+            approved: true
+        }));
+        s.continuing = true;
+        assert!(!s.accepts(&Command::ContinueBudget));
+        s.event(Event::Working { on: true });
+        s.event(question("late"));
+        event(&mut s, TOOL);
+        assert!(s.confirmations.is_empty() && s.tools.is_empty());
+        assert_eq!(s.status(), Status::Paused);
+        event(
+            &mut s,
+            r#"{"type":"usage","elapsed_s":60,"budget_s":120,"actions":9,"paused":false}"#,
+        );
+        assert!(!s.continuing && !s.mic_on);
+        assert!(s.accepts(&Command::Say {
+            text: "draft".into()
+        }));
+        assert_eq!(s.status(), Status::Idle);
+        s.end(None);
+        assert_eq!(s.usage.unwrap().budget_s, 120);
+        s.starting(Mode::DryRun, 0);
+        assert!(s.usage.is_none());
+    }
+
+    #[test]
+    fn mode_requires_gateway_acknowledgement_and_never_answers_a_question() {
+        let mut s = State::default();
+        s.event(question("a"));
+        s.said("/teach".into());
+        s.said("/speed thorough".into());
+        s.said("/clear".into());
+        assert!(!s.teaching);
+        assert_eq!(s.model_speed, ModelSpeed::Balanced);
+        event(
+            &mut s,
+            r#"{"type":"preferences","teaching":true,"model_speed":"thorough"}"#,
+        );
+        s.event(Event::UserText {
+            text: "/act".into(),
+            is_final: true,
+        });
+        assert!(s.teaching);
+        assert_eq!(s.model_speed, ModelSpeed::Thorough);
+        assert_eq!(s.sent, 3);
+        s.said("/act".into());
+        s.said("/speed fast".into());
+        assert!(s.teaching);
+        assert_eq!(s.model_speed, ModelSpeed::Thorough);
+        event(
+            &mut s,
+            r#"{"type":"preferences","teaching":false,"model_speed":"fast"}"#,
+        );
+        assert!(!s.teaching);
+        assert_eq!(s.model_speed, ModelSpeed::Fast);
+        assert_eq!(s.confirmations[0].action_id, "a");
+    }
 
     #[test]
     fn a_retry_keeps_what_was_said() {
@@ -361,6 +693,27 @@ mod tests {
         assert_eq!(s.starting(Mode::Live, 1), Mode::DryRun);
         assert!(s.error.is_none());
         assert_eq!(s.mode, Mode::DryRun);
+    }
+
+    #[test]
+    fn interrupted_previews_cannot_replace_words_in_a_new_turn() {
+        let mut s = State::default();
+        s.said("first".into());
+        s.words(Speaker::Model, "pending".into(), false);
+        s.words(Speaker::User, "aborted speech".into(), false);
+        s.said("correction".into());
+        s.event(Event::Cancelled {
+            reason: "new_user_text".into(),
+        });
+        s.words(Speaker::Model, "updated".into(), true);
+        s.words(Speaker::User, "next".into(), true);
+        assert_eq!(
+            s.conversation
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "correction", "updated", "next"]
+        );
     }
 
     #[test]

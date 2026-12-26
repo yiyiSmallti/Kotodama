@@ -9,32 +9,45 @@
 | Text | JSON 控制消息（`ModelInput` / `ModelOutput`） | 双向 |
 | Binary | 媒体包 `MediaPacket`（视频帧、麦克风音频、模型语音） | 双向 |
 
-Rust 里的类型定义在 `crates/kotodama-proto/src/{control,media,action}.rs`，以代码为准。
+协议定义见 [控制消息](../crates/kotodama-proto/src/control.rs)、[标注和速度](../crates/kotodama-proto/src/collaboration.rs)、
+[媒体包](../crates/kotodama-proto/src/media.rs)和[动作](../crates/kotodama-proto/src/action.rs)。
 最小可运行的模型端实现在 `crates/kotodama-gateway/examples/model_server_stub.rs`（Rust）和
 [`model_server/`](../model_server/README.md)（Python 模板 + vLLM / SenseVoice 桥接例子），可以从它们改起。
 
-## 1. 时序
+## 1. 协商与时序
+
+客户端先向网关发送 `hello`。网关校验 `protocol: 1`，连接模型服务并发送 `session_start`，随后向客户端返回 `welcome`。
+模型端收到 `session_start` 即可接收媒体，无需回复 `welcome`。下文每条 JSON 消息各占一个 WebSocket 文本帧。
+
+客户端协议版本不匹配时，网关返回 `error` 并断开。**v1 没有单独的协作能力协商**，握手成功无法证明对端支持所有扩展。
+旧版 Python 模型会忽略陌生消息，旧版网关和客户端会记录警告并跳过无法解析的消息。
+旧网关可能把 `/teach` 当作普通输入转发，不能依赖它限制操作。启用预算前应确认客户端支持 `continue_budget`，模型支持 `resume_budget` 才能自动续跑。
 
 ```
-gateway                                   model
+网关                                       模型
    │── text  session_start ───────────────▶│   连接后的第一条消息
-   │── bin   video (JPEG)  ───────────────▶│   持续推送，只保证"最新"
-   │── bin   audio_in (s16le) ────────────▶│   持续推送，不丢包、按序
+   │── text  preferences ─────────────────▶│   可选，教学模式和模型速度
+   │── bin   video (JPEG)  ───────────────▶│   只保留最新画面
+   │── bin   audio_in (s16le) ────────────▶│   按序推送
    │── text  speech_start / speech_end ───▶│   网关 VAD 的结果（可忽略）
    │── text  user_text ───────────────────▶│   用户打字输入
-   │◀─ text  action ───────────────────────│   随时发；不用等一轮结束
+   │◀─ text  token_usage ──────────────────│   可选，本次请求的词元用量
+   │◀─ text  annotation ───────────────────│   屏幕标注，无动作回执
+   │◀─ text  intent ───────────────────────│   可选，紧跟着发对应的动作
+   │◀─ text  action ───────────────────────│   请求执行桌面动作
    │◀─ text  text / user_transcript ───────│
    │◀─ bin   audio_out (s16le) ────────────│   模型语音，原样转给客户端
-   │── text  action_result ───────────────▶│   每个 action 都会有且只有一个结果
-   │── text  interrupt ───────────────────▶│   用户插话、按了停止或 Esc、关了麦克风：立刻停下
+   │── text  action_result ───────────────▶│   按 action_id 配对
+   │── text  interrupt ───────────────────▶│   立即停止当前轮
+   │── text  resume_budget ───────────────▶│   仅在获准续跑时发送
    │◀─ text  request_crop ─────────────────│   要一块原图 1:1 的高清裁剪
    │── text  crop + bin crop (JPEG) ──────▶│   裁剪结果：先元数据，紧跟图片
    │◀─ text  turn_done ────────────────────│   本轮说完、做完
    │── text  session_end ─────────────────▶│
 ```
 
-模型应当把视频和音频当成**一条连续的流**来处理，而不是"一问一答"：画面一直在进来，
-用户随时可能开口，模型可以在想清楚的那一刻就输出 action，执行效果会在后续帧里看到。
+音视频持续到达，用户随时可能插话。模型可以随时标注画面，在允许操作时发出动作，再从后续帧检查效果。
+协作消息分属模型和客户端两条连接，详见[实时协作](#实时协作)。
 
 ## 2. 媒体包（Binary）
 
@@ -55,8 +68,8 @@ offset size field
 - **视频**：分辨率就是 `session_start.stream.geometry.stream`，默认长边不超过 1280。
   客户端只在画面变化时按 `max_fps` 发帧，静止时按 `idle_fps` 发关键帧；动作执行完后会立刻补发一帧。
   模型处理慢时，网关**只保留最新一帧**，中间丢掉的帧会先发一条 `{"type":"frames_dropped","count":N}` 告诉你。
-- **麦克风音频**：默认 16 kHz、单声道、每包 20 ms（320 个采样）。不会丢，和控制消息共用一个有序队列，
-  所以 `speech_end` 一定排在它结束的那段音频后面。
+- **麦克风音频**默认 16 kHz、单声道、每包 20 ms（320 个采样）。它和控制消息共用有序队列，
+  `speech_end` 排在该段已入队的音频之后。队列剩余位置不超过 16 个时，网关会丢弃新音频，为控制消息留出空间。
 - **模型语音**：`kind = 3`，采样率和声道数写在包头里，网关原样转发给客户端。
   网关按实时速度估算播放何时结束；在播放期间以及之后的 `--echo-tail-ms` 内，会把 VAD 门限抬高 `--echo-guard-db`，
   避免外放的模型语音被麦克风收回来后，被当成用户插话。
@@ -76,7 +89,7 @@ offset size field
 {"type":"speech_start","ts_us":123}
 {"type":"speech_end","ts_us":456}
 {"type":"action_result","action_id":"a1","status":"done","ts_us":789,"after_frame_seq":42}
-{"type":"interrupt","ts_us":800,"reason":"barge_in","interrupt_id":1}      // 或 "user_stop" / "new_user_text" / "physical_takeover" / "muted"
+{"type":"interrupt","ts_us":800,"reason":"barge_in","interrupt_id":1}
 {"type":"frames_dropped","count":3}
 {"type":"crop","req_id":"c1","crop_seq":0,"rect":{"x":100,"y":50,"w":320,"h":320},
  "screen_rect":{"x":300,"y":150,"w":960,"h":960},"width":960,"height":960,"scale":1.0,
@@ -87,11 +100,12 @@ offset size field
 
 `interrupt` 的几种原因：`barge_in` 用户开口插话；`user_stop` 用户输入了 `/stop`；`new_user_text` 用户打了新的一句；
 `physical_takeover` 用户按了 Esc（或者动了和模型共用的鼠标）；`muted` 用户关了麦克风，如果当时话说到一半，
-前面会先有一条 `speech_end`，那半句话不用回答。模型发过 `turn_done` 之后也可能收到 `interrupt`：它的语音可能还在播。
+前面会先有一条 `speech_end`，那半句话不用回答。`mode_change` 表示切换协作偏好，`budget` 表示预算用尽或触发了可选的半程暂停。
+模型发过 `turn_done` 之后也可能收到 `interrupt`，此时语音可能还在播放。
 
 从用户说完（`speech_end` 或 `user_text`）到模型发出 `turn_done`，都算模型的这一轮，哪怕它还在想、什么都没输出。
-用户在这期间又开口或打字，模型就会收到 `interrupt`。所以每一轮结束都要发 `turn_done`，没什么可回答的也要发；
-不发的话，用户的下一句会多带来一条 `interrupt`。被 `interrupt` 打断的那一轮不用再发。
+默认情况下，用户在这期间又开口或打字会触发 `interrupt`。每轮正常结束时都要发 `turn_done`，即使没有回复内容。
+被中断的轮次无需补发。预算暂停时已经在途的最终回复按[暂停与续跑](#暂停与续跑)处理。
 
 `interrupt_id` 在一个会话里从 1 开始递增，用法见[动作和 interrupt 擦肩而过](#动作和-interrupt-擦肩而过)。
 
@@ -123,35 +137,208 @@ offset size field
 ### 模型 → 网关 (`ModelOutput`)
 
 ```jsonc
-{"type":"action","action_id":"a1","action":{…},"frame_seq":41}   // frame_seq 可选：做决定时看的是哪一帧
-{"type":"action","action_id":"a2","action":{…},"frame_seq":41,"crop":"c1"}   // 坐标用裁剪图 c1 的像素
-{"type":"action","action_id":"a3","action":{…},"after_interrupt":1}   // 发出时收到的最后一条 interrupt 的 id，还没收到过就填 0
+{"type":"action","action_id":"a1","action":{"type":"key","combo":"ctrl+s"},"frame_seq":41,"after_interrupt":0}
+{"type":"action","action_id":"a2","action":{"type":"click","at":{"x":25,"y":60}},"frame_seq":41,"crop":"c1","after_interrupt":0}
 {"type":"request_crop","req_id":"c1","rect":{"x":100,"y":50,"w":320,"h":320},"frame_seq":41}
 {"type":"escalate","reason":"登录需要二次验证","context":{"goal":"…","frame_seq":41}}   // context 可选，任意 JSON
 {"type":"text","text":"好的，正在保存","is_final":true}
 {"type":"user_transcript","text":"把这个文件保存一下","is_final":true}
-{"type":"turn_done","after_interrupt":1}   // after_interrupt 和 action 的一样，可选
+{"type":"turn_done","after_interrupt":0}
 {"type":"error","message":"…"}
 ```
 
 `action_id` 在一个会话里必须唯一，重复的 id 会被忽略。
 
-`text` 和 `user_transcript` 可以边生成边发：没说完时 `is_final` 为 `false`，每条都带**到目前为止的全文**（不是增量），
-说完再发一条 `is_final: true` 的。没说完的只用来在屏幕上显示。
+`text` 和 `user_transcript` 可以边生成边发。每条都带**到目前为止的全文**，用 `is_final: false` 更新预览，
+说完再发一条 `is_final: true` 的。网关只将最终转写用于语义风险判断。
 
 ### 动作和 interrupt 擦肩而过
 
-网关发出 `interrupt` 时，模型之前发的动作可能还在路上。它到网关时已经过时了，但光看动作本身分不出来。
-所以请给**每个** action 带上 `after_interrupt`：发出这个动作时，已经收到的最后一条 `interrupt` 的 `interrupt_id`，
-还没收到过就填 `0`。如果网关在那之后又发过 `interrupt`，这个动作不会执行，回 `cancelled`
-（`error` 是 `sent before the interrupt`）。
+推理开始时记下最近收到的 `interrupt_id`，首次中断前用 `0`。本次推理中下表各类消息的 `after_interrupt` 都填这个值。
+收到中断就取消旧任务，丢弃待发动作，保留已发生的用量上报。给旧动作换上新序号会让它误通过检查。
+下表适用于未暂停的会话。
 
-- 要填**做出这个动作的那一轮**所知道的 id。已经排队等着发的旧动作，不要在发送前改成新的 id。
-- 这个字段可选，协议版本不变。不带它的动作照常执行，也就是说，旧的模型服务照样能用，
-  但和 `interrupt` 擦肩而过的动作仍然会在用户的桌面上执行。
-- `turn_done` 也请带上，规则相同。过时的 `turn_done` 说的是被打断的那一轮，网关会忽略它，也不会转告用户；
-  不带的话，网关会以为模型现在这一轮也结束了，用户这时再改口，就可能打断不了还在想的模型。
-- 旧网关的 `interrupt` 没有 `interrupt_id`，也会忽略 `after_interrupt`；这时一直填 `0` 即可。
+| 模型输出 | 网关收到与当前序号不相等的 `after_interrupt` 时 |
+|---|---|
+| `action` | 取消动作，回 `action_result`，状态为 `cancelled` |
+| `turn_done` | 忽略，保留当前轮 |
+| `annotation`、`intent` | 忽略，无回执 |
+| `workspace_call` | 拒绝调用，回带错误的 `workspace_result` |
+
+`annotation`、`intent`、`workspace_call` 必须带序号。新模型也应给每条 `action` 和 `turn_done` 带上序号。
+为兼容旧模型，网关起初接受后两类消息省略序号，期间无法识别跨中断到达的旧消息。
+一旦网关发出 `mode_change` 或 `budget` 中断，本会话后续缺少序号的动作会被取消，缺少序号的 `turn_done` 会被忽略。
+旧网关若未提供 `interrupt_id`，沿用 `0`。
+
+### 实时协作
+
+协作扩展沿用 v1。接入时先区分两条连接，同名消息的字段可能不同。
+
+| 方向 | 协作消息 |
+|---|---|
+| 网关 → 模型 | `preferences`、`interrupt`、`resume_budget` |
+| 模型 → 网关 | `annotation`、`intent`、`token_usage` |
+| 网关 → 客户端 | `preferences`、`annotation`、`caption_style`、`cancel`、`usage`、`token_usage`、`budget_notice` |
+| 客户端 → 网关 | `user_text` 中的协作命令、独立的 `continue_budget` |
+
+#### 教学模式与模型速度
+
+网关通过 `ModelInput::Preferences` 向模型下发两项会话偏好。默认值为 `teaching: false`、`model_speed: "balanced"`。
+启动时仅在有非默认值时发送。模型无需等待或回复这条消息。
+
+```json
+{"type":"preferences","teaching":true,"model_speed":"thorough"}
+```
+
+- **教学模式**下只讲解和标注。网关拦截桌面动作，返回 `action_result.status = "blocked"`，工作目录调用也会收到带错误的 `workspace_result`。即使只发了标注，结束本轮时也要发 `turn_done`。
+- **模型速度**可选 `fast`（快速）、`balanced`（均衡）、`thorough`（深入）。Python 桥接分别尝试低推理强度、保留原配置、尝试高推理强度。具体效果取决于后端。鼠标和键盘的操作节奏由客户端的 `action_speed` 单独控制。
+
+用户可单独输入 `/teach` 开启教学，输入 `/act` 退出教学并沿用当前权限，或用 `/speed fast`、`/speed balanced`、`/speed thorough` 调整速度。
+如果教学状态改变，或当时正在说话、处理任务、执行动作、等待确认、播放语音或调用工具，网关先发 `reason: "mode_change"` 的 `interrupt`。
+模型应停止旧任务，按新偏好处理下一轮。
+
+模式命令对应的 `preferences` 成功进入模型输入队列后，网关向客户端依次发送同样字段的 `GatewayMsg::Preferences`、最终 `assistant_text` 和 `turn_done`。
+客户端将确认转成同名的 `Event::Preferences` 交给 App。该事件确认网关已接受设置，模型实际采用的推理强度仍取决于后端。
+暂停期间，客户端仍会转发先前命令的确认，App 更新显示并保持暂停。此时发送的新模式命令会被丢弃。
+初始握手和 `/clear` 都不会触发这条确认。`/clear` 只清除标注，保留任务和待处理的审批。语音转写不会切换模式。
+
+字幕配色单独使用 `caption_style`，仅影响普通字幕。用户键入 `/caption #FFFFFF #1A2434` 时，网关向客户端发送 `{"type":"caption_style","text_color":[255,255,255],"background":[26,36,52]}`。`/caption reset` 将两个字段都设为 `null`。刚结束的语音若最终转写为完整的自然语言配色请求，也可能触发 `mode_change` 中断，不会更改权限或确认教学模式。
+
+#### 控制消息投递失败
+
+网关向模型队列写入控制消息或裁剪图时最多等待 250 毫秒。队列已关闭或入队超时，网关向客户端发
+`{"type":"cancel","action_ids":[],"reason":"model_unavailable"}` 和 `error`，向 App 报告 `model_failed`，然后结束会话。
+偏好投递失败时不会确认切换，`resume_budget` 投递失败时不会追加额度或报告已恢复。继续操作前需重新连接。
+
+#### 屏幕标注 `annotation`
+
+标注只在客户端叠加层绘制，不移动鼠标、不注入按键，也没有 `action_result`。
+例如在 1280 × 720 的视频上圈出“保存”，再添加文字提示。下面是模型发给网关的四个独立示例，后两条分别清除单个标注和全部标注。
+
+```json
+{"type":"annotation","after_interrupt":1,"annotation":{"kind":"circle","id":"save","points":[{"x":940,"y":610},{"x":1040,"y":656}],"color":"#3488FF","ttl_ms":5000}}
+{"type":"annotation","after_interrupt":1,"annotation":{"kind":"note","id":"tip","points":[{"x":940,"y":560}],"text":"点击这里保存","ttl_ms":5000}}
+{"type":"annotation","after_interrupt":1,"annotation":{"kind":"clear","id":"save"}}
+{"type":"annotation","after_interrupt":1,"annotation":{"kind":"clear"}}
+```
+
+每个点是含整数 `x`、`y` 的对象，如 `{"x":940,"y":610}`。画面尺寸取自 `session_start.stream.geometry.stream`，左上角为原点。
+要求 `0 ≤ x < width`、`0 ≤ y < height`。裁剪图坐标和归一化坐标须先换算成视频帧像素。
+
+| `annotation.kind` | `points` 个数 | 含义 |
+|---|---:|---|
+| `point` | 1 | 指示位置 |
+| `note` | 1 | 文字锚点，`text` 去掉首尾空白后须有内容 |
+| `circle`、`highlight` | 2 | 圈选或高亮区域的两个对角点 |
+| `arrow` | 2 | 起点、箭头终点 |
+| `draw` | 2–128 | 按顺序连接的笔迹 |
+| `clear` | 0 | 省略 `points` 或传空数组 |
+
+- `id` 最多 64 个 UTF-8 字节，禁止控制字符。非空同名标注会替换旧标注。`clear` 省略 `id` 或传空串时清除全部。
+- `text` 最多 256 个 Unicode 字符，控制字符只允许换行符 `\n`。`color` 可省略或留空，指定颜色时用 `#RRGGBB`。
+- `ttl_ms` 取 0 到 3,600,000 的整数。省略或填 0 表示不按时间自动清除。叠加层最多保留 32 条，超过时移除最早的一条。
+- 网关按会话每秒最多转发 32 条标注，丢弃越界、格式错误、序号不符或超限的标注。转发时只保留 `type` 和 `annotation`，客户端再次校验坐标并映射到屏幕。建议同时发送简短的文字说明，方便未开启叠加层的用户。
+
+#### 动作意图 `intent`
+
+模型可先发一条 `intent`，紧接着发送对应的 `action`。网关按接收顺序处理，两条消息沿用同一个中断序号。
+
+```json
+{"type":"intent","intent":"send_message","after_interrupt":2}
+{"type":"action","action_id":"send-1","action":{"type":"click","at":{"x":990,"y":632}},"frame_seq":58,"after_interrupt":2}
+```
+
+意图使用简短标签，如 `send_message`、`submit_form`、`purchase`、`permanent_delete`、`share`、`sensitive_input`。
+网关忽略超过 128 个 UTF-8 字节的标签。提示仅用于下一次语义检查。移动鼠标、松开鼠标按钮、滚动或等待也会消耗提示，但不会因此等待确认。
+网关还会参考用户输入、最终转写和动作内容。风险提示只能把原本放行的动作改为请求确认，不能替用户批准、取消已有风险或放宽拦截规则。
+`intent` 本身没有回执，确认结果随对应动作的 `action_result` 返回。
+
+#### 用量上报与预算
+
+网关按会话分别设置时长和词元预算。`[gateway]` 中的 `budget_minutes` 取 0 到 1440 分钟，`budget_tokens` 取 0 到 1,000,000,000 个词元。
+两项默认均为 0，各自表示不限。**任一启用的预算达到或超过上限，网关就暂停会话。**
+
+模型服务收到供应商报告的用量后，在发出相应动作前向网关发送一次 `token_usage`。`tokens` 只填**单次请求的增量**，取正整数。
+一个任务有多次请求时分别上报。此消息无需 `after_interrupt`。
+
+```json
+{"type":"token_usage","tokens":26}
+```
+
+供应商未报告用量时省略此消息。网关无法统计缺失的用量，也不会根据时间或文本长度估算。最后一次请求可能超出剩余额度，词元预算无法保证费用上限。
+
+网关向客户端发送**会话累计量**。假设已用 79 个词元，收到上例的 26 后，累计值为 105。
+客户端按最新值覆盖显示，暂停状态只看 `usage.paused`。客户端以 JSON 模式运行时，向桌面应用转发 `usage` 和 `token_usage` 同名事件。
+
+```json
+{"type":"token_usage","tokens":105,"budget_tokens":100}
+{"type":"cancel","action_ids":[],"reason":"budget"}
+{"type":"usage","elapsed_s":12,"budget_s":60,"actions":3,"paused":true}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `token_usage.tokens`、`budget_tokens` | 会话累计上报量和当前词元上限。配置词元预算时，初始累计值为 0。上限为 0 表示不限 |
+| `usage.elapsed_s`、`budget_s` | 已连接秒数和当前时长上限，计入空闲时间，扣除预算暂停时间。上限为 0 表示不限 |
+| `usage.actions` | 网关已下发给客户端的桌面动作总数，执行失败的也计入 |
+| `usage.paused` | `true` 表示会话已暂停，等待用户决定是否继续 |
+
+网关启用应用事件输出（`--json`）或任一预算时，连接建立后发送 `usage`，运行中约每 5 秒更新一次，暂停和恢复时立即更新。
+
+可选的 `gateway.budget_checkpoints` 默认关闭。开启后，时长和词元按各自的初始上限每 10% 提醒一次，首次达到一半时分别暂停确认。不限的项目不参与。一次跨过多档只报最高档，触发暂停时不另发提醒。
+
+```json
+{"type":"budget_notice","tokens":true,"percent":30}
+```
+
+`budget_notice.tokens` 是布尔值，`true` 表示词元，`false` 表示时长。`percent` 表示已达到的百分比。提醒本身不暂停会话。
+
+#### 暂停与续跑
+
+1. 网关先向客户端发送 `cancel`，再向模型发送 `interrupt`，并清空旧画面和裁剪缓存。即使用户刚批准了动作，网关也会在下发前复查预算。模型收到中断后停止生成，丢弃未执行的动作，保留可安全恢复的进度。
+
+   ```json
+   {"type":"interrupt","ts_us":12000000,"reason":"budget","interrupt_id":3}
+   ```
+
+2. 暂停期间连接保持打开。客户端暂停截屏、静音、停止播放并撤销待确认项。网关只处理客户端的 `ping`、`stop`、`action_result` 和 `continue_budget`，丢弃普通输入和媒体。模型的动作、工具调用、标注、临时文字和音频也会被丢弃，不会排队补发。
+
+   - **迟到的用量**仍按增量累计。网关把新的 `token_usage` 总数发给客户端，暂停状态保持不变。即使原轮已结束或用户已停手，已发生的用量仍要上报。
+   - **最终文字最多放行一条**。默认只有暂停时词元已用尽且本轮仍在进行，网关才将第一条 `is_final: true` 的 `text` 转为 `assistant_text`。仅因时长暂停时不放行，迟到的词元报告也不会开启这条例外。
+   - **本轮结束以匹配的 `turn_done` 为准**。`after_interrupt` 必须等于**暂停前**的序号。网关转发匹配的 `turn_done`，停止接收该轮文字并取消续跑。序号不符或缺失时忽略。用户发送 `stop` 后，网关丢弃该轮后续文字和结束通知，也不再续跑。以上消息都不会解除暂停。
+
+   启用可选的 `budget_checkpoints` 后，当前网关在词元用到一半触发暂停时也允许上述一条最终文字。仅时长过半时仍会丢弃文字。
+
+   例如，本次预算中断的 `interrupt_id` 为 3。若同一次回复的用量先到，以下两条在途消息仍可结束序号为 2 的旧轮。v1 的 `text` 没有序号，模型须先发最终文字，再发匹配的 `turn_done`。
+
+   ```json
+   {"type":"text","text":"保存按钮在右下角。","is_final":true}
+   {"type":"turn_done","after_interrupt":2}
+   ```
+
+3. 用户在桌面应用选择继续或在终端输入 `/continue-budget`，客户端向网关发送独立控制消息。普通 `user_text` 和模型输出不能恢复会话。
+
+   ```json
+   {"type":"continue_budget"}
+   ```
+
+4. 只有暂停前仍在处理、且暂停期间未结束也未被用户停止的任务，网关才先向模型发送 `resume_budget`。上例中若已收到匹配的 `turn_done`，网关跳过这一步，恢复后等待新输入。
+
+   ```json
+   {"type":"resume_budget"}
+   ```
+
+5. 每次暂停只接受一次继续请求。只有已用尽的项目才会上调上限，新上限为**恢复时的累计用量加原配置额度**。半程暂停时若两项均未用尽，继续后上限不变。上例中若暂停后又上报 3 个词元，恢复时累计为 108，新上限为 208，时长上限仍为 60 秒。
+
+   ```json
+   {"type":"token_usage","tokens":108,"budget_tokens":208}
+   {"type":"usage","elapsed_s":12,"budget_s":60,"actions":3,"paused":false}
+   ```
+
+客户端发出 `continue_budget` 并收到 `usage.paused: false` 后才恢复截屏，补发新帧。普通继续保持静音。用户明确选择语音继续时，App 在确认恢复并复查权限后另发 `{"type":"listen","on":true}` 给客户端。
+模型收到 `resume_budget` 后先等新画面，检查已下发动作的实际效果，再决定下一步。不要重放旧动作或复用旧裁剪。
+沿用最近的中断序号，本例为 `after_interrupt: 3`。若没有可恢复的任务，直接发 `turn_done`。
+Python 模板通过 `Session.on_resume_budget()` 处理续跑，默认实现结束本轮。
 
 ### 升级（escalate）
 
@@ -201,16 +388,18 @@ offset size field
 
 ## 5. 安全
 
-每个 action 在发到客户端之前都会过一遍网关的安全策略（`SafetyPolicy`，可以用 TOML 配置）：
+网关在下发动作前检查安全策略（`SafetyPolicy`，可用 TOML 配置），并根据当前会话和用户请求限制操作。
 
-- **allow**：直接转发，不增加延迟；
-- **confirm**：先让用户在客户端确认，用户同意后才执行，不同意就回 `blocked`。等用户决定时，后面的动作也排队等着；
-  用户不同意的话，它们一起回 `cancelled`（`an earlier action was declined`）；
-- **block**：永远不执行，直接回 `blocked`，原因写在 `error` 里。
+| 最终判定 | 网关处理 |
+|---|---|
+| `allow` | 按队列顺序下发 |
+| `confirm` | 发 `confirm_action` 并等待用户决定，后续动作排队。用户拒绝时该动作回 `blocked`，后续队列回 `cancelled` |
+| `block` | 不执行，回 `blocked`，原因写在 `error` 中 |
 
-默认规则会拦截 `ctrl+alt+delete` 这类组合键，以及 `rm -rf /` 这类文本；
-关闭/锁屏类快捷键、含 `sudo`、`password` 的输入需要用户确认；越出画面的坐标、超过 40 个/秒的动作会被拦截。
-模型应该把 `blocked` 当作正常反馈来处理：换一种做法，或者问用户。
+- **只读指导**。网关从键入的请求和最终转写识别 `/guide`、“教我”“只告诉我”“不要操作”等表达。命中时本轮按教学模式限制桌面动作和工作目录工具，不改变会话的 `teaching` 设置。要求全程只读时使用 `/teach`。
+- **语音输入**。网关检测到用户正在说话时，拒绝工作目录调用和除 `mouse_move`、`mouse_up`、`wait` 以外的动作。其余安全检查仍适用。
+- **动作格式**。`click.count` 只能为 1、2 或 3。点击和拖动的 `modifiers` 只允许修饰键。`key` 和 `hold_key` 的 `combo` 最多含一个非修饰键。默认策略还拦截越界坐标、每秒超过 40 个的动作和 `ctrl+alt+delete` 等快捷键。
+- **风险确认**。用户在任务中途纠正要求时，保留已识别的提交、分享、付款、删除和敏感输入等风险。键入 `/new` 或 `/reset` 开始新任务时重新判断。迟到的最终转写只能增加风险，不能清除已有风险或待检查的 `intent`。带修饰键的点击、连击和敏感场景中的粘贴也受检查。
 
 ## 6. 延迟建议
 

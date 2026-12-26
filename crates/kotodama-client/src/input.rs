@@ -1,8 +1,10 @@
 //! Mouse/keyboard drivers and key-combo parsing.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use kotodama_proto::{MouseButton, Point};
+use kotodama_proto::{ActionSpeed, MouseButton, Point};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -101,8 +103,38 @@ pub fn is_modifier(k: &str) -> bool {
     matches!(k, "ctrl" | "alt" | "shift" | "super")
 }
 
+/// Timing and cancellation for one action, including any work a driver does
+/// between calls from the executor. A standalone driver defaults to balanced.
+#[derive(Clone, Default)]
+pub struct ActionTiming {
+    pub speed: ActionSpeed,
+    pub(crate) epoch: Arc<AtomicU64>,
+    pub(crate) my_epoch: u64,
+}
+
+impl ActionTiming {
+    pub fn cancelled(&self) -> bool {
+        self.epoch.load(Ordering::SeqCst) != self.my_epoch
+    }
+
+    /// The executor wakes its worker on cancellation. Handle spurious wakes
+    /// and a wake left over from a previous action. Releases must still run.
+    pub fn pause(&self, duration: Duration) {
+        let start = Instant::now();
+        while !self.cancelled() {
+            let left = duration.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::park_timeout(left);
+        }
+    }
+}
+
 /// Low-level input operations, in physical screen pixels.
 pub trait InputDriver {
+    /// Save the job's timing for multi-event injections. This must not inject input.
+    fn start_action(&mut self, _timing: ActionTiming) {}
     /// Drivers that wait or send several events check again just before sending.
     fn protect(&mut self, _keep_off: crate::keep_off::KeepOff) {}
     /// Whether it does so before every single click, too. Two clicks are a double click only if
@@ -123,6 +155,8 @@ pub trait InputDriver {
     fn to_os(&self, p: Point) -> (i32, i32) {
         (p.x, p.y)
     }
+    /// A successful press transfers responsibility for releasing this button
+    /// to the executor. On error the driver must leave no new button held.
     fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()>;
     fn click(&mut self, b: MouseButton, count: u32) -> anyhow::Result<()> {
         (0..count).try_for_each(|_| self.button(b, Dir::Click))
@@ -284,6 +318,7 @@ mod native {
 
     pub struct NativeDriver {
         enigo: Enigo,
+        timing: ActionTiming,
         keep_off: crate::keep_off::KeepOff,
         origin: (i32, i32),
         input_scale: f32,
@@ -301,6 +336,7 @@ mod native {
                 Enigo::new(&settings).context("initialising input (accessibility permission?)")?;
             Ok(Self {
                 enigo,
+                timing: ActionTiming::default(),
                 keep_off: Default::default(),
                 origin,
                 input_scale: input_scale.max(0.1),
@@ -364,6 +400,9 @@ mod native {
     }
 
     impl InputDriver for NativeDriver {
+        fn start_action(&mut self, timing: ActionTiming) {
+            self.timing = timing;
+        }
         fn protect(&mut self, keep_off: crate::keep_off::KeepOff) {
             self.keep_off = keep_off;
         }
@@ -380,7 +419,10 @@ mod native {
             self.enigo.move_mouse(x, y, Coordinate::Abs)?;
             // macOS goes on telling the old place for a moment, and the guard would look there.
             let start = Instant::now();
-            while self.keep_off.enabled() && start.elapsed() < ON_ITS_WAY {
+            while self.keep_off.enabled()
+                && !self.timing.cancelled()
+                && start.elapsed() < ON_ITS_WAY
+            {
                 let at = self.enigo.location()?;
                 if at.0.abs_diff(x) <= 1 && at.1.abs_diff(y) <= 1 {
                     break;
@@ -396,6 +438,7 @@ mod native {
             )
         }
         fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
+            anyhow::ensure!(dir == Dir::Release || !self.timing.cancelled(), "cancelled");
             let b = match b {
                 MouseButton::Left => Button::Left,
                 MouseButton::Right => Button::Right,
@@ -415,6 +458,7 @@ mod native {
         fn key(&mut self, key: &str, dir: Dir) -> anyhow::Result<()> {
             if dir != Dir::Release {
                 self.keep_off.keyboard()?;
+                anyhow::ensure!(!self.timing.cancelled(), "cancelled");
             }
             Ok(self.enigo.key(Self::map_key(key)?, Self::dir(dir))?)
         }

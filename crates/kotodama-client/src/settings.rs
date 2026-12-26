@@ -74,6 +74,7 @@ pub struct ClientSettings {
     /// Actually click and press keys (otherwise actions are only logged).
     pub live: bool,
     pub mouse: Mouse,
+    pub action_speed: kotodama_proto::ActionSpeed,
     pub overlay: Overlay,
     pub mic: bool,
     /// Play the model's voice, if this build can.
@@ -104,6 +105,7 @@ impl Default for ClientSettings {
             monitor: None,
             live: false,
             mouse: Mouse::Virtual,
+            action_speed: Default::default(),
             overlay: Overlay::Auto,
             mic: false,
             speaker: true,
@@ -162,6 +164,7 @@ impl ClientSettings {
     pub fn client_config(&self) -> ClientConfig {
         ClientConfig {
             gateway_url: self.gateway.clone(),
+            action_speed: self.action_speed,
             max_edge: self.max_edge,
             max_pixels: (self.max_edge as u64) * (self.max_edge as u64) * 10 / 16,
             max_fps: self.fps,

@@ -1,24 +1,30 @@
-# Safety policy for kotodama-gateway (--policy config/policy.example.toml).
-# Any field left out keeps its built-in default.
+# 网关安全策略，使用 kotodama-gateway --policy config/policy.example.toml，
+# 或在 kotodama.toml 的 [gateway] 中指定 policy_file。此文件与内置默认值一致。
+# 省略的字段保留默认值。显式列表替换同名默认列表，空列表清空该项。
+#
+# 网关还会根据当前请求、动作和模型意图提示，在本机识别可能的发送、分享、
+# 提交、付款、永久删除或敏感输入。它只能追加确认，不能解除拦截或代替你批准。
+# 识别可能有遗漏。请核对目标和内容，不要把真实口令或密钥写进匹配规则。
 
-# Never sent to the desktop.
+# 禁止发往桌面的组合键。修饰键顺序和常见别名会归一化。
 blocked_keys = ["ctrl+alt+delete", "ctrl+alt+backspace"]
 
-# Need a human "y" on the client first.
+# 需要本人确认。使用 App 或灵动岛上的按钮，终端交互模式用 y / n。
 confirm_keys = ["alt+f4", "super+q", "super+l", "ctrl+q", "ctrl+w", "ctrl+shift+delete"]
 
-# Case-insensitive substrings in type_text.
+# 按子串匹配单次 type_text，忽略大小写。先检查拦截，再检查确认。
 blocked_text = ["rm -rf /", ":(){ :|:& };:", "mkfs.", "format c:"]
 confirm_text = ["sudo ", "rm -rf", "curl ", "| sh", "| bash", "password", "passwd", "drop table", "git push --force"]
 
-max_text_len = 4000
-max_duration_ms = 30000
-max_actions_per_sec = 40
-reject_out_of_bounds = true
+max_text_len = 4000          # 单次输入的字符数上限
+max_duration_ms = 30000      # 单次等待或按住按键的时长上限（毫秒）
+max_actions_per_sec = 40     # 一秒滑动窗口内的动作数上限
+reject_out_of_bounds = true  # 拒绝坐标超出传输画面的动作
 
-# Pointer actions inside these stream-pixel rectangles need confirmation.
+# 点击、滚动的指定位置或拖动端点落入矩形时需要确认。使用传输画面的像素坐标，
+# 左上角为原点，包含左、上边界，不含右、下边界。更改分辨率后请重新核对。
 # [[confirm_regions]]
-# name = "payment button"
+# name = "付款按钮"
 # x0 = 900
 # y0 = 600
 # x1 = 1100

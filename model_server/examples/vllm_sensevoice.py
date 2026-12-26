@@ -73,13 +73,16 @@ from kotodama_model.computer_use import (  # noqa: E402
     region,
     then_call,
     to_action,
+    to_annotation,
     uses_pixels,
 )
+from kotodama_model.collaboration import Conversation, new_topic, reset_goal  # noqa: E402
+from kotodama_model.guidance import MARKS, guidance_requested, teach  # noqa: E402
 from kotodama_model.documents import scan_request, next_scan  # noqa: E402
 from kotodama_model.feedback import Outage, Rejection, record, refused, workspace_issue  # noqa: E402
 from kotodama_model.delivery import COMMANDS, READ_ONLY, verified_copies  # noqa: E402
 from kotodama_model.guide import DIRECT_S, PLANS, TIMEOUT_S, Guide, text_model  # noqa: E402
-from kotodama_model.llm import APIS, Model  # noqa: E402
+from kotodama_model.llm import APIS, Model, model_speed  # noqa: E402
 from kotodama_model.notes import NoteStore, as_prompt, lesson  # noqa: E402
 from kotodama_model.reflex import Outcome, Reflex, Reflexes, open_jpeg  # noqa: E402
 from kotodama_model.server import within  # noqa: E402
@@ -242,9 +245,18 @@ class VisionAgent(Session):
     learned: Learned | None = None
 
     def __init__(self, ws, start):
+        from kotodama_model.live import LiveVision
+
         super().__init__(ws, start)
         self._speaking = False
         self._speech = bytearray()
+        self._listening = None
+        self._speech_version = 0
+        self._asr_gate = None
+        if getattr(self, "stream_speech", False) and self.asr is not None:
+            self._asr_gate = getattr(self, "asr_gate", None) or asyncio.Lock()
+            self._preview_gate = asyncio.Lock()
+        self._vision = LiveVision(self) if getattr(self, "live_vision", False) else None
         self._preroll: deque[bytes] = deque(maxlen=self.preroll_ms // 20)
         self._results: dict[str, asyncio.Future] = {}
         self._new_frame = asyncio.Event()
@@ -270,6 +282,11 @@ class VisionAgent(Session):
         self._typed: list[str] = []
         self._cut_short: tuple[str, list[str]] | None = None  # goal and history of a turn that was interrupted
         self.state = TaskState()
+        self.conversation = Conversation()
+        self._last_guidance = False
+        self._context = self._answer = ""
+        self._guide_base = self.guide.extra if self.guide else ""
+        self._action_intent = ""
         self._resume: TaskState | None = None
         self._paused: TaskState | None = None
         self._working: asyncio.Task | None = None
@@ -279,38 +296,90 @@ class VisionAgent(Session):
     async def on_frame(self, frame: Frame) -> None:
         self.reflexes.saw(frame)
         self._new_frame.set()
+        if self._vision:
+            self._vision.saw()
+        if self._listening:
+            self._listening.ground()
 
     async def on_audio(self, audio: Audio) -> None:
         if self._speaking:
             self._speech += audio.pcm
+            if self._listening:
+                self._listening.feed()
         else:
             self._preroll.append(audio.pcm)
 
     async def on_speech_start(self, ts_us: int) -> None:
+        from kotodama_model.live import LiveSpeech
+
+        if self._listening:
+            await self._listening.close()
         self._speaking = True
         self._speech = bytearray(b"".join(self._preroll))
+        self._preroll.clear()
+        self._speech_version += 1
+        if self._asr_gate:
+            self._listening = LiveSpeech(self)
 
     async def on_speech_end(self, ts_us: int) -> None:
+        if not self._speaking:  # stale boundary after stop, takeover or a duplicate end
+            self._preroll.clear()
+            return
         self._speaking = False
         pcm, self._speech = bytes(self._speech), bytearray()
-        if self.asr is not None:
-            self.start_turn(self.from_speech(pcm))
+        if self.asr is None:
+            return
+        listening = self._listening
+        if listening:
+            valid = listening.active()
+            self._listening = None
+            await listening.close(final=valid)
+            if not valid:
+                return
+        final = self.from_speech(pcm, listening, self._speech_version)
+
+        def finished(_):
+            # Mute can cancel Session._guard before it even awaits the coroutine.
+            final.close()
+            if listening:
+                listening.release()
+
+        self.start_turn(final).add_done_callback(finished)
 
     async def on_text(self, text: str) -> None:
         self.start_turn(self.task(text))
 
     async def on_end(self) -> None:
         self._paused = self._resume = None
+        if self._listening:
+            await self._listening.close(clear=False)
+            self._listening = None
+        self._speaking = False
+        self._speech_version += 1
+        self._speech.clear()
+        self._preroll.clear()
+        if self._vision:
+            self._vision.reset()
         if self.guide:
             self.guide.end()
 
     async def on_interrupt(self, reason: str) -> None:
         self._paused = None
         active = self._working and not self._working.done()
-        self._resume = self.state if active and reason in ("barge_in", "new_user_text") else None
+        self._resume = self.state if active and reason in ("barge_in", "new_user_text", "budget") else None
         self.reflexes.clear()
         if self.guide:
             self.guide.end()
+        if self._vision:
+            self._vision.reset()
+        self._speaking = False
+        self._speech_version += 1
+        self._speech.clear()
+        if reason != "barge_in":  # gateway sends the first mic packets before the barge-in
+            self._preroll.clear()
+        if self._listening:
+            await self._listening.close()
+            self._listening = None
 
     async def on_action_result(self, result: dict) -> None:
         fut = self._results.pop(result["action_id"], None)
@@ -319,21 +388,53 @@ class VisionAgent(Session):
 
     # ---------------------------------------------------------------- turn
 
-    async def from_speech(self, pcm: bytes) -> None:
-        text = (await asyncio.to_thread(self.asr, pcm)).strip()
+    async def from_speech(self, pcm: bytes, listening=None, version: int | None = None) -> None:
+        if self._asr_gate:
+            from kotodama_model.live import recognize
+
+            text = await recognize(self._asr_gate, self.asr, pcm)
+        else:
+            text = (await asyncio.to_thread(self.asr, pcm)).strip()
+        if version is not None and version != self._speech_version:
+            return
         if not text:
             self._resume = None
+            if self._asr_gate:
+                await self.transcript("")
             await self.turn_done()
             return
         await self.transcript(text)
+        if listening and await listening.completed(text):
+            return
         await self.task(text)
 
-    async def ask(self, label: str, image: Frame, prompt: str) -> Reply:
+    async def ask(self, label: str, image: Frame, prompt: str) -> Reply | None:
         if label == "look" and self.glance:
             return Reply(await self.glance([image.jpeg], prompt))
         units = coordinates(image.width, image.height, self.pixel_coords)
-        r = await self.brain([(label, image.jpeg)], f"{prompt}\n{units}")
-        return parse_reply(r) if isinstance(r, str) else r
+        inference = self.brain([(label, image.jpeg)], f"{prompt}\n{units}")
+        if self._vision and label in ("screen", "preview"):
+            owner = self._listening if label == "preview" else self.state
+            r = await self._vision.decide(owner, image, inference)
+        else:
+            r = await inference
+        reply = parse_reply(r) if isinstance(r, str) else r
+        if self._vision and label == "screen" and reply and reply.calls:
+            if not await self._vision.validate(owner, image):
+                return None
+        return reply
+
+    async def on_resume_budget(self) -> None:
+        if self._resume is None:
+            await self.turn_done()
+            return
+        self._paused, self._resume = self._resume, None
+        self.start_turn(self.task("/resume"))
+
+    async def say(self, text: str, final: bool = True) -> None:
+        if final and self._working is asyncio.current_task():
+            self._answer = text
+        await super().say(text, final)
 
     async def task(self, goal: str) -> None:
         last, self._working = self._working, asyncio.current_task()
@@ -346,10 +447,29 @@ class VisionAgent(Session):
             await self.say("No paused task in this session.")
             await self.turn_done()
             return
-        if goal.startswith("/new "):
-            goal, resume = goal[5:].strip(), None
+        self._answer = self._action_intent = ""
+        if new_topic(goal):
+            fresh = reset_goal(goal)
+            if fresh is not None:
+                goal = fresh
+            resume, continuing = None, False
+            self.conversation.reset()
+            self._cut_short = None
+            self._last_guidance = False
+            self._typed.clear()
+            self._context = ""
+            if not goal:
+                self.state = TaskState()
+                await self.annotate({"kind": "clear"})
+                await self.say("已清空本次对话上下文。")
+                await self.turn_done()
+                return
+        elif not resume and not continuing:
+            self._context = self.conversation.begin(goal)
+        if self.guide:
+            self.guide.extra = self._guide_base + self._context
         cut_short, self._cut_short = self._cut_short if resume else None, None
-        history = cut_short[1][-6:] if cut_short else []
+        history = self._restore_history(paused if continuing else resume)
         if continuing:
             self.state = paused.resumed()
         elif resume:
@@ -357,10 +477,21 @@ class VisionAgent(Session):
         else:
             self.state = TaskState(goal)
             self._typed = []
+        # Resuming a tutorial never grants permission to use the desktop.
+        # Keep this property on the task, separate from conversation recall.
+        self.state.read_only = (self.teaching or (continuing and paused.read_only)
+                                or guidance_requested(goal, self._last_guidance))
+        self._last_guidance = self.state.read_only
         if self.learned:
             await self.learned.turn(True)
         try:
-            await self.work(self.state.goal, history)
+            with model_speed(lambda: self.model_speed):
+                if self.state.read_only:
+                    await teach(self, self.state.goal, self._context)
+                else:
+                    await self.work(self.state.goal, history)
+            if self._working is asyncio.current_task() and not self.state.stop and not self._resume:
+                self.conversation.remember(self.state.goal, self._answer, mask=self.masked)
             if (self._working is asyncio.current_task() and self.state.stop and self.state.journal
                     and not self.state.timed and not self._resume):
                 self._paused = self.state
@@ -397,6 +528,22 @@ class VisionAgent(Session):
         return text
 
     async def work(self, goal: str, history: list[str]) -> None:
+        state = self.state
+        state.history = history
+        try:
+            await self._work(goal, history)
+        finally:
+            # resume_budget may already have consumed _resume by the time cancellation arrives.
+            # Keep the observations on the interrupted state, independently of learning notes.
+            state.history = [self.masked(line) for line in history[-6:]]
+
+    def _restore_history(self, previous: TaskState | None) -> list[str]:
+        if previous is None:
+            self.tried.clear()
+            return []
+        return [self.masked(line) for line in previous.history[-6:]]
+
+    async def _work(self, goal: str, history: list[str]) -> None:
         self._cursor = None
         self._goal = goal
         self._trace: list = []  # skills.Done of each action that worked, to learn from
@@ -415,7 +562,6 @@ class VisionAgent(Session):
                 )
             )
         self.reflexes.clear()
-        self.tried.clear()
         if self.guide:
             self.guide.begin(goal, self.state, self.masked)
         state = self.state
@@ -461,7 +607,11 @@ class VisionAgent(Session):
                 state.tick(progress)
             progress = state.progress
             steps += 1
-            frame = await self.wait_frame()
+            minimum = state.min_frame if steps == 1 else 0
+            frame = await self.wait_frame(minimum)
+            if minimum and (not frame or frame.seq < minimum):
+                state.stop = "Task paused. No fresh screen after the interrupted action."
+                break
             if frame is None:
                 await self.say("I can't see the screen yet.")
                 break
@@ -597,6 +747,8 @@ class VisionAgent(Session):
             look_again = False
             waiting = bool(self.reflexes.armed)
             over = not reply.calls and not reply.error and bool(reply.text) and not waiting
+            if reply.calls and not waiting and not reply.error and all(c.action == "annotate" for c in reply.calls):
+                over = True
             ending = over or any(c.action in ("answer", "terminate") for c in reply.calls)
             message = reply.text if ending else ""
             if reply.text and not ending and not planning:
@@ -606,6 +758,16 @@ class VisionAgent(Session):
             for index, call in enumerate(reply.calls):
                 if state.reconsider.is_set():
                     break
+                if call.action == "annotate":
+                    try:
+                        annotation = to_annotation(call, lambda x, y: self.to_px(x, y, frame.width, frame.height))
+                        await self.annotate(annotation)
+                        history.append(f"Overlay {annotation['kind']} shown. No input event was sent.")
+                    except (ValueError, TypeError) as e:
+                        history.append(f"Invalid annotation: {e}")
+                        look_again, over = True, False
+                        break
+                    continue
                 if call.action in ("terminate", "answer"):
                     over = True
                     if call.action == "answer" and call.args.get("text"):
@@ -700,6 +862,9 @@ class VisionAgent(Session):
                     if verdict != "complete":
                         state.stop = state.stop or "Task unverified. No valid final review."
                         break
+                elif self.tried.has_uncertain_action:
+                    state.stop = "Task unverified. The previous action's outcome is unknown."
+                    break
                 elif state.outcome == "failed":
                     state.stop = "Task unverified. The last attempt failed."
                     break
@@ -1097,7 +1262,7 @@ class VisionAgent(Session):
     def prompt(
         self, goal: str, history: list[str], notes: list, skills: list, useless: list = (), advice: str = "", again=None
     ) -> str:
-        prompt = f"{SYSTEM}\n"
+        prompt = f"{SYSTEM}\n{MARKS}\n{self._context}"
         if self.desktop:
             prompt += f"Target OS: {self.desktop}\n"
         prompt += "\n"
@@ -1110,7 +1275,8 @@ class VisionAgent(Session):
             prompt += OPERATOR
         else:
             prompt += "Use checkpoint with facts to remember important observed values for later. Omit secrets.\n"
-        if self.state.facts or self.state.feedback or self.state.prior or (self.guide and self.guide.planning):
+        if (self.state.facts or self.state.feedback or self.state.prior or self.state.failures
+                or (self.guide and self.guide.planning)):
             prompt += self.state.context(compact=True) + "\n"
         if self.state.journal and not self.state.timed:
             prompt += self.masked(self.state.journal.render(compact=True)) + "\n"
@@ -1126,6 +1292,8 @@ class VisionAgent(Session):
         if history:
             prompt += "So far (done means sent. Verify the effect on screen before repeating or moving on):\n"
             prompt += "\n".join(f"- {h}" for h in history[-6:]) + "\n"
+        if self.tried.has_uncertain_action:
+            prompt += "Previous action outcome unknown. Inspect the screen before retrying or submitting.\n"
         if self.guide and (progress := self.guide.progress()):
             prompt += progress + "\n"
         if advice:
@@ -1133,9 +1301,9 @@ class VisionAgent(Session):
         if useless:
             prompt += "FAILED, the screen did not change. These are blocked until it does, so reach the goal another way, "
             prompt += "or wait if it may still be loading:\n"
-            prompt += "\n".join(f"- {t.what} ({t.times} times)" for t in useless) + "\n"
+            prompt += "\n".join(f"- {self.masked(t.what)} ({t.times} times)" for t in useless) + "\n"
         if again:
-            prompt += f"REPEATED {again.times} times in a row, and blocked now: {again.what}. Read what the screen already "
+            prompt += f"REPEATED {again.times} times in a row, and blocked now: {self.masked(again.what)}. Read what the screen already "
             prompt += "shows, and take the next step or another way.\n"
         if self.reflexes.armed:
             plans = "; ".join(r.label for r in self.reflexes.armed)
@@ -1266,6 +1434,7 @@ class VisionAgent(Session):
                 region=box("region"),
                 event=str(call.args.get("event") or "changes"),
                 action=then and self.action_for(then),
+                intents=(call.intent, then.intent) if then else (),
                 label=f"when {call.args.get('region')} {call.args.get('event') or 'changes'}"
                 + (f" and {only_if!r} is true" if only_if else "") + f": {what}",
                 before=before,
@@ -1305,13 +1474,21 @@ class VisionAgent(Session):
             return
         what = f"it happened, so this was done at once: {label}"
         self._teachable = False  # it was right at that moment, not as one step after another
-        if not await self.execute(action, what, history, frame, fired=True):
+        if not await self.execute(action, what, history, frame, fired=True, intents=outcome.reflex.intents):
             self._trouble.append(history[-1])
 
     def action_for(self, call: Call) -> dict:
         return to_action(call, lambda x, y: self.to_px(x, y, *self.frame_size), self._cursor, platform=self.platform)
 
     async def run_call(self, call: Call, frame: Frame, history: list[str], previous: Call | None = None) -> bool:
+        # A review hint belongs only to this call, even when a failed operation is retried.
+        try:
+            self._action_intent = call.intent
+            return await self._run_call(call, frame, history, previous)
+        finally:
+            self._action_intent = ""
+
+    async def _run_call(self, call: Call, frame: Frame, history: list[str], previous: Call | None = None) -> bool:
         try:
             if call.action == "zoom":
                 return await self.zoom(call, frame, history)
@@ -1356,12 +1533,20 @@ class VisionAgent(Session):
             self.alert_loop(history, before)
 
     async def execute(
-        self, action: dict, what: str, history: list[str], frame: Frame, *, fired=False, crop=None, shown=None
+        self, action: dict, what: str, history: list[str], frame: Frame, *, fired=False, crop=None, shown=None,
+        intents: tuple[str, ...] | None = None,
     ) -> bool:
         """Each step goes through the gateway. Never submit after a rejected or failed paste."""
         if action["type"] == "type_text":
             self._typed.append(action["text"])
         steps = input_steps(action)
+        if len(steps) > 1:
+            # Don't paste another copy before discovering its Return is unsafe.
+            try:
+                self.tried.check_uncertain(steps[-1])
+            except LoopBlocked as error:
+                history.append(f"Input not run: {error}")
+                return False
         # Count a submitted line as one input. Its synthetic Return would otherwise turn
         # two identical lines into A-B-A-B and block submission of an unrelated command.
         if not await self.attempt(shown or steps[0], what, frame, history, fired):
@@ -1372,13 +1557,10 @@ class VisionAgent(Session):
             if i:
                 frame = self.latest_frame or frame
                 what = "key Return (trailing newline)"
-            before = self.latest_frame or frame
-            if not await self.do(step, what, history, frame, crop, shown):
+            if not await self.do(step, what, history, frame, crop, shown, intents=intents, count=i == 0):
                 return False
-            if i == 0:
-                self.record(shown or step, what, before, history)
-                if not crop:
-                    self._cursor = step.get("at") or step.get("to") or self._cursor
+            if i == 0 and not crop:
+                self._cursor = step.get("at") or step.get("to") or self._cursor
         return True
 
     async def run_skill(self, call: Call, history: list[str]) -> bool:
@@ -1464,31 +1646,72 @@ class VisionAgent(Session):
         self._cursor = None  # known in pixels of the crop only
         what = f"{call}: found it in the crop and did {click.action} on it"
         done = {**action, "at": dict(zip("xy", crop.to_stream(action["at"]["x"], action["at"]["y"])))}
-        return await self.execute(action, what, history, frame, crop=crop, shown=done)
+        return await self.execute(action, what, history, frame, crop=crop, shown=done,
+                                  intents=(call.intent, click.intent))
 
-    async def result_of(self, action_id: str) -> dict:
-        fut = asyncio.get_running_loop().create_future()
-        self._results[action_id] = fut
-        try:
-            return await within(fut, 10)
-        except asyncio.TimeoutError:
-            return {"status": "failed", "error": "no result"}
-        finally:
-            self._results.pop(action_id, None)
+    @staticmethod
+    def _uncertain_result(action: dict, result: dict) -> bool:
+        if result["status"] != "failed":
+            return result["status"] == "unknown"
+        error = str(result.get("error", "")).lower()
+        return "no result" in error or (action["type"] == "type_text" and
+                                        any(s in error for s in ("timeout", "timed out", "input_error")))
 
-    async def dispatch(self, action: dict, frame: Frame, crop=None) -> dict:
+    async def dispatch(
+        self, action: dict, frame: Frame, crop=None, *, shown=None, what: str = "",
+        intents: tuple[str, ...] | None = None,
+    ) -> dict:
         """One observation barrier for ordinary actions, reflexes, synthetic keys and skill replay."""
         state = self.state
         state.expire()
         if state.stop or state.reconsider.is_set() or self._working is not asyncio.current_task():
             return {"status": "blocked", "error": "task no longer active"}
+        target = shown or action
+        try:
+            self.tried.check_uncertain(target)
+        except LoopBlocked as error:
+            return {"status": "blocked", "error": str(error)}
         before = self.latest_frame or frame
         state.dispatching = True
         try:
-            result = await self.result_of(await self.act(action, frame_seq=frame.seq, crop=crop))
+            # A reflex may fire in the middle of a different zoom. Its own hints
+            # (even an empty tuple) must take precedence over that outer call.
+            hints = (self._action_intent,) if intents is None else intents
+            for hint in dict.fromkeys(hints):
+                if hint:
+                    await self.intent(hint)
+            # Register before send: an acknowledgement can arrive while send is suspended.
+            action_id = f"{self.session_id}-a{next(self._ids)}"
+            fut = asyncio.get_running_loop().create_future()
+            self._results[action_id] = fut
+            result = None
+            try:
+                await self.act(action, action_id=action_id, frame_seq=frame.seq, crop=crop)
+                done, _ = await asyncio.wait({fut}, timeout=10)
+                result = fut.result() if done else {"status": "failed", "error": "no result"}
+            except asyncio.CancelledError:
+                # The gateway can send a result and an interrupt back to back.
+                # Preserve a known result even if the waiter hasn't resumed yet.
+                result = fut.result() if fut.done() and not fut.cancelled() else {"status": "unknown"}
+                if action["type"] != "wait":
+                    label = what if what and action["type"] != "type_text" else action["type"]
+                    state.history.append(f"{label}: {result['status']} (interrupted). Verify before continuing.")
+                raise
+            finally:
+                self._results.pop(action_id, None)
+                if not fut.done():
+                    fut.cancel()
+                if result is not None:
+                    state.record_action(action, before.seq, result)
+                    if result["status"] == "done" and what:
+                        # The action has already consumed its repeat allowance, even
+                        # if the user interrupts while waiting for the next frame.
+                        self.record(target, what, before, state.history)
+                    elif action["type"] != "wait" and self._uncertain_result(action, result):
+                        self.tried.mark_uncertain(target, self.frame_size)
+                        state.min_frame = max(state.min_frame, before.seq + 1)
         finally:
             state.dispatching = False
-        state.record_action(action, before.seq, result)
         return result
 
     async def verify_input(self, before: Frame, action: dict, history: list[str]) -> None:
@@ -1521,12 +1744,13 @@ class VisionAgent(Session):
             state.stop = result
 
     async def do(
-        self, action: dict, what: str, history: list[str], frame: Frame, crop=None, shown: dict | None = None
+        self, action: dict, what: str, history: list[str], frame: Frame, crop=None, shown: dict | None = None,
+        *, intents: tuple[str, ...] | None = None, count: bool = True,
     ) -> bool:
         """Acts, and waits for the result and the first frame showing its effect. ``shown`` is the action in
         pixels of the frame, if it is not itself."""
         before = self.latest_frame or frame
-        r = await self.dispatch(action, frame, crop)
+        r = await self.dispatch(action, frame, crop, shown=shown, what=what if count else "", intents=intents)
         observed = None
         result = f"{what}: {r['status']}" + (f" ({r['error']})" if r.get("error") else "")
         history.append(result)
@@ -1548,10 +1772,8 @@ class VisionAgent(Session):
             from kotodama_model.skills import Done
 
             self._trace.append(Done(shown or action, before.jpeg, self.latest_frame.jpeg if self.latest_frame else None))
-        if action["type"] == "type_text" and r["status"] == "failed":
-            error = str(r.get("error", "")).lower()
-            if any(s in error for s in ("timeout", "timed out", "no result", "input_error")):
-                await self.verify_input(before, action, history)
+        if action["type"] == "type_text" and self._uncertain_result(action, r):
+            await self.verify_input(before, action, history)
         return r["status"] == "done"
 
     async def newer_frame(self, seq: int, timeout: float) -> Frame | None:
@@ -1673,7 +1895,15 @@ if __name__ == "__main__":
     ap.add_argument("--verbose", action="store_true", help="log the model's replies, what it types included")
     ap.add_argument("--asr", default="iic/SenseVoiceSmall", help="SenseVoice model id/path; 'none' to disable")
     ap.add_argument("--asr-device", default="cuda:0")
+    ap.add_argument("--stream-speech", action="store_true",
+                    help="decode speech prefixes and preview visible targets with temporary points while speaking")
+    ap.add_argument("--early-move", action="store_true",
+                    help="with --stream-speech, allow one explicit, stable pointer move before speech ends")
+    ap.add_argument("--live-vision", action="store_true",
+                    help="reconsider in-flight screen decisions when the desktop visibly changes")
     a = ap.parse_args()
+    if a.early_move and not a.stream_speech:
+        ap.error("--early-move requires --stream-speech")
     if a.delivery_seconds < 0:
         ap.error("--delivery-seconds cannot be negative")
     if a.guide_mode == "director" and not a.guide_model:
@@ -1708,6 +1938,10 @@ if __name__ == "__main__":
     extras = (*(REFLEX if a.reflex else ()), *(SKILLS if a.memory else ()), "checkpoint")
 
     class Agent(VisionAgent):
+        stream_speech = a.stream_speech
+        early_move = a.early_move
+        live_vision = a.live_vision
+        asr_gate = asyncio.Lock()  # all connections share one SenseVoice model
         pixel_coords = pixels
         max_steps = steps_per_turn
         reflex = a.reflex

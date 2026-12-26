@@ -33,15 +33,25 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
+use crate::captions;
 use crate::model::{BackendConfig, ModelEvent, ModelIn, ModelLink};
 use crate::recorder::Recorder;
-use crate::safety::{SafetyMonitor, SafetyPolicy};
+use crate::safety::{SafetyMonitor, SafetyPolicy, SemanticGuard};
+use crate::usage::Usage;
+use kotodama_proto::{Annotation, ModelSpeed};
+use tokio::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     pub events: Events,
     pub backend: BackendConfig,
     pub policy: SafetyPolicy,
+    pub teaching: bool,
+    pub semantic_safety: bool,
+    pub model_speed: ModelSpeed,
+    pub budget_seconds: u64,
+    pub budget_tokens: u64,
+    pub budget_checkpoints: bool,
     pub vad: VadConfig,
     /// Interrupt the model when the user starts talking while it is acting.
     pub barge_in: bool,
@@ -60,6 +70,12 @@ impl SessionConfig {
             events: Events::default(),
             backend,
             policy: SafetyPolicy::default(),
+            teaching: false,
+            semantic_safety: true,
+            model_speed: Default::default(),
+            budget_seconds: 0,
+            budget_tokens: 0,
+            budget_checkpoints: false,
             vad: VadConfig::default(),
             barge_in: true,
             record_dir: None,
@@ -108,11 +124,34 @@ struct Held {
     ask: Option<(Action, String)>,
 }
 
+struct FinishingTurn {
+    generation: u64,
+    text_pending: bool,
+}
+
 struct State {
+    review: Option<crate::model::local::Review>,
     events: Events,
     session_id: String,
     clock: SessionClock,
     safety: SafetyMonitor,
+    semantic: Option<SemanticGuard>,
+    usage: Usage,
+    teaching: bool,
+    guidance: bool,
+    spoken_follow_up: bool,
+    captions: captions::Style,
+    awaiting_transcript: bool,
+    // Discard the remainder of a stopped utterance through actual silence.
+    discard_speech: bool,
+    model_speed: ModelSpeed,
+    // Do not accept a legacy unversioned action after an explicit mode/budget boundary.
+    require_generation: bool,
+    /// Lost control traffic is fatal. Never continue in a different mode than the backend.
+    link_failed: bool,
+    /// The previous generation can finish sending its final text when a usage report wins the race.
+    finishing: Option<FinishingTurn>,
+    marks: VecDeque<u64>,
     vad: Vad,
     barge_in: bool,
     echo_guard_db: f32,
@@ -287,10 +326,25 @@ where
     let mut safety = SafetyMonitor::new(cfg.policy.clone());
     safety.set_geometry(stream_cfg.geometry);
     let mut st = State {
+        review: link.review,
         events: cfg.events,
         session_id: session_id.clone(),
         clock: SessionClock::start(),
         safety,
+        semantic: cfg.semantic_safety.then(SemanticGuard::default),
+        usage: Usage::new(cfg.budget_seconds, cfg.budget_tokens)
+            .checkpoints(cfg.budget_checkpoints),
+        teaching: cfg.teaching,
+        guidance: false,
+        spoken_follow_up: false,
+        captions: captions::Style::default(),
+        awaiting_transcript: false,
+        discard_speech: false,
+        model_speed: cfg.model_speed,
+        require_generation: false,
+        link_failed: false,
+        finishing: None,
+        marks: VecDeque::new(),
         vad: Vad::new(cfg.vad.clone()),
         barge_in: cfg.barge_in,
         echo_guard_db: cfg.echo_guard_db,
@@ -318,7 +372,12 @@ where
         input: model_in,
         video: model_video,
         events: mut model_events,
+        ..
     } = link;
+    // Stay compatible with v1 peers when all optional preferences are off.
+    if st.teaching || st.model_speed != ModelSpeed::Balanced {
+        send_preferences(&mut st, &model_in).await;
+    }
     let result = event_loop(
         &mut st,
         &mut stream,
@@ -368,25 +427,115 @@ async fn event_loop<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let reporting = st.events.enabled() || st.usage.limited();
+    if let Some(report) = st.usage.token_message() {
+        let _ = out.send(Out::Json(report)).await;
+    }
     loop {
+        if st.link_failed {
+            let message =
+                "Model control queue unavailable. Reconnect before continuing.".to_string();
+            st.events.send(Event::ModelFailed {
+                message: message.clone(),
+            });
+            let _ = out
+                .send(Out::Json(GatewayMsg::Cancel {
+                    action_ids: Vec::new(),
+                    reason: "model_unavailable".into(),
+                }))
+                .await;
+            let _ = out
+                .send(Out::Json(GatewayMsg::Error {
+                    message: message.clone(),
+                }))
+                .await;
+            anyhow::bail!(message);
+        }
+        if reporting {
+            let token_pause_due = st.usage.token_pause_due();
+            if let Some(report) = st.usage.tick(Instant::now()) {
+                if st.usage.paused() {
+                    st.usage.resume_work = st.model_active;
+                    st.finishing = st.model_active.then_some(FinishingTurn {
+                        generation: st.interrupt_id,
+                        text_pending: token_pause_due,
+                    });
+                    st.require_generation = true;
+                    st.vad.close();
+                    st.discard_speech = false;
+                    model_video.try_take();
+                    if let Some(review) = &mut st.review {
+                        review.forget();
+                    }
+                    interrupt(st, "budget", model_in, out).await;
+                    st.crop_requests.clear();
+                    st.crop_images.clear();
+                    st.crops.clear();
+                }
+                let _ = out.send(Out::Json(report)).await;
+                for notice in st.usage.notices() {
+                    let _ = out.send(Out::Json(notice)).await;
+                }
+                continue;
+            }
+        }
         tokio::select! {
+            _ = tokio::time::sleep_until(st.usage.wake_at()), if reporting && !st.usage.paused() => {}
             msg = stream.next() => {
                 let Some(msg) = msg else { return Ok(()) };
+                // Input can win a select on the exact deadline. Recheck before
+                // forwarding a frame or releasing any approved actions.
+                if !st.usage.paused() && st.usage.expired(Instant::now()) {
+                    if let Message::Text(t) = msg? {
+                        if let Ok(m @ ClientMsg::Stop {..}) = serde_json::from_str(&t) {
+                            on_client(st, m, model_in, out).await;
+                        }
+                    }
+                    continue;
+                }
                 match msg? {
+                    Message::Binary(_) if st.usage.paused() => {},
                     Message::Binary(b) => match MediaPacket::decode(&b) {
                         Ok(p) => on_media(st, p, model_in, model_video, out).await,
                         Err(e) => warn!("bad media packet from client: {e}"),
                     },
                     Message::Text(t) => match serde_json::from_str::<ClientMsg>(&t) {
                         Ok(m) => on_client(st, m, model_in, out).await,
-                        Err(e) => warn!("bad client message: {e}: {t}"),
+                        Err(e) => warn!("bad client message at line {} column {}", e.line(), e.column()),
                     },
                     Message::Close(_) => return Ok(()),
                     _ => {}
                 }
             }
             ev = model_events.recv() => {
+                // Token reports may precede the final text of the same response.
+                // Keep that text available, never its actions, tools or audio.
+                let paused = st.usage.paused() || st.usage.expired(Instant::now());
                 match ev {
+                    // Account for billed requests that finished while paused.
+                    Some(ModelEvent::Output(o @ ModelOutput::TokenUsage { .. })) =>
+                        on_model(st, o, model_in, out).await,
+                    Some(ModelEvent::Output(ModelOutput::Text {text, is_final: true})) if paused => {
+                        if let Some(turn) = &mut st.finishing {
+                            // v1 text is unversioned. Bound the exception to the
+                            // last answer following a charge and close it on stop.
+                            if std::mem::take(&mut turn.text_pending) {
+                                assistant_text(st, text, true, out).await;
+                            }
+                        }
+                    }
+                    Some(ModelEvent::Output(ModelOutput::TurnDone {after_interrupt:Some(id)}))
+                        if paused && (st.finishing.as_ref().is_some_and(|t| t.generation == id)
+                            || !st.usage.paused() && st.interrupt_id == id) => {
+                        st.finishing = None;
+                        st.model_active = false;
+                        st.usage.resume_work = false;
+                        if let Some(r) = &st.rec {
+                            r.event(RecordEvent::TurnDone { gw_us: st.clock.now_us() });
+                        }
+                        let _ = out.send(Out::Json(GatewayMsg::TurnDone)).await;
+                    }
+                    Some(ModelEvent::Output(_) | ModelEvent::Audio(_)) if paused => {},
                     Some(ModelEvent::Output(o)) => on_model(st, o, model_in, out).await,
                     Some(ModelEvent::Audio(a)) => {
                         mark_first_output(st);
@@ -421,13 +570,19 @@ fn mark_first_output(st: &mut State) {
 }
 
 /// Returns whether the message is on its way.
-async fn to_model(st: &State, model_in: &mpsc::Sender<ModelIn>, m: ModelIn) -> bool {
-    // Never block the loop on a slow model: audio is dropped if the queue is full.
-    if let Err(e) = model_in.try_send(m) {
-        warn!(session = %st.session_id, "model input queue full, dropping: {e}");
+async fn to_model(st: &mut State, model_in: &mpsc::Sender<ModelIn>, m: ModelIn) -> bool {
+    if st.link_failed {
         return false;
     }
-    true
+    if matches!(m, ModelIn::Audio(_)) {
+        // Reserve room for VAD, cancellation, preferences and action results.
+        return model_in.capacity() > 16 && model_in.try_send(m).is_ok();
+    }
+    st.link_failed = model_in
+        .send_timeout(m, Duration::from_millis(250))
+        .await
+        .is_err();
+    !st.link_failed
 }
 
 async fn on_media(
@@ -440,6 +595,9 @@ async fn on_media(
     let now = st.clock.now_us();
     match p {
         MediaPacket::Video(f) => {
+            if let Some(review) = &mut st.review {
+                review.observe(&f);
+            }
             st.lat.frames_in += 1;
             st.last_frame_seq = Some(f.seq);
             if let Some(r) = &st.rec {
@@ -452,6 +610,15 @@ async fn on_media(
             }
         }
         MediaPacket::AudioIn(a) => {
+            if st.discard_speech {
+                if matches!(
+                    st.vad.push(now, a.duration_us(), &a.samples),
+                    Some(VadEvent::SpeechEnd { .. })
+                ) {
+                    st.discard_speech = false;
+                }
+                return;
+            }
             if let Some(r) = &st.rec {
                 r.audio(now, &a);
             }
@@ -462,6 +629,13 @@ async fn on_media(
             to_model(st, model_in, ModelIn::Audio(a)).await;
             match vad_ev {
                 Some(VadEvent::SpeechStart { .. }) => {
+                    st.spoken_follow_up = st.guidance;
+                    st.guidance = false;
+                    if !st.busy(now) {
+                        if let Some(guard) = &mut st.semantic {
+                            guard.user_text("");
+                        }
+                    }
                     let _ = out
                         .send(Out::Json(GatewayMsg::Vad {
                             speaking: true,
@@ -513,6 +687,7 @@ async fn speech_ended(st: &mut State, model_in: &mpsc::Sender<ModelIn>, out: &mp
     st.pending_speech_end = Some(now);
     st.pending_speech_end_action = Some(now);
     st.model_active = true;
+    st.awaiting_transcript = true;
     to_model(
         st,
         model_in,
@@ -568,32 +743,40 @@ async fn refuse(
     to_model(st, model_in, ModelIn::Control(ModelInput::ActionResult(r))).await;
 }
 
-/// Asks the human about the first held action, if there is one.
-async fn ask(st: &State, out: &mpsc::Sender<Out>) {
-    let Some(h) = st.held.front() else { return };
-    if let Some((action, reason)) = h.ask.clone() {
-        let action_id = h.action_id.clone();
-        let _ = out
-            .send(Out::Json(GatewayMsg::ConfirmAction {
-                action_id,
-                action,
-                reason,
-            }))
-            .await;
+/// Drain approved actions in order, stopping at the next review. The time
+/// limit can expire inside an expensive target check or while the client is
+/// slow to read. Reserve capacity first and keep unsent actions in the queue
+/// so the budget interrupt can cancel them and report their results.
+async fn flush_actions(st: &mut State, out: &mpsc::Sender<Out>) {
+    while let Some(h) = st.held.front() {
+        let Ok(slot) = out.reserve().await else {
+            return;
+        };
+        if st.usage.expired(Instant::now()) {
+            return;
+        }
+        if let Some((action, reason)) = &h.ask {
+            slot.send(Out::Json(GatewayMsg::ConfirmAction {
+                action_id: h.action_id.clone(),
+                action: action.clone(),
+                reason: reason.clone(),
+            }));
+            return;
+        }
+        let h = st.held.pop_front().unwrap();
+        let now = st.clock.now_us();
+        if let Some(t) = st.pending_speech_end_action.take() {
+            st.lat.speech_end_to_action.push(now.saturating_sub(t));
+        }
+        st.usage.actions += 1;
+        st.in_flight.insert(h.action_id.clone(), now);
+        slot.send(Out::Json(GatewayMsg::Action {
+            action_id: h.action_id,
+            action: h.action,
+            frame_seq: h.frame_seq,
+            crop: h.crop,
+        }));
     }
-}
-
-/// The human said yes to the first held action: runs it and those that only
-/// waited for it, then asks about the next one.
-async fn release(st: &mut State, out: &mpsc::Sender<Out>) {
-    if let Some(first) = st.held.front_mut() {
-        first.ask = None;
-    }
-    while st.held.front().is_some_and(|h| h.ask.is_none()) {
-        let Some(h) = st.held.pop_front() else { break };
-        dispatch(st, h.action_id, h.action, h.frame_seq, h.crop, out).await;
-    }
-    ask(st, out).await;
 }
 
 /// Stops the model and drops everything queued on the client.
@@ -605,11 +788,28 @@ async fn interrupt(
 ) {
     let now = st.clock.now_us();
     st.lat.interrupts += 1;
+    st.awaiting_transcript = false;
     st.workspace_pending = None;
     st.model_active = false;
+    if reason != "barge_in" && st.vad.is_speaking() && !st.discard_speech {
+        st.discard_speech = true;
+        let _ = out
+            .send(Out::Json(GatewayMsg::Vad {
+                speaking: false,
+                ts_us: now,
+            }))
+            .await;
+    }
     // The client stops playback on cancel.
     st.playback_until_us = now;
     let cancelled = st.in_flight.len() + st.held.len();
+    // Stop the desktop before any potentially backpressured model I/O.
+    let _ = out
+        .send(Out::Json(GatewayMsg::Cancel {
+            action_ids: Vec::new(),
+            reason: reason.into(),
+        }))
+        .await;
     // Actions held back never reached the client: answer them here.
     for h in std::mem::take(&mut st.held) {
         refuse(st, h.action_id, ActionStatus::Cancelled, reason, model_in).await;
@@ -620,8 +820,9 @@ async fn interrupt(
             reason: reason.into(),
         });
     }
-    let interrupt_id = st.interrupt_id + 1;
-    let sent = to_model(
+    st.interrupt_id += 1;
+    let interrupt_id = st.interrupt_id;
+    to_model(
         st,
         model_in,
         ModelIn::Control(ModelInput::Interrupt {
@@ -631,18 +832,27 @@ async fn interrupt(
         }),
     )
     .await;
-    // The model can never echo an id that it did not get.
-    if sent {
-        st.interrupt_id = interrupt_id;
-    }
-    // Empty list = cancel all queued on the client, including ids we haven't seen ack'd.
-    let _ = out
-        .send(Out::Json(GatewayMsg::Cancel {
-            action_ids: Vec::new(),
-            reason: reason.into(),
-        }))
-        .await;
     debug!(session = %st.session_id, cancelled, "interrupt: {reason}");
+}
+
+async fn send_preferences(st: &mut State, model_in: &mpsc::Sender<ModelIn>) {
+    let preferences = ModelInput::Preferences {
+        teaching: st.teaching,
+        model_speed: st.model_speed,
+    };
+    to_model(st, model_in, ModelIn::Control(preferences)).await;
+}
+
+/// Cosmetic changes never send a desktop action or answer a review.
+async fn caption_command(st: &mut State, cmd: captions::Command, out: &mpsc::Sender<Out>) {
+    let (style, answer) = st.captions.change(cmd);
+    if let Some(style) = style {
+        let _ = out.send(Out::Json(style)).await;
+    }
+    assistant_text(st, answer.to_owned(), true, out).await;
+    if !st.busy(st.clock.now_us()) {
+        let _ = out.send(Out::Json(GatewayMsg::TurnDone)).await;
+    }
 }
 
 async fn on_client(
@@ -652,7 +862,37 @@ async fn on_client(
     out: &mpsc::Sender<Out>,
 ) {
     let now = st.clock.now_us();
+    if st.usage.paused()
+        && !matches!(
+            m,
+            ClientMsg::ContinueBudget
+                | ClientMsg::Ping { .. }
+                | ClientMsg::Stop { .. }
+                | ClientMsg::ActionResult(_)
+        )
+    {
+        return;
+    }
     match m {
+        ClientMsg::ContinueBudget => {
+            if !st.usage.paused() {
+                return;
+            }
+            if st.usage.resume_work
+                && !to_model(st, model_in, ModelIn::Control(ModelInput::ResumeBudget)).await
+            {
+                return;
+            }
+            let resumed_at = Instant::now();
+            if st.usage.resume(resumed_at) {
+                st.finishing = None;
+                st.model_active = std::mem::take(&mut st.usage.resume_work);
+                if let Some(report) = st.usage.token_message() {
+                    let _ = out.send(Out::Json(report)).await;
+                }
+                let _ = out.send(Out::Json(st.usage.message(resumed_at))).await;
+            }
+        }
         ClientMsg::WorkspaceTools { tools } => {
             if st.workspace_tools.is_empty() && tools.len() <= 8 {
                 st.workspace_tools.clone_from(&tools);
@@ -677,6 +917,83 @@ async fn on_client(
         }
         ClientMsg::Hello { .. } => warn!("duplicate hello ignored"),
         ClientMsg::UserText { text, ts_us: _ } => {
+            let cmd = text.trim();
+            if let Some(style) = captions::parse(cmd) {
+                caption_command(st, style, out).await;
+                return;
+            }
+            if cmd == "/clear" {
+                let _ = out
+                    .send(Out::Json(GatewayMsg::Annotation {
+                        annotation: Annotation::default(),
+                    }))
+                    .await;
+                if !st.busy(now) {
+                    let _ = out.send(Out::Json(GatewayMsg::TurnDone)).await;
+                }
+                return;
+            }
+            let mode = match cmd {
+                "/teach" => Some((true, st.model_speed, "教学模式已开启，只做标注和说明。")),
+                "/act" => Some((
+                    false,
+                    st.model_speed,
+                    "已退出教学模式，按当前会话权限操作。",
+                )),
+                "/speed fast" => Some((st.teaching, ModelSpeed::Fast, "模型已切换到快速档。")),
+                "/speed balanced" => {
+                    Some((st.teaching, ModelSpeed::Balanced, "模型已切换到均衡档。"))
+                }
+                "/speed thorough" => {
+                    Some((st.teaching, ModelSpeed::Thorough, "模型已切换到深入档。"))
+                }
+                _ => None,
+            };
+            if let Some((teaching, speed, message)) = mode {
+                if st.busy(now)
+                    || st.teaching != teaching
+                    || st.workspace_pending.is_some()
+                    || st.vad.is_speaking()
+                {
+                    interrupt(st, "mode_change", model_in, out).await;
+                    st.require_generation = true;
+                }
+                if !teaching && st.teaching {
+                    st.guidance = false;
+                    st.spoken_follow_up = false;
+                }
+                st.teaching = teaching;
+                st.model_speed = speed;
+                send_preferences(st, model_in).await;
+                if st.link_failed {
+                    return;
+                }
+                let _ = out
+                    .send(Out::Json(GatewayMsg::Preferences {
+                        teaching,
+                        model_speed: speed,
+                    }))
+                    .await;
+                let _ = out
+                    .send(Out::Json(GatewayMsg::AssistantText {
+                        text: message.into(),
+                        is_final: true,
+                    }))
+                    .await;
+                let _ = out.send(Out::Json(GatewayMsg::TurnDone)).await;
+                return;
+            }
+            let correction = st.busy(now) || st.workspace_pending.is_some();
+            st.awaiting_transcript = false;
+            st.spoken_follow_up = false;
+            st.guidance = crate::model::direct::guidance_after(cmd, st.guidance);
+            if let Some(guard) = &mut st.semantic {
+                if correction {
+                    guard.correction(&text);
+                } else {
+                    guard.user_text(&text);
+                }
+            }
             if let Some(r) = &st.rec {
                 r.event(RecordEvent::UserText {
                     gw_us: now,
@@ -684,7 +1001,10 @@ async fn on_client(
                 });
             }
             // Typed input is a complete turn: treat it like the end of speech for latency.
-            if st.workspace_pending.is_some() || st.barge_in && st.busy(now) {
+            if st.workspace_pending.is_some()
+                || st.vad.is_speaking() && !st.discard_speech
+                || (st.barge_in || st.guidance) && st.busy(now)
+            {
                 interrupt(st, "new_user_text", model_in, out).await;
             }
             st.pending_speech_end = Some(now);
@@ -729,7 +1049,24 @@ async fn on_client(
                 });
             }
             if approved {
-                release(st, out).await;
+                if st
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| !review.still_visible(&action_id))
+                {
+                    st.held.pop_front();
+                    refuse(
+                        st,
+                        action_id,
+                        ActionStatus::Stale,
+                        "text target changed while awaiting approval",
+                        model_in,
+                    )
+                    .await;
+                    return;
+                }
+                st.held.front_mut().unwrap().ask = None;
+                flush_actions(st, out).await;
                 return;
             }
             st.held.pop_front();
@@ -754,9 +1091,14 @@ async fn on_client(
             }
         }
         ClientMsg::Stop { reason, .. } => {
+            st.usage.resume_work = false;
+            st.finishing = None;
             let reason = reason.unwrap_or_else(|| "user_stop".into());
             // What was heard of the sentence is over, but nobody waits for an answer.
-            let cut_off = reason == STOP_MUTED && st.vad.close();
+            let cut_off = reason == STOP_MUTED && st.vad.close() && !st.discard_speech;
+            if reason == STOP_MUTED {
+                st.discard_speech = false;
+            }
             if cut_off {
                 speech_ended(st, model_in, out).await;
             }
@@ -795,26 +1137,17 @@ async fn on_client(
     }
 }
 
-async fn dispatch(
-    st: &mut State,
-    action_id: String,
-    action: Action,
-    frame_seq: Option<u32>,
-    crop: Option<String>,
-    out: &mpsc::Sender<Out>,
-) {
-    let now = st.clock.now_us();
-    if let Some(t) = st.pending_speech_end_action.take() {
-        st.lat.speech_end_to_action.push(now.saturating_sub(t));
+async fn assistant_text(st: &State, text: String, is_final: bool, out: &mpsc::Sender<Out>) {
+    if is_final {
+        if let Some(r) = &st.rec {
+            r.event(RecordEvent::AssistantText {
+                gw_us: st.clock.now_us(),
+                text: text.clone(),
+            });
+        }
     }
-    st.in_flight.insert(action_id.clone(), now);
     let _ = out
-        .send(Out::Json(GatewayMsg::Action {
-            action_id,
-            action,
-            frame_seq,
-            crop,
-        }))
+        .send(Out::Json(GatewayMsg::AssistantText { text, is_final }))
         .await;
 }
 
@@ -829,19 +1162,82 @@ async fn on_model(
     let outdated = matches!(
         &o,
         ModelOutput::Action { after_interrupt: Some(n), .. }
-        | ModelOutput::TurnDone { after_interrupt: Some(n) } if *n < st.interrupt_id
-    );
-    if !outdated && !matches!(o, ModelOutput::WorkspaceCall { .. }) {
+        | ModelOutput::TurnDone { after_interrupt: Some(n) } if *n != st.interrupt_id
+    ) || st.require_generation
+        && matches!(
+            &o,
+            ModelOutput::Action {
+                after_interrupt: None,
+                ..
+            } | ModelOutput::TurnDone {
+                after_interrupt: None
+            }
+        );
+    if !outdated
+        && !matches!(
+            o,
+            ModelOutput::WorkspaceCall { .. }
+                | ModelOutput::TokenUsage { .. }
+                | ModelOutput::Intent { .. }
+                | ModelOutput::Annotation { .. }
+        )
+    {
         mark_first_output(st);
     }
     match o {
+        ModelOutput::TokenUsage { tokens } => {
+            if tokens != 0 {
+                st.usage.record(tokens);
+                if let Some(report) = st.usage.token_message() {
+                    let _ = out.send(Out::Json(report)).await;
+                }
+            }
+        }
+        ModelOutput::Annotation {
+            annotation,
+            after_interrupt,
+        } => {
+            if after_interrupt != st.interrupt_id
+                || annotation.validate(st.geometry.stream).is_err()
+            {
+                return;
+            }
+            while st
+                .marks
+                .front()
+                .is_some_and(|t| now.saturating_sub(*t) >= 1_000_000)
+            {
+                st.marks.pop_front();
+            }
+            if st.marks.len() >= 32 {
+                return;
+            }
+            st.marks.push_back(now);
+            mark_first_output(st);
+            let _ = out
+                .send(Out::Json(GatewayMsg::Annotation { annotation }))
+                .await;
+        }
+        ModelOutput::Intent {
+            intent,
+            after_interrupt,
+        } => {
+            if after_interrupt == st.interrupt_id && intent.len() <= 128 {
+                if let Some(guard) = &mut st.semantic {
+                    guard.intent(&intent);
+                }
+            }
+        }
         ModelOutput::WorkspaceCall {
             req_id,
             name,
             args,
             after_interrupt,
         } => {
-            if after_interrupt != st.interrupt_id
+            if st.teaching
+                || st.guidance
+                || (st.vad.is_speaking() && !st.discard_speech)
+                || after_interrupt != st.interrupt_id
                 || !st.model_active
                 || !st.workspace_tools.contains(&name)
                 || req_id.len() > 128
@@ -874,16 +1270,20 @@ async fn on_model(
                     return;
                 }
             }
+            let Ok(slot) = out.reserve().await else {
+                return;
+            };
+            if st.usage.expired(Instant::now()) {
+                return; // The budget interrupt will end this request.
+            }
             mark_first_output(st);
             st.workspace_pending = Some(req_id.clone());
-            let _ = out
-                .send(Out::Json(GatewayMsg::WorkspaceCall {
-                    req_id,
-                    name,
-                    args,
-                    after_interrupt,
-                }))
-                .await;
+            slot.send(Out::Json(GatewayMsg::WorkspaceCall {
+                req_id,
+                name,
+                args,
+                after_interrupt,
+            }));
         }
         ModelOutput::Action {
             action_id,
@@ -944,7 +1344,49 @@ async fn on_model(
                     return;
                 }
             };
-            let d = st.safety.check(&checked, now);
+            let mut d = st.safety.check(&checked, now);
+            if st
+                .review
+                .as_ref()
+                .is_some_and(|r| !r.still_visible(&action_id))
+            {
+                refuse(
+                    st,
+                    action_id,
+                    ActionStatus::Stale,
+                    "text target changed before review",
+                    model_in,
+                )
+                .await;
+                return;
+            }
+            if st.teaching || st.guidance {
+                d.verdict = Verdict::Block;
+                d.reason = Some("teaching mode: explain or annotate only".into());
+            } else if st.vad.is_speaking()
+                && !st.discard_speech
+                && !matches!(
+                    checked,
+                    Action::MouseMove { .. } | Action::MouseUp { .. } | Action::Wait { .. }
+                )
+            {
+                d.verdict = Verdict::Block;
+                d.reason = Some("wait for the user to finish speaking".into());
+            } else if let Some(reason) =
+                st.semantic.as_mut().and_then(|guard| guard.check(&checked))
+            {
+                if d.verdict == Verdict::Allow {
+                    d.verdict = Verdict::Confirm;
+                    d.reason = Some(reason);
+                }
+            }
+            if st.review.is_some()
+                && matches!(checked, Action::Click { .. })
+                && d.verdict == Verdict::Allow
+            {
+                d.verdict = Verdict::Confirm;
+                d.reason = Some("verify local text target".into());
+            }
             if let Some(r) = &st.rec {
                 r.event(RecordEvent::Verdict {
                     gw_us: now,
@@ -961,10 +1403,6 @@ async fn on_model(
                 }
                 // Actions run in the order the model planned them, so while one
                 // waits for the human, those after it wait as well.
-                Verdict::Allow if st.held.is_empty() => {
-                    dispatch(st, action_id, action, frame_seq, crop, out).await;
-                    return;
-                }
                 Verdict::Allow => None,
                 // The human sees the action in stream pixels, like every other one.
                 Verdict::Confirm => Some((checked, d.reason.unwrap_or_default())),
@@ -977,7 +1415,7 @@ async fn on_model(
                 ask: ask_for,
             });
             if st.held.len() == 1 {
-                ask(st, out).await;
+                flush_actions(st, out).await;
             }
         }
         ModelOutput::RequestCrop {
@@ -1012,20 +1450,24 @@ async fn on_model(
                 .await;
         }
         ModelOutput::Text { text, is_final } => {
-            if is_final {
-                if let Some(r) = &st.rec {
-                    r.event(RecordEvent::AssistantText {
-                        gw_us: now,
-                        text: text.clone(),
-                    });
-                }
-            }
-            let _ = out
-                .send(Out::Json(GatewayMsg::AssistantText { text, is_final }))
-                .await;
+            assistant_text(st, text, is_final, out).await;
         }
         ModelOutput::UserTranscript { text, is_final } => {
+            // Accept only a complete natural-language colour request for a
+            // just-ended utterance. A transcript never grants permissions.
+            let style = (is_final
+                && std::mem::take(&mut st.awaiting_transcript)
+                && !text.trim_start().starts_with('/'))
+            .then(|| captions::parse(&text))
+            .flatten();
             if is_final {
+                st.guidance |= crate::model::direct::guidance_after(&text, st.spoken_follow_up);
+                st.spoken_follow_up = false;
+                if let Some(guard) = &mut st.semantic {
+                    // Untagged transcripts may arrive after a correction.
+                    // They can add a review requirement, never remove it.
+                    guard.transcript(&text);
+                }
                 if let Some(r) = &st.rec {
                     r.event(RecordEvent::UserTranscript {
                         gw_us: now,
@@ -1036,6 +1478,12 @@ async fn on_model(
             let _ = out
                 .send(Out::Json(GatewayMsg::UserTranscript { text, is_final }))
                 .await;
+            if let Some(style) = style {
+                st.guidance = true;
+                st.require_generation = true;
+                interrupt(st, "mode_change", model_in, out).await;
+                caption_command(st, style, out).await;
+            }
         }
         ModelOutput::Escalate { reason, context } => {
             info!(session = %st.session_id, "model escalated: {reason}");
@@ -1055,6 +1503,7 @@ async fn on_model(
             debug!(session = %st.session_id, "turn_done sent before the interrupt; ignored");
         }
         ModelOutput::TurnDone { .. } => {
+            st.awaiting_transcript = false;
             st.workspace_pending = None;
             st.model_active = false;
             if let Some(r) = &st.rec {

@@ -12,7 +12,7 @@
 //! ```
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,7 @@ pub struct ClientConfig {
     /// Let the pointer glide to its target, so that the user can follow it.
     /// Costs a few tenths of a second per move.
     pub glide: bool,
+    pub action_speed: kotodama_proto::ActionSpeed,
     /// What [`ClientIo::takeover_probe`] sees may stop the model. Otherwise
     /// the model only waits for the user.
     pub kill_switch: bool,
@@ -88,6 +89,7 @@ impl Default for ClientConfig {
             crop_jpeg_quality: 90,
             own_pointer: false,
             glide: false,
+            action_speed: Default::default(),
             kill_switch: true,
             takeover: TakeoverConfig::default(),
             instructions: None,
@@ -107,6 +109,7 @@ impl ClientConfig {
 /// Input from the local user (keyboard UI, tests).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UserInput {
+    ContinueBudget,
     Text(String),
     WorkspaceReply {
         number: u64,
@@ -172,6 +175,42 @@ struct RawCapture {
 
 type LatestRaw = Arc<Mutex<Option<RawCapture>>>;
 
+/// The session loop alone changes the generation. Odd generations are paused.
+/// A capture, crop or queued packet must belong to the same running interval
+/// when it finishes, even if a pause and resume both occurred in the meantime.
+#[derive(Clone, Default)]
+struct MediaGate(Arc<AtomicU64>);
+
+impl MediaGate {
+    fn active(&self) -> Option<u64> {
+        let n = self.0.load(Ordering::Acquire);
+        (n & 1 == 0).then_some(n)
+    }
+
+    fn transition(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+enum Outbound {
+    Control(Message),
+    During(u64, Message),
+}
+
+/// The session can also end by dropping its future (while the capture thread
+/// is parked, for example). Stop the screen and the takeover poller in both cases.
+struct CaptureThread {
+    handle: std::thread::JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for CaptureThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.handle.thread().unpark();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     mut screen: Box<dyn ScreenSource>,
@@ -179,18 +218,27 @@ fn capture_loop(
     cfg: ClientConfig,
     clock: SessionClock,
     hint: Arc<FrameHint>,
-    out: LatestSlot<VideoFrame>,
+    out: LatestSlot<(u64, VideoFrame)>,
     raw: LatestRaw,
     stop: Arc<AtomicBool>,
+    media: MediaGate,
 ) {
     let mut sched = FrameScheduler::new(cfg.max_fps, cfg.idle_fps);
     let mut detector = ChangeDetector::new(32, 6);
     let period = sched.poll_interval();
     let mut slow_warned = false;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
+        let Some(epoch) = media.active() else {
+            // The session loop wakes us on resume or shutdown.
+            std::thread::park();
+            continue;
+        };
         let t0 = Instant::now();
         match screen.capture() {
             Ok(frame) => {
+                if stop.load(Ordering::Acquire) || media.active() != Some(epoch) {
+                    continue;
+                }
                 let change = detector.observe(&frame);
                 if cfg.stale_change_fraction > 0.0 && change.fraction >= cfg.stale_change_fraction {
                     hint.mark_large_change();
@@ -201,18 +249,26 @@ fn capture_loop(
                     let rgb = frame.to_rgb_scaled(geometry.stream);
                     let jpeg = encode_jpeg(&rgb, cfg.jpeg_quality);
                     let seq = hint.next_seq.fetch_add(1, Ordering::SeqCst);
-                    out.put(VideoFrame {
-                        seq,
-                        ts_us: now,
-                        width: rgb.width() as u16,
-                        height: rgb.height() as u16,
-                        jpeg,
-                    });
+                    out.put((
+                        epoch,
+                        VideoFrame {
+                            seq,
+                            ts_us: now,
+                            width: rgb.width() as u16,
+                            height: rgb.height() as u16,
+                            jpeg,
+                        },
+                    ));
                     Some(seq)
                 } else {
                     None
                 };
                 let mut latest = raw.lock().unwrap();
+                if media.active() != Some(epoch) {
+                    // A late capture may have consumed the resume request.
+                    hint.force.store(true, Ordering::SeqCst);
+                    continue;
+                }
                 // A static frame still matches the last stream frame the model saw.
                 let frame_seq = sent.or_else(|| {
                     change
@@ -239,7 +295,7 @@ fn capture_loop(
         } else {
             period.saturating_sub(spent)
         };
-        std::thread::sleep(wait);
+        std::thread::park_timeout(wait);
     }
 }
 
@@ -322,47 +378,82 @@ impl Voice {
     }
 }
 
-/// Sends the microphone to the gateway, or silence while the user does not want
-/// to be heard. The timeline goes on either way.
-async fn pump_audio(
-    mut audio: mpsc::Receiver<Vec<i16>>,
-    ctl: mpsc::Sender<Message>,
-    clock: SessionClock,
-    muted: Arc<AtomicBool>,
-    watch: Arc<dyn Watch>,
-) {
-    let mut seq = 0u32;
-    let mut ts = None::<u64>;
-    let mut meter = Meter::mic();
-    let mut floats = Vec::new();
-    while let Some(mut samples) = audio.recv().await {
-        if muted.load(Ordering::Relaxed) {
+/// Keep source consumption and listening changes on the session loop so that
+/// samples cannot race a mute or survive a pause in a separate sending task.
+struct Microphone {
+    source: Option<mpsc::Receiver<Vec<i16>>>,
+    muted: bool,
+    seq: u32,
+    ts: Option<u64>,
+    meter: Meter,
+    floats: Vec<f32>,
+}
+
+impl Microphone {
+    fn new(source: Option<mpsc::Receiver<Vec<i16>>>) -> Self {
+        Self {
+            source,
+            muted: false,
+            seq: 0,
+            ts: None,
+            meter: Meter::mic(),
+            floats: Vec::new(),
+        }
+    }
+
+    async fn recv(&mut self) -> Option<Vec<i16>> {
+        self.source.as_mut()?.recv().await
+    }
+
+    fn listen(&mut self, on: bool, watch: &dyn Watch) {
+        if on && self.muted {
+            // Never replay a backlog captured before the user opted back in.
+            if let Some(source) = &mut self.source {
+                for _ in 0..source.len() {
+                    let _ = source.try_recv();
+                }
+            }
+        }
+        self.muted = !on;
+        watch.listening(on);
+    }
+
+    fn pause(&mut self, watch: &dyn Watch) {
+        if !self.muted {
+            self.listen(false, watch);
+        }
+        self.ts = None;
+        self.meter = Meter::mic();
+        watch.mic(0.0);
+    }
+
+    // Ordinary muting keeps the audio timeline running with silence. During a
+    // budget pause the caller discards samples without even making a packet.
+    fn packet(&mut self, mut samples: Vec<i16>, clock: SessionClock, watch: &dyn Watch) -> Message {
+        if self.muted {
             samples.fill(0);
         }
-        floats.clear();
-        floats.extend(samples.iter().map(|s| *s as f32 / i16::MAX as f32));
+        self.floats.clear();
+        self.floats
+            .extend(samples.iter().map(|s| *s as f32 / i16::MAX as f32));
         // Timestamps advance by sample count, anchored to the clock at the first chunk,
         // so jitter in delivery does not distort the audio timeline.
-        let t = *ts.get_or_insert_with(|| clock.now_us());
+        let t = *self.ts.get_or_insert_with(|| clock.now_us());
         let chunk = AudioChunk {
-            seq,
+            seq: self.seq,
             ts_us: t,
             sample_rate: SAMPLE_RATE,
             channels: 1,
             samples,
         };
-        watch.mic(meter.hear(&floats, chunk.duration_us() as f32 / 1e6));
-        ts = Some(t + chunk.duration_us().max(CHUNK_MS as u64 * 1000));
-        seq += 1;
-        if ctl
-            .send(Message::Binary(MediaPacket::AudioIn(chunk).encode().into()))
-            .await
-            .is_err()
-        {
-            break;
-        }
+        watch.mic(
+            self.meter
+                .hear(&self.floats, chunk.duration_us() as f32 / 1e6),
+        );
+        self.ts = Some(t + chunk.duration_us().max(CHUNK_MS as u64 * 1000));
+        self.seq += 1;
+        Message::Binary(MediaPacket::AudioIn(chunk).encode().into())
     }
-    watch.mic(0.0);
 }
 
 /// Crops the client produced, newest last; actions may refer to them.
@@ -447,7 +538,7 @@ pub async fn run(
         glide: cfg.glide,
         keep_off: crate::keep_off::KeepOff::new(cfg.keep_off_pid.clone()),
     };
-    let executor = Executor::spawn(make_driver, rig, res_tx)?;
+    let executor = Executor::spawn_with_speed(make_driver, rig, res_tx, cfg.action_speed)?;
     let mut voice = Voice {
         player,
         takeover: takeover.clone(),
@@ -471,9 +562,11 @@ pub async fn run(
     }
 
     // Capture thread.
-    let video = LatestSlot::<VideoFrame>::new();
+    let media = MediaGate::default();
+    let video = LatestSlot::new();
     let raw: LatestRaw = Arc::new(Mutex::new(None));
-    {
+    let handle = {
+        let media = media.clone();
         let (video, hint, stop, cfg, raw) = (
             video.clone(),
             hint.clone(),
@@ -483,23 +576,32 @@ pub async fn run(
         );
         std::thread::Builder::new()
             .name("capture".into())
-            .spawn(move || capture_loop(screen, geometry, cfg, clock, hint, video, raw, stop))?;
-    }
+            .spawn(move || {
+                capture_loop(screen, geometry, cfg, clock, hint, video, raw, stop, media)
+            })?
+    };
+    let capture = CaptureThread { handle, stop };
     let crops: Arc<Mutex<VecDeque<CropInfo>>> = Arc::new(Mutex::new(VecDeque::new()));
     let crop_seq = Arc::new(AtomicU32::new(0));
 
     // Writer: control + audio (ordered), then newest video.
-    let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(512);
+    let (ctl_tx, mut ctl_rx) = mpsc::channel::<Outbound>(512);
     let video_w = video.clone();
+    let writer_media = media.clone();
     let writer = tokio::spawn(async move {
         loop {
-            let msg = tokio::select! {
+            let next = tokio::select! {
                 biased;
                 m = ctl_rx.recv() => match m { Some(m) => m, None => break },
                 v = video_w.take() => match v {
-                    Some((f, _)) => Message::Binary(MediaPacket::Video(f).encode().into()),
+                    Some(((epoch, f), _)) => Outbound::During(epoch, Message::Binary(MediaPacket::Video(f).encode().into())),
                     None => break,
                 },
+            };
+            let msg = match next {
+                Outbound::Control(msg) => msg,
+                Outbound::During(epoch, msg) if writer_media.active() == Some(epoch) => msg,
+                Outbound::During(..) => continue,
             };
             let close = matches!(msg, Message::Close(_));
             if sink.send(msg).await.is_err() || close {
@@ -508,25 +610,23 @@ pub async fn run(
         }
     });
 
-    let muted = Arc::new(AtomicBool::new(false));
-    if let Some(audio) = audio {
-        tokio::spawn(pump_audio(
-            audio,
-            ctl_tx.clone(),
-            clock,
-            muted.clone(),
-            watch.clone(),
-        ));
-    }
+    let mut mic = Microphone::new(audio);
 
     let send_ctl = |m: ClientMsg| {
         let ctl = ctl_tx.clone();
+        let msg = Message::Text(serde_json::to_string(&m).expect("serializable").into());
+        let outgoing = match m {
+            ClientMsg::Stop { .. }
+            | ClientMsg::ContinueBudget
+            | ClientMsg::Ping { .. }
+            | ClientMsg::ActionResult(_) => Some(Outbound::Control(msg)),
+            _ => media.active().map(|epoch| Outbound::During(epoch, msg)),
+        };
         async move {
-            ctl.send(Message::Text(
-                serde_json::to_string(&m).expect("serializable").into(),
-            ))
-            .await
-            .is_ok()
+            match outgoing {
+                Some(msg) => ctl.send(msg).await.is_ok(),
+                None => true,
+            }
         }
     };
 
@@ -536,8 +636,13 @@ pub async fn run(
             watch.answered(&id);
         }
     };
+    let mut resume_requested = false;
+    // A user mute interrupts the current turn. Keep refusing late tool calls
+    // until they address the model again. A budget pause does not set this.
+    let mut muted_turn = false;
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     let result: anyhow::Result<()> = loop {
+        let budget_paused = media.active().is_none();
         tokio::select! {
             msg = stream.next() => {
                 let Some(msg) = msg else { break Ok(()) };
@@ -548,7 +653,42 @@ pub async fn run(
                             Ok(m) => m,
                             Err(e) => { warn!("bad gateway message: {e}: {t}"); continue; }
                         };
+                        // A budget report can overtake the end of a reply or the
+                        // gateway's confirmation of an earlier preference change.
+                        // Keep those visible without admitting partial output or new work.
+                        if budget_paused && !matches!(m,
+                            GatewayMsg::Usage { .. } | GatewayMsg::TokenUsage { .. }
+                            | GatewayMsg::Preferences { .. }
+                            | GatewayMsg::AssistantText { is_final: true, .. }
+                            | GatewayMsg::TurnDone
+                            | GatewayMsg::Pong { .. } | GatewayMsg::Cancel { .. }
+                            | GatewayMsg::Error { .. }
+                        ) {
+                            continue;
+                        }
                         match &m {
+                            GatewayMsg::Usage { paused: true, .. } if !budget_paused => {
+                                media.transition();
+                                video.try_take();
+                                raw.lock().unwrap().take();
+                                crops.lock().unwrap().clear();
+                                dismiss();
+                                requests.cancel();
+                                executor.cancel_all();
+                                takeover.turn(false, clock.now_us());
+                                voice.hush();
+                                mic.pause(watch.as_ref());
+                            }
+                            GatewayMsg::Usage { paused: false, .. } if budget_paused => {
+                                if !resume_requested {
+                                    continue;
+                                }
+                                resume_requested = false;
+                                hint.force.store(true, Ordering::SeqCst);
+                                media.transition();
+                                capture.handle.thread().unpark();
+                            }
+                            GatewayMsg::Annotation { annotation } if annotation.validate(geometry.stream).is_err() => continue,
                             GatewayMsg::Cancel { .. } | GatewayMsg::TurnDone => {
                                 requests.cancel();
                                 takeover.turn(false, clock.now_us());
@@ -561,9 +701,13 @@ pub async fn run(
                                 takeover.turn(true, clock.now_us());
                                 takeover.ask(true);
                             }
+                            // A final line received during the pause belongs to the
+                            // interrupted turn. Esc should still be the user's key.
                             GatewayMsg::Action { .. }
                             | GatewayMsg::AssistantText { .. }
-                            | GatewayMsg::Vad { speaking: false, .. } => takeover.turn(true, clock.now_us()),
+                            | GatewayMsg::Vad { speaking: false, .. } if !budget_paused => {
+                                takeover.turn(true, clock.now_us());
+                            }
                             GatewayMsg::Vad { speaking: true, .. } => takeover.addressed(false),
                             _ => {}
                         }
@@ -573,7 +717,7 @@ pub async fn run(
                         }
                         match &m {
                             GatewayMsg::WorkspaceCall { req_id, name, args, .. } => {
-                                if muted.load(Ordering::Relaxed) || !cfg.workspace.as_ref().is_some_and(|w|
+                                if muted_turn || !cfg.workspace.as_ref().is_some_and(|w|
                                     requests.start(w,req_id.clone(),name.clone(),args.clone(),tool_tx.clone())) {
                                     send_ctl(ClientMsg::WorkspaceResult {req_id:req_id.clone(),result:serde_json::json!({"error":"tool unavailable"})}).await;
                                 }
@@ -598,12 +742,15 @@ pub async fn run(
                                 }
                             }
                             GatewayMsg::RequestCrop { req_id, rect, frame_seq } => {
+                                let Some(epoch) = media.active() else { continue };
+                                let media = media.clone();
                                 let (req_id, rect, asked_frame) = (req_id.clone(), *rect, *frame_seq);
                                 let (raw, crops, hint, ctl) = (raw.clone(), crops.clone(), hint.clone(), ctl_tx.clone());
                                 let seq = crop_seq.fetch_add(1, Ordering::SeqCst);
                                 let (max_edge, quality) = (cfg.crop_max_edge, cfg.crop_jpeg_quality);
                                 tokio::spawn(async move {
                                     let cap = raw.lock().unwrap().clone();
+                                    if media.active() != Some(epoch) { return; }
                                     let id = req_id.clone();
                                     let made = match cap {
                                         None => Err("no frame captured yet".to_string()),
@@ -619,6 +766,7 @@ pub async fn run(
                                                 .is_some_and(|f| hint.changed_since(f).is_some());
                                             {
                                                 let mut c = crops.lock().unwrap();
+                                                if media.active() != Some(epoch) { return; }
                                                 c.push_back(info.clone());
                                                 if c.len() > KEEP_CROPS { c.pop_front(); }
                                             }
@@ -639,7 +787,7 @@ pub async fn run(
                                         )],
                                     };
                                     for m in msgs {
-                                        if ctl.send(m).await.is_err() { break; }
+                                        if ctl.send(Outbound::During(epoch, m)).await.is_err() { break; }
                                     }
                                 });
                             }
@@ -660,13 +808,29 @@ pub async fn run(
                         }
                         let _ = events.send(m);
                     }
-                    Message::Binary(b) => match MediaPacket::decode(&b) {
+                    Message::Binary(b) if !budget_paused => match MediaPacket::decode(&b) {
                         Ok(MediaPacket::AudioOut(a)) => voice.say(&a, clock.now_us()),
                         Ok(_) => {}
                         Err(e) => warn!("bad media from gateway: {e}"),
                     },
                     Message::Close(_) => break Ok(()),
                     _ => {}
+                }
+            }
+            samples = mic.recv(), if mic.source.is_some() => {
+                let Some(samples) = samples else {
+                    mic.source = None;
+                    watch.mic(0.0);
+                    continue;
+                };
+                if let Some(epoch) = media.active() {
+                    let msg = mic.packet(samples, clock, watch.as_ref());
+                    // A backed-up socket must not stall local stop or pause handling.
+                    if let Err(mpsc::error::TrySendError::Closed(_)) =
+                        ctl_tx.try_send(Outbound::During(epoch, msg))
+                    {
+                        break Ok(());
+                    }
                 }
             }
             Some((req_id,result)) = tool_rx.recv() => {
@@ -679,12 +843,23 @@ pub async fn run(
             }
             u = user.recv() => {
                 match u {
+                    Some(UserInput::ContinueBudget) => {
+                        if budget_paused && !resume_requested {
+                            resume_requested = send_ctl(ClientMsg::ContinueBudget).await;
+                        }
+                    }
+                    Some(UserInput::Listen(true) | UserInput::Text(_) | UserInput::Confirm { .. }
+                        | UserInput::WorkspaceReply { .. }) if budget_paused => continue,
                     Some(UserInput::WorkspaceReply{number,approved})=>requests.answer(number,approved),
                     Some(UserInput::Text(text)) => {
-                        requests.cancel();
-                        watch.sent();
-                        takeover.addressed(true);
-                        takeover.turn(true, clock.now_us());
+                        // The gateway handles /clear without starting or interrupting a turn.
+                        if text.trim() != "/clear" {
+                            requests.cancel();
+                            muted_turn = false;
+                            watch.sent();
+                            takeover.addressed(true);
+                            takeover.turn(true, clock.now_us());
+                        }
                         send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us() }).await;
                     }
                     Some(UserInput::Confirm { action_id, approved }) => {
@@ -697,12 +872,13 @@ pub async fn run(
                         send_ctl(ClientMsg::ConfirmReply { action_id, approved }).await;
                     }
                     Some(UserInput::Listen(on)) => {
-                        muted.store(!on, Ordering::Relaxed);
-                        watch.listening(on);
+                        muted_turn = !on;
+                        mic.listen(on, watch.as_ref());
                         if !on {
                             dismiss();
                             requests.cancel();
                             executor.cancel_all();
+                            takeover.turn(false, clock.now_us());
                             voice.hush();
                             send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: Some(STOP_MUTED.into()) }).await;
                         }
@@ -711,6 +887,7 @@ pub async fn run(
                         dismiss();
                         requests.cancel();
                         executor.cancel_all();
+                        takeover.turn(false, clock.now_us());
                         voice.hush();
                         send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: None }).await;
                     }
@@ -736,11 +913,11 @@ pub async fn run(
 
     dismiss();
     requests.cancel();
-    stop.store(true, Ordering::Relaxed);
+    drop(capture);
     executor.cancel_all();
     voice.hush();
     video.close();
-    let _ = ctl_tx.send(Message::Close(None)).await;
+    let _ = ctl_tx.send(Outbound::Control(Message::Close(None))).await;
     drop(ctl_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     // The process may end now.

@@ -25,10 +25,10 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
-use kotodama_proto::{MouseButton, Point};
+use kotodama_proto::{ActionSpeed, MouseButton, Point};
 use tracing::{debug, warn};
 
-use crate::input::{Dir, InputDriver, User};
+use crate::input::{ActionTiming, Dir, InputDriver, User};
 use crate::keep_off::KeepOff;
 use crate::takeover::{InputProbe, NativeProbe};
 use set::{Held, Set};
@@ -255,8 +255,6 @@ trait Seat {
 
 /// Why nothing can be clicked right now.
 const BUSY: &str = "the user holds a mouse button or a key";
-/// How long the second click of a double click takes to follow.
-const AGAIN: Duration = Duration::from_millis(10);
 /// So long it may take until a menu is there. Some programs ask only then where the cursor is.
 const MENU: Duration = Duration::from_millis(70);
 /// After a right click there is most likely one to come, and it closes at once if its window has
@@ -276,9 +274,9 @@ const RESTLESS: Duration = Duration::from_millis(150);
 const HOVER: Duration = Duration::from_secs(8);
 /// The clicked window has the keyboard after this time, if it wants it.
 const SETTLE: Duration = Duration::from_millis(80);
-/// So many characters are looked up at once. After every key we wait, so that programs keep up.
+/// So many characters are looked up at once. The keyboard is checked again
+/// between characters, even if they were all looked up together.
 const BURST: usize = 8;
-const PACE: Duration = Duration::from_millis(2);
 /// Where the user's keys cannot be caught, they have a turn after so many of ours.
 const TURN: usize = 32;
 /// Where they can, somebody who types without a break waits for so long while we do.
@@ -317,6 +315,7 @@ struct Loan {
 
 struct Borrow<S: Seat> {
     seat: S,
+    timing: ActionTiming,
     realm: Realm,
     /// Where the model's pointer is.
     at: Point,
@@ -408,6 +407,7 @@ impl<S: Seat> Borrow<S> {
         let now = Instant::now();
         Self {
             seat,
+            timing: ActionTiming::default(),
             realm,
             at: realm.start,
             loan: None,
@@ -455,6 +455,7 @@ impl<S: Seat> Borrow<S> {
         let still = self.still.take().filter(|s| s.1.elapsed() < BRIEFLY);
         let (mut at, mut dropped) = (still.map(|s| s.0), false);
         loop {
+            ensure!(!self.timing.cancelled(), "cancelled");
             let drags = self.buttons == 0 && self.seat.holding()?;
             let held = drags || self.seat.bent()?;
             if held && self.caught(true)? == Caught::Something {
@@ -474,7 +475,7 @@ impl<S: Seat> Borrow<S> {
                 return Ok(());
             }
             ensure!(!held || start.elapsed() < patience, BUSY);
-            sleep(STILL);
+            self.timing.pause(STILL);
         }
     }
 
@@ -525,6 +526,7 @@ impl<S: Seat> Borrow<S> {
 
     fn down(&mut self, b: MouseButton) -> Result<()> {
         self.ready()?;
+        ensure!(!self.timing.cancelled(), "cancelled");
         self.act(&[Act::Down(b)])?;
         self.buttons += 1;
         Ok(())
@@ -540,8 +542,15 @@ impl<S: Seat> Borrow<S> {
         self.seat.brace()?;
         for i in 0..count {
             if i > 0 {
-                sleep(AGAIN);
+                // Always keep a double click together, even at the slowest speed.
+                let gap = match self.timing.speed {
+                    ActionSpeed::Deliberate => 20,
+                    ActionSpeed::Balanced => 10,
+                    ActionSpeed::Fast => 5,
+                };
+                self.timing.pause(Duration::from_millis(gap));
             }
+            ensure!(!self.timing.cancelled(), "cancelled");
             let tap = [Act::Down(b), Act::Up(b)];
             // One that moves away in between is no double click to everybody.
             match b == MouseButton::Right || count > 1 {
@@ -869,12 +878,23 @@ impl<S: Seat> Borrow<S> {
 
     /// Presses keys that belong together. False if the user goes first.
     fn press(&mut self, keys: &[(S::Key, bool)]) -> Result<bool> {
-        if self.wanted()? || !self.seat.strike(keys, self.busy)? {
+        if self.wanted()? {
+            return Ok(false);
+        }
+        ensure!(!self.timing.cancelled(), "cancelled");
+        if !self.seat.strike(keys, self.busy)? {
             return Ok(false);
         }
         let n = keys.iter().filter(|k| k.1).count();
         self.struck += n;
-        sleep(PACE * n as u32);
+        // A complete chord or Unicode character is one strike. The executor
+        // adds the longer deliberate pause between strikes, outside the guard.
+        let ms = if self.timing.speed == ActionSpeed::Fast {
+            1
+        } else {
+            2
+        };
+        self.timing.pause(Duration::from_millis(ms) * n as u32);
         Ok(true)
     }
 
@@ -1010,6 +1030,10 @@ impl<S: Seat> Borrow<S> {
 }
 
 impl<S: Seat> InputDriver for Borrow<S> {
+    fn start_action(&mut self, timing: ActionTiming) {
+        self.timing = timing;
+    }
+
     fn protect(&mut self, keep_off: KeepOff) {
         self.seat.protect(keep_off);
     }
@@ -1073,6 +1097,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
     fn hover(&mut self) -> Result<()> {
         if self.buttons == 0 {
             self.wait_for_it(DRAG)?;
+            ensure!(!self.timing.cancelled(), "cancelled");
             self.act(&[])?;
             if let Some(loan) = &mut self.loan {
                 loan.until = Some(Instant::now() + HOVER);
@@ -1083,6 +1108,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
 
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
         self.wait_for_it(BRIEFLY)?;
+        ensure!(!self.timing.cancelled(), "cancelled");
         let r = self.dart(&[Act::Wheel(dx, dy)]);
         self.done(MouseButton::Left).and(r)
     }
@@ -1756,6 +1782,41 @@ mod tests {
         assert!(!d.begin(lately).unwrap());
         sleep(GLANCE);
         assert!(d.begin(lately).unwrap());
+    }
+
+    #[test]
+    fn cancelling_between_strikes_returns_the_cursor_and_restores_the_ime() {
+        for typing in [false, true] {
+            let (mut d, seat) = driver();
+            let timing = ActionTiming {
+                speed: ActionSpeed::Fast,
+                ..Default::default()
+            };
+            let epoch = timing.epoch.clone();
+            d.start_action(timing);
+            seat.0.borrow_mut().method = vec![1];
+            let world = seat.0.clone();
+            *seat.1.borrow_mut() = Some(Box::new(move || {
+                if !world.borrow().log.is_empty() {
+                    epoch.store(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+            act(&mut d, WATCHES, |d| {
+                if typing {
+                    d.face()?;
+                    assert!(d.text("你🙂").is_err());
+                } else {
+                    assert!(d.click(MouseButton::Left, 2).is_err());
+                }
+                Ok(())
+            });
+            if typing {
+                assert_eq!(seat.log(), ["你 in 1"]);
+                assert_eq!(seat.0.borrow().method, [1]);
+            } else {
+                assert_eq!(seat.log(), ["go 1050 5, down, up", "back to 500 500"]);
+            }
+        }
     }
 
     #[test]

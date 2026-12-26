@@ -7,7 +7,7 @@ use crate::orb;
 use crate::scene::{Isle, Mark, Tip, IT};
 
 /// What lies under the words in the island, and the thin line round it.
-const INK: [u8; 3] = [0x0b, 0x0c, 0x0f];
+pub(crate) const INK: [u8; 3] = [0x0b, 0x0c, 0x0f];
 const WHITE: [u8; 3] = [255; 3];
 const HAIR: f32 = 0.12;
 
@@ -67,6 +67,15 @@ impl Bitmap {
         let [r, g, b] = color;
         for (d, s) in self.px[i..i + 4].iter_mut().zip([b, g, r, 255]) {
             *d = (s as f32 * alpha + *d as f32 * (1.0 - alpha) + 0.5) as u8;
+        }
+    }
+
+    /// Composite one premultiplied BGRA pixel, e.g. from a shaped glyph.
+    pub fn over(&mut self, x: u32, y: u32, src: &[u8], alpha: f32) {
+        let rest = 1.0 - src[3] as f32 / 255.0 * alpha;
+        let i = ((y * self.w + x) * 4) as usize;
+        for (d, s) in self.px[i..i + 4].iter_mut().zip(src) {
+            *d = (*s as f32 * alpha + *d as f32 * rest + 0.5) as u8;
         }
     }
 
@@ -212,7 +221,9 @@ pub fn isle(
             (x.abs() < light.reach()).then(|| light.column(x))
         })
         .collect();
-    let [r, g, b] = INK;
+    let background = i.caption.background.unwrap_or(INK);
+    let custom = i.caption.background.is_some() || i.caption.text_color.is_some();
+    let [r, g, b] = background;
     for y in 0..size[1] {
         let row = light.as_ref().map(|l| l.row((y as f32 + 0.5 - top) / k));
         for x in 0..size[0] {
@@ -226,13 +237,18 @@ pub fn isle(
                 out.px[here..here + 4].copy_from_slice(&[b, g, r, 255]);
             } else {
                 out.lay(x, y, WHITE, HAIR * (cover(d - k) - body) * i.shown);
-                out.lay(x, y, INK, body * i.shown);
+                out.lay(x, y, background, body * i.shown);
             }
             if body == 0.0 {
                 continue;
             }
             if let (Some(light), Some(row), Some(col)) = (&light, &row, &lit[x as usize]) {
                 let rim = 1.0 - cover(d + k) / body;
+                // Keep the voice indicator at the edge of custom subtitles.
+                // Its bright interior would change the checked contrast.
+                if custom && rim <= 0.0 {
+                    continue;
+                }
                 let share = light.at(col, row, rim);
                 out.light(x, y, i.color, share.map(|v| v * body * i.shown));
             }
@@ -258,10 +274,11 @@ pub fn isle(
             }
             // The words end where the island does.
             let a = cover(far(x, y)) * i.words * i.shown;
-            let rest = 1.0 - s[3] as f32 / 255.0 * a;
-            let here = ((y * size[0] + x) * 4) as usize;
-            for (d, s) in out.px[here..here + 4].iter_mut().zip(s) {
-                *d = (*s as f32 * a + *d as f32 * rest + 0.5) as u8;
+            // Reuse the shaped glyph coverage when colours change mid-sentence.
+            if let Some(rgb) = i.caption.text_color {
+                out.lay(x, y, rgb, a * (s[3] as f32 / 255.0));
+            } else {
+                out.over(x, y, s, a);
             }
         }
     }
@@ -335,6 +352,51 @@ mod tests {
         assert_eq!(at(&b, 46.0, 46.0)[3], 0);
         assert_eq!(at(&b, 46.0 + 40.5, 46.0), [0, 0, 255, 255]);
         assert_eq!(at(&b, 91.0, 46.0)[3], 0);
+    }
+
+    #[test]
+    fn subtitle_fill_and_glyph_coverage_survive_the_voice_glow() {
+        use crate::scene::CaptionColors;
+
+        let mut voice = Voice::default();
+        (0..60).for_each(|_| voice.hear(0.8, 0.02));
+        let mut island = Isle {
+            x: 10.0,
+            y: 6.0,
+            w: 100.0,
+            h: 26.0,
+            radius: 13.0,
+            shown: 1.0,
+            words: 1.0,
+            voice,
+            glow: 1.0,
+            color: [156, 203, 255],
+            caption: CaptionColors {
+                text_color: Some([255, 221, 153]),
+                background: Some([20, 43, 72]),
+            },
+            ..Isle::default()
+        };
+        // Two pixels of a previously rendered glyph, one fully covered and
+        // one half covered. No new font layout is needed to recolour it.
+        let words = Bitmap {
+            w: 2,
+            h: 1,
+            px: vec![247, 244, 242, 255, 124, 122, 121, 128],
+        };
+        let mut b = Bitmap::default();
+        let draw = |b: &mut Bitmap, i: &Isle| isle(b, 1.0, [4, 4], [112, 30], i, &words, [58, 28]);
+        draw(&mut b, &island);
+        assert_eq!(at(&b, 54.0, 24.0), [153, 221, 255, 255]);
+        assert_eq!(at(&b, 55.0, 24.0), [113, 132, 138, 255]);
+        assert_eq!(at(&b, 56.0, 24.0), [72, 43, 20, 255]);
+        island.caption.text_color = None;
+        draw(&mut b, &island);
+        assert_eq!(at(&b, 54.0, 24.0), [247, 244, 242, 255]);
+        assert_eq!(at(&b, 56.0, 24.0), [72, 43, 20, 255]);
+        island.caption.background = None;
+        draw(&mut b, &island);
+        assert!(at(&b, 56.0, 24.0)[0] > 100, "original voice glow");
     }
 
     #[test]

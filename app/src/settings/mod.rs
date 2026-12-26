@@ -5,8 +5,10 @@ mod pages;
 use std::path::Path;
 
 use kotodama_app_core::settings::{
-    AppSettings, Error, Mouse, Overlay, Screen, Settings, Value, remote_model,
+    AppSettings, Error, MAX_BUDGET_MINUTES, MAX_BUDGET_TOKENS, Mouse, Overlay, Screen, Settings,
+    Value, remote_model_with_base, valid_api_model,
 };
+use kotodama_proto::{ActionSpeed, ModelSpeed};
 use nsh_core::desktop::Shortcut;
 use nsh_core::element::desktop;
 use nsh_core::prelude::*;
@@ -18,10 +20,31 @@ pub enum Page {
     #[default]
     General,
     Model,
+    Collaboration,
     Devices,
     Control,
     Permissions,
     Advanced,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Connection {
+    #[default]
+    Mock,
+    Direct,
+    WebSocket,
+    Local,
+}
+
+impl Connection {
+    fn from_model(model: &str) -> Self {
+        match model {
+            "mock" => Self::Mock,
+            "direct" => Self::Direct,
+            "local" => Self::Local,
+            _ => Self::WebSocket,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,7 +61,18 @@ struct Draft {
     border: f32,
     glide: bool,
     reduce_motion: bool,
-    model: String,
+    connection: Connection,
+    websocket: String,
+    api_base: String,
+    api_model: String,
+    instructions: String,
+    action_speed: ActionSpeed,
+    model_speed: ModelSpeed,
+    teaching: bool,
+    // Preserve incomplete input while typing. Only integers go to the file.
+    budget_minutes: String,
+    budget_tokens: String,
+    budget_checkpoints: bool,
     screen: Screen,
     mic: bool,
     speaker: bool,
@@ -65,7 +99,7 @@ impl Files {
 
     fn save(&mut self, next: &Draft) -> Result<(), Error> {
         let old = self.draft();
-        let shared = next.shared_edits(&old);
+        let shared = next.shared_edits(&old)?;
         let app = next.app_edits(&old);
         if !shared.is_empty() {
             if !app.is_empty() {
@@ -83,6 +117,7 @@ impl Files {
         let p = self.app.preferences();
         let c = self.shared.client();
         let g = self.shared.gateway();
+        let connection = Connection::from_model(&g.model);
         Draft {
             hotkey: p.hotkey.clone(),
             show_input: p.show_input,
@@ -90,7 +125,21 @@ impl Files {
             border: c.look.border,
             glide: c.look.glide,
             reduce_motion: c.look.reduce_motion,
-            model: g.model.clone(),
+            connection,
+            websocket: if connection == Connection::WebSocket {
+                g.model.clone()
+            } else {
+                "ws://localhost:9000".into()
+            },
+            api_base: g.api_base.clone(),
+            api_model: g.api_model.clone(),
+            instructions: c.instructions.clone().unwrap_or_default(),
+            action_speed: c.action_speed,
+            model_speed: g.model_speed,
+            teaching: g.teaching,
+            budget_minutes: g.budget_minutes.to_string(),
+            budget_tokens: g.budget_tokens.to_string(),
+            budget_checkpoints: g.budget_checkpoints,
             screen: c.screen,
             mic: c.mic,
             speaker: c.speaker,
@@ -115,10 +164,49 @@ fn describe(e: &Error) -> String {
 
 type Edits = Vec<(&'static str, Value)>;
 
+// TOML integers are signed; both gateway limits are nonnegative.
+fn allowance(input: &str, max: u64) -> Option<i64> {
+    let value = input.parse::<u64>().ok()?;
+    if input.starts_with('+') || value > max {
+        return None;
+    }
+    i64::try_from(value).ok()
+}
+
 impl Draft {
+    fn model(&self) -> &str {
+        match self.connection {
+            Connection::Mock => "mock",
+            Connection::Local => "local",
+            Connection::Direct => "direct",
+            Connection::WebSocket => &self.websocket,
+        }
+    }
+
+    fn remote(&self) -> Result<bool, Error> {
+        if Connection::from_model(self.model()) != self.connection {
+            return Err(Error::Settings("请填写完整的 ws:// 或 wss:// 模型地址"));
+        }
+        remote_model_with_base(self.model(), &self.api_base)
+    }
+
+    fn minutes(&self) -> Result<i64, Error> {
+        allowance(&self.budget_minutes, u64::from(MAX_BUDGET_MINUTES))
+            .ok_or(Error::Settings("请输入 0 到 1440 之间的整数分钟"))
+    }
+
+    fn tokens(&self) -> Result<i64, Error> {
+        allowance(&self.budget_tokens, MAX_BUDGET_TOKENS)
+            .ok_or(Error::Settings("请输入 0 到 10 亿之间的整数 Token 数"))
+    }
+
     fn invalid(&self) -> Option<Page> {
-        if remote_model(&self.model).is_err() {
+        if self.remote().is_err()
+            || self.connection == Connection::Direct && !valid_api_model(&self.api_model)
+        {
             Some(Page::Model)
+        } else if self.minutes().is_err() || self.tokens().is_err() {
+            Some(Page::Collaboration)
         } else if self.overlay == Overlay::On && self.screen == Screen::Synthetic {
             Some(Page::General)
         } else {
@@ -126,7 +214,7 @@ impl Draft {
         }
     }
 
-    fn shared_edits(&self, old: &Self) -> Edits {
+    fn shared_edits(&self, old: &Self) -> Result<Edits, Error> {
         let mut edits = Vec::new();
         let overlay = match self.overlay {
             Overlay::Auto => "auto",
@@ -155,8 +243,44 @@ impl Draft {
         if self.border != old.border {
             edits.push(("client.look.border", f64::from(self.border).into()));
         }
-        if self.model != old.model {
-            edits.push(("gateway.model", self.model.clone().into()));
+        if self.connection != old.connection || self.model() != old.model() {
+            self.remote()?;
+            edits.push(("gateway.model", self.model().into()));
+        }
+        // Keep inactive fields in the editor while trying another connection.
+        // Incomplete addresses and private text in them must never be saved.
+        if self.connection == Connection::Direct {
+            if self.api_base != old.api_base {
+                edits.push(("gateway.api_base", self.api_base.as_str().into()));
+            }
+            if self.api_model != old.api_model {
+                edits.push(("gateway.api_model", self.api_model.as_str().into()));
+            }
+        }
+        if self.instructions != old.instructions {
+            edits.push(("client.instructions", self.instructions.as_str().into()));
+        }
+        if self.action_speed != old.action_speed {
+            let speed = match self.action_speed {
+                ActionSpeed::Deliberate => "deliberate",
+                ActionSpeed::Balanced => "balanced",
+                ActionSpeed::Fast => "fast",
+            };
+            edits.push(("client.action_speed", speed.into()));
+        }
+        if self.model_speed != old.model_speed {
+            let speed = match self.model_speed {
+                ModelSpeed::Fast => "fast",
+                ModelSpeed::Balanced => "balanced",
+                ModelSpeed::Thorough => "thorough",
+            };
+            edits.push(("gateway.model_speed", speed.into()));
+        }
+        if self.budget_minutes != old.budget_minutes {
+            edits.push(("gateway.budget_minutes", self.minutes()?.into()));
+        }
+        if self.budget_tokens != old.budget_tokens {
+            edits.push(("gateway.budget_tokens", self.tokens()?.into()));
         }
         for (key, before, after) in [
             ("client.look.glide", old.glide, self.glide),
@@ -168,6 +292,12 @@ impl Draft {
             ("client.mic", old.mic, self.mic),
             ("client.speaker", old.speaker, self.speaker),
             ("gateway.barge_in", old.barge_in, self.barge_in),
+            ("gateway.teaching", old.teaching, self.teaching),
+            (
+                "gateway.budget_checkpoints",
+                old.budget_checkpoints,
+                self.budget_checkpoints,
+            ),
             ("client.live", old.live, self.live),
             ("client.kill_switch", old.kill_switch, self.kill_switch),
         ] {
@@ -175,7 +305,7 @@ impl Draft {
                 edits.push((key, after.into()));
             }
         }
-        edits
+        Ok(edits)
     }
 
     fn app_edits(&self, old: &Self) -> Edits {
@@ -196,6 +326,19 @@ impl Draft {
                 $(if old.$field != edited.$field { self.$field = edited.$field; })*
             };
         }
+        if old.connection != edited.connection
+            || old.model() != edited.model()
+            || edited.connection == Connection::Direct
+                && (old.api_base != edited.api_base || old.api_model != edited.api_model)
+        {
+            self.connection = edited.connection;
+            if edited.connection == Connection::WebSocket {
+                self.websocket = edited.websocket;
+            }
+        }
+        if edited.connection == Connection::Direct {
+            keep!(api_base, api_model);
+        }
         keep!(
             hotkey,
             show_input,
@@ -203,7 +346,13 @@ impl Draft {
             border,
             glide,
             reduce_motion,
-            model,
+            instructions,
+            action_speed,
+            model_speed,
+            teaching,
+            budget_minutes,
+            budget_tokens,
+            budget_checkpoints,
             screen,
             mic,
             speaker,
@@ -212,6 +361,34 @@ impl Draft {
             mouse,
             kill_switch
         );
+    }
+}
+
+// Native focus only scrolls the input. Reveal its inline explanation too.
+#[derive(Clone, Copy)]
+struct FieldTarget {
+    control: ElementRef,
+    block: ElementRef,
+}
+
+impl FieldTarget {
+    fn new() -> Self {
+        Self {
+            control: element_ref(),
+            block: element_ref(),
+        }
+    }
+
+    fn focus(self) {
+        // The page may still be mounting when save came from another tab.
+        after_answer(move || {
+            self.control.focus();
+            self.block.reveal(
+                RevealOptions::default()
+                    .vertical(ScrollAlignment::Nearest)
+                    .animated(false),
+            );
+        });
     }
 }
 
@@ -229,6 +406,11 @@ pub struct Form {
     login: Signal<Option<bool>>,
     active: Stored<String>,
     key_error: Signal<Option<String>>,
+    model_address: FieldTarget,
+    model_name: FieldTarget,
+    minutes_input: FieldTarget,
+    tokens_input: FieldTarget,
+    overlay_choice: FieldTarget,
 }
 
 impl Form {
@@ -246,6 +428,11 @@ impl Form {
             login: signal(None),
             active: stored(String::new()),
             key_error: signal(None),
+            model_address: FieldTarget::new(),
+            model_name: FieldTarget::new(),
+            minutes_input: FieldTarget::new(),
+            tokens_input: FieldTarget::new(),
+            overlay_choice: FieldTarget::new(),
         }
     }
 
@@ -258,7 +445,15 @@ impl Form {
     }
 
     fn dirty(self) -> bool {
-        self.draft.with(|d| self.saved.with(|s| s != d))
+        self.draft.with(|d| {
+            self.saved.with(|s| {
+                // Avoid copying a long instruction into TOML on every keystroke.
+                d.instructions != s.instructions
+                    || d.connection != s.connection
+                    || !d.app_edits(s).is_empty()
+                    || !d.shared_edits(s).is_ok_and(|edits| edits.is_empty())
+            })
+        })
     }
 
     /// Takes effect at once, and stays if the file can be written.
@@ -397,15 +592,31 @@ impl Form {
             && self.warning.get().is_none()
     }
 
-    fn save(self, ui: Ui) {
+    fn draft_for_save(self) -> Option<Draft> {
         if !self.can_save() {
-            return;
+            return None;
         }
         let d = self.draft.get();
-        if let Some(page) = d.invalid() {
-            self.page.set(page);
+        let Some(page) = d.invalid() else {
+            return Some(d);
+        };
+        self.page.set(page);
+        let target = match page {
+            Page::Model if d.remote().is_err() => self.model_address,
+            Page::Model => self.model_name,
+            Page::Collaboration if d.minutes().is_err() => self.minutes_input,
+            Page::Collaboration => self.tokens_input,
+            Page::General => self.overlay_choice,
+            _ => return None,
+        };
+        target.focus();
+        None
+    }
+
+    fn save(self, ui: Ui) {
+        let Some(d) = self.draft_for_save() else {
             return;
-        }
+        };
         self.message.set(None);
         self.busy.set(true);
         self.owner.run(|| {
@@ -423,12 +634,19 @@ impl Form {
                         (result, files.draft())
                     });
                     // Each file is atomic. If the second failed, keep its edits pending.
-                    if !saved.shared_edits(&before).is_empty() {
+                    if saved
+                        .shared_edits(&before)
+                        .is_ok_and(|edits| !edits.is_empty())
+                    {
                         ui.confirm.set(None);
                         ui.restart_needed.set(ui.controls.get().running);
                     }
-                    self.saved.set(saved);
                     ok = result.is_ok();
+                    if ok && self.draft.with(|current| *current == d) {
+                        // Refresh inactive provider fields and normalize e.g. "005" to "5".
+                        self.draft.set(saved.clone());
+                    }
+                    self.saved.set(saved);
                     self.message.set(result.err().map(|e| describe(&e)));
                 } else {
                     self.page.set(Page::General);
@@ -489,7 +707,7 @@ mod tests {
         fs::write(&app, "hotkey=''\n# keep\n").unwrap();
         let mut files = Files::load(&path).unwrap();
         let old = files.draft();
-        assert!(old.app_edits(&old).is_empty() && old.shared_edits(&old).is_empty());
+        assert!(old.app_edits(&old).is_empty() && old.shared_edits(&old).unwrap().is_empty());
         let mut next = old.clone();
         next.show_input = false;
         next.glide = false;
@@ -516,18 +734,199 @@ mod tests {
         let mut files = Files::load(&path).unwrap();
         let old = files.draft();
         let mut edited = old.clone();
-        edited.model = "ws://localhost:8732".into();
+        edited.connection = Connection::WebSocket;
+        edited.websocket = "ws://localhost:8732".into();
         edited.hotkey = "Ctrl+Shift+K".into();
         let external = "[client]\nmic=true\n# external\n";
         fs::write(&path, external).unwrap();
-        let err = files.shared.save(&edited.shared_edits(&old)).unwrap_err();
+        let err = files.save(&edited).unwrap_err();
         assert!(describe(&err).contains("文件已被别处修改"));
         assert_eq!(fs::read_to_string(&path).unwrap(), external);
         let mut now = Files::load(&path).unwrap().draft();
         now.merge(&old, edited);
         assert!(now.mic);
-        assert_eq!(now.model, "ws://localhost:8732");
+        assert_eq!(now.model(), "ws://localhost:8732");
         assert_eq!(now.hotkey, "Ctrl+Shift+K");
+    }
+
+    #[test]
+    fn collaboration_draft_survives_conflict_reload_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let mut files = Files::load(&path).unwrap();
+        let old = files.draft();
+        assert_eq!(old.api_base, "http://127.0.0.1:11434/v1");
+        assert_eq!(old.api_model, "qwen3-vl:8b");
+        let mut edited = old.clone();
+        edited.connection = Connection::Direct;
+        edited.api_base = "https://example.test:8443/private/v1".into();
+        edited.api_model = "my/vision".into();
+        edited.instructions = "请先解释。\n\n保留 \"引号\"。".into();
+        edited.action_speed = ActionSpeed::Deliberate;
+        edited.model_speed = ModelSpeed::Thorough;
+        edited.teaching = true;
+        edited.budget_minutes = "1440".into();
+        edited.budget_tokens = "1000000000".into();
+        assert!(edited.invalid().is_none());
+        let external = "# keep\n[client]\nmic = true\n[gateway]\nbarge_in = false\n";
+        fs::write(&path, external).unwrap();
+        assert!(matches!(files.save(&edited), Err(Error::Conflict)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        let mut reloaded = Files::load(&path).unwrap();
+        let mut merged = reloaded.draft();
+        merged.merge(&old, edited.clone());
+        edited.mic = true;
+        edited.barge_in = false;
+        assert!(merged == edited);
+        reloaded.save(&merged).unwrap();
+        let mut saved = Files::load(&path).unwrap();
+        assert!(saved.draft() == merged);
+        assert!(saved.shared.remote_model());
+        assert_eq!(saved.shared.model_endpoint(), merged.api_base);
+        assert_eq!(
+            Safety::from_file(&saved.shared).remote.as_deref(),
+            Some("https://example.test:8443")
+        );
+        assert!(!dir.path().join("app.toml").exists());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# keep\n"));
+        assert!(!text.contains("api_key") && !text.contains("KOTODAMA_API_KEY"));
+
+        merged.instructions.clear();
+        merged.action_speed = ActionSpeed::Fast;
+        merged.model_speed = ModelSpeed::Fast;
+        merged.teaching = false;
+        merged.budget_minutes = "0".into();
+        merged.budget_tokens = "0".into();
+        saved.save(&merged).unwrap();
+        assert!(Files::load(&path).unwrap().draft() == merged);
+        merged.action_speed = ActionSpeed::Balanced;
+        merged.model_speed = ModelSpeed::Balanced;
+        saved.save(&merged).unwrap();
+        assert!(Files::load(&path).unwrap().draft() == merged);
+    }
+
+    #[test]
+    fn budget_checkpoints_are_opt_in_and_survive_conflict_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let original = "[gateway]\nbudget_minutes = 20 # keep\nbudget_tokens = 0\n";
+        fs::write(&path, original).unwrap();
+        let mut files = Files::load(&path).unwrap();
+        let mut draft = files.draft();
+        assert!(!draft.budget_checkpoints);
+        draft.budget_tokens = "6000".into();
+        files.save(&draft).unwrap();
+        let unchanged = original.replace("tokens = 0", "tokens = 6000");
+        assert_eq!(fs::read_to_string(&path).unwrap(), unchanged);
+
+        let old = files.draft();
+        draft.budget_checkpoints = true;
+        let edits = draft.shared_edits(&old).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, "gateway.budget_checkpoints");
+        let external = unchanged.replace("minutes = 20", "minutes = 30");
+        fs::write(&path, &external).unwrap();
+        assert!(matches!(files.save(&draft), Err(Error::Conflict)));
+        let mut files = Files::load(&path).unwrap();
+        let mut merged = files.draft();
+        merged.merge(&old, draft);
+        assert!(merged.budget_checkpoints);
+        assert_eq!(merged.budget_minutes, "30");
+        files.save(&merged).unwrap();
+        let mut saved = Files::load(&path).unwrap();
+        assert!(saved.draft() == merged);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("budget_checkpoints = true") && text.contains("# keep"));
+
+        merged.budget_checkpoints = false;
+        saved.save(&merged).unwrap();
+        assert!(Files::load(&path).unwrap().draft() == merged);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            text.replace("budget_checkpoints = true", "budget_checkpoints = false")
+        );
+    }
+
+    #[test]
+    fn switching_to_local_ocr_preserves_saved_direct_settings_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let original = "[gateway]\nmodel = 'direct' # selected\napi_base = 'https://example.test/v1'\napi_model = 'saved-vision'\n";
+        fs::write(&path, original).unwrap();
+        let mut files = Files::load(&path).unwrap();
+        let old = files.draft();
+        assert!(files.shared.remote_model());
+        let mut edited = old.clone();
+        edited.connection = Connection::Local;
+        edited.api_base.clear();
+        edited.api_model.clear();
+        assert!(edited.invalid().is_none());
+        assert!(!edited.remote().unwrap());
+        assert_eq!(edited.shared_edits(&old).unwrap().len(), 1);
+
+        let external = original.replace("saved-vision", "new-vision");
+        fs::write(&path, &external).unwrap();
+        assert!(matches!(files.save(&edited), Err(Error::Conflict)));
+        let mut reloaded = Files::load(&path).unwrap();
+        let mut merged = reloaded.draft();
+        merged.merge(&old, edited);
+        reloaded.save(&merged).unwrap();
+        let saved = Files::load(&path).unwrap();
+        let local = saved.draft();
+        assert!(local.connection == Connection::Local);
+        assert_eq!(local.model(), "local");
+        assert_eq!(local.api_model, "new-vision");
+        assert_eq!(local.api_base, old.api_base);
+        assert_eq!(local.websocket, "ws://localhost:9000");
+        assert!(Safety::from_file(&saved.shared).remote.is_none());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with(external.split_once(" # selected").unwrap().1));
+        assert!(text.contains(" # selected"));
+        assert!(!dir.path().join("app.toml").exists());
+    }
+
+    #[test]
+    fn validate_only_the_selected_connection_and_never_save_inactive_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let mut files = Files::load(&path).unwrap();
+        let old = files.draft();
+        let mut d = old.clone();
+        d.connection = Connection::Direct;
+        d.api_model.clear();
+        assert!(d.invalid() == Some(Page::Model));
+        d.api_model = old.api_model.clone();
+        d.api_base = "https://remote.test/v1?key=private".into();
+        assert!(d.invalid() == Some(Page::Model));
+        assert!(files.save(&d).is_err());
+        assert!(!path.exists());
+        d.connection = Connection::Mock;
+        assert!(d.shared_edits(&old).unwrap().is_empty());
+        d.connection = Connection::WebSocket;
+        d.websocket = "wss://example.test/stream".into();
+        assert!(d.invalid().is_none());
+        files.save(&d).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("api_base") && !text.contains("private"));
+        assert_eq!(files.shared.model_endpoint(), d.websocket);
+        for bad in ["", "-1", "+5", "1.5", "1441", "4294967296", "5 分钟"] {
+            d.budget_minutes = bad.into();
+            assert!(d.invalid() == Some(Page::Collaboration));
+            assert!(files.save(&d).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        d.budget_minutes = "005".into();
+        for bad in ["", "-1", "+5", "1.5", "1000000001", "18446744073709551616"] {
+            d.budget_tokens = bad.into();
+            assert!(d.invalid() == Some(Page::Collaboration));
+            assert!(files.save(&d).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        d.budget_tokens = "010000".into();
+        files.save(&d).unwrap();
+        assert_eq!(files.draft().budget_minutes, "5");
+        assert_eq!(files.draft().budget_tokens, "10000");
     }
 
     #[test]
@@ -554,15 +953,21 @@ mod tests {
             "ws:///missing",
             "ws://host:abc",
             "wss://host/private key",
+            "direct",
+            "mock",
+            "local",
         ] {
             let d = Draft {
-                model: address.into(),
+                connection: Connection::WebSocket,
+                websocket: address.into(),
+                budget_minutes: "0".into(),
                 ..Default::default()
             };
             assert!(d.invalid() == Some(Page::Model));
         }
         let d = Draft {
-            model: "mock".into(),
+            budget_minutes: "0".into(),
+            budget_tokens: "0".into(),
             overlay: Overlay::On,
             ..Default::default()
         };

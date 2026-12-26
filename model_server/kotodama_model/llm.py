@@ -18,6 +18,8 @@ import base64
 import logging
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import urlsplit
 
@@ -35,6 +37,57 @@ _KEYS = {
 # They refuse any temperature but their own.
 _OWN_TEMPERATURE = re.compile(r"kimi-?k(?:2\.[5-9]|[3-9])|gpt-?[5-9]|(?:^|/)o\d", re.I)
 _RETRIED = {408, 429, 500, 502, 503, 504, 529}
+_SPEED: ContextVar[str | Callable[[], str]] = ContextVar("model_speed", default="balanced")
+_EFFORT = {"fast": "low", "thorough": "high"}
+_USAGE: ContextVar[Callable[[int], Awaitable[None]] | None] = ContextVar("report_usage", default=None)
+
+
+@contextmanager
+def model_speed(preference: str | Callable[[], str]):
+    """Scope a speed preference to this task and child tasks, even with a shared Model.
+
+    Use ``with model_speed(lambda: self.model_speed)`` around work to pick up live changes
+    on the next request. Balanced preserves the model's configured effort, including omission.
+    """
+    token = _SPEED.set(preference)
+    try:
+        yield
+    finally:
+        _SPEED.reset(token)
+
+
+@contextmanager
+def report_usage(async_callback: Callable[[int], Awaitable[None]]):
+    """Await the callback once per billable response in this task and its child tasks.
+
+    Only provider-reported counts are used. A truncated reply can still consume tokens.
+    """
+    token = _USAGE.set(async_callback)
+    try:
+        yield
+    finally:
+        _USAGE.reset(token)
+
+
+def _total_tokens(answer: dict) -> int | None:
+    """Read a single exact count representable by the protocol's u64 TokenUsage delta."""
+    def valid(n: Any) -> bool:
+        return type(n) is int and 0 <= n < 2**64
+
+    usage = answer.get("usage")
+    if isinstance(usage, dict):
+        total = usage.get("total_tokens")
+        if valid(total):
+            return total
+        inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
+        if valid(inputs) and valid(outputs) and valid(inputs + outputs):
+            return inputs + outputs
+    metadata = answer.get("usageMetadata")
+    if isinstance(metadata, dict):
+        total = metadata.get("totalTokenCount")
+        if valid(total):
+            return total
+    return None
 
 
 class ApiError(Exception):
@@ -117,6 +170,7 @@ class Model:
         self.pixel_coords = uses_pixels(model) if pixel_coords is None else pixel_coords
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        self._unsupported_efforts: set[tuple[str, str, bool]] = set()
         self._tools = tools
         self._by_api = tools not in ("prompt", "none")
         self._tool = tool(self.pixel_coords, extras)
@@ -142,16 +196,62 @@ class Model:
         }[self.api]
         return self._base + path
 
-    async def __call__(self, images: list[bytes], prompt: str) -> Reply:
+    async def _send(self, body: dict, speed: str | None) -> tuple[int, Any]:
+        # Account before parsing, including when a tool call is truncated or unusable.
+        status, answer = await self._send_with_effort(body, speed)
+        callback = _USAGE.get()
+        if (callback is not None and 200 <= status < 300 and isinstance(answer, dict)
+                and not answer.get("error")
+                and answer.get("status") not in ("failed", "cancelled", "queued", "in_progress")):
+            total = _total_tokens(answer)
+            if total:
+                await callback(total)
+        return status, answer
+
+    async def _send_with_effort(self, body: dict, speed: str | None) -> tuple[int, Any]:
+        """Apply effort to this request only. Retry rejected preferences with the configured default."""
+        api, url = self.api, self.url
+        value = _SPEED.get() if speed is None else speed
+        effort = _EFFORT.get(value() if callable(value) else value)
+
+        def request(level: str | None) -> dict:
+            if not level:
+                return body
+            if api == "chat":
+                return {**body, "reasoning_effort": level}
+            if api == "responses":
+                return {**body, "reasoning": {"effort": level}}
+            if api == "anthropic":
+                return {**body, "output_config": {"effort": level}}
+            config = {**body["generationConfig"], "thinkingConfig": {"thinkingLevel": level}}
+            return {**body, "generationConfig": config}
+
+        if effort and effort != self.reasoning_effort:
+            key = (api, effort, "tools" in body)
+            if key not in self._unsupported_efforts:
+                status, answer = await self._post(url, self._headers, request(effort))
+                if status not in (400, 422) or not re.search(
+                    r"reasoning|effort|output_config|thinking[_ ]?(?:config|level)", str(answer), re.I
+                ):
+                    return status, answer
+                # Only remember an incompatibility if the same request succeeds without the hint.
+                status, answer = await self._post(url, self._headers, request(self.reasoning_effort))
+                if status < 300 and isinstance(answer, dict) and not answer.get("error"):
+                    self._unsupported_efforts.add(key)
+                return status, answer
+        return await self._post(url, self._headers, request(self.reasoning_effort))
+
+    async def __call__(self, images: list[bytes], prompt: str, *, model_speed: str | None = None) -> Reply:
         while True:
+            api = self.api
             by_api = self._by_api
             text = prompt if by_api or self._tools == "none" else f"{tool_prompt(self._tool)}\n\n{prompt}"
-            body = getattr(self, f"_{self.api}_body")([base64.b64encode(i).decode() for i in images], text)
+            body = getattr(self, f"_{api}_body")([base64.b64encode(i).decode() for i in images], text)
             if by_api:
                 body["tools"] = self._tool_param()
-            status, answer = await self._post(self.url, self._headers, body)
+            status, answer = await self._send(body, model_speed)
             if status < 300 and isinstance(answer, dict) and not answer.get("error"):
-                text, calls, complete = getattr(self, f"_read_{self.api}")(answer)
+                text, calls, complete = getattr(self, f"_read_{api}")(answer)
                 if self._tools == "none":
                     return Reply(text)
                 return parse_reply(text, calls, complete=complete)
@@ -160,7 +260,7 @@ class Model:
             if status not in (400, 422) or not self._adapt(message.lower(), body):
                 raise ApiError(status, message)
 
-    async def guide_turn(self, images, prompt, functions=(), history=()):
+    async def guide_turn(self, images, prompt, functions=(), history=(), *, model_speed: str | None = None):
         """Text reviews and native OpenAI calls share transport, never the GUI tool parser."""
         original_api = self.api
         while True:
@@ -179,7 +279,7 @@ class Model:
                 else:
                     raise ValueError("native workspace calls require Chat Completions or Responses")
                 body["tool_choice"] = "required"
-            status, answer = await self._post(self.url, self._headers, body)
+            status, answer = await self._send(body, model_speed)
             if status < 300 and isinstance(answer, dict) and not answer.get("error"):
                 if not functions:
                     text, _, complete = getattr(self, f"_read_{api}")(answer)
@@ -243,8 +343,6 @@ class Model:
         }
         if self._temperature:
             body["temperature"] = 0
-        if self.reasoning_effort:
-            body["reasoning_effort"] = self.reasoning_effort
         return body
 
     @staticmethod
@@ -262,8 +360,6 @@ class Model:
             "max_output_tokens": self.max_tokens,
             "store": False,
         }
-        if self.reasoning_effort:
-            body["reasoning"] = {"effort": self.reasoning_effort}
         return body
 
     @staticmethod
@@ -285,8 +381,6 @@ class Model:
             "messages": [{"role": "user", "content": [*content, {"type": "text", "text": text}]}],
             "max_tokens": self.max_tokens,
         }
-        if self.reasoning_effort:
-            body["output_config"] = {"effort": self.reasoning_effort}
         return body
 
     @staticmethod
@@ -299,8 +393,6 @@ class Model:
     def _gemini_body(self, images: list[str], text: str) -> dict:
         parts: list = [{"inlineData": {"mimeType": "image/jpeg", "data": i}} for i in images]
         config: dict = {"maxOutputTokens": self.max_tokens}
-        if self.reasoning_effort:
-            config["thinkingConfig"] = {"thinkingLevel": self.reasoning_effort}
         return {"contents": [{"role": "user", "parts": [*parts, {"text": text}]}], "generationConfig": config}
 
     @staticmethod

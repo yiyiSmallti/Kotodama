@@ -47,6 +47,8 @@ impl Programs {
 enum Request {
     Start(Mode),
     Send(Command),
+    Continue { id: u64, listen: bool },
+    FinishMicResume { id: u64, allowed: bool },
 }
 
 /// The last handle closes the command channel, including during startup or backoff.
@@ -95,7 +97,38 @@ impl Session {
     }
 
     pub fn send(&self, command: Command) {
-        let _ = self.requests.send(Request::Send(command));
+        let mut state = self.state.lock().unwrap();
+        if matches!(command, Command::ContinueBudget) {
+            self.continue_budget(&state, false);
+        } else if state.accepts(&command) {
+            // Stop must also defeat a permission reply already in the
+            // worker's queue. The worker publishes the resulting snapshot.
+            if state.resume_mic
+                && matches!(
+                    command,
+                    Command::Stop | Command::Quit | Command::Listen { on: false }
+                )
+            {
+                Arc::make_mut(&mut state).cancel_mic_resume();
+            }
+            let _ = self.requests.send(Request::Send(command));
+        }
+    }
+
+    /// Bind the request to the pause the user saw. Both paths send exactly
+    /// the same ContinueBudget command to the client.
+    pub fn continue_budget(&self, paused: &State, listen: bool) {
+        if paused.accepts(&Command::ContinueBudget) && (!listen || paused.can_listen()) {
+            let _ = self.requests.send(Request::Continue {
+                id: paused.resume_id,
+                listen,
+            });
+        }
+    }
+
+    /// Return the UI's live permission check for this specific unpause.
+    pub fn finish_mic_resume(&self, id: u64, allowed: bool) {
+        let _ = self.requests.send(Request::FinishMicResume { id, allowed });
     }
 }
 
@@ -143,8 +176,12 @@ impl Worker {
                     self.update(|s| s.end(None));
                     return;
                 }
+                // Reconnecting starts a new allowance. Never do that on behalf
+                // of someone who has yet to decide whether to continue.
                 Err(Failure::Lost(reason))
-                    if retry < RETRIES && (connected.is_some() || retry > 0) =>
+                    if retry < RETRIES
+                        && (connected.is_some() || retry > 0)
+                        && !self.state.lock().unwrap().budget_paused() =>
                 {
                     reason
                 }
@@ -182,6 +219,12 @@ impl Worker {
     ) -> Result<(), Failure> {
         let settings = Settings::for_session(&self.config)
             .map_err(|e| Failure::Fatal(format!("configuration: {e}")))?;
+        self.update(|s| {
+            s.teaching = settings.gateway().teaching;
+            s.model_speed = settings.gateway().model_speed;
+            s.extension_minutes = settings.gateway().budget_minutes;
+            s.extension_tokens = settings.gateway().budget_tokens;
+        });
         let secrets = Secrets::new(&settings)?;
         let (tx, mut rx) = channel::channel(64);
         let mut gateway = Program::new(&self.programs.gateway);
@@ -255,8 +298,8 @@ impl Worker {
                     match request {
                         None | Some(Request::Send(Command::Quit)) => return Ok(None),
                         Some(Request::Start(_)) => {}
-                        Some(Request::Send(cmd)) if connected.is_some() => self.write(client.as_mut().unwrap(), cmd).await?,
-                        Some(Request::Send(cmd @ Command::Say { .. })) => pending.push(cmd),
+                        Some(request) if connected.is_some() => self.write(client.as_mut().unwrap(), request).await?,
+                        Some(request @ Request::Send(Command::Say { .. })) => pending.push(request),
                         _ => {}
                     }
                     continue;
@@ -327,16 +370,55 @@ impl Worker {
         });
     }
 
-    async fn write(&self, child: &mut Child, command: Command) -> Result<(), Failure> {
+    async fn write(&self, child: &mut Child, request: Request) -> Result<(), Failure> {
+        self.write_to(child.stdin.as_mut().unwrap(), request).await
+    }
+
+    async fn write_to(
+        &self,
+        input: &mut (impl tokio::io::AsyncWrite + Unpin),
+        request: Request,
+    ) -> Result<(), Failure> {
+        let (command, resume_mic) = match request {
+            Request::Start(_) => return Ok(()),
+            Request::Send(command) => (command, false),
+            Request::Continue { id, listen } => {
+                let s = self.state.lock().unwrap();
+                if s.resume_id != id || (listen && !s.can_listen()) {
+                    return Ok(());
+                }
+                (Command::ContinueBudget, listen)
+            }
+            Request::FinishMicResume { id, allowed } => {
+                if self.state.lock().unwrap().mic_resume_ready() != Some(id) {
+                    return Ok(());
+                }
+                if !allowed {
+                    self.update(State::cancel_mic_resume);
+                    return Ok(());
+                }
+                (Command::Listen { on: true }, false)
+            }
+        };
+        if !self.state.lock().unwrap().accepts(&command) {
+            return Ok(());
+        }
         let mut line = serde_json::to_vec(&command).unwrap();
         line.push(b'\n');
-        let input = child.stdin.as_mut().unwrap();
         timeout(Duration::from_secs(1), input.write_all(&line))
             .await
             .map_err(|_| Failure::Lost("client isn't reading commands".into()))?
             .map_err(|e| Failure::Lost(format!("writing to client: {e}")))?;
-        if let Command::Say { text } = command {
-            self.update(|s| s.said(text));
+        match command {
+            Command::Say { text } => self.update(|s| s.said(text)),
+            Command::ContinueBudget => self.update(|s| {
+                s.continuing = true;
+                s.resume_mic = resume_mic;
+            }),
+            Command::Stop | Command::Listen { .. } | Command::Quit => {
+                self.update(State::cancel_mic_resume)
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -371,10 +453,10 @@ impl Secrets {
             .map_err(|e| Failure::Fatal(format!("OS random source: {e}")))?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let (mut redact, mut passwords) = (Vec::new(), Vec::new());
-        // There is no separate API key field. URLs can contain credentials.
-        for address in [&settings.gateway().model, &settings.client().gateway] {
+        // The direct endpoint and WebSocket URLs can both contain private paths.
+        for address in [settings.model_endpoint(), &settings.client().gateway] {
             if let Ok(url) = url::Url::parse(address) {
-                redact.push(address.clone());
+                redact.push(address.to_owned());
                 redact.push(url.as_str().into());
                 redact.push(url.username().into());
                 if url.path() != "/" {
@@ -386,6 +468,9 @@ impl Secrets {
                 redact.retain(|part| part.len() >= 6);
                 passwords.extend(url.password().map(String::from));
             }
+        }
+        if settings.gateway().model == "direct" {
+            redact.extend(env::var("KOTODAMA_API_KEY").ok());
         }
         redact.append(&mut passwords);
         redact.retain(|part| !part.is_empty());
@@ -421,6 +506,11 @@ fn spawn(
 ) -> Result<Child, Failure> {
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+    if who == CLIENT {
+        // Only the gateway needs the direct provider's credential.
+        cmd.env_remove("KOTODAMA_API_KEY");
+    }
 
     // Stdio::piped keeps the parent's write handle non-inheritable.
     let mut child = cmd
@@ -512,6 +602,255 @@ async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connected() -> (Worker, Session) {
+        let (requests, input) = channel::unbounded_channel();
+        let worker = Worker {
+            programs: Programs {
+                gateway: PathBuf::new(),
+                client: PathBuf::new(),
+            },
+            config: PathBuf::new(),
+            input,
+            changed: mpsc::sync_channel(1).0,
+            state: Default::default(),
+        };
+        let session = Session {
+            requests,
+            state: worker.state.clone(),
+        };
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Connected {
+                session_id: "s".into(),
+            }),
+        );
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Mic {
+                available: true,
+                on: true,
+            }),
+        );
+        (worker, session)
+    }
+
+    fn usage(paused: bool) -> Output {
+        Output::Event(Event::Usage {
+            elapsed_s: 30,
+            budget_s: 60,
+            actions: 1,
+            paused,
+        })
+    }
+
+    async fn flush(worker: &mut Worker) -> Vec<Command> {
+        let mut pipe = Vec::new();
+        while let Ok(request) = worker.input.try_recv() {
+            assert!(worker.write_to(&mut pipe, request).await.is_ok());
+        }
+        serde_json::Deserializer::from_slice(&pipe)
+            .into_iter::<Command>()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_client_pipe_rechecks_a_queued_draft_and_waits_for_explicit_continuation() {
+        let (worker, session) = connected();
+        let state = || worker.state.lock().unwrap().clone();
+        let draft = Command::Say {
+            text: "preserve".into(),
+        };
+        assert!(state().accepts(&draft));
+        worker.apply(CLIENT, usage(true));
+        let mut pipe = Vec::new();
+        for cmd in [
+            draft.clone(),
+            Command::Listen { on: true },
+            Command::ContinueBudget,
+            Command::ContinueBudget,
+        ] {
+            assert!(worker.write_to(&mut pipe, Request::Send(cmd)).await.is_ok());
+        }
+        assert_eq!(pipe, b"{\"type\":\"continue_budget\"}\n");
+        assert_eq!(state().sent, 0);
+        assert!(state().budget_paused() && state().continuing);
+        worker.apply(CLIENT, usage(false));
+        assert_eq!(session.snapshot().mic_resume_ready(), None);
+        assert!(!state().continuing && state().conversation.is_empty());
+        pipe.clear();
+        assert!(worker
+            .write_to(&mut pipe, Request::Send(draft.clone()))
+            .await
+            .is_ok());
+        assert_eq!(serde_json::from_slice::<Command>(&pipe).unwrap(), draft);
+        assert_eq!(state().sent, 1);
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_mic_continuation_can_listen_once_after_unpause() {
+        for listen in [false, true] {
+            let (mut worker, session) = connected();
+            worker.apply(CLIENT, usage(true));
+            let paused = session.snapshot();
+            session.continue_budget(&paused, listen);
+            // A rejected duplicate must not change the choice made by the first request.
+            session.continue_budget(&paused, !listen);
+            assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::TokenUsage {
+                    tokens: 50,
+                    budget_tokens: 100,
+                }),
+            );
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::BudgetNotice {
+                    tokens: false,
+                    percent: 60,
+                }),
+            );
+            assert_eq!(session.snapshot().mic_resume_ready(), None);
+            session.finish_mic_resume(paused.resume_id, true);
+            assert!(flush(&mut worker).await.is_empty());
+            worker.apply(CLIENT, usage(false));
+            let ready = session.snapshot();
+            assert!(!ready.mic_on);
+            assert_eq!(ready.mic_resume_ready(), listen.then_some(paused.resume_id));
+            for _ in 0..2 {
+                session.finish_mic_resume(paused.resume_id, true);
+            }
+            let sent = flush(&mut worker).await;
+            if listen {
+                assert_eq!(sent, [Command::Listen { on: true }]);
+            } else {
+                assert!(sent.is_empty());
+            }
+            assert_eq!(session.snapshot().mic_resume_ready(), None);
+            assert!(
+                !session.snapshot().mic_on,
+                "only the client reports an open mic"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_or_new_pause_rejects_both_stages_of_a_stale_mic_request() {
+        let (mut worker, session) = connected();
+        worker.apply(CLIENT, usage(true));
+        let old = session.snapshot();
+        session.continue_budget(&old, true);
+        worker.update(|s| s.starting(Mode::Live, 1));
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Connected {
+                session_id: "s".into(),
+            }),
+        );
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Mic {
+                available: true,
+                on: false,
+            }),
+        );
+        worker.apply(CLIENT, usage(true));
+        assert!(flush(&mut worker).await.is_empty());
+        session.continue_budget(&session.snapshot(), true);
+        assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+        worker.apply(CLIENT, usage(false));
+        let id = session.snapshot().mic_resume_ready().unwrap();
+        session.finish_mic_resume(id, true);
+        worker.apply(CLIENT, usage(true));
+        worker.apply(CLIENT, usage(false));
+        assert!(flush(&mut worker).await.is_empty());
+        assert_eq!(session.snapshot().mic_resume_ready(), None);
+    }
+
+    #[tokio::test]
+    async fn stop_rejection_or_lost_permission_cancels_pending_voice() {
+        for event in [
+            Event::Stopped {
+                by: kotodama_proto::app::StopBy::Escape,
+            },
+            Event::Error {
+                message: "refused".into(),
+            },
+            Event::Mic {
+                available: false,
+                on: false,
+            },
+            Event::Permission {
+                name: crate::Permission::Microphone,
+                granted: false,
+            },
+        ] {
+            let (mut worker, session) = connected();
+            worker.apply(CLIENT, usage(true));
+            let paused = session.snapshot();
+            session.continue_budget(&paused, true);
+            assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+            worker.apply(CLIENT, Output::Event(event));
+            worker.apply(CLIENT, usage(false));
+            assert_eq!(session.snapshot().mic_resume_ready(), None);
+            session.finish_mic_resume(paused.resume_id, true);
+            assert!(flush(&mut worker).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_or_refused_continuations_never_arm_the_microphone() {
+        let (mut worker, session) = connected();
+        worker.apply(CLIENT, usage(true));
+        let paused = session.snapshot();
+        session.continue_budget(&paused, true);
+        let request = worker.input.try_recv().unwrap();
+        let (mut closed, other) = tokio::io::duplex(32);
+        drop(other);
+        assert!(worker.write_to(&mut closed, request).await.is_err());
+        assert!(!session.snapshot().continuing);
+        worker.apply(CLIENT, usage(false));
+        assert_eq!(session.snapshot().mic_resume_ready(), None);
+
+        worker.apply(CLIENT, usage(true));
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Mic {
+                available: false,
+                on: false,
+            }),
+        );
+        session.continue_budget(&session.snapshot(), true);
+        assert!(flush(&mut worker).await.is_empty());
+        session.send(Command::ContinueBudget);
+        assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+        worker.apply(CLIENT, usage(false));
+        assert_eq!(session.snapshot().mic_resume_ready(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stop_or_failed_final_permission_check_wins_before_listen_is_written() {
+        for stop in [false, true] {
+            let (mut worker, session) = connected();
+            worker.apply(CLIENT, usage(true));
+            session.continue_budget(&session.snapshot(), true);
+            assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+            worker.apply(CLIENT, usage(false));
+            let id = session.snapshot().mic_resume_ready().unwrap();
+            if stop {
+                session.finish_mic_resume(id, true);
+                session.send(Command::Stop);
+            } else {
+                session.finish_mic_resume(id, false);
+            }
+            session.finish_mic_resume(id, true);
+            let sent = flush(&mut worker).await;
+            assert_eq!(sent, if stop { vec![Command::Stop] } else { vec![] });
+            assert_eq!(session.snapshot().mic_resume_ready(), None);
+        }
+    }
 
     #[test]
     fn packaged_programs_have_their_own_directory() {

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, Point};
 use crate::geometry::{Rect, StreamGeometry};
+use crate::{Annotation, ModelSpeed};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -125,6 +126,7 @@ pub const STOP_MUTED: &str = "muted";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    ContinueBudget,
     /// Optional desktop-local file and command capabilities, disabled by default.
     WorkspaceTools {
         tools: Vec<String>,
@@ -173,6 +175,35 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GatewayMsg {
+    /// Only applies to normal subtitles. Never modifies a permission surface.
+    CaptionStyle {
+        text_color: Option<[u8; 3]>,
+        background: Option<[u8; 3]>,
+    },
+    /// Optional non-blocking notice about one of the two local allowances.
+    BudgetNotice {
+        tokens: bool,
+        percent: u8,
+    },
+    /// Only the gateway, never a transcript, can confirm a mode change.
+    Preferences {
+        teaching: bool,
+        model_speed: ModelSpeed,
+    },
+    /// Provider-reported cumulative tokens and current session allowance.
+    TokenUsage {
+        tokens: u64,
+        budget_tokens: u64,
+    },
+    Annotation {
+        annotation: Annotation,
+    },
+    Usage {
+        elapsed_s: u64,
+        budget_s: u64,
+        actions: u64,
+        paused: bool,
+    },
     /// Independent of desktop actions. Never execute on the gateway or model host.
     WorkspaceCall {
         req_id: String,
@@ -253,6 +284,11 @@ pub enum GatewayMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelInput {
+    Preferences {
+        teaching: bool,
+        model_speed: ModelSpeed,
+    },
+    ResumeBudget,
     /// Optional desktop-local file and command capabilities, disabled by default.
     WorkspaceTools {
         tools: Vec<String>,
@@ -306,6 +342,18 @@ pub enum ModelInput {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelOutput {
+    /// Delta from one completed request, only if the provider reports usage.
+    TokenUsage {
+        tokens: u64,
+    },
+    Annotation {
+        annotation: Annotation,
+        after_interrupt: u64,
+    },
+    Intent {
+        intent: String,
+        after_interrupt: u64,
+    },
     /// Independent of desktop actions. Never execute on the gateway or model host.
     WorkspaceCall {
         req_id: String,

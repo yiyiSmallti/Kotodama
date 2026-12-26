@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use kotodama_client::takeover::Trip;
-use kotodama_client::ui::question;
+use kotodama_client::ui::review_question;
 use kotodama_client::watch::Watch;
 use kotodama_client::UserInput;
 use kotodama_proto::app::{Command, Event, Events, StopBy};
@@ -23,6 +23,7 @@ pub fn input(line: &[u8]) -> anyhow::Result<Option<UserInput>> {
             approved,
         },
         Command::ToolReply { number, approved } => UserInput::WorkspaceReply { number, approved },
+        Command::ContinueBudget => UserInput::ContinueBudget,
         Command::Stop => UserInput::Stop,
         Command::Listen { on } => UserInput::Listen(on),
         Command::Quit => UserInput::Quit,
@@ -41,6 +42,35 @@ impl Watch for App {
     fn told(&self, msg: &GatewayMsg) {
         self.island.told(msg);
         self.events.send(match msg {
+            GatewayMsg::BudgetNotice { tokens, percent } => Event::BudgetNotice {
+                tokens: *tokens,
+                percent: *percent,
+            },
+            GatewayMsg::Preferences {
+                teaching,
+                model_speed,
+            } => Event::Preferences {
+                teaching: *teaching,
+                model_speed: *model_speed,
+            },
+            GatewayMsg::TokenUsage {
+                tokens,
+                budget_tokens,
+            } => Event::TokenUsage {
+                tokens: *tokens,
+                budget_tokens: *budget_tokens,
+            },
+            GatewayMsg::Usage {
+                elapsed_s,
+                budget_s,
+                actions,
+                paused,
+            } => Event::Usage {
+                elapsed_s: *elapsed_s,
+                budget_s: *budget_s,
+                actions: *actions,
+                paused: *paused,
+            },
             GatewayMsg::Welcome { session_id, .. } => Event::Connected {
                 session_id: session_id.clone(),
             },
@@ -66,7 +96,7 @@ impl Watch for App {
                 action,
                 reason,
             } => {
-                let (question, no, yes) = question(action);
+                let (question, no, yes) = review_question(action, reason);
                 Event::Confirm {
                     action_id: action_id.clone(),
                     action: action.clone(),

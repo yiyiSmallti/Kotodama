@@ -1,9 +1,11 @@
-use kotodama_app_core::{Command, Mode};
+use kotodama_app_core::{Command, Dock, Mode, State, ToolConfirmation};
+use kotodama_proto::ModelSpeed;
 use nsh_base::{ButtonElement, button, input};
-use nsh_core::element::ImageSrc;
+use nsh_core::element::{ImageSrc, desktop};
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
-use crate::session::{Editor, Start, Ui};
+use crate::session::{Editor, MicKey, QuickCommand, Start, Ui};
 use crate::settings;
 use crate::words::{self, Page, UNSAFE};
 
@@ -244,11 +246,12 @@ fn start_prompt(ui: Ui, editor: Editor) -> impl IntoElement {
         Some(
             notice()
                 .child(label("开始之前").font_weight(FontWeight::SEMIBOLD))
-                .child(
-                    safety.remote.map(|host| {
-                        label(format!("画面和声音会发送到 {host}")).text_color(tone(WARN))
-                    }),
-                )
+                .child(safety.remote.map(|host| {
+                    label(format!(
+                        "会话内容（含文字、画面和启用的音频）会发送到 {host}"
+                    ))
+                    .text_color(tone(WARN))
+                }))
                 .child(
                     safety
                         .screen
@@ -275,18 +278,107 @@ fn start_prompt(ui: Ui, editor: Editor) -> impl IntoElement {
     })
 }
 
-fn field(ui: Ui, editor: Editor, composing: Signal<bool>) -> nsh_base::Input {
+fn can_resume(ui: Ui) -> bool {
+    ui.controls.get().paused
+        && !ui.ending.get()
+        && ui.confirm.get().is_none()
+        && ready_to_resume(&ui.state.get())
+}
+
+fn ready_to_resume(s: &State) -> bool {
+    s.budget_paused() && !s.continuing && s.tools.is_empty() && s.confirmations.is_empty()
+}
+
+fn resume_action(s: &State) -> &'static str {
+    if words::checkpoint(s) {
+        "继续任务"
+    } else {
+        "追加额度并继续"
+    }
+}
+
+// Keep what Return does and what the editor advertises in sync.
+#[derive(Clone, Copy, PartialEq)]
+enum PauseKey {
+    Disabled,
+    Editing,
+    Unfocused(&'static str),
+    Ready(&'static str),
+}
+
+impl PauseKey {
+    fn for_editor(action: &'static str, focused: bool, composing: bool, draft: &str) -> Self {
+        if composing || !draft.is_empty() {
+            Self::Editing
+        } else if !focused {
+            Self::Unfocused(action)
+        } else {
+            Self::Ready(action)
+        }
+    }
+
+    fn hint(self) -> String {
+        match self {
+            Self::Disabled => "回车继续已停用".to_owned(),
+            Self::Editing => "草稿不会发送，回车不会继续".to_owned(),
+            Self::Unfocused(action) => format!("点按输入框，留空按回车{action}"),
+            Self::Ready(action) => format!("按回车{action}"),
+        }
+    }
+
+    fn accepts(self, text: &str) -> bool {
+        // The native text and the last change event must both be empty.
+        matches!(self, Self::Ready(_)) && text.is_empty()
+    }
+}
+
+fn field(ui: Ui, editor: Editor, composing: Signal<bool>) -> (nsh_base::Input, Memo<PauseKey>) {
     let draft = ui.draft(editor);
     let muted = tone(MUTED);
-    input()
-        .label("消息")
-        .placeholder(move || {
-            if ui.controls.get().running || editor == Editor::Main {
-                "说点什么…"
-            } else {
-                "说点什么，回车开始会话"
-            }
+    let field = element_ref();
+    let focused = signal(false);
+    let enter = computed(move || {
+        if !can_resume(ui) {
+            return PauseKey::Disabled;
+        }
+        let action = resume_action(&ui.state.get());
+        draft.with(|text| PauseKey::for_editor(action, focused.get(), composing.get(), text))
+    });
+    // Window scope only. Release the binding when disabled, while composing
+    // with an IME or when the microphone cannot be used in this session.
+    let binding = computed(move || {
+        let c = ui.controls.get();
+        ui.prefs.active_mic_key().binding().filter(|_| {
+            c.connected
+                && (!c.paused || can_resume(ui))
+                && !ui.ending.get()
+                && !composing.get()
+                && ui.state.get().mic_available
         })
+    });
+    effect(move || {
+        if let Some(key) = binding.get() {
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if ui.state.get().mic_on {
+                        field.focus();
+                    }
+                    ui.mic();
+                },
+            );
+        }
+    });
+    let input = input()
+        .element_ref(&field)
+        .label("消息")
+        .on_focus(move || focused.set(true))
+        .on_blur(move || focused.set(false))
+        .placeholder(move || ui.placeholder(editor))
         .placeholder_color(move || color(muted))
         .multiline(true)
         .auto_capitalize(AutoCapitalize::None)
@@ -300,18 +392,26 @@ fn field(ui: Ui, editor: Editor, composing: Signal<bool>) -> nsh_base::Input {
             }
         })
         .on_composition_change(move |e: &Composition| composing.set(e.composing))
-        // Native submit leaves Shift+Return and composition to the editor.
+        // Only the focused editor submits. Don't bind Return on the window:
+        // Shift+Return, composition and the focused approval button own it.
         .submit_behavior(SubmitBehavior::Submit)
-        .on_submit(move |_: &str| ui.submit(editor, composing.get()))
+        .on_submit(move |text: &str| {
+            if !ui.controls.get().paused {
+                ui.submit(editor, composing.get());
+            } else if enter.get().accepts(text) {
+                ui.continue_budget();
+            }
+        })
         .text_size(px(14.0))
-        .text_color(tone(INK))
+        .text_color(tone(INK));
+    (input, enter)
 }
 
-fn composer(ui: Ui) -> impl IntoElement {
+fn composer(ui: Ui, composing: Signal<bool>) -> impl IntoElement {
     let editor = Editor::Main;
-    let composing = signal(false);
+    let (input, enter) = field(ui, editor, composing);
     let submit = move || ui.submit(editor, composing.get());
-    view().gap(px(10.0)).child(start_prompt(ui, editor)).child(
+    view().flex_none().child(
         view()
             .rounded(px(18.0))
             .bg(PAPER)
@@ -319,22 +419,23 @@ fn composer(ui: Ui) -> impl IntoElement {
             .border_color(RULE)
             .shadow_sm()
             .p(px(8.0))
-            .child(
-                field(ui, editor, composing)
-                    .h(px(50.0))
-                    .px(px(8.0))
-                    .py(px(5.0)),
-            )
+            .child(input.h(px(50.0)).px(px(8.0)).py(px(5.0)))
             .child(
                 row()
                     .gap_1()
                     .child(mic(ui))
                     .child(
-                        label("Shift + 回车换行")
-                            .text_size(px(11.0))
-                            .text_color(MUTED)
-                            .number_of_lines(1)
-                            .flex_1(),
+                        label(move || {
+                            if ui.controls.get().paused {
+                                enter.get().hint()
+                            } else {
+                                "Shift + 回车换行".to_owned()
+                            }
+                        })
+                        .text_size(px(11.0))
+                        .text_color(MUTED)
+                        .number_of_lines(1)
+                        .flex_1(),
                     )
                     .child(when(
                         move || ui.controls.get().connected,
@@ -383,20 +484,319 @@ fn composer(ui: Ui) -> impl IntoElement {
 fn mic(ui: Ui) -> impl IntoElement {
     dynamic(move || {
         let s = ui.state.get();
-        let (name, path, color) = if s.mic_on {
+        let paused = ui.controls.get().paused;
+        let (name, path, color) = if paused && s.mic_available {
+            let title = if words::checkpoint(&s) {
+                "继续任务并打开麦克风"
+            } else {
+                "追加额度并继续，同时打开麦克风"
+            };
+            (title, icon::MIC, tone(WARM))
+        } else if s.mic_on {
             ("关闭麦克风", icon::MIC, tone(WARM))
         } else {
             ("打开麦克风", icon::MUTE, tone(MUTED))
         };
-        icon_button(name, path, color, move || ui.mic())
-            .selected(s.mic_on)
-            .disabled(!s.mic_available || ui.ending.get())
-            .bg(if s.mic_on {
-                tone(WARM).opacity(0.16)
-            } else {
-                tone(PAPER)
-            })
+        icon_button(name, path, color, move || {
+            if paused {
+                ui.resume_listening();
+            } else if !ui.controls.get().paused {
+                ui.mic();
+            }
+        })
+        .selected(s.mic_on)
+        .disabled(
+            !s.mic_available
+                || !ui.controls.get().connected
+                || paused && !can_resume(ui)
+                || ui.ending.get(),
+        )
+        .bg(if s.mic_on {
+            tone(WARM).opacity(0.16)
+        } else {
+            tone(PAPER)
+        })
     })
+}
+
+fn meter(used: u64, limit: u64) -> Option<View> {
+    if limit == 0 || used == 0 {
+        return None;
+    }
+    let ratio = used.min(limit) as f32 / limit as f32;
+    Some(
+        view().h(px(3.)).rounded_full().bg(tone(RULE)).child(
+            view()
+                .w(relative(ratio))
+                .h(px(3.))
+                .rounded_full()
+                .bg(tone(if used >= limit { WARN } else { WARM })),
+        ),
+    )
+}
+
+/// Both windows read the gateway's counters, including after a budget extension.
+fn usage(ui: Ui) -> impl IntoElement {
+    let reading = computed(move || {
+        let s = ui.state.get();
+        (s.usage, s.token_usage)
+    });
+    dynamic(move || {
+        let (time, tokens) = reading.get();
+        view()
+            .gap(px(5.))
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(time.map(|u| {
+                        label(words::usage(u))
+                            .text_size(px(12.))
+                            .text_color(tone(MUTED))
+                    }))
+                    .child(view().flex_1())
+                    .child(when(
+                        move || {
+                            ui.controls.get().connected
+                                && !ui.controls.get().paused
+                                && ui.state.get().mic_available
+                        },
+                        move || {
+                            label(move || {
+                                let state = if ui.state.get().mic_on {
+                                    "语音开"
+                                } else {
+                                    "键入"
+                                };
+                                let key = ui.prefs.active_mic_key();
+                                if ui.prefs.mic_key.get() != key {
+                                    return format!("{state} · 快捷键冲突");
+                                }
+                                if key == MicKey::Off {
+                                    state.to_owned()
+                                } else {
+                                    format!("{state} · {}", key.label())
+                                }
+                            })
+                            .text_size(px(11.))
+                            .text_color(tone(MUTED))
+                        },
+                    )),
+            )
+            .child(time.and_then(|u| meter(u.elapsed_s, u.budget_s)))
+            .child(
+                tokens
+                    .and_then(words::tokens)
+                    .map(|line| label(line).text_size(px(12.)).text_color(tone(MUTED))),
+            )
+            .child(tokens.and_then(|u| meter(u.tokens, u.budget_tokens)))
+    })
+}
+
+fn option_button(
+    title: &'static str,
+    selected: impl Fn() -> bool + Copy + 'static,
+    act: impl Fn() + 'static,
+) -> ButtonElement {
+    let (fill, ink, muted) = (tone(COOL), tone(INK), tone(MUTED));
+    press(act)
+        .selected(selected)
+        .min_h(px(28.))
+        .px(px(9.))
+        .rounded(px(7.))
+        .bg(move || if selected() { fill } else { fill.opacity(0.) })
+        .hover(move |s| s.bg(fill))
+        .child(
+            label(title)
+                .text_size(px(12.))
+                .text_color(move || if selected() { ink } else { muted }),
+        )
+}
+
+fn options(ui: Ui) -> View {
+    let mut speeds = row().flex_wrap().gap_1().child(label("模型速度"));
+    for (name, speed) in [
+        ("快速", ModelSpeed::Fast),
+        ("均衡", ModelSpeed::Balanced),
+        ("深入", ModelSpeed::Thorough),
+    ] {
+        speeds = speeds.child(
+            option_button(
+                name,
+                move || ui.state.get().model_speed == speed,
+                move || {
+                    // Resending the same speed could interrupt the current turn.
+                    if ui.state.get().model_speed != speed {
+                        ui.command(QuickCommand::Speed(speed));
+                    }
+                },
+            )
+            .disabled(move || !ui.can_command()),
+        );
+    }
+    let mut keys = row().flex_wrap().gap_1().child(label("切换语音和键入"));
+    for key in [MicKey::Standard, MicKey::Shift, MicKey::Off] {
+        keys = keys.child(
+            option_button(
+                key.label(),
+                move || ui.prefs.mic_key.get() == key,
+                move || ui.prefs.select_mic_key(key),
+            )
+            .disabled(move || ui.prefs.mic_conflict(key)),
+        );
+    }
+    view()
+        .gap_1()
+        .child(speeds)
+        .child(keys)
+        .child(dynamic(move || {
+            if let Some(message) = ui.prefs.mic_error.get() {
+                return Some(label(message).text_size(px(12.)).text_color(tone(WARN)));
+            }
+            [MicKey::Standard, MicKey::Shift]
+                .into_iter()
+                .find(|&key| ui.prefs.mic_conflict(key))
+                .map(|key| {
+                    label(format!("{} 已用于快捷输入，请选其他组合。", key.label()))
+                        .text_size(px(12.))
+                        .text_color(tone(WARN))
+                })
+        }))
+        .child(when(
+            move || !ui.state.get().mic_available,
+            || {
+                label("本次会话未启用麦克风，可继续键入。")
+                    .text_size(px(12.))
+                    .text_color(tone(MUTED))
+            },
+        ))
+}
+
+fn session_bar(ui: Ui, editor: Editor, composing: Signal<bool>) -> impl IntoElement {
+    let expanded = signal(false);
+    let modes = move || {
+        let mode = |title, teaching| {
+            option_button(
+                title,
+                move || ui.state.get().teaching == teaching,
+                move || ui.command(QuickCommand::Teaching(teaching)),
+            )
+            .disabled(move || !ui.can_command() || ui.state.get().teaching == teaching)
+            .disabled_style(|s| s.opacity(1.0))
+        };
+        view()
+            .gap_1()
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(mode("仅教学", true))
+                    .child(mode(if live(ui) { "操作" } else { "演练" }, false))
+                    .child(view().flex_1())
+                    .child(
+                        control("清除标注", move || ui.command(QuickCommand::Clear))
+                            .px(px(9.))
+                            .disabled(move || !ui.can_command()),
+                    )
+                    .child(
+                        control(
+                            move || {
+                                if expanded.get() {
+                                    "收起"
+                                } else {
+                                    "速度与快捷键"
+                                }
+                            },
+                            move || expanded.update(|open| *open = !*open),
+                        )
+                        .px(px(9.)),
+                    ),
+            )
+            .child(when(move || expanded.get(), move || options(ui)))
+    };
+    view()
+        .gap(px(7.))
+        // While reviewing a tool in the record window, the optional settings
+        // can take the meters' place. Keep the budget visible during a pause.
+        .child(when(
+            move || {
+                editor == Editor::Quick
+                    || !expanded.get()
+                    || ui.controls.get().paused
+                    || ui.state.get().tools.is_empty()
+            },
+            move || usage(ui),
+        ))
+        .child(when(
+            move || ui.controls.get().connected && !ui.controls.get().paused,
+            modes,
+        ))
+        .child(when(
+            move || ui.controls.get().paused,
+            move || {
+                view()
+                    .gap(px(7.))
+                    .rounded(px(12.))
+                    .p(px(10.))
+                    .bg(tone(WARN).opacity(0.11))
+                    .child(
+                        label(move || {
+                            if words::checkpoint(&ui.state.get()) {
+                                "预算已用过半"
+                            } else {
+                                "已达到会话用量上限"
+                            }
+                        })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tone(WARN)),
+                    )
+                    .child(
+                        label(move || words::extension(&ui.state.get()))
+                            .text_size(px(12.))
+                            .text_color(tone(INK)),
+                    )
+                    .child(when(
+                        move || can_resume(ui) && ui.state.get().mic_available,
+                        move || {
+                            label(move || {
+                                let key = ui.prefs.active_mic_key();
+                                let shortcut = if key == MicKey::Off || composing.get() {
+                                    String::new()
+                                } else {
+                                    format!("或按 {} ", key.label())
+                                };
+                                format!(
+                                    "点麦克风{shortcut}可{}并开启语音。",
+                                    resume_action(&ui.state.get())
+                                )
+                            })
+                            .text_size(px(12.))
+                            .text_color(tone(MUTED))
+                        },
+                    ))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .justify_end()
+                            .child(
+                                control("结束会话", move || ui.end())
+                                    .disabled(move || ui.ending.get()),
+                            )
+                            .child(
+                                primary(
+                                    move || {
+                                        if ui.state.get().continuing {
+                                            "正在继续…"
+                                        } else {
+                                            resume_action(&ui.state.get())
+                                        }
+                                    },
+                                    move || ui.continue_budget(),
+                                )
+                                .disabled(move || !can_resume(ui)),
+                            ),
+                    )
+            },
+        ))
 }
 
 pub fn error(ui: Ui) -> Option<String> {
@@ -408,11 +808,41 @@ pub fn error(ui: Ui) -> Option<String> {
     }
 }
 
+// A size-to-content popup grows downwards from its anchor. Use the work
+// area's bottom, including on displays whose origin isn't (0, 0).
+fn quick_height(dock: Dock) -> Length {
+    let Some(screen) = desktop::displays().into_iter().find(|s| s.primary) else {
+        return auto();
+    };
+    let visible = screen.visible_bounds;
+    let space = visible.origin.y + visible.size.height - crate::below_island(&screen, dock).y;
+    px(space.0.floor().max(0.)).into()
+}
+
+fn quick_panel(dock: impl Fn() -> Dock + 'static, line: View, details: impl IntoElement) -> View {
+    view()
+        .rounded(px(24.0))
+        .bg(BLACK)
+        .border_1()
+        .border_color(WHITE.opacity(0.14))
+        .overflow_hidden()
+        .max_h(move || quick_height(dock()))
+        .child(line.flex_none())
+        .child(
+            scroll()
+                .flex_shrink_1()
+                .min_h_0()
+                .focusable(true)
+                .child(details),
+        )
+}
+
 /// The small box below the island. What needs an answer hangs under the line to type in.
 pub fn quick(ui: Ui) -> impl IntoElement {
     provide_context(Night);
     let editor = Editor::Quick;
     let composing = signal(false);
+    let (input, enter) = field(ui, editor, composing);
     let line = row()
         .items_end()
         .gap(px(6.0))
@@ -433,13 +863,7 @@ pub fn quick(ui: Ui) -> impl IntoElement {
                     }
                 })),
         )
-        .child(
-            field(ui, editor, composing)
-                .flex_1()
-                .min_h(px(32.0))
-                .max_h(px(110.0))
-                .py(px(7.0)),
-        )
+        .child(input.flex_1().min_h(px(32.0)).max_h(px(110.0)).py(px(7.0)))
         .child(dynamic(move || {
             let c = ui.controls.get();
             let note = if ui.ending.get() {
@@ -477,13 +901,34 @@ pub fn quick(ui: Ui) -> impl IntoElement {
                 .hover(|s| s.opacity(0.88))
                 .child(glyph(icon::SEND, BLACK)),
         );
-    view()
-        .rounded(px(24.0))
-        .bg(BLACK)
-        .border_1()
-        .border_color(WHITE.opacity(0.14))
-        .overflow_hidden()
-        .child(line)
+    // A focus change must not move a decision button between press and release.
+    let line = view().child(line).child(when(
+        move || ui.controls.get().paused,
+        move || {
+            label(move || enter.get().hint())
+                .text_size(px(12.))
+                .text_color(move || {
+                    if matches!(enter.get(), PauseKey::Ready(_)) {
+                        tone(WARM)
+                    } else {
+                        tone(MUTED)
+                    }
+                })
+                .number_of_lines(1)
+                .px(px(16.))
+                .pb(px(6.))
+        },
+    ));
+    let details = view()
+        .child(when(
+            move || ui.controls.get().connected,
+            move || {
+                view()
+                    .px(px(14.))
+                    .pb(px(12.))
+                    .child(session_bar(ui, editor, composing))
+            },
+        ))
         .child(when(
             move || {
                 let s = ui.state.get();
@@ -494,37 +939,37 @@ pub fn quick(ui: Ui) -> impl IntoElement {
                     || ui.confirm.get().is_some_and(|c| c.editor() == editor)
             },
             move || {
-                scroll().max_h(px(360.0)).child(
-                    view()
-                        .px(px(10.0))
-                        .pb(px(10.0))
-                        .gap(px(8.0))
-                        .child(unsafe_note(ui))
-                        .child(dynamic(move || {
-                            error(ui).map(|e| {
-                                row()
-                                    .pl(px(8.0))
-                                    .child(label(e).text_color(tone(WARN)).flex_1())
-                                    .child(if ui.blocked.get() {
-                                        control("查看权限", move || {
-                                            settings::show(ui, settings::Page::Permissions)
-                                        })
-                                    } else {
-                                        control("查看记录", move || crate::show_main(ui))
+                view()
+                    .px(px(10.0))
+                    .pb(px(10.0))
+                    .gap(px(8.0))
+                    .child(unsafe_note(ui))
+                    .child(start_prompt(ui, editor))
+                    .child(questions(ui))
+                    .child(dynamic(move || {
+                        error(ui).map(|e| {
+                            row()
+                                .pl(px(8.0))
+                                .child(label(e).text_color(tone(WARN)).flex_1())
+                                .child(if ui.blocked.get() {
+                                    control("查看权限", move || {
+                                        settings::show(ui, settings::Page::Permissions)
                                     })
-                            })
-                        }))
-                        .child(start_prompt(ui, editor))
-                        .child(questions(ui)),
-                )
+                                } else {
+                                    control("查看记录", move || crate::show_main(ui))
+                                })
+                        })
+                    }))
             },
-        ))
+        ));
+    let dock = computed(move || ui.state.get().dock);
+    quick_panel(move || dock.get(), line, details)
 }
 
 /// Nothing has been said yet.
 fn welcome(ui: Ui) -> impl IntoElement {
     view()
-        .flex_1()
+        .min_h(relative(1.0))
         .items_center()
         .justify_center()
         .gap(px(8.0))
@@ -532,8 +977,12 @@ fn welcome(ui: Ui) -> impl IntoElement {
         .child(orb(64.0).mb(px(14.0)))
         .child(
             label(move || {
-                if ui.controls.get().running {
+                if ui.controls.get().paused {
+                    "会话已暂停"
+                } else if ui.state.get().mic_on {
                     "说吧，我在听"
+                } else if ui.controls.get().running {
+                    "输入你想做的事"
                 } else {
                     "想让我做点什么？"
                 }
@@ -597,7 +1046,7 @@ fn bubble(line: impl Fn() -> words::Row + Copy + 'static, page: Page) -> View {
     }
 }
 
-fn history(ui: Ui, page: Signal<Page>) -> impl IntoElement {
+fn history(ui: Ui, page: Signal<Page>, reviewing: impl Fn() -> bool + Copy + 'static) -> View {
     let mut tabs = trough().self_center();
     for (tab, name) in [
         (Page::Talk, "对话"),
@@ -624,13 +1073,13 @@ fn history(ui: Ui, page: Signal<Page>) -> impl IntoElement {
         follow.replace(true);
         area.scroll_to_end(false);
     });
-    let empty = move || page.get() == Page::Talk && lines.with(Vec::is_empty);
+    let empty = move || page.get() == Page::Talk && !reviewing() && lines.with(Vec::is_empty);
     view()
-        .flex_1()
-        .min_h_0()
         .gap(px(10.0))
         .child(tabs)
-        .child(when(empty, move || welcome(ui)))
+        .child(when(empty, move || {
+            scroll().flex_1().min_h_0().child(welcome(ui))
+        }))
         .child(when(
             move || !empty(),
             move || {
@@ -657,13 +1106,13 @@ fn history(ui: Ui, page: Signal<Page>) -> impl IntoElement {
                                 move || lines.with(Vec::is_empty),
                                 move || {
                                     label(move || match page.get() {
-                                        Page::Talk => "",
+                                        Page::Talk => "还没有对话",
                                         Page::Actions => "还没有动作",
                                         Page::Logs => "还没有日志",
                                     })
                                     .text_color(MUTED)
                                     .text_center()
-                                    .py(px(40.0))
+                                    .py(move || px(if reviewing() { 6. } else { 40. }))
                                 },
                             ))
                             .child(each(
@@ -738,51 +1187,52 @@ fn questions(ui: Ui) -> impl IntoElement {
         for tool in &tools {
             let number = tool.number;
             cards.push(
-                view()
-                    .key(format!("tool-{number}"))
-                    .gap(px(10.0))
-                    .p(px(14.0))
-                    .rounded(px(14.0))
-                    .bg(tone(PAPER))
-                    .border_1()
-                    .border_color(tone(WARM).opacity(0.5))
-                    .child(
-                        label(format!(
-                            "允许工作区使用 {}？ · 限时 {} 秒",
-                            tool.name, tool.timeout_s
-                        ))
-                        .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        scroll()
-                            .label("目录、命令和完整参数")
-                            .max_h(px(116.0))
-                            .bg(tone(BACK))
-                            .rounded_md()
-                            .focusable(true)
-                            .child(label(words::details(tool)).selectable(true).p_2()),
-                    )
-                    .child(
-                        row()
-                            .justify_end()
-                            .child(control("拒绝", move || {
-                                ui.session.get().send(Command::ToolReply {
-                                    number,
-                                    approved: false,
-                                })
-                            }))
-                            .child(primary("允许", move || {
-                                ui.session.get().send(Command::ToolReply {
-                                    number,
-                                    approved: true,
-                                })
-                            })),
-                    )
-                    .into_element(),
+                tool_card(tool, move |approved| {
+                    ui.session
+                        .get()
+                        .send(Command::ToolReply { number, approved })
+                })
+                .into_element(),
             );
         }
         cards
     })
+}
+
+fn tool_card(tool: &ToolConfirmation, reply: impl Fn(bool) + Copy + 'static) -> View {
+    view()
+        .key(format!("tool-{}", tool.number))
+        .flex_shrink_1()
+        .gap(px(6.0))
+        .p(px(8.0))
+        .rounded(px(14.0))
+        .bg(tone(PAPER))
+        .border_1()
+        .border_color(tone(WARM).opacity(0.5))
+        .child(
+            label(format!(
+                "允许工作区使用 {}？ · 限时 {} 秒",
+                tool.name, tool.timeout_s
+            ))
+            .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(
+            scroll()
+                .label("目录、命令和完整参数")
+                .flex_shrink_1()
+                .min_h(px(48.0))
+                .max_h(px(116.0))
+                .bg(tone(BACK))
+                .rounded_md()
+                .focusable(true)
+                .child(label(words::details(tool)).selectable(true).p_2()),
+        )
+        .child(
+            row()
+                .justify_end()
+                .child(control("拒绝", move || reply(false)))
+                .child(primary("允许", move || reply(true))),
+        )
 }
 
 /// The top edge of a window, which on macOS is its title bar, too.
@@ -810,57 +1260,323 @@ fn header(ui: Ui) -> impl IntoElement {
         }))
 }
 
+// Leave space for the tabs and at least one message before allocating space
+// to the variable-height controls and approvals. The composer stays in view.
+fn record_body(
+    controls: View,
+    history: View,
+    reviewing: impl Fn() -> bool + Copy + 'static,
+    review: impl Fn() -> View + 'static,
+    composer: impl IntoElement,
+) -> View {
+    const HISTORY: f32 = 90.;
+    const GAP: f32 = 10.;
+    const REVIEW: f32 = 125.;
+    view()
+        .flex_1()
+        .min_h_0()
+        .px_4()
+        .pb_4()
+        .gap(px(GAP))
+        .child(
+            scroll()
+                .flex_shrink_1()
+                .min_h_0()
+                .focusable(true)
+                .child(controls),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_h(move || {
+                    px(if reviewing() {
+                        HISTORY + GAP + REVIEW
+                    } else {
+                        HISTORY
+                    })
+                })
+                .gap(px(GAP))
+                .child(history.flex_1().min_h(px(HISTORY)))
+                .child(when(reviewing, move || {
+                    scroll()
+                        .max_h(px(220.0))
+                        .min_h_0()
+                        .flex_shrink_1()
+                        .focusable(true)
+                        .child(review())
+                })),
+        )
+        .child(composer)
+}
+
 pub fn main(ui: Ui) -> impl IntoElement {
     let page = signal(Page::Talk);
-    view().flex_1().bg(BACK).child(header(ui)).child(
-        view()
-            .flex_1()
-            .min_h_0()
-            .px_4()
-            .pb_4()
-            .gap(px(10.0))
-            .child(unsafe_note(ui))
-            .child(when(
-                move || ui.shortcut_failed.get(),
-                || label("快捷键不可用，可以在设置里换一个").text_color(MUTED),
-            ))
-            .child(dynamic(move || {
-                error(ui).map(|message| {
-                    row()
-                        .p(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(WARN.opacity(0.1))
-                        .child(label(message).text_color(WARN).number_of_lines(2).flex_1())
-                        .child(if ui.blocked.get() {
-                            control("查看权限", move || {
-                                settings::show(ui, settings::Page::Permissions)
-                            })
-                        } else {
-                            control("查看日志", move || page.set(Page::Logs))
+    let composing = signal(false);
+    let controls = view()
+        .gap(px(10.0))
+        .child(unsafe_note(ui))
+        .child(when(
+            move || {
+                ui.controls.get().connected
+                    || ui.state.get().usage.is_some()
+                    || ui
+                        .state
+                        .get()
+                        .token_usage
+                        .is_some_and(|u| u.tokens > 0 || u.budget_tokens > 0)
+            },
+            move || session_bar(ui, Editor::Main, composing),
+        ))
+        .child(when(
+            move || ui.shortcut_failed.get(),
+            || label("快捷键不可用，可以在设置里换一个").text_color(MUTED),
+        ))
+        .child(dynamic(move || {
+            error(ui).map(|message| {
+                row()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(12.0))
+                    .bg(WARN.opacity(0.1))
+                    .child(label(message).text_color(WARN).number_of_lines(2).flex_1())
+                    .child(if ui.blocked.get() {
+                        control("查看权限", move || {
+                            settings::show(ui, settings::Page::Permissions)
                         })
-                })
-            }))
-            .child(history(ui, page))
+                    } else {
+                        control("查看日志", move || page.set(Page::Logs))
+                    })
+            })
+        }));
+    let reviewing = move || {
+        let s = ui.state.get();
+        !s.tools.is_empty()
+            || !s.confirmations.is_empty()
+            || needs_permission(ui)
+            || ui.confirm.get().is_some_and(|c| c.editor() == Editor::Main)
+    };
+    let review = move || {
+        view()
+            .gap_2()
+            .max_h(move || {
+                let s = ui.state.get();
+                if s.tools.len() == 1 && s.confirmations.is_empty() && !needs_permission(ui) {
+                    relative(1.).into()
+                } else {
+                    auto()
+                }
+            })
+            .child(start_prompt(ui, Editor::Main))
+            .child(questions(ui))
             .child(when(
+                move || needs_permission(ui),
                 move || {
-                    let s = ui.state.get();
-                    !s.tools.is_empty() || !s.confirmations.is_empty() || needs_permission(ui)
-                },
-                move || {
-                    scroll().max_h(px(220.0)).focusable(true).child(
-                        view().gap_2().child(questions(ui)).child(when(
-                            move || needs_permission(ui),
-                            move || {
-                                row()
-                                    .child(label("会话缺少权限").text_color(WARN).flex_1())
-                                    .child(control("查看权限", move || {
-                                        settings::show(ui, settings::Page::Permissions)
-                                    }))
-                            },
-                        )),
-                    )
+                    row()
+                        .child(label("会话缺少权限").text_color(WARN).flex_1())
+                        .child(control("查看权限", move || {
+                            settings::show(ui, settings::Page::Permissions)
+                        }))
                 },
             ))
-            .child(composer(ui)),
-    )
+    };
+    view()
+        .flex_1()
+        .bg(BACK)
+        .child(header(ui))
+        .child(record_body(
+            controls,
+            history(ui, page, reviewing),
+            reviewing,
+            review,
+            composer(ui, composing),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kotodama_app_core::{TokenUsage, Usage};
+    use nsh_core::desktop::{Display, DisplayId};
+    use nsh_core::element::Root;
+    use nsh_core::{ApproxTextEngine, Core, MountBatch, MountItem};
+
+    fn tool() -> ToolConfirmation {
+        ToolConfirmation {
+            number: 1,
+            name: "read".into(),
+            args: "long/path/".repeat(100).into(),
+            root: "workspace".into(),
+            timeout_s: 30,
+        }
+    }
+
+    fn vertical(core: &Core<ApproxTextEngine>, batch: &MountBatch, name: &str) -> (f32, f32) {
+        let id = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some(name) =>
+                {
+                    Some(*id)
+                }
+                MountItem::Text { id, text, .. } if text.text == name => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let m = core.measure(id).unwrap();
+        (m.page.y.0, m.page.y.0 + m.frame.size.height.0)
+    }
+
+    // Real scroll containers and tool card, with fixed-size siblings to
+    // avoid depending on platform fonts or starting an app session.
+    #[component]
+    fn Record() -> impl IntoElement {
+        view().flex_1().child(view().h(px(BAR))).child(record_body(
+            view().h(px(214.)),
+            view()
+                .gap(px(10.))
+                .child(view().h(px(32.)).label("tabs"))
+                .child(scroll().flex_1().label("messages")),
+            || true,
+            || {
+                view()
+                    .max_h_full()
+                    .child(tool_card(&tool(), |_| unreachable!()))
+            },
+            view().h(px(100.)).label("composer"),
+        ))
+    }
+
+    #[test]
+    fn long_approval_keeps_tabs_message_decisions_and_composer_visible() {
+        let mut core = Core::new(
+            ApproxTextEngine,
+            size(px(crate::LEAST.0), px(crate::LEAST.1)),
+        );
+        core.mount_root(&Root::of::<Record>());
+        let batch = core.commit().unwrap();
+        let (mut end, height) = (BAR, crate::LEAST.1);
+        for name in [
+            "tabs",
+            "messages",
+            "目录、命令和完整参数",
+            "允许",
+            "composer",
+        ] {
+            let (top, bottom) = vertical(&core, &batch, name);
+            assert!(
+                top >= end && bottom <= height && bottom > top,
+                "{name}: {top}..{bottom}"
+            );
+            if name == "messages" {
+                assert!(bottom - top >= 40.);
+            }
+            end = bottom;
+        }
+    }
+
+    #[component]
+    fn Quick() -> impl IntoElement {
+        quick_panel(
+            || Dock::Right,
+            view().h(px(126.)).label("line"),
+            view().h(px(680.)).label("details"),
+        )
+    }
+
+    #[test]
+    fn quick_scroll_respects_work_area_notch_and_display_changes() {
+        let mut core = Core::new(ApproxTextEngine, size(px(320.), px(900.)));
+        let mut screen = Display::new(
+            DisplayId(1),
+            bounds(point(px(-320.), px(80.)), size(px(320.), px(600.))),
+            bounds(point(px(-320.), px(104.)), size(px(320.), px(560.))),
+            true,
+        );
+        screen
+            .cutouts
+            .push(bounds(point(px(-180.), px(80.)), size(px(40.), px(32.))));
+        core.set_displays([screen.clone()].into());
+        core.mount_root(&Root::of::<Quick>());
+        let batch = core.commit().unwrap();
+        let scroll = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        for height in [560., 400., 760.] {
+            screen.visible_bounds.size.height = px(height);
+            core.set_displays([screen.clone()].into());
+            let _ = core.commit();
+            let (top, bottom) = vertical(&core, &batch, "line");
+            let viewport = core.measure(scroll).unwrap();
+            assert_eq!(bottom - top, 126.);
+            assert_eq!(viewport.page.y, px(bottom));
+            // The notch extends 8pt below the menu, followed by the island's
+            // 38pt offset. The frame includes a 1pt border on both edges.
+            assert_eq!(
+                viewport.page.y.0 + viewport.frame.size.height.0 + 1.,
+                height - 46.
+            );
+            assert!(vertical(&core, &batch, "details").1 > height - 46.);
+        }
+    }
+
+    #[test]
+    fn return_requires_focus_and_both_text_sources_to_be_empty() {
+        assert!(!PauseKey::Disabled.accepts(""));
+        for action in ["继续任务", "追加额度并继续"] {
+            let ready = PauseKey::for_editor(action, true, false, "");
+            assert!(ready.accepts(""));
+            assert_eq!(ready.hint(), format!("按回车{action}"));
+            assert!(!PauseKey::for_editor(action, false, false, "").accepts(""));
+            assert!(!PauseKey::for_editor(action, true, true, "").accepts(""));
+            for text in ["保留草稿", " ", "\n"] {
+                assert!(!ready.accepts(text));
+                assert!(!PauseKey::for_editor(action, true, false, text).accepts(""));
+            }
+        }
+    }
+
+    #[test]
+    fn resume_requires_a_live_pause_without_an_open_review_or_pending_request() {
+        let mut state = State::default();
+        state.session_id = Some("session".into());
+        assert!(!ready_to_resume(&state));
+        state.usage = Some(Usage {
+            elapsed_s: 30,
+            budget_s: 60,
+            paused: true,
+            ..Default::default()
+        });
+        assert!(ready_to_resume(&state));
+        assert_eq!(resume_action(&state), "继续任务");
+        state.token_usage = Some(TokenUsage {
+            tokens: 100,
+            budget_tokens: 100,
+        });
+        assert_eq!(resume_action(&state), "追加额度并继续");
+        state.tools.push(tool());
+        assert!(!ready_to_resume(&state));
+        state.tools.clear();
+        state.confirmations.push(kotodama_app_core::Confirmation {
+            action_id: "wait".into(),
+            action: kotodama_proto::Action::Wait { duration_ms: 1 },
+            reason: String::new(),
+            question: String::new(),
+            yes: String::new(),
+            no: String::new(),
+        });
+        assert!(!ready_to_resume(&state));
+        state.confirmations.clear();
+        state.continuing = true;
+        assert!(!ready_to_resume(&state));
+    }
 }

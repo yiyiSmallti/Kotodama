@@ -3,9 +3,11 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use kotodama_client::ClientSettings;
 pub use kotodama_client::{Mouse, Overlay, Screen};
+use kotodama_gateway::model::direct::Config as DirectConfig;
 use kotodama_gateway::GatewaySettings;
 use kotodama_proto::config_file;
 use serde::Deserialize;
@@ -13,6 +15,9 @@ use tempfile::NamedTempFile;
 use toml_edit::ImDocument;
 pub use toml_edit::Value;
 use url::{Host, Url};
+
+pub const MAX_BUDGET_MINUTES: u32 = 1440;
+pub const MAX_BUDGET_TOKENS: u64 = 1_000_000_000;
 
 /// Always give the children an explicit path. Starting the app from another
 /// working directory must not silently select a different safety policy.
@@ -199,29 +204,82 @@ fn parse(text: &str, path: &Path) -> Result<(ClientSettings, GatewaySettings, bo
     resolved
         .safety_policy()
         .map_err(|_| Error::Settings("invalid gateway safety policy or policy_file"))?;
-    let remote = remote_model(&gateway.model)?;
+    if gateway.budget_minutes > MAX_BUDGET_MINUTES {
+        return Err(Error::Settings("会话时长预算应在 0 到 1440 分钟之间"));
+    }
+    if gateway.budget_tokens > MAX_BUDGET_TOKENS {
+        return Err(Error::Settings("会话 Token 预算应在 0 到 10 亿之间"));
+    }
+    if gateway.model == "direct" && !valid_api_model(&gateway.api_model) {
+        return Err(Error::Settings(
+            "请填写直连模型名称，去掉首尾空格和换行，最多 512 字节",
+        ));
+    }
+    let remote = remote_model_with_base(&gateway.model, &gateway.api_base)?;
     Ok((client, gateway, remote))
 }
 
-/// The editor and the start prompt must agree about where the stream goes.
+/// The wizard's local preset and field validators use the gateway's defaults.
+pub fn direct_defaults() -> (&'static str, &'static str) {
+    static DEFAULTS: LazyLock<(String, String)> = LazyLock::new(|| {
+        let gateway = GatewaySettings::default();
+        (gateway.api_base, gateway.api_model)
+    });
+    (&DEFAULTS.0, &DEFAULTS.1)
+}
+
+/// For a bare model setting, "direct" uses the gateway's default local service.
+/// Use `remote_model_with_base` for a draft, or `Settings::remote_model` for a file.
 pub fn remote_model(model: &str) -> Result<bool, Error> {
-    if model == "mock" {
+    remote_model_with_base(model, direct_defaults().0)
+}
+
+/// Check one field at a time so an incomplete address doesn't mask a bad name.
+pub fn valid_api_model(name: &str) -> bool {
+    DirectConfig {
+        base: direct_defaults().0.into(),
+        model: name.into(),
+    }
+    .validate()
+    .is_ok()
+}
+
+/// Validate the actual destination, without printing a potentially private URL.
+pub fn remote_model_with_base(model: &str, api_base: &str) -> Result<bool, Error> {
+    if matches!(model, "mock" | "local") {
         return Ok(false);
     }
-    let bad = || Error::Settings("gateway.model must be mock or a ws:// or wss:// URL");
-    let rest = model
-        .strip_prefix("ws://")
-        .or_else(|| model.strip_prefix("wss://"))
-        .ok_or_else(bad)?;
-    if rest.starts_with('/') || rest.contains(['#', '\\']) || rest.contains(char::is_whitespace) {
-        return Err(bad());
-    }
-    match Url::parse(model).map_err(|_| bad())?.host() {
-        Some(Host::Domain(name)) => Ok(name.trim_end_matches('.') != "localhost"),
-        Some(Host::Ipv4(ip)) => Ok(!ip.is_loopback()),
-        Some(Host::Ipv6(ip)) => Ok(!ip.is_loopback()),
-        None => Err(bad()),
-    }
+    let (address, reason) = if model == "direct" {
+        let reason = "直连地址需使用 HTTPS 或本机 HTTP，请勿包含凭据、查询参数或片段";
+        DirectConfig {
+            base: api_base.into(),
+            model: direct_defaults().1.into(),
+        }
+        .validate()
+        .map_err(|_| Error::Settings(reason))?;
+        (api_base, reason)
+    } else {
+        let reason = "请填写完整的 ws:// 或 wss:// 模型地址";
+        let rest = model
+            .strip_prefix("ws://")
+            .or_else(|| model.strip_prefix("wss://"))
+            .ok_or(Error::Settings(reason))?;
+        if rest.starts_with('/')
+            || rest.contains(['#', '\\'])
+            || rest.contains(char::is_whitespace)
+            || rest.contains(char::is_control)
+        {
+            return Err(Error::Settings(reason));
+        }
+        (model, reason)
+    };
+    let bad = || Error::Settings(reason);
+    let url = Url::parse(address).map_err(|_| bad())?;
+    Ok(match url.host().ok_or_else(bad)? {
+        Host::Domain(name) => !matches!(name, "localhost" | "localhost."),
+        Host::Ipv4(ip) => !ip.is_loopback(),
+        Host::Ipv6(ip) => !ip.is_loopback(),
+    })
 }
 
 impl Settings {
@@ -247,6 +305,15 @@ impl Settings {
 
     pub fn remote_model(&self) -> bool {
         self.remote
+    }
+
+    /// Address for the start prompt. Display only its origin, never the raw URL.
+    pub fn model_endpoint(&self) -> &str {
+        if self.gateway.model == "direct" {
+            &self.gateway.api_base
+        } else {
+            &self.gateway.model
+        }
     }
 
     /// Keys are dotted paths such as `client.look.glide`. Explicit defaults stay in the file.
@@ -277,6 +344,8 @@ impl Settings {
 #[serde(default)]
 pub struct Preferences {
     pub hotkey: String,
+    /// Window-local voice/typing toggle. An empty binding disables it.
+    pub mic_hotkey: String,
     pub launch_at_login: bool,
     pub show_input: bool,
     /// Screenshots and remote desktops show the app's windows, too.
@@ -293,6 +362,7 @@ impl Default for Preferences {
                 "Ctrl+Alt+K"
             }
             .into(),
+            mic_hotkey: "mod+d".into(),
             launch_at_login: false,
             show_input: true,
             show_in_capture: false,
@@ -347,7 +417,12 @@ impl AppSettings {
         for (key, value) in edits {
             if !matches!(
                 *key,
-                "hotkey" | "launch_at_login" | "show_input" | "show_in_capture" | "window_size"
+                "hotkey"
+                    | "mic_hotkey"
+                    | "launch_at_login"
+                    | "show_input"
+                    | "show_in_capture"
+                    | "window_size"
             ) {
                 return Err(Error::Settings("unknown app preference"));
             }
@@ -357,5 +432,143 @@ impl AppSettings {
         self.file.save(text)?;
         self.preferences = preferences;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kotodama_proto::{ActionSpeed, ModelSpeed};
+
+    #[test]
+    fn local_ocr_is_opt_in_and_never_uses_a_direct_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.gateway().model, "mock");
+        assert!(!path.exists());
+        assert!(!remote_model("local").unwrap());
+        for base in ["", "https://example.test/v1", "http://remote.test"] {
+            assert!(!remote_model_with_base("local", base).unwrap());
+        }
+        settings.save(&[("gateway.model", "local".into())]).unwrap();
+        let local = Settings::load(&path).unwrap();
+        assert!(!local.remote_model());
+        assert_eq!(local.model_endpoint(), "local");
+        assert!(matches!(
+            local.gateway().backend().unwrap(),
+            kotodama_gateway::BackendConfig::Local
+        ));
+        assert!(!fs::read_to_string(&path).unwrap().contains("api_"));
+    }
+
+    #[test]
+    fn direct_disclosure_uses_the_configured_destination() {
+        assert!(!remote_model("direct").unwrap());
+        assert!(remote_model("wss://example.test/socket").unwrap());
+        assert!(valid_api_model(&"a".repeat(512)));
+        assert!(!valid_api_model(&"a".repeat(513)));
+        assert!(!valid_api_model(" leading"));
+        for (base, remote) in [
+            ("http://127.0.0.1:11434/v1", false),
+            ("http://127.1.2.3:8000", false),
+            ("http://[::1]/v1", false),
+            ("https://LOCALHOST/v1", false),
+            ("https://localhost.example.test/v1", true),
+            ("https://[2001:db8::1]:8443/v1", true),
+        ] {
+            assert_eq!(
+                remote_model_with_base("direct", base).unwrap(),
+                remote,
+                "{base}"
+            );
+        }
+        for base in [
+            "",
+            "http://example.test/v1",
+            "http://localhost.example.test/v1",
+            "http://192.168.1.10/v1",
+            "https:///missing",
+            "https://example.test:bad/v1",
+            "https://example.test:0/v1",
+            "https://%65xample.test/v1",
+            "https://example.test/private key",
+            "https://example.test/v1?key=private",
+            "https://private@example.test/v1",
+            "https://example.test/v1#private",
+            "wss://example.test",
+        ] {
+            let error = remote_model_with_base("direct", base).unwrap_err();
+            assert!(!error.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn collaboration_round_trip_and_atomic_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        fs::write(
+            &path,
+            "# keep\r\n[client]\r\nfps = 3.0\r\n[gateway]\r\nmodel = 'mock' # keep",
+        )
+        .unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        let instructions = "请用中文。\n保留 \"引号\" 和 \\ 路径。\n";
+        let endpoint = "https://example.test:8443/private/v1";
+        settings
+            .save(&[
+                ("gateway.model", "direct".into()),
+                ("gateway.api_base", endpoint.into()),
+                ("gateway.api_model", "vision:8b".into()),
+                ("gateway.teaching", true.into()),
+                ("gateway.model_speed", "thorough".into()),
+                ("gateway.budget_minutes", 1440.into()),
+                ("gateway.budget_tokens", 1_000_000_000.into()),
+                ("client.action_speed", "deliberate".into()),
+                ("client.instructions", instructions.into()),
+            ])
+            .unwrap();
+        let mut saved = Settings::load(&path).unwrap();
+        assert_eq!(saved.model_endpoint(), endpoint);
+        assert!(saved.remote_model() && saved.gateway().teaching);
+        assert_eq!(saved.gateway().api_model, "vision:8b");
+        assert_eq!(saved.gateway().budget_minutes, 1440);
+        assert_eq!(saved.gateway().budget_tokens, MAX_BUDGET_TOKENS);
+        assert_eq!(saved.gateway().model_speed, ModelSpeed::Thorough);
+        assert_eq!(saved.client().action_speed, ActionSpeed::Deliberate);
+        assert_eq!(saved.client().instructions.as_deref(), Some(instructions));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# keep\r\n[client]\r\nfps = 3.0\r\n"));
+        assert!(text.contains(" # keep"));
+        for (key, invalid_value) in [
+            ("gateway.api_base", "http://private.example.test".into()),
+            ("gateway.api_model", "   ".into()),
+            ("gateway.api_model", "private\nname".into()),
+            ("gateway.budget_minutes", 1441.into()),
+            ("gateway.budget_minutes", (-1).into()),
+            ("gateway.budget_tokens", 1_000_000_001.into()),
+            ("gateway.budget_tokens", (-1).into()),
+            ("gateway.model_speed", "private".into()),
+            ("client.action_speed", "private".into()),
+            ("gateway.api_key", "private".into()),
+        ] {
+            let error = saved
+                .save(&[("gateway.teaching", false.into()), (key, invalid_value)])
+                .unwrap_err();
+            assert!(!error.to_string().contains("private"));
+            assert!(saved.gateway().teaching);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        saved
+            .save(&[
+                ("gateway.model", "mock".into()),
+                ("gateway.budget_minutes", 0.into()),
+                ("gateway.budget_tokens", 0.into()),
+            ])
+            .unwrap();
+        assert!(!saved.remote_model());
+        assert_eq!(saved.gateway().budget_minutes, 0);
+        assert_eq!(saved.gateway().budget_tokens, 0);
+        assert_eq!(saved.gateway().api_base, endpoint);
     }
 }

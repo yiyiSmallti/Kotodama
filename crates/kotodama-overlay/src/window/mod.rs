@@ -1,8 +1,7 @@
 //! The windows the overlay lives in, and what it learns from the desktop.
 //!
-//! There are seven, none larger than what it shows: one along each side of the screen, the
-//! island, the ring round a target and the model's pointer. Clicks go through all of them, except
-//! through the island while it takes some.
+//! Only the island and a separate, small dismissal button receive input.
+//! The annotation artwork always remains click-through.
 
 use crate::scene::Rect;
 
@@ -38,15 +37,17 @@ pub struct Place {
 /// The windows, from the lowest to the topmost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sheet {
+    Annotations,
     Top,
     Right,
     Bottom,
     Left,
+    Dismiss,
     Isle,
     Mark,
     Tip,
 }
-pub const SHEETS: usize = 7;
+pub const SHEETS: usize = Sheet::Tip as usize + 1;
 pub const SIDES: [Sheet; 4] = [Sheet::Top, Sheet::Right, Sheet::Bottom, Sheet::Left];
 
 /// Something happened to a window.
@@ -54,8 +55,22 @@ pub const SIDES: [Sheet; 4] = [Sheet::Top, Sheet::Right, Sheet::Bottom, Sheet::L
 // Only on X11 can the last two happen.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum Event {
-    /// A click on the island; logical pixels of the monitor.
-    Click([f32; 2]),
+    /// Never route this press or release to the island. Device pixels.
+    Dismiss {
+        at: [i32; 2],
+        down: bool,
+    },
+    /// A primary press on the island, in logical pixels of the monitor.
+    Down([f32; 2]),
+    Drag([f32; 2]),
+    Up([f32; 2]),
+    /// The physical button went up but we missed the release event. Only
+    /// an existing drag may finish. Never infer a click from a poll.
+    #[cfg(windows)]
+    EndDrag([f32; 2]),
+    Cancel,
+    /// Secondary press on the island. Never answers a question.
+    Clear,
     /// The pointer is over the island, or left it.
     Over(Option<[f32; 2]>),
     /// See-through windows stopped to work: everything is hidden.

@@ -6,14 +6,14 @@
 //! * `Confirm` – ask the human on the client first
 //! * `Block`   – never run; the model gets a `blocked` result
 //!
-//! The policy is deliberately simple and declarative (TOML) so that it is
-//! auditable; it is a backstop, not a replacement for a model-side monitor.
+//! The declarative policy (TOML) is complemented by [`SemanticGuard`], which
+//! can request local review but can never grant permission or override a block.
 
 use std::collections::VecDeque;
 use std::path::Path;
 
 use kotodama_proto::record::Verdict;
-use kotodama_proto::{Action, Point, StreamGeometry};
+use kotodama_proto::{Action, MouseButton, Point, StreamGeometry};
 use serde::{Deserialize, Serialize};
 
 /// A rectangle in *stream* pixels.
@@ -114,6 +114,10 @@ impl SafetyPolicy {
     }
 }
 
+fn is_modifier(key: &str) -> bool {
+    matches!(key, "ctrl" | "alt" | "shift" | "super")
+}
+
 /// Normalises a key combo: lower case, aliases folded, modifiers sorted.
 pub fn normalize_combo(combo: &str) -> String {
     let mut mods = Vec::new();
@@ -124,19 +128,25 @@ pub fn normalize_combo(combo: &str) -> String {
         .filter(|s| !s.is_empty())
     {
         let p = match part.as_str() {
-            "control" | "ctl" => "ctrl".to_string(),
+            "control" | "ctl" | "ctrl_l" | "control_l" => "ctrl".to_string(),
             "cmd" | "command" | "meta" | "win" | "windows" | "super_l" => "super".to_string(),
-            "option" | "opt" => "alt".to_string(),
+            "option" | "opt" | "alt_l" => "alt".to_string(),
+            "shift_l" => "shift".to_string(),
             "del" => "delete".to_string(),
+            "back_space" | "bksp" => "backspace".to_string(),
             "esc" => "escape".to_string(),
-            "enter" => "return".to_string(),
+            "enter" | "kp_enter" => "return".to_string(),
             _ => part,
         };
-        if matches!(p.as_str(), "ctrl" | "alt" | "shift" | "super") {
+        if is_modifier(&p) {
             mods.push(p);
         } else {
             keys.push(p);
         }
+    }
+    // The client treats "+" and the last "+" of "ctrl++" as a key.
+    if combo == "+" || combo.ends_with("++") {
+        keys.push("plus".into());
     }
     let order = |m: &String| {
         ["ctrl", "alt", "shift", "super"]
@@ -148,6 +158,328 @@ pub fn normalize_combo(combo: &str) -> String {
     mods.dedup();
     mods.extend(keys);
     mods.join("+")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Risk {
+    Send,
+    Share,
+    Delete,
+    Payment,
+    Submit,
+    Sensitive,
+}
+
+impl Risk {
+    // Reasons can be displayed, recorded and sent back to a model. Never
+    // interpolate user text, typed data or the model's free-form label.
+    fn reason(self) -> String {
+        match self {
+            Self::Send => "may send a message or email",
+            Self::Share => "may share or publish data",
+            Self::Delete => "may permanently delete data",
+            Self::Payment => "may make a payment or place an order",
+            Self::Submit => "may submit a form",
+            Self::Sensitive => "may enter credentials or other sensitive data",
+        }
+        .into()
+    }
+}
+
+fn contains_any(text: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|p| text.contains(p))
+}
+
+// Match English words, including snake_case intent labels, without matching
+// "pay" in "payload" or "share" in "shared". Chinese has no such boundaries.
+fn has_word(text: &str, words: &[&str]) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| words.contains(&word))
+}
+
+fn commit_goal(text: &str) -> Option<Risk> {
+    let word = |words: &[&str]| has_word(text, words);
+    let phrase = |phrases: &[&str]| contains_any(text, phrases);
+    if word(&["pay", "buy", "purchase", "checkout"])
+        || phrase(&[
+            "place order",
+            "place an order",
+            "place the order",
+            "transfer money",
+            "confirm payment",
+            "支付",
+            "付款",
+            "转账",
+            "汇款",
+            "下单",
+            "购买",
+            "结账",
+        ])
+    {
+        Some(Risk::Payment)
+    } else if (word(&["delete", "erase", "remove"])
+        && word(&["permanent", "permanently", "forever", "account"]))
+        || (word(&["empty"]) && word(&["trash", "bin"]))
+        || phrase(&[
+            "永久删除",
+            "彻底删除",
+            "清空回收站",
+            "清空废纸篓",
+            "注销账号",
+            "删除账户",
+        ])
+    {
+        Some(Risk::Delete)
+    } else if word(&["share", "publish", "upload"])
+        || phrase(&[
+            "make public",
+            "grant access",
+            "分享",
+            "共享",
+            "公开",
+            "发布",
+            "上传",
+            "授予访问",
+        ])
+    {
+        Some(Risk::Share)
+    } else if word(&["send", "reply"])
+        || (word(&["forward"]) && word(&["message", "mail", "email", "attachment"]))
+        || phrase(&[
+            "发送",
+            "发给",
+            "发消息",
+            "发邮件",
+            "发个消息",
+            "发一封",
+            "发条消息",
+            "回复",
+            "转发",
+        ])
+    {
+        Some(Risk::Send)
+    } else if word(&["submit"]) || text.contains("提交") {
+        Some(Risk::Submit)
+    } else {
+        None
+    }
+}
+
+fn sensitive_label(text: &str) -> bool {
+    has_word(
+        text,
+        &[
+            "password", "passwd", "passcode", "otp", "cvv", "ssn", "apikey",
+        ],
+    ) || contains_any(
+        text,
+        &[
+            "api key",
+            "api_key",
+            "api-key",
+            "access token",
+            "access_token",
+            "secret_key",
+            "private key",
+            "verification code",
+            "one-time code",
+            "credit card",
+            "card number",
+            "密码",
+            "验证码",
+            "口令",
+            "密钥",
+            "私钥",
+            "令牌",
+            "身份证",
+            "银行卡",
+            "信用卡",
+        ],
+    )
+}
+
+// Check contiguous card-like numbers with optional spaces/hyphens. A plain
+// number (order ID, date, etc.) is weak evidence without a valid Luhn sum.
+fn has_card_number(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_digit() && c != ' ' && c != '-')
+        .any(|run| {
+            let mut count = 0;
+            let mut sum = 0;
+            for byte in run.bytes().rev().filter(u8::is_ascii_digit) {
+                if count == 19 {
+                    return false;
+                }
+                let mut digit = byte - b'0';
+                if count % 2 == 1 {
+                    digit *= 2;
+                    if digit > 9 {
+                        digit -= 9;
+                    }
+                }
+                sum += digit;
+                count += 1;
+            }
+            count >= 13 && sum != 0 && sum % 10 == 0
+        })
+}
+
+fn typed_risk(text: &str) -> Option<Risk> {
+    let lower = text.to_ascii_lowercase();
+    let text = lower.trim();
+    if (sensitive_label(text)
+        && (text.contains(['=', ':', '：']) || text.bytes().any(|b| b.is_ascii_digit())))
+        || contains_any(text, &["bearer ", "private key-----", "token=", "secret="])
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .any(|s| {
+                s.len() >= 16
+                    && ["sk-", "ghp_", "github_pat_", "xoxb-", "akia"]
+                        .iter()
+                        .any(|prefix| s.starts_with(prefix))
+            })
+        || has_card_number(text)
+    {
+        Some(Risk::Sensitive)
+    } else if text.lines().map(str::trim_start).any(|line| {
+        line.starts_with("rm -rf ")
+            || line.starts_with("rm -fr ")
+            || line.starts_with("drop database ")
+            || line.starts_with("drop table ")
+    }) {
+        Some(Risk::Delete)
+    } else if text.starts_with("git push ") || text == "git push" {
+        Some(Risk::Share)
+    } else {
+        None
+    }
+}
+
+/// Per-session, local review hints. Only risk categories survive a call.
+/// Check every proposed action once, even when another policy also flags it.
+#[derive(Default)]
+pub struct SemanticGuard {
+    // Distinct risks, most recent last. A correction can add a goal without
+    // removing the checks for an earlier one (e.g. sharing by drag).
+    goals: Vec<Risk>,
+    sensitive: bool,
+    next: Option<Risk>,
+}
+
+impl SemanticGuard {
+    /// Replace the previous utterance's context. Even explicit user requests
+    /// for a consequential action still require review at the point of effect.
+    pub fn user_text(&mut self, text: &str) {
+        self.goals.clear();
+        self.sensitive = false;
+        self.next = None;
+        self.transcript(text);
+    }
+
+    /// A follow-up can add risk even when it omits the original goal.
+    /// Only an explicit task boundary drops the previous task's context.
+    pub fn correction(&mut self, text: &str) {
+        if text.split_whitespace().next().is_some_and(|cmd| {
+            cmd.eq_ignore_ascii_case("/new") || cmd.eq_ignore_ascii_case("/reset")
+        }) {
+            self.user_text(text);
+            return;
+        }
+        self.next = None;
+        self.transcript(text);
+    }
+
+    /// Untagged model transcripts may arrive late, even between an intent
+    /// and its action. They can add risks but cannot reset the task or intent.
+    pub fn transcript(&mut self, text: &str) {
+        let lower = text.to_ascii_lowercase();
+        if let Some(goal) = commit_goal(&lower) {
+            self.goals.retain(|g| *g != goal);
+            self.goals.push(goal);
+        }
+        self.sensitive |= sensitive_label(&lower);
+    }
+
+    /// A model can raise a concern for one action. An unknown or "safe"
+    /// label cannot cancel an existing concern.
+    pub fn intent(&mut self, intent: &str) {
+        let lower = intent.trim().to_ascii_lowercase();
+        let risk = match lower.as_str() {
+            "sensitive_input" | "sensitive_data" | "credentials" => Some(Risk::Sensitive),
+            "payment" | "transfer_money" | "place_order" => Some(Risk::Payment),
+            "delete" => Some(Risk::Delete),
+            "post" | "grant_access" => Some(Risk::Share),
+            _ if sensitive_label(&lower) => Some(Risk::Sensitive),
+            _ => commit_goal(&lower),
+        };
+        self.next = self.next.or(risk);
+    }
+
+    /// `None` means no additional reason for review. The caller retains
+    /// the declarative verdict, including any block or confirmation.
+    pub fn check(&mut self, action: &Action) -> Option<String> {
+        let intent = self.next.take();
+        let goal = self.goals.last().copied();
+        let risk = match action {
+            // Consume any hint, but never leave a pressed button waiting for review.
+            Action::Wait { .. }
+            | Action::Scroll { .. }
+            | Action::MouseMove { .. }
+            | Action::MouseUp { .. } => return None,
+            Action::Key { combo, .. } | Action::HoldKey { combo, .. } => self.key_risk(combo),
+            Action::TypeText { text } => {
+                if self.sensitive && !text.is_empty() {
+                    Some(Risk::Sensitive)
+                } else {
+                    typed_risk(text).or_else(|| goal.filter(|_| text.contains(['\r', '\n'])))
+                }
+            }
+            // A modified or repeated click can still activate the target.
+            Action::Click {
+                button: MouseButton::Left,
+                ..
+            }
+            | Action::MouseDown {
+                button: MouseButton::Left,
+            } => goal,
+            Action::Drag { .. } => self.goals.contains(&Risk::Share).then_some(Risk::Share),
+            Action::Click { .. } | Action::MouseDown { .. } => None,
+        };
+        risk.or(intent).map(Risk::reason)
+    }
+
+    fn key_risk(&self, combo: &str) -> Option<Risk> {
+        let combo = normalize_combo(combo);
+        let has = |name: &str| combo.split('+').any(|key| key == name);
+        let command = has("ctrl") || has("super");
+        let goal = self.goals.last().copied();
+        if (has("shift") && has("delete"))
+            || (has("super") && (has("alt") || has("shift")) && (has("backspace") || has("delete")))
+        {
+            return Some(Risk::Delete);
+        }
+        if (command && has("return"))
+            || (has("alt") && has("s"))
+            || (has("shift") && has("super") && has("d"))
+        {
+            return Some(goal.unwrap_or(Risk::Send));
+        }
+        let character = combo.strip_prefix("shift+").unwrap_or(&combo);
+        if self.sensitive
+            && ((command && has("v"))
+                || (has("shift") && has("insert"))
+                || character.chars().count() == 1
+                || matches!(character, "plus" | "minus"))
+        {
+            return Some(Risk::Sensitive);
+        }
+        if (has("return") && combo != "shift+return") || has("space") {
+            return goal;
+        }
+        if has("delete") || (has("super") && has("backspace")) {
+            return self.goals.contains(&Risk::Delete).then_some(Risk::Delete);
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,8 +572,27 @@ impl SafetyMonitor {
         }
 
         match action {
+            Action::Click { count, .. } if !(1..=3).contains(count) => {
+                return Decision::block("click count must be between 1 and 3");
+            }
+            Action::Click { modifiers, .. } | Action::Drag { modifiers, .. }
+                if modifiers
+                    .iter()
+                    .any(|m| !normalize_combo(m).split('+').all(is_modifier)) =>
+            {
+                return Decision::block("pointer modifiers must contain only modifier keys");
+            }
             Action::Key { combo, .. } | Action::HoldKey { combo, .. } => {
                 let n = normalize_combo(combo);
+                // The executor taps every non-modifier with the same modifiers
+                // held. A sequence cannot be checked as a single shortcut.
+                if n.split('+')
+                    .filter(|key| !is_modifier(key))
+                    .nth(1)
+                    .is_some()
+                {
+                    return Decision::block("a key combo may contain at most one non-modifier key");
+                }
                 if self.blocked_keys.contains(&n) {
                     return Decision::block(format!("key combo {n} is blocked"));
                 }
@@ -331,6 +682,350 @@ mod tests {
         assert_eq!(normalize_combo("Del+Alt+Control"), "ctrl+alt+delete");
         assert_eq!(normalize_combo("cmd+Q"), "super+q");
         assert_eq!(normalize_combo("shift+ctrl+t"), "ctrl+shift+t");
+        assert_eq!(normalize_combo("Control_L+Alt_L+Del"), "ctrl+alt+delete");
+    }
+
+    fn key(combo: &str) -> Action {
+        Action::Key {
+            combo: combo.into(),
+            repeat: 1,
+        }
+    }
+
+    fn typed(text: &str) -> Action {
+        Action::TypeText { text: text.into() }
+    }
+
+    fn click() -> Action {
+        Action::Click {
+            at: None,
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+        }
+    }
+
+    #[test]
+    fn corrections_keep_the_task_risks_and_can_add_new_ones() {
+        let mut guard = SemanticGuard::default();
+        guard.user_text("提交申请");
+        for text in [
+            "用第二个地址",
+            "打开首页",
+            "",
+            "/resume",
+            "/newsletter",
+            "/resetting",
+        ] {
+            guard.correction(text);
+            assert_eq!(guard.check(&click()), Some(Risk::Submit.reason()), "{text}");
+        }
+        guard.correction("输入验证码");
+        guard.correction("use the other field");
+        assert_eq!(
+            guard.check(&typed("123456")),
+            Some(Risk::Sensitive.reason())
+        );
+        assert_eq!(guard.check(&key("Return")), Some(Risk::Submit.reason()));
+
+        guard.correction("share the file");
+        guard.correction("permanently delete the original");
+        guard.correction("and send a reply");
+        assert_eq!(guard.check(&click()), Some(Risk::Send.reason()));
+        assert_eq!(guard.check(&key("delete")), Some(Risk::Delete.reason()));
+        let drag = Action::Drag {
+            from: Point::new(1, 1),
+            to: Point::new(2, 2),
+            modifiers: vec![],
+        };
+        assert_eq!(guard.check(&drag), Some(Risk::Share.reason()));
+    }
+
+    #[test]
+    fn explicit_new_tasks_replace_risks_and_clear_pending_intent() {
+        let mut guard = SemanticGuard::default();
+        for cmd in ["/new", " /reset ", "/NEW\tread notes", "/Reset\n查看邮件"] {
+            guard.user_text("输入验证码并提交");
+            guard.intent("payment");
+            guard.correction(cmd);
+            assert_eq!(guard.check(&click()), None, "{cmd}");
+            assert_eq!(guard.check(&typed("123456")), None, "{cmd}");
+        }
+        guard.user_text("share this file");
+        guard.correction("/new 输入密码并付款");
+        assert_eq!(guard.check(&click()), Some(Risk::Payment.reason()));
+        assert_eq!(guard.check(&key("cmd+v")), Some(Risk::Sensitive.reason()));
+        guard.user_text("read notes");
+        assert_eq!(guard.check(&click()), None);
+        assert_eq!(guard.check(&key("cmd+v")), None);
+    }
+
+    #[test]
+    fn late_transcripts_cannot_reset_the_task_or_consume_pending_intent() {
+        let mut guard = SemanticGuard::default();
+        guard.user_text("提交申请");
+        guard.transcript("输入验证码");
+        guard.transcript("/reset");
+        assert_eq!(guard.check(&click()), Some(Risk::Submit.reason()));
+        assert_eq!(
+            guard.check(&typed("123456")),
+            Some(Risk::Sensitive.reason())
+        );
+
+        guard.user_text("read notes");
+        guard.intent("share");
+        guard.transcript("/new open the homepage");
+        assert_eq!(guard.check(&click()), Some(Risk::Share.reason()));
+        assert_eq!(guard.check(&click()), None);
+    }
+
+    #[test]
+    fn click_counts_and_modifiers_cannot_skip_review() {
+        let mut guard = SemanticGuard::default();
+        let mut monitor = monitor();
+        guard.user_text("submit the form");
+        for (count, modifier, verdict) in [
+            (0, "", Verdict::Block),
+            (1, "cmd", Verdict::Allow),
+            (2, "", Verdict::Allow),
+            (3, "Control_L+Shift", Verdict::Allow),
+            (4, "alt", Verdict::Block),
+            (1, "shift+return", Verdict::Block),
+        ] {
+            let action = Action::Click {
+                at: None,
+                button: MouseButton::Left,
+                count,
+                modifiers: modifier.split_whitespace().map(str::to_owned).collect(),
+            };
+            assert_eq!(monitor.check(&action, 0).verdict, verdict, "{action:?}");
+            assert_eq!(
+                guard.check(&action),
+                Some(Risk::Submit.reason()),
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_primary_keys_cannot_hide_a_shortcut() {
+        let mut monitor = monitor();
+        for combo in ["Tab+Return", "ctrl+alt+del+x", "cmd+q+tab", "alt+s++"] {
+            for action in [
+                key(combo),
+                Action::HoldKey {
+                    combo: combo.into(),
+                    duration_ms: 20,
+                },
+            ] {
+                assert_eq!(
+                    monitor.check(&action, 0).verdict,
+                    Verdict::Block,
+                    "{action:?}"
+                );
+            }
+        }
+        for combo in ["Ctrl++", "+", "ctrl+shift+t", "shift+enter"] {
+            assert_eq!(
+                monitor.check(&key(combo), 0).verdict,
+                Verdict::Allow,
+                "{combo}"
+            );
+        }
+        let hold = Action::HoldKey {
+            combo: "shift".into(),
+            duration_ms: 20,
+        };
+        assert_eq!(monitor.check(&hold, 0).verdict, Verdict::Allow);
+        assert_eq!(normalize_combo("Ctrl++"), normalize_combo("control+plus"));
+    }
+
+    #[test]
+    fn modified_activation_and_sensitive_keys_still_need_review() {
+        let mut guard = SemanticGuard::default();
+        guard.user_text("输入验证码并提交");
+        for combo in ["Tab+Return", "alt+KP_Enter", "ctrl+Space"] {
+            assert_eq!(
+                guard.check(&key(combo)),
+                Some(Risk::Submit.reason()),
+                "{combo}"
+            );
+        }
+        for combo in ["shift+a", "shift++", "ctrl+shift+v", "ctrl+shift+insert"] {
+            assert_eq!(
+                guard.check(&key(combo)),
+                Some(Risk::Sensitive.reason()),
+                "{combo}"
+            );
+        }
+        assert_eq!(guard.check(&key("shift+enter")), None);
+        assert_eq!(guard.check(&key("ctrl+f")), None);
+    }
+
+    #[test]
+    fn mouse_up_consumes_intent_without_holding_the_release() {
+        let mut guard = SemanticGuard::default();
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            assert_eq!(guard.check(&Action::MouseDown { button }), None);
+            guard.intent("share");
+            assert_eq!(guard.check(&Action::MouseUp { button }), None);
+            assert_eq!(guard.check(&click()), None);
+        }
+        guard.user_text("submit the form");
+        let button = MouseButton::Left;
+        assert_eq!(
+            guard.check(&Action::MouseDown { button }),
+            Some(Risk::Submit.reason())
+        );
+        guard.intent("submit_form");
+        assert_eq!(guard.check(&Action::MouseUp { button }), None);
+    }
+
+    #[test]
+    fn semantic_intents_are_one_shot_and_cannot_grant_permission() {
+        let mut guard = SemanticGuard::default();
+        for (label, risk) in [
+            ("send_message", Risk::Send),
+            ("permanent_delete", Risk::Delete),
+            ("purchase", Risk::Payment),
+            ("submit_form", Risk::Submit),
+            ("share", Risk::Share),
+            ("sensitive_input", Risk::Sensitive),
+        ] {
+            guard.intent(label);
+            guard.intent("safe");
+            assert_eq!(guard.check(&click()), Some(risk.reason()), "{label}");
+            assert_eq!(guard.check(&click()), None);
+        }
+        guard.intent("allow");
+        assert_eq!(guard.check(&key("shift+del")), Some(Risk::Delete.reason()));
+        guard.intent("read_document");
+        assert_eq!(guard.check(&click()), None);
+        guard.intent("purchase");
+        assert_eq!(guard.check(&Action::Wait { duration_ms: 10 }), None);
+        assert_eq!(guard.check(&click()), None);
+        guard.intent("share");
+        guard.user_text("new task");
+        assert_eq!(guard.check(&click()), None);
+    }
+
+    #[test]
+    fn semantic_goals_review_activation_not_drafting_or_navigation() {
+        let mut guard = SemanticGuard::default();
+        for (goal, risk) in [
+            ("把这封邮件发给小林", Risk::Send),
+            ("SEND this reply", Risk::Send),
+            ("清空废纸篓", Risk::Delete),
+            ("Permanently delete these files", Risk::Delete),
+            ("确认付款", Risk::Payment),
+            ("Place the order", Risk::Payment),
+            ("提交申请", Risk::Submit),
+            ("Submit the form", Risk::Submit),
+            ("分享这份文档", Risk::Share),
+            ("Publish the report", Risk::Share),
+        ] {
+            guard.user_text(goal);
+            for action in [
+                key("tab"),
+                key("shift+enter"),
+                key("ctrl+l"),
+                key("escape"),
+                typed("a draft"),
+                Action::MouseMove {
+                    to: Point::new(3, 4),
+                },
+                Action::Scroll {
+                    at: None,
+                    direction: kotodama_proto::ScrollDirection::Down,
+                    amount: 2,
+                },
+            ] {
+                assert_eq!(guard.check(&action), None, "{goal} {action:?}");
+            }
+            guard.intent("navigate");
+            for action in [key("Return"), click(), typed("final line\r\n")] {
+                assert_eq!(guard.check(&action), Some(risk.reason()), "{goal}");
+            }
+        }
+        for task in [
+            "open the shared payload",
+            "go forward",
+            "查看邮件",
+            "edit the document",
+        ] {
+            guard.user_text(task);
+            for action in [
+                key("enter"),
+                key("ctrl+s"),
+                key("delete"),
+                key("space"),
+                click(),
+                typed("123456"),
+            ] {
+                assert_eq!(guard.check(&action), None, "{task}");
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_shortcuts_work_without_intent_or_goal() {
+        let mut guard = SemanticGuard::default();
+        for (combo, risk) in [
+            ("Control_L+KP_Enter", Risk::Send),
+            ("Cmd+Enter", Risk::Send),
+            ("alt+s", Risk::Send),
+            ("Shift_l+Del", Risk::Delete),
+            ("cmd+shift+back_space", Risk::Delete),
+            ("opt+command+bksp", Risk::Delete),
+        ] {
+            let held = Action::HoldKey {
+                combo: combo.into(),
+                duration_ms: 10,
+            };
+            for action in [key(combo), held] {
+                assert_eq!(guard.check(&action), Some(risk.reason()), "{combo}");
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_sensitive_input_and_reasons_do_not_echo_payloads() {
+        let mut guard = SemanticGuard::default();
+        for goal in ["输入验证码并提交", "Enter my password", "Paste the API key"] {
+            guard.user_text(goal);
+            for action in [typed("123456"), key("cmd+v"), key("shift+insert"), key("4")] {
+                assert_eq!(guard.check(&action), Some(Risk::Sensitive.reason()));
+            }
+            assert_eq!(guard.check(&key("ctrl+f")), None);
+        }
+        guard.user_text("read notes");
+        for text in [
+            "api_key=example_value",
+            "验证码 123456",
+            "Authorization: Bearer example",
+            "sk-example123456789",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "4111 1111 1111 1111",
+            "card 4111-1111-1111-1111",
+        ] {
+            assert_eq!(guard.check(&typed(text)), Some(Risk::Sensitive.reason()));
+        }
+        for text in [
+            "4111 1111 1111 1112",
+            "2026-12-25",
+            "OTP documentation",
+            "a message to send",
+        ] {
+            assert_eq!(guard.check(&typed(text)), None);
+        }
+        assert_eq!(
+            guard.check(&typed("rm -rf ./cache")),
+            Some(Risk::Delete.reason())
+        );
+        assert_eq!(
+            guard.check(&typed("git push origin main")),
+            Some(Risk::Share.reason())
+        );
     }
 
     #[test]

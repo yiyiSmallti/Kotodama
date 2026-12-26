@@ -336,10 +336,12 @@ class TaskState:
 
     def __init__(self, goal: str = ""):
         self.goal = goal
+        self.read_only = False
         self.journal: Journal | None = None
         self.reconsider = asyncio.Event()  # a running decision has lost its basis
         self.actions = 0
         self.dispatching = False
+        self.history: list[str] = []  # foreground observations, reduced to a masked tail at suspension
         self.failures: list[str] = []
         self.prior: dict[str, str] = {}
         self.version = 0
@@ -384,6 +386,7 @@ class TaskState:
         new.facts = self.facts.copy()
         new.prior = {**self.prior, **self.completed}
         new.failures = self.failures.copy()
+        new.outcome = self.outcome
         new.min_frame = self.min_frame
         new.journal = self.journal
         if new.journal:
@@ -395,9 +398,11 @@ class TaskState:
     def resumed(self) -> TaskState:
         """Continue the same contract. Re-observe the desktop before making any new decisions."""
         new = TaskState(self.goal)
+        new.read_only = self.read_only
         new.facts = self.facts.copy()
         new.prior = {**self.prior, **self.completed}
         new.failures = self.failures.copy()
+        new.outcome = self.outcome
         new.inventory, new.inventory_fixed = self.inventory, self.inventory_fixed
         new.selection_rules = self.selection_rules.copy()
         new.assumptions = self.assumptions.copy()

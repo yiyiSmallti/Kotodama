@@ -29,6 +29,7 @@ pub unsafe fn take_token() -> Result<Option<String>, &'static str> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
+    ContinueBudget,
     /// Always text, even while a question is open.
     Say {
         text: String,
@@ -68,6 +69,28 @@ pub enum StopBy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    BudgetNotice {
+        tokens: bool,
+        percent: u8,
+    },
+    Preferences {
+        teaching: bool,
+        model_speed: crate::ModelSpeed,
+    },
+    /// New top-edge anchor for the quick input panel, from a local drag.
+    Dock {
+        position: String,
+    },
+    TokenUsage {
+        tokens: u64,
+        budget_tokens: u64,
+    },
+    Usage {
+        elapsed_s: u64,
+        budget_s: u64,
+        actions: u64,
+        paused: bool,
+    },
     Hello {
         v: u32,
         version: String,
