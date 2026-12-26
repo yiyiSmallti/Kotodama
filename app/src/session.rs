@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kotodama_app_core::settings::{self, AppSettings, Preferences, Screen, Settings};
+use kotodama_app_core::settings::{self, AppSettings, Overlay, Preferences, Screen, Settings};
 use kotodama_app_core::{Command, Mode, Programs, Session, State, Status};
 use nsh_core::element::desktop::{WindowRef, quit};
 use nsh_core::prelude::*;
@@ -26,6 +26,8 @@ pub struct Safety {
     pub screen: bool,
     pub mic: bool,
     pub allow_all: bool,
+    /// The island should be there to ask.
+    pub island: bool,
     pub remote: Option<String>,
 }
 
@@ -51,6 +53,9 @@ impl Safety {
             mic: file.client().mic && file.client().audio_file.is_none(),
             screen: file.client().screen == Screen::Native,
             allow_all: file.gateway().unsafe_allow_all,
+            island: cfg!(any(target_os = "macos", windows))
+                && file.client().screen == Screen::Native
+                && file.client().overlay != Overlay::Off,
             remote,
         }
     }
@@ -70,6 +75,16 @@ impl Safety {
 pub enum Start {
     Session,
     Send(Editor),
+}
+
+impl Start {
+    /// Whose window asks for the confirmation.
+    pub fn editor(self) -> Editor {
+        match self {
+            Self::Session => Editor::Quick,
+            Self::Send(editor) => editor,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -123,10 +138,14 @@ pub struct Ui {
     pub error: Signal<Option<String>>,
     pub blocked: Signal<bool>,
     pub shortcut_failed: Signal<bool>,
+    /// Screenshots and remote desktops show the windows.
+    pub visible: Signal<bool>,
     pub confirm: Signal<Option<Start>>,
     main: Signal<String>,
     quick: Signal<String>,
     pub popup: Stored<Option<WindowRef>>,
+    /// The input box came up by itself, and leaves so.
+    pub uninvited: Stored<bool>,
     pending: Signal<Option<Pending>>,
     starting: Signal<Option<Mode>>,
     pub ending: Signal<bool>,
@@ -169,6 +188,7 @@ impl Ui {
         });
         let state = signal_with(session.snapshot(), SignalEquals::Never);
         let starting = signal(None);
+        let prefs = prefs.map(|p| p.preferences().clone()).unwrap_or_default();
         let ui = Self {
             session: stored(session),
             config: stored(config),
@@ -176,7 +196,8 @@ impl Ui {
             restart_needed: signal(false),
             restarting: stored(false),
             relaunch: stored(false),
-            prefs: stored(prefs.map(|p| p.preferences().clone()).unwrap_or_default()),
+            visible: signal(prefs.show_in_capture),
+            prefs: stored(prefs),
             safety: signal(safety),
             running_safety: stored(Safety::default()),
             state,
@@ -195,6 +216,7 @@ impl Ui {
             main: signal(String::new()),
             quick: signal(String::new()),
             popup: stored(None),
+            uninvited: stored(false),
             pending: signal(None),
             starting,
             ending: signal(false),
@@ -273,9 +295,6 @@ impl Ui {
             } else if self.restarting.replace(false) {
                 // Re-read the file and take the normal confirmation path.
                 self.start(Start::Session, false);
-                if self.confirm.get().is_some() {
-                    crate::show_main(self);
-                }
             }
         }
     }
@@ -357,6 +376,9 @@ impl Ui {
             }
             let Some(mode) = safety.mode(approved) else {
                 self.confirm.set(Some(request));
+                if request.editor() == Editor::Quick {
+                    crate::quick(self);
+                }
                 return;
             };
             self.running_safety.replace(safety);
