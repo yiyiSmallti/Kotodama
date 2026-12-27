@@ -22,7 +22,7 @@ use tracing::debug;
 
 use super::set::Set;
 use super::{minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, SETTLE};
-use crate::executor::interrupted;
+use crate::executor::{interrupted, Refused};
 use crate::input::ActionTiming;
 use crate::keep_off::{KeepOff, Windows};
 use guard::Guard;
@@ -92,6 +92,36 @@ struct Source(CFRetained<CGEventSource>);
 // SAFETY: it belongs to no thread, and only the desk has it.
 unsafe impl Send for Source {}
 
+// Activation may reorder controls inside the very same window between
+// capture ticks. Refuse before moving the pointer. The stale receipt also
+// requires a capture that started after this action finished.
+fn check_press(timing: &ActionTiming, activated: bool, user_down: bool) -> Result<()> {
+    if user_down {
+        return Err(interrupted("user took the mouse during activation"));
+    }
+    ensure!(!timing.cancelled(), "cancelled");
+    if let (true, Some((hint, _))) = (activated, &timing.strict_frame) {
+        hint.invalidate_strict();
+        return Err(Refused::stale("window activated before strict click").into());
+    }
+    timing.check_strict_frame()?;
+    Ok(())
+}
+
+// The cursor move and event construction can outlive the last frame check.
+// Once a button is down its release and the return trip must always run.
+fn post_mouse(timing: &ActionTiming, what: CGEventType, post: impl FnOnce()) -> Result<()> {
+    if matches!(
+        what,
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
+    ) {
+        ensure!(!timing.cancelled(), "cancelled");
+        timing.check_strict_frame()?;
+    }
+    post();
+    Ok(())
+}
+
 pub struct Desk {
     keep_off: KeepOff,
     timing: ActionTiming,
@@ -100,6 +130,8 @@ pub struct Desk {
     /// Last observation and the original target across yields in one action.
     front: Option<Win>,
     target: Option<Win>,
+    /// Focus borrowed by a strict action that cannot go on to press.
+    activation: Option<Win>,
     looked: Instant,
     /// The menus that were open before the last click, and those that came up after it.
     before: Vec<u32>,
@@ -291,6 +323,7 @@ impl Desk {
             guard: Guard::new(),
             front: None,
             target: None,
+            activation: None,
             looked: Instant::now(),
             before: Vec::new(),
             came: Vec::new(),
@@ -302,7 +335,14 @@ impl Desk {
         })
     }
 
-    fn mouse(&self, what: CGEventType, b: MouseButton, at: Way, with: Flags) -> Result<()> {
+    fn mouse(
+        &self,
+        what: CGEventType,
+        b: MouseButton,
+        at: Way,
+        with: Flags,
+        clicks: Option<i64>,
+    ) -> Result<()> {
         let b = match b {
             MouseButton::Left => CGMouseButton::Left,
             MouseButton::Right => CGMouseButton::Right,
@@ -312,13 +352,14 @@ impl Desk {
         let e = e.context("no event")?;
         CGEvent::set_flags(Some(&e), with);
         let presses = !matches!(what, CGEventType::MouseMoved);
-        if let Some((.., n)) = self.last.filter(|_| presses) {
+        if let Some(n) = clicks.filter(|_| presses) {
             // Programs count clicks by what the event says.
             let field = CGEventField::MouseEventClickState;
             CGEvent::set_integer_value_field(Some(&e), field, n);
         }
-        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
-        Ok(())
+        post_mouse(&self.timing, what, || {
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
+        })
     }
 
     fn go(&self, at: Way, with: Flags) -> Result<()> {
@@ -328,7 +369,13 @@ impl Desk {
             Some(MouseButton::Right) => CGEventType::RightMouseDragged,
             Some(MouseButton::Middle) => CGEventType::OtherMouseDragged,
         };
-        self.mouse(what, self.button.unwrap_or(MouseButton::Left), at, with)
+        self.mouse(
+            what,
+            self.button.unwrap_or(MouseButton::Left),
+            at,
+            with,
+            self.last.map(|l| l.3),
+        )
     }
 
     fn click(&mut self, b: MouseButton, down: bool, at: Way, with: Flags) -> Result<()> {
@@ -340,14 +387,19 @@ impl Desk {
             (MouseButton::Middle, true) => CGEventType::OtherMouseDown,
             (MouseButton::Middle, false) => CGEventType::OtherMouseUp,
         };
-        if down {
+        let last = if down {
             let again = self.last.filter(|(t, button, place, _)| {
                 t.elapsed() < DOUBLE && *button == b && !off(*place, at)
             });
-            self.last = Some((Instant::now(), b, at, again.map_or(1, |l| l.3 + 1)));
-        }
+            Some((Instant::now(), b, at, again.map_or(1, |l| l.3 + 1)))
+        } else {
+            self.last
+        };
+        self.mouse(what, b, at, with, last.map(|l| l.3))?;
+        // A refused press must not start a drag or count toward a double click.
+        self.last = last;
         self.button = down.then_some(b);
-        self.mouse(what, b, at, with)
+        Ok(())
     }
 
     fn wheel(&self, dx: i32, dy: i32, at: Way, with: Flags) -> Result<()> {
@@ -374,6 +426,9 @@ impl Desk {
         if self.focus()? != Some(w) {
             ensure!(!self.timing.cancelled(), "cancelled");
             self.activate(w, false)?;
+            if self.timing.strict_frame.is_some() {
+                self.activation = Some(w);
+            }
             let start = Instant::now();
             while self.focus()? != Some(w) && start.elapsed() < SETTLE {
                 ensure!(!self.timing.cancelled(), "cancelled");
@@ -450,6 +505,11 @@ impl Seat for Desk {
     fn start_action(&mut self, timing: &ActionTiming) {
         self.timing = timing.clone();
         self.target = None;
+        self.activation = None;
+    }
+
+    fn take_activation(&mut self) -> Option<Win> {
+        self.activation.take()
     }
 
     fn protect(&mut self, keep_off: KeepOff) {
@@ -486,10 +546,11 @@ impl Seat for Desk {
         // Activation can take a while and may itself uncover a different window.
         super::check_mouse(what, &self.keep_off)?;
         if presses {
-            if self.button.is_none() && button_down() {
-                return Err(interrupted("user took the mouse during activation"));
-            }
-            ensure!(!self.timing.cancelled(), "cancelled");
+            check_press(
+                &self.timing,
+                self.activation.is_some(),
+                self.button.is_none() && button_down(),
+            )?;
         }
         let mut way = (0, 0);
         for a in what {
@@ -504,7 +565,16 @@ impl Seat for Desk {
                     way = (0, 0);
                     self.go(at, Flags::empty())?;
                 }
-                Act::Down(b) => self.click(b, true, at, flags)?,
+                Act::Down(b) => {
+                    if let Err(err) = self.click(b, true, at, flags) {
+                        // The batch will miss its Back and the caller hasn't
+                        // recorded a loan yet. Undo only our own movement.
+                        if way != (0, 0) {
+                            let _ = self.go(minus(at, way), Flags::empty());
+                        }
+                        return Err(err);
+                    }
+                }
                 Act::Up(b) => self.click(b, false, at, flags)?,
                 Act::Wheel(dx, dy) => self.wheel(dx, dy, at, flags)?,
             }
@@ -693,6 +763,123 @@ impl Seat for Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{atomic::Ordering, Arc};
+
+    #[test]
+    fn strict_activation_without_a_capture_requires_a_new_frame() {
+        let hint = Arc::new(crate::executor::FrameHint::default());
+        hint.next_seq.store(8, Ordering::SeqCst);
+        let timing = ActionTiming {
+            strict_frame: Some((hint.clone(), 7)),
+            ..Default::default()
+        };
+        check_press(&timing, false, false).unwrap();
+        check_press(&ActionTiming::default(), true, false).unwrap();
+        assert!(!hint.force.load(Ordering::SeqCst));
+
+        // The same window gained focus, but no capture tick has run.
+        let mut sent = false;
+        let err = check_press(&timing, true, false)
+            .and_then(|()| post_mouse(&timing, CGEventType::LeftMouseDown, || sent = true))
+            .unwrap_err();
+        assert!(err.is::<Refused>());
+        assert!(!sent);
+        assert!(hint.force.load(Ordering::SeqCst));
+        // A queued click cannot reuse the previous image now that we have focus.
+        assert!(check_press(&timing, false, false).is_err());
+        assert!(hint.check_frame(7, false).is_ok());
+        hint.next_seq.store(9, Ordering::SeqCst);
+        let fresh = ActionTiming {
+            strict_frame: Some((hint, 8)),
+            ..Default::default()
+        };
+        check_press(&fresh, false, false).unwrap();
+        post_mouse(&fresh, CGEventType::LeftMouseDown, || sent = true).unwrap();
+        assert!(sent);
+    }
+
+    #[test]
+    fn takeover_and_cancellation_precede_stale_and_allow_cleanup() {
+        let hint = Arc::new(crate::executor::FrameHint::default());
+        hint.next_seq.store(8, Ordering::SeqCst);
+        hint.mark_any_change();
+        let timing = ActionTiming {
+            strict_frame: Some((hint, 7)),
+            ..Default::default()
+        };
+        let err = check_press(&timing, true, true).unwrap_err();
+        assert!(err.to_string().contains("user took the mouse"));
+        timing.epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            check_press(&timing, true, false).unwrap_err().to_string(),
+            "cancelled"
+        );
+        let mut sent = Vec::new();
+        for down in [
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+        ] {
+            let err = post_mouse(&timing, down, || sent.push("down")).unwrap_err();
+            assert_eq!(err.to_string(), "cancelled");
+        }
+        for up in [
+            CGEventType::LeftMouseUp,
+            CGEventType::RightMouseUp,
+            CGEventType::OtherMouseUp,
+        ] {
+            post_mouse(&timing, up, || sent.push("up")).unwrap();
+        }
+        post_mouse(&timing, CGEventType::MouseMoved, || sent.push("back")).unwrap();
+        assert_eq!(sent, ["up", "up", "up", "back"]);
+    }
+
+    #[test]
+    fn activation_change_refuses_a_strict_down_without_affecting_ordinary_clicks() {
+        let hint = Arc::new(crate::executor::FrameHint::default());
+        let timing = ActionTiming {
+            strict_frame: Some((hint.clone(), 7)),
+            ..Default::default()
+        };
+        let mut sent = 0;
+        let down = CGEventType::LeftMouseDown;
+        post_mouse(&timing, down, || sent += 1).unwrap();
+        hint.next_seq.store(8, Ordering::SeqCst);
+        hint.mark_large_change();
+        let err = post_mouse(&timing, down, || sent += 1).unwrap_err();
+        assert!(err.is::<crate::executor::Refused>());
+        assert_eq!(sent, 1);
+        post_mouse(&ActionTiming::default(), down, || sent += 1).unwrap();
+        assert_eq!(sent, 2);
+    }
+
+    #[test]
+    fn strict_frame_is_checked_at_post_only_for_down_events() {
+        let hint = Arc::new(crate::executor::FrameHint::default());
+        let timing = ActionTiming {
+            strict_frame: Some((hint.clone(), 7)),
+            ..Default::default()
+        };
+        let mut posted = Vec::new();
+        post_mouse(&timing, CGEventType::MouseMoved, || {
+            posted.push("move");
+            // Simulate a list refresh after activation, while aiming.
+            hint.next_seq.store(8, Ordering::SeqCst);
+            hint.mark_any_change();
+        })
+        .unwrap();
+        for down in [
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+        ] {
+            let err = post_mouse(&timing, down, || posted.push("down")).unwrap_err();
+            assert!(err.is::<crate::executor::Refused>());
+        }
+        post_mouse(&timing, CGEventType::LeftMouseUp, || posted.push("up")).unwrap();
+        post_mouse(&timing, CGEventType::MouseMoved, || posted.push("back")).unwrap();
+        assert_eq!(posted, ["move", "up", "back"]);
+    }
 
     #[test]
     fn a_second_window_in_the_same_app_is_not_the_key_target() {

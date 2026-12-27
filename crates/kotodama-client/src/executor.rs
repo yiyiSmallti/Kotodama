@@ -10,7 +10,8 @@
 //! Stale-frame guard: every action carries the `frame_seq` the model decided
 //! on. If the capture loop has since seen a large screen change (a dialog
 //! popped up, the page navigated), the action is refused as `stale` instead of
-//! clicking into whatever is there now.
+//! clicking into whatever is there now. Strict actions also reject small
+//! changes, including those observed while the driver activates a window.
 
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -44,6 +45,8 @@ pub struct FrameHint {
     /// `seq + 1` of the first frame showing the latest large screen change
     /// (0 = none yet). Actions decided on an earlier frame are stale.
     pub change_mark: AtomicU64,
+    // Even a single changed cell can invalidate a list selection.
+    any_change: AtomicU64,
     // Serialize the action boundary with assigning frame numbers, never with
     // screen capture or JPEG encoding. Both timestamps use the session clock.
     pub(crate) finished_us: Mutex<Option<u64>>,
@@ -58,6 +61,36 @@ impl FrameHint {
             self.force.store(true, Ordering::SeqCst);
         }
         (ts_us, self.next_seq.load(Ordering::SeqCst))
+    }
+
+    // Mark the next sequence as the first usable one even if the pixels
+    // stay identical. Serialize external invalidations with capture's
+    // mark + sequence reservation so an older mark cannot overwrite one.
+    pub(crate) fn invalidate_strict(&self) {
+        let _boundary = self.finished_us.lock().unwrap();
+        self.mark_any_change();
+        self.force.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_any_change(&self) {
+        let seq = u64::from(self.next_seq.load(Ordering::SeqCst));
+        self.any_change.store(seq + 1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn check_frame(&self, seq: u32, strict: bool) -> Result<(), Refused> {
+        if let Some(at) = self.changed_since(seq) {
+            let why = format!(
+                "screen changed substantially at frame {at}, after frame {seq} the action was planned on"
+            );
+            return Err(Refused::stale(why));
+        }
+        if strict {
+            let mark = self.any_change.load(Ordering::SeqCst);
+            if mark != 0 && (1..1 << 31).contains(&((mark - 1) as u32).wrapping_sub(seq)) {
+                return Err(Refused::stale("screen changed before strict action"));
+            }
+        }
+        Ok(())
     }
 
     /// Records that the frame about to get `next_seq` shows a large change.
@@ -82,6 +115,7 @@ struct Job {
     id: String,
     action: Action,
     frame_seq: Option<u32>,
+    strict_frame: bool,
     /// Points are in this crop's pixels.
     crop: Option<CropInfo>,
     epoch: u64,
@@ -123,7 +157,13 @@ impl Rig {
 
 /// Why an action does not run (any more).
 #[derive(Debug)]
-struct Refused(ActionStatus, String);
+pub(crate) struct Refused(ActionStatus, String);
+
+impl Refused {
+    pub(crate) fn stale(why: impl Into<String>) -> Self {
+        Self(ActionStatus::Stale, why.into())
+    }
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -327,7 +367,6 @@ impl Ctx<'_> {
 
     /// Whether the action may go ahead.
     fn check(&self) -> Result<(), Refused> {
-        let hint = &self.rig.hint;
         let no = |why: &str| Err(Refused(ActionStatus::Cancelled, why.into()));
         if self.cancelled() {
             return no("cancelled before running");
@@ -336,14 +375,10 @@ impl Ctx<'_> {
         if self.rig.takeover.held(self.rig.clock.now_us()) || self.rig.takeover.awaiting_cancel() {
             return no("the user took over the mouse/keyboard");
         }
-        if let Some((seen, at)) = self
-            .frame_seq
-            .and_then(|s| Some((s, hint.changed_since(s)?)))
-        {
-            let why = format!(
-                "screen changed substantially at frame {at}, after frame {seen} the action was planned on"
-            );
-            return Err(Refused(ActionStatus::Stale, why));
+        if let Some(seq) = self.frame_seq {
+            self.rig
+                .hint
+                .check_frame(seq, self.timing.strict_frame.is_some())?;
         }
         Ok(())
     }
@@ -971,7 +1006,12 @@ impl Hands {
 
     fn run(&mut self, job: &Job) -> (ActionStatus, Option<String>) {
         let idle = matches!(job.action, Action::Wait { .. });
+        let strict = job.strict_frame && !idle && !matches!(job.action, Action::MouseUp { .. });
         self.timing.my_epoch = job.epoch;
+        self.timing.strict_frame = job
+            .frame_seq
+            .filter(|_| strict)
+            .map(|seq| (self.rig.hint.clone(), seq));
         self.driver.inner.start_action(self.timing.clone());
         let mut ctx = Ctx {
             driver: &mut self.driver,
@@ -986,6 +1026,9 @@ impl Hands {
         };
         let res = (|| -> anyhow::Result<()> {
             ctx.check()?;
+            if strict && job.frame_seq.is_none() {
+                return Err(Refused::stale("strict action requires frame_seq").into());
+            }
             // Give the user a chance to stop each action in a batch before
             // borrowing input or changing focus. Never delay a release.
             if !idle && ctx.down.is_none() && !matches!(job.action, Action::MouseUp { .. }) {
@@ -1075,6 +1118,7 @@ impl Executor {
                                 speed,
                                 epoch: ep,
                                 my_epoch: 0,
+                                strict_frame: None,
                             },
                             pace: Pace::new(speed),
                             down: None,
@@ -1152,7 +1196,12 @@ impl Executor {
     /// Queues an action. `frame_seq` is the frame the model decided on (enables
     /// the stale-frame guard).
     pub fn submit(&self, id: String, action: Action, frame_seq: Option<u32>) {
-        self.submit_job(id, action, frame_seq, None);
+        self.submit_job(id, action, frame_seq, None, false);
+    }
+
+    /// Require the source frame and reject even a single changed cell before input.
+    pub(crate) fn submit_strict(&self, id: String, action: Action, frame_seq: Option<u32>) {
+        self.submit_job(id, action, frame_seq, None, true);
     }
 
     /// Queues an action whose points are pixels of `crop`.
@@ -1163,7 +1212,7 @@ impl Executor {
         frame_seq: Option<u32>,
         crop: CropInfo,
     ) {
-        self.submit_job(id, action, frame_seq, Some(crop));
+        self.submit_job(id, action, frame_seq, Some(crop), false);
     }
 
     fn submit_job(
@@ -1172,6 +1221,7 @@ impl Executor {
         action: Action,
         frame_seq: Option<u32>,
         crop: Option<CropInfo>,
+        strict_frame: bool,
     ) {
         let epoch = self.epoch.load(Ordering::SeqCst);
         self.load.add();
@@ -1179,6 +1229,7 @@ impl Executor {
             id,
             action,
             frame_seq,
+            strict_frame,
             crop,
             epoch,
         };
@@ -1872,6 +1923,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn small_cell_change_stops_only_pending_strict_clicks() {
+        let (ex, log, mut rx, hint) = setup();
+        hint.next_seq.store(0, Ordering::SeqCst);
+        hint.mark_any_change();
+        hint.next_seq.store(1, Ordering::SeqCst);
+        let click = Action::Click {
+            at: Some(Point::new(3, 2)),
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+        };
+        ex.submit_strict("old".into(), click.clone(), Some(u32::MAX));
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Stale);
+        assert!(log.lock().unwrap().log.is_empty());
+        ex.submit_strict("fresh".into(), click.clone(), Some(0));
+        // An opaque ID from an external model never opts into strict checks.
+        ex.submit("direct-check-1".into(), click.clone(), Some(u32::MAX));
+        ex.submit_in_crop("direct-check-2".into(), click, Some(u32::MAX), test_crop());
+        for expected in ["fresh", "direct-check-1", "direct-check-2"] {
+            let r = rx.recv().await.unwrap();
+            assert_eq!(
+                (r.action_id.as_str(), r.status),
+                (expected, ActionStatus::Done)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_click_without_a_frame_never_moves_or_presses() {
+        let (ex, log, mut rx, hint) = setup();
+        let click = Action::Click {
+            at: Some(Point::new(3, 2)),
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+        };
+        ex.submit_strict("missing".into(), click.clone(), None);
+        let r = rx.recv().await.unwrap();
+        assert_eq!(r.status, ActionStatus::Stale);
+        assert!(r.error.unwrap().contains("frame_seq"));
+        assert!(hint.force.load(Ordering::SeqCst));
+        assert!(log.lock().unwrap().log.is_empty());
+        ex.submit("ordinary".into(), click, None);
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+    }
+
+    #[tokio::test]
     async fn stale_frame_guard() {
         let (ex, log, mut rx, hint) = setup();
         // Frames 0..=4 sent; frame 5 shows a dialog popping up.
@@ -1902,10 +2000,8 @@ mod tests {
         assert!(hint.force.load(Ordering::SeqCst));
     }
 
-    #[tokio::test]
-    async fn crop_points_map_exactly() {
-        let (ex, log, mut rx, _) = setup();
-        let crop = CropInfo {
+    fn test_crop() -> CropInfo {
+        CropInfo {
             req_id: "c1".into(),
             crop_seq: 0,
             rect: kotodama_proto::Rect::new(100, 50, 100, 100),
@@ -1916,7 +2012,13 @@ mod tests {
             frame_seq: None,
             changed_since_request: false,
             ts_us: 0,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn crop_points_map_exactly() {
+        let (ex, log, mut rx, _) = setup();
+        let crop = test_crop();
         let mv = |x, y| Action::MouseMove {
             to: Point::new(x, y),
         };

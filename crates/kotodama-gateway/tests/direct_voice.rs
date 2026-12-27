@@ -131,6 +131,7 @@ async fn start_with_model(
     send(
         &mut ws,
         ClientMsg::Hello {
+            strict_frame: false,
             protocol: PROTOCOL_VERSION,
             stream: StreamConfig {
                 geometry: StreamGeometry::new(SIZE, SIZE),
@@ -209,10 +210,14 @@ async fn post(api: &TcpListener, path: &str) -> (TcpStream, String, Vec<u8>) {
     .unwrap_or_else(|_| panic!("missing POST /v1/{path}"))
 }
 
-async fn reply(mut stream: TcpStream, body: Value) {
+async fn reply(stream: TcpStream, body: Value) {
+    reply_with_status(stream, "200 OK", body).await;
+}
+
+async fn reply_with_status(mut stream: TcpStream, status: &str, body: Value) {
     let body = body.to_string();
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await.unwrap();
@@ -585,6 +590,7 @@ async fn unrelated_spoken_task_does_not_inherit_a_failed_submission() {
     let (gateway, mut ws, click) = failed_submission_then("打开首页", "打开首页").await;
     let event = next(&mut ws).await;
     let GatewayMsg::Action {
+        strict_frame: false,
         action_id,
         action,
         frame_seq: Some(2),
@@ -607,6 +613,111 @@ async fn unrelated_spoken_task_does_not_inherit_a_failed_submission() {
     .await;
     assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
     gateway.finish(ws).await;
+}
+
+#[tokio::test]
+async fn billed_format_rejection_cannot_resend_an_image_across_a_budget_pause() {
+    for limit in [2, 9] {
+        let (gateway, api, mut ws) = start_with_model(false, limit, "glm-5.3-flash").await;
+        let usage = |tokens| GatewayMsg::TokenUsage {
+            tokens,
+            budget_tokens: limit,
+        };
+        assert_eq!(next(&mut ws).await, usage(0));
+        send(
+            &mut ws,
+            ClientMsg::UserText {
+                text: "What color is on screen?".into(),
+                ts_us: 0,
+                receipt: None,
+            },
+        )
+        .await;
+        let url = screen(&mut ws, 10_000).await;
+        let (stream, _, body) = post(&api, "chat/completions").await;
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["response_format"]["type"], "json_object");
+        assert_eq!(
+            request["messages"][1]["content"][1]["image_url"]["url"],
+            url
+        );
+        reply_with_status(
+            stream,
+            "422 Unprocessable Entity",
+            json!({
+                "error":{"param":"response_format","code":"unsupported_parameter"},
+                "usage":{"total_tokens":2}
+            }),
+        )
+        .await;
+        assert_eq!(next(&mut ws).await, usage(2));
+        if limit == 2 {
+            let paused = async {
+                assert!(
+                    matches!(next(&mut ws).await, GatewayMsg::Cancel { reason, .. } if reason == "budget")
+                );
+                assert!(matches!(
+                    next(&mut ws).await,
+                    GatewayMsg::Usage {
+                        paused: true,
+                        actions: 0,
+                        ..
+                    }
+                ));
+                send(&mut ws, ClientMsg::ContinueBudget).await;
+                assert_eq!(
+                    next_event(&mut ws, true).await,
+                    GatewayMsg::TokenUsage {
+                        tokens: 2,
+                        budget_tokens: 4
+                    }
+                );
+                assert!(matches!(
+                    next_event(&mut ws, true).await,
+                    GatewayMsg::Usage { paused: false, .. }
+                ));
+                send(&mut ws, ClientMsg::Ping { ts_us: 12_000 }).await;
+                assert_eq!(next(&mut ws).await, GatewayMsg::Pong { ts_us: 12_000 });
+            };
+            tokio::select! {
+                biased;
+                _ = api.accept() => panic!("resent before budget clearance or a fresh frame"),
+                () = paused => {}
+            }
+            let fresh = screen_at(&mut ws, 3, 20_000, [255, 200, 10]).await;
+            let (stream, _, body) = post(&api, "chat/completions").await;
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                request["messages"][1]["content"][1]["image_url"]["url"],
+                fresh
+            );
+            reply(
+                stream,
+                json!({"choices":[{"message":{"content":"{\"text\":\"Yellow\"}"}}]}),
+            )
+            .await;
+        } else {
+            let (stream, _, body) = post(&api, "chat/completions").await;
+            let fallback: Value = serde_json::from_slice(&body).unwrap();
+            assert!(fallback.get("response_format").is_none());
+            assert_eq!(fallback["messages"], request["messages"]);
+            reply(
+                stream,
+                json!({
+                    "choices":[{"message":{"content":"{\"text\":\"Blue\"}"}}],
+                    "usage":{"total_tokens":3}
+                }),
+            )
+            .await;
+            assert_eq!(next(&mut ws).await, usage(5));
+        }
+        assert!(matches!(
+            next(&mut ws).await,
+            GatewayMsg::AssistantText { is_final: true, .. }
+        ));
+        assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+        gateway.finish(ws).await;
+    }
 }
 
 #[tokio::test]

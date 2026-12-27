@@ -2,6 +2,9 @@
 use image::{codecs::jpeg::JpegDecoder, DynamicImage, ImageDecoder, RgbImage};
 use std::io::Cursor;
 
+mod boxes;
+pub use boxes::CheckboxList;
+
 fn valid_size(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width <= 8192 && height <= 8192 && width * height <= 16_777_216
 }

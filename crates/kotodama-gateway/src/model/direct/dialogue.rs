@@ -113,6 +113,20 @@ pub(super) struct Dialogue {
 }
 
 impl Dialogue {
+    pub fn can_group_checks(&self) -> bool {
+        self.platform.eq_ignore_ascii_case("macos")
+            && self.can_resume()
+            && self.instructions.trim().is_empty()
+            && self.previous.is_none()
+            && self.corrections.is_empty()
+            && self.earlier.is_empty()
+            && !self.guidance
+            && self.progress.unchanged_clicks() == 0
+            && self.progress.repeated_screen_cycles() == 0
+            && !coordinates(&self.goal)
+            && context::multiple_checks(&self.goal)
+    }
+
     pub fn sketch_request(&self, speed: ModelSpeed) -> Option<Request> {
         if self.private
             || self.previous.is_some()
@@ -122,7 +136,11 @@ impl Dialogue {
         {
             return None;
         }
-        let mut system = super::sketch::SYSTEM.to_owned();
+        let mut system = match speed {
+            ModelSpeed::Balanced | ModelSpeed::Fast => super::sketch::COMPACT,
+            ModelSpeed::Thorough => super::sketch::SYSTEM,
+        }
+        .to_owned();
         if !self.instructions.is_empty() {
             system.push_str(STANDING);
             system.push_str(&self.instructions);
@@ -134,7 +152,32 @@ impl Dialogue {
         })
     }
 
-    pub fn sketch_in_english(&self) -> bool {
+    // Count questions often arrive as a correction while selecting items.
+    // Keep the answer read-only and tied to the current screenshot.
+    pub fn count_question(&self) -> bool {
+        if !self.guidance || self.private {
+            return false;
+        }
+        let question = self
+            .corrections
+            .back()
+            .unwrap_or(&self.goal)
+            .to_ascii_lowercase();
+        [
+            "数量",
+            "多少项",
+            "多少个",
+            "几项",
+            "几个",
+            "几张",
+            "how many",
+            "count of",
+        ]
+        .iter()
+        .any(|s| question.contains(s))
+    }
+
+    pub fn in_english(&self) -> bool {
         self.goal.is_ascii()
     }
 
@@ -453,17 +496,40 @@ pub(super) const NULL_INTENT: &str = "The proposed action had a null intent. No 
 pub(super) const PARTIAL_MARK: &str =
     "The proposed click contained an incomplete annotation. No action was taken.";
 
+pub(super) fn json_body(raw: &str) -> Result<&str, &'static str> {
+    let raw = raw.trim();
+    let fence = "\x60\x60\x60";
+    let raw = if let Some(rest) = raw.strip_prefix(fence) {
+        let inner = rest.strip_suffix(fence).ok_or(BAD_REPLY)?.trim();
+        inner.strip_prefix("json").unwrap_or(inner).trim()
+    } else {
+        raw
+    };
+    // Serde also accepts structs as positional tuples by default. A
+    // response must name its fields, including the local check selection.
+    if !raw.starts_with('{') {
+        return Err(BAD_REPLY);
+    }
+    Ok(raw)
+}
+
 impl Reply {
+    pub fn checkbox(at: kotodama_proto::Point, text: String) -> Self {
+        Self {
+            text,
+            intent: Some("select_option".into()),
+            action: Some(Action::Click {
+                at: Some(at),
+                button: kotodama_proto::MouseButton::Left,
+                count: 1,
+                modifiers: vec![],
+            }),
+            ..Default::default()
+        }
+    }
+
     pub fn parse(raw: &str, size: Size, teaching: bool) -> Result<Self, &'static str> {
-        let raw = raw.trim();
-        let fence = "\x60\x60\x60";
-        let raw = if let Some(rest) = raw.strip_prefix(fence) {
-            let inner = rest.strip_suffix(fence).ok_or(BAD_REPLY)?.trim();
-            inner.strip_prefix("json").unwrap_or(inner).trim()
-        } else {
-            raw
-        };
-        let mut reply: Reply = serde_json::from_str(raw).map_err(|_| BAD_REPLY)?;
+        let mut reply: Reply = serde_json::from_str(json_body(raw)?).map_err(|_| BAD_REPLY)?;
         if let Some(mark) = reply.annotation.take() {
             reply.annotations.push(mark);
         }

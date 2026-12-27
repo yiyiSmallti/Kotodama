@@ -181,6 +181,7 @@ async fn connect(workspace: Option<&Path>) -> (Client, Ws) {
     send(
         &mut ws,
         GatewayMsg::Welcome {
+            strict_frame: false,
             session_id: "s".into(),
             protocol: 1,
         },
@@ -335,6 +336,7 @@ async fn actions_report_work_and_results() {
     send(
         &mut ws,
         GatewayMsg::Action {
+            strict_frame: false,
             action_id: "a".into(),
             action: action.clone(),
             frame_seq: None,
@@ -355,6 +357,7 @@ async fn actions_report_work_and_results() {
     send(
         &mut ws,
         GatewayMsg::Action {
+            strict_frame: false,
             action_id: "b".into(),
             action,
             frame_seq: None,
@@ -403,6 +406,7 @@ async fn quitting_reports_the_last_cancellation_before_ended() {
     send(
         &mut ws,
         GatewayMsg::Action {
+            strict_frame: false,
             action_id: "long".into(),
             action: Action::Wait { duration_ms: 30000 },
             frame_seq: None,
@@ -508,6 +512,7 @@ async fn keep_off_without_window_apis_fails_closed() {
     send(
         &mut ws,
         GatewayMsg::Action {
+            strict_frame: false,
             action_id: "a".into(),
             action: Action::TypeText {
                 text: "test".into(),

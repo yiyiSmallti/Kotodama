@@ -197,6 +197,11 @@ fn has_word(text: &str, words: &[&str]) -> bool {
         .any(|word| words.contains(&word))
 }
 
+/// Use the same consequential-goal checks for optional local shortcuts.
+pub(crate) fn review_goal(text: &str) -> bool {
+    commit_goal(text).is_some() || sensitive_label(text)
+}
+
 fn commit_goal(text: &str) -> Option<Risk> {
     let word = |words: &[&str]| has_word(text, words);
     let phrase = |phrases: &[&str]| contains_any(text, phrases);

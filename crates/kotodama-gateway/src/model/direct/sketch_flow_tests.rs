@@ -14,6 +14,27 @@ fn input(text: &str) -> ModelInput {
     }
 }
 
+#[test]
+fn compact_paths_keep_the_same_output_contract_and_standing_rules() {
+    for speed in [ModelSpeed::Fast, ModelSpeed::Balanced, ModelSpeed::Thorough] {
+        let mut state = session();
+        state.speed = speed;
+        state.flash = true;
+        state.control(input(TYPED), &mut vec![]).unwrap();
+        let Some(Request::Sketch { system, .. }) = state.request() else {
+            panic!()
+        };
+        let expected = if speed == ModelSpeed::Thorough {
+            super::sketch::SYSTEM
+        } else {
+            super::sketch::COMPACT
+        };
+        assert!(system.starts_with(expected));
+        assert!(system.contains("Use the staging desktop only"));
+        assert!(system.contains(r#"{"paths":[]}"#));
+    }
+}
+
 fn expect_sketch(state: &mut Session, goal: &str) {
     // Deliberately match every field: even a cached screenshot must stay out.
     let Some(Request::Sketch {

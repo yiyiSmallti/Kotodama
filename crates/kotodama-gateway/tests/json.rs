@@ -131,6 +131,7 @@ async fn connect(url: &str, auth: Option<&str>) -> Result<Ws, Error> {
 
 async fn hello(ws: &mut Ws) -> GatewayMsg {
     let msg = ClientMsg::Hello {
+        strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry: StreamGeometry::new(Size::new(640, 480), Size::new(640, 480)),

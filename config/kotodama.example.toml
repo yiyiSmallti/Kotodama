@@ -25,7 +25,7 @@ max_edge = 1280            # 传输画面的长边上限（像素）
 fps = 8.0                  # 画面变化时的帧率上限
 idle_fps = 1.0             # 画面静止时的关键帧率
 jpeg_quality = 70
-stale_threshold = 0.3      # 画面变化过大时拒绝基于旧帧的动作（0 = 关闭）
+stale_threshold = 0.3      # 大面积变化阈值（0 = 关闭）。Mac 同屏勾选始终另行核对局部变化
 crop_max_edge = 1280       # 模型请求的原分辨率局部截图长边上限
 crop_jpeg_quality = 90
 # instructions = "请用中文回答。发邮件前先问我。"  # 常驻指令，每次会话都会发送给模型，请勿填写密钥

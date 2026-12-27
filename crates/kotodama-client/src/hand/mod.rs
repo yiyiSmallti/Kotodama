@@ -225,6 +225,10 @@ trait Seat {
 
     /// The window that has the keyboard.
     fn focus(&mut self) -> Result<Option<Self::Window>>;
+    /// A strict press may have transferred focus without posting a click.
+    fn take_activation(&mut self) -> Option<Self::Window> {
+        None
+    }
     /// Gives a window the keyboard, and brings it to the front if it `raise`s.
     fn activate(&mut self, w: Self::Window, raise: bool) -> Result<()>;
     /// The window at that place, if a click gives it the keyboard.
@@ -528,6 +532,7 @@ impl<S: Seat> Borrow<S> {
     fn down(&mut self, b: MouseButton) -> Result<()> {
         self.ready()?;
         ensure!(!self.timing.cancelled(), "cancelled");
+        self.timing.check_strict_frame()?;
         self.act(&[Act::Down(b)])?;
         self.buttons += 1;
         Ok(())
@@ -552,6 +557,7 @@ impl<S: Seat> Borrow<S> {
                 self.timing.pause(Duration::from_millis(gap));
             }
             ensure!(!self.timing.cancelled(), "cancelled");
+            self.timing.check_strict_frame()?;
             let tap = [Act::Down(b), Act::Up(b)];
             // One that moves away in between is no double click to everybody.
             match b == MouseButton::Right || count > 1 {
@@ -971,6 +977,16 @@ impl<S: Seat> Borrow<S> {
             // The window that it was turned off for still has the keyboard.
             self.seat.plain(false)?;
             self.settle()?;
+            // A refused press never reached arrive(). Track the focus we
+            // borrowed before replaying guarded keys. A physical press or
+            // another switch means the user has chosen their own window.
+            if let Some(w) = self.seat.take_activation() {
+                let now = self.seat.focus()?;
+                if self.seat.holding()? || (now != Some(w) && now != self.seen) {
+                    self.theirs = now;
+                }
+                self.seen = now;
+            }
             self.pause()?;
             self.close()?;
         }
@@ -1223,10 +1239,12 @@ mod tests {
     #[derive(Default)]
     struct World {
         keep_off: KeepOff,
+        before_strike: Option<Hook>,
         log: Vec<String>,
         cursor: (i32, i32),
         down: bool,
         focus: u32,
+        activation: Option<u32>,
         /// What is under the cursor, and what a click there gives the keyboard to.
         under: u32,
         click: Option<u32>,
@@ -1265,6 +1283,12 @@ mod tests {
         }
         fn cursor(&mut self) -> Result<Way> {
             Ok(self.0.borrow().cursor)
+        }
+        fn brace(&mut self) -> Result<()> {
+            if let Some(change) = self.0.borrow_mut().before_strike.take() {
+                change();
+            }
+            Ok(())
         }
         fn holding(&mut self) -> Result<bool> {
             if let Some(f) = &*self.1.borrow() {
@@ -1356,6 +1380,9 @@ mod tests {
         }
         fn focus(&mut self) -> Result<Option<u32>> {
             Ok(Some(self.0.borrow().focus).filter(|w| *w != 0))
+        }
+        fn take_activation(&mut self) -> Option<u32> {
+            self.0.borrow_mut().activation.take()
         }
         fn activate(&mut self, window: u32, raise: bool) -> Result<()> {
             let mut w = self.0.borrow_mut();
@@ -1508,6 +1535,73 @@ mod tests {
         let tap = "go 1020 30, down, up";
         let back = "back to 500 500";
         assert_eq!(seat.log(), [tap, tap, back, tap, back]);
+    }
+
+    #[tokio::test]
+    async fn a_change_inside_the_driver_returns_stale_to_the_executor() {
+        use crate::executor::{Executor, FrameHint, Rig};
+        use crate::takeover::Takeover;
+        use crate::watch::Unwatched;
+        use kotodama_proto::{Action, ActionStatus, Size, StreamGeometry};
+        use std::sync::{atomic::Ordering, Arc};
+
+        let hint = Arc::new(FrameHint::default());
+        hint.next_seq.store(8, Ordering::SeqCst);
+        let size = Size::new(800, 600);
+        let rig = Rig {
+            geometry: StreamGeometry::new(size, size),
+            clock: kotodama_media::SessionClock::start(),
+            hint: hint.clone(),
+            takeover: Arc::new(Takeover::new(true)),
+            watch: Arc::new(Unwatched),
+            glide: false,
+            keep_off: Default::default(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ex = Executor::spawn(
+            move || {
+                let (driver, seat) = driver();
+                // After the executor's last check, inside Borrow::strike.
+                seat.0.borrow_mut().before_strike = Some(Box::new(move || hint.mark_any_change()));
+                Ok(Box::new(driver))
+            },
+            rig,
+            tx,
+        )
+        .unwrap();
+        let click = Action::Click {
+            at: Some(Point::new(100, 10)),
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+        };
+        ex.submit_strict("strict".into(), click.clone(), Some(7));
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Stale);
+        ex.submit("ordinary".into(), click, Some(7));
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        ex.quit().await;
+    }
+
+    #[test]
+    fn a_changed_frame_never_blocks_a_release_or_the_return_trip() {
+        use std::sync::{atomic::Ordering, Arc};
+        let (mut d, seat) = driver();
+        let hint = Arc::new(crate::executor::FrameHint::default());
+        hint.next_seq.store(8, Ordering::SeqCst);
+        d.start_action(ActionTiming {
+            strict_frame: Some((hint.clone(), 7)),
+            ..Default::default()
+        });
+        d.button(MouseButton::Left, Dir::Press).unwrap();
+        hint.mark_any_change();
+        d.button(MouseButton::Left, Dir::Release).unwrap();
+        assert!(!seat.0.borrow().down);
+        assert_eq!(seat.0.borrow().cursor, (500, 500));
+        assert!(click(&mut d).unwrap_err().is::<crate::executor::Refused>());
+        assert_eq!(
+            seat.log(),
+            ["go 1050 5, down", "go 1050 5, up", "back to 500 500"]
+        );
     }
 
     #[test]
@@ -1671,6 +1765,25 @@ mod tests {
         act(&mut d, BUSY, write);
         assert_eq!(seat.log(), ["x in 2"]);
         assert_eq!(seat.state(), (1, vec![]));
+    }
+
+    #[test]
+    fn refused_activation_returns_guarded_keys_without_stealing_a_new_focus() {
+        for (now, held, expected) in [(2, false, 1), (3, false, 3), (2, true, 2)] {
+            let (mut d, seat) = driver();
+            assert!(d.begin(BUSY).unwrap());
+            d.aim().unwrap();
+            seat.user_types("a");
+            // The driver has focused window 2 but refuses before Down.
+            seat.0.borrow_mut().activation = Some(2);
+            seat.0.borrow_mut().focus = now;
+            seat.0.borrow_mut().down = held;
+            d.end();
+            assert_eq!(seat.state(), (expected, vec![]));
+            assert_eq!(seat.0.borrow().down, held);
+            assert_eq!(seat.log(), [format!("user's a in {expected}")]);
+            assert!(d.clicked.is_none() && d.tapped.is_none());
+        }
     }
 
     #[test]

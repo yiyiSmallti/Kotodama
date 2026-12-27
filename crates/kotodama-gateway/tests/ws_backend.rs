@@ -139,6 +139,7 @@ async fn external_model_roundtrip() {
     let (mut ctx, mut crx) = ws.split();
     let geometry = StreamGeometry::new(Size::new(1000, 1000), Size::new(500, 500));
     let hello = ClientMsg::Hello {
+        strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry,
@@ -435,6 +436,7 @@ async fn an_action_that_crosses_an_interrupt_does_not_run() {
     let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
     let (mut ctx, mut crx) = ws.split();
     let hello = ClientMsg::Hello {
+        strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry: StreamGeometry::new(Size::new(100, 100), Size::new(100, 100)),
@@ -525,6 +527,7 @@ async fn a_thinking_model_is_interrupted(by: By) {
         }
     });
     let hello = ClientMsg::Hello {
+        strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry: StreamGeometry::new(Size::new(100, 100), Size::new(100, 100)),
@@ -712,6 +715,7 @@ async fn echo_of_model_speech_does_not_barge_in() {
     let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
     let (mut ctx, mut crx) = ws.split();
     let hello = ClientMsg::Hello {
+        strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry: StreamGeometry::new(Size::new(100, 100), Size::new(100, 100)),
@@ -796,6 +800,7 @@ async fn unreachable_model_is_reported_to_client() {
     ));
     let (mut ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
     let hello = ClientMsg::Hello {
+        strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry: StreamGeometry::new(Size::new(10, 10), Size::new(10, 10)),

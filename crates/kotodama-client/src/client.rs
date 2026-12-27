@@ -217,17 +217,50 @@ type LatestRaw = Arc<Mutex<Option<RawCapture>>>;
 /// A capture, crop or queued packet must belong to the same running interval
 /// when it finishes, even if a pause and resume both occurred in the meantime.
 #[derive(Clone, Default)]
-struct MediaGate(Arc<AtomicU64>);
+struct MediaGate {
+    epoch: Arc<AtomicU64>,
+    strict_frame: Arc<AtomicBool>,
+}
 
 impl MediaGate {
     fn active(&self) -> Option<u64> {
-        let n = self.0.load(Ordering::Acquire);
+        let n = self.epoch.load(Ordering::Acquire);
         (n & 1 == 0).then_some(n)
     }
 
-    fn transition(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
+    // The coarse transmission grid may miss a one-pixel text edit. Compare
+    // against the existing crop buffer on negotiated sessions only. No
+    // additional images are retained or sent because of this check.
+    fn changed(&self, raw: &LatestRaw, current: &RawFrame, grid_changed: bool) -> bool {
+        if !self.strict_frame.load(Ordering::Acquire) {
+            return false;
+        }
+        if grid_changed {
+            return true;
+        }
+        let last = raw.lock().unwrap().as_ref().map(|r| r.frame.clone());
+        last.is_none_or(|prev| prev.size() != current.size() || prev.rgba != current.rgba)
     }
+
+    fn transition(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn precise_comparison_catches_a_single_missed_pixel_only_when_negotiated() {
+    let media = MediaGate::default();
+    let mut screen = RawFrame::solid(128, 96, [255; 3]);
+    let raw = Arc::new(Mutex::new(Some(RawCapture {
+        frame: Arc::new(screen.clone()),
+        frame_seq: Some(1),
+        ts_us: 0,
+    })));
+    assert!(!media.changed(&raw, &screen, true));
+    media.strict_frame.store(true, Ordering::Release);
+    assert!(!media.changed(&raw, &screen, false));
+    screen.rgba[4 * (105 + 128 * 41)] = 0;
+    assert!(media.changed(&raw, &screen, false));
 }
 
 enum Outbound {
@@ -275,7 +308,9 @@ fn capture_loop(
         };
         let t0 = Instant::now();
         let started_us = clock.now_us();
-        match screen.capture() {
+        let captured = screen.capture();
+        let failed = captured.is_err();
+        match captured {
             Ok(frame) => {
                 if stop.load(Ordering::Acquire) || media.active() != Some(epoch) {
                     continue;
@@ -289,6 +324,9 @@ fn capture_loop(
                     continue;
                 }
                 let change = detector.observe(&frame);
+                if media.changed(&raw, &frame, !change.is_static()) {
+                    hint.mark_any_change();
+                }
                 if cfg.stale_change_fraction > 0.0 && change.fraction >= cfg.stale_change_fraction {
                     hint.mark_large_change();
                 }
@@ -335,20 +373,103 @@ fn capture_loop(
                     out.put((epoch, video));
                 }
             }
-            Err(e) => warn!("screen capture failed: {e}"),
+            Err(e) => {
+                // We cannot vouch for the last image across a gap, even
+                // when the first good image looks exactly like it.
+                if media.strict_frame.load(Ordering::Acquire) && media.active() == Some(epoch) {
+                    hint.invalidate_strict();
+                }
+                warn!("screen capture failed: {e}");
+            }
         }
         let spent = t0.elapsed();
         if spent > period && !slow_warned {
             warn!("capture+encode takes {spent:?}, above the {period:?} frame period; lower --max-edge or --fps");
             slow_warned = true;
         }
-        // While an action just ran, poll fast so its effect is streamed promptly.
-        let wait = if hint.force.load(Ordering::Relaxed) {
+        // Poll fast after input, but don't spin on persistent capture errors.
+        let wait = if !failed && hint.force.load(Ordering::Relaxed) {
             Duration::from_millis(5)
         } else {
             period.saturating_sub(spent)
         };
         std::thread::park_timeout(wait);
+    }
+}
+
+#[test]
+fn strict_capture_gap_invalidates_immediately_and_resends_identical_pixels() {
+    struct Screen {
+        step: u8,
+        strict: bool,
+        hint: Arc<FrameHint>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl ScreenSource for Screen {
+        fn size(&self) -> Size {
+            Size::new(64, 48)
+        }
+
+        fn capture(&mut self) -> anyhow::Result<RawFrame> {
+            self.step += 1;
+            match self.step {
+                1 => {}
+                2 => {
+                    assert!(self.hint.check_frame(0, true).is_ok());
+                    anyhow::bail!("first missed capture");
+                }
+                3 | 4 => {
+                    // No new sequence has been assigned during the gap.
+                    assert_eq!(self.hint.next_seq.load(Ordering::SeqCst), 1);
+                    assert_eq!(self.hint.check_frame(0, true).is_err(), self.strict);
+                    assert!(self.hint.check_frame(0, false).is_ok());
+                    assert_eq!(self.hint.force.load(Ordering::SeqCst), self.strict);
+                    if self.step == 3 {
+                        anyhow::bail!("second missed capture");
+                    }
+                }
+                _ => self.stop.store(true, Ordering::Release),
+            }
+            Ok(RawFrame::solid(64, 48, [255; 3]))
+        }
+    }
+
+    for strict in [false, true] {
+        let media = MediaGate::default();
+        media.strict_frame.store(strict, Ordering::Release);
+        let hint = Arc::new(FrameHint::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let screen = Screen {
+            step: 0,
+            strict,
+            hint: hint.clone(),
+            stop: stop.clone(),
+        };
+        let cfg = ClientConfig {
+            max_fps: 1000.0,
+            idle_fps: 0.01,
+            stale_change_fraction: 0.0,
+            ..Default::default()
+        };
+        let geometry = cfg.geometry(screen.size());
+        let video = LatestSlot::new();
+        capture_loop(
+            Box::new(screen),
+            geometry,
+            cfg,
+            SessionClock::start(),
+            hint.clone(),
+            video.clone(),
+            LatestRaw::default(),
+            stop,
+            media,
+        );
+        let ((_, frame), _) = video.try_take().unwrap();
+        assert_eq!(frame.seq, u32::from(strict));
+        assert!(hint.check_frame(frame.seq, true).is_ok());
+        assert_eq!(hint.check_frame(0, true).is_err(), strict);
+        assert!(!hint.force.load(Ordering::SeqCst));
     }
 }
 
@@ -550,6 +671,7 @@ pub async fn run(
     let (mut sink, mut stream) = ws.split();
 
     let hello = ClientMsg::Hello {
+        strict_frame: cfg.platform.eq_ignore_ascii_case("macos"),
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry,
@@ -764,6 +886,10 @@ pub async fn run(
                             }
                         }
                         match &m {
+                            GatewayMsg::Welcome { strict_frame: true, .. } if cfg.platform.eq_ignore_ascii_case("macos") => {
+                                media.strict_frame.store(true,Ordering::Release);
+                                hint.invalidate_strict();
+                            }
                             GatewayMsg::Usage { paused: true, .. } if !budget_paused => {
                                 show_after_cancel = false;
                                 media.transition();
@@ -826,8 +952,12 @@ pub async fn run(
                                 }
                                 continue;
                             }
-                            GatewayMsg::Action { action_id, action, frame_seq, crop: None } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
-                            GatewayMsg::Action { action_id, action, frame_seq, crop: Some(crop_id) } => {
+                            GatewayMsg::Action { action_id, action, frame_seq, strict_frame: true, crop } => {
+                                let seq = frame_seq.filter(|_| crop.is_none() && media.strict_frame.load(Ordering::Acquire));
+                                executor.submit_strict(action_id.clone(), action.clone(), seq)
+                            }
+                            GatewayMsg::Action { action_id, action, frame_seq, strict_frame: false, crop: None } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
+                            GatewayMsg::Action { action_id, action, frame_seq, crop: Some(crop_id), .. } => {
                                 let info = crops.lock().unwrap().iter().rev().find(|c| &c.req_id == crop_id).cloned();
                                 match info {
                                     Some(info) => executor.submit_in_crop(action_id.clone(), action.clone(), *frame_seq, info),

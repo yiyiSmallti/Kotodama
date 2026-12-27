@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use kotodama_proto::{ActionSpeed, MouseButton, Point};
 
+use crate::executor::FrameHint;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
     Press,
@@ -110,9 +112,19 @@ pub struct ActionTiming {
     pub speed: ActionSpeed,
     pub(crate) epoch: Arc<AtomicU64>,
     pub(crate) my_epoch: u64,
+    pub(crate) strict_frame: Option<(Arc<FrameHint>, u32)>,
 }
 
 impl ActionTiming {
+    /// Recheck after driver-side waits, only before a press. Never gate a release.
+    #[cfg(feature = "native")]
+    pub(crate) fn check_strict_frame(&self) -> Result<(), crate::executor::Refused> {
+        if let Some((hint, seq)) = &self.strict_frame {
+            hint.check_frame(*seq, true)?;
+        }
+        Ok(())
+    }
+
     pub fn cancelled(&self) -> bool {
         self.epoch.load(Ordering::SeqCst) != self.my_epoch
     }
@@ -438,7 +450,10 @@ mod native {
             )
         }
         fn button(&mut self, b: MouseButton, dir: Dir) -> anyhow::Result<()> {
-            anyhow::ensure!(dir == Dir::Release || !self.timing.cancelled(), "cancelled");
+            if dir != Dir::Release {
+                anyhow::ensure!(!self.timing.cancelled(), "cancelled");
+                self.timing.check_strict_frame()?;
+            }
             let b = match b {
                 MouseButton::Left => Button::Left,
                 MouseButton::Right => Button::Right,
