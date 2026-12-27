@@ -178,6 +178,7 @@ pub enum QuickCommand {
     Teaching(bool),
     Speed(ModelSpeed),
     Clear,
+    PauseTask,
     RetryTask,
 }
 
@@ -190,6 +191,7 @@ impl QuickCommand {
             Self::Speed(ModelSpeed::Balanced) => "/speed balanced",
             Self::Speed(ModelSpeed::Thorough) => "/speed thorough",
             Self::Clear => "/clear",
+            Self::PauseTask => "暂停",
             Self::RetryTask => "继续执行",
         }
     }
@@ -764,13 +766,25 @@ impl Ui {
             && self.pending.with(Option::is_none)
     }
 
+    pub fn offers_pause(self) -> bool {
+        // The quick panel can mount before the first connection. Read the
+        // signal first so a non-reactive safety snapshot cannot short-circuit
+        // the subscription to future turns.
+        self.state.get().can_pause_task() && self.running_safety.get().direct
+    }
+
     pub fn offers_retry(self) -> bool {
-        self.running_safety.get().direct && self.state.get().can_retry_task()
+        self.state.get().can_retry_task() && self.running_safety.get().direct
     }
 
     pub fn command(self, command: QuickCommand) {
         let Some(s) = self.connected() else { return };
         if !self.can_command() || s.budget_paused() {
+            return;
+        }
+        if command == QuickCommand::PauseTask
+            && (!self.offers_pause() || !s.can_pause_task() || s.sent != self.state.get().sent)
+        {
             return;
         }
         if command == QuickCommand::RetryTask
@@ -1138,6 +1152,7 @@ mod tests {
             (QuickCommand::Teaching(true), "/teach"),
             (QuickCommand::Teaching(false), "/act"),
             (QuickCommand::Clear, "/clear"),
+            (QuickCommand::PauseTask, "暂停"),
             (QuickCommand::RetryTask, "继续执行"),
             (QuickCommand::Speed(ModelSpeed::Fast), "/speed fast"),
             (QuickCommand::Speed(ModelSpeed::Thorough), "/speed thorough"),

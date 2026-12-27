@@ -119,6 +119,20 @@ fn heading(ui: Ui) -> View {
                     })
             },
         ))
+        .child(when(
+            move || ui.offers_pause(),
+            move || {
+                press(move || ui.command(QuickCommand::PauseTask))
+                    .accessibility_label("暂停任务")
+                    .disabled(move || !ui.can_command())
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded_full()
+                    .bg(WHITE.opacity(0.11))
+                    .hover(|s| s.bg(WHITE.opacity(0.2)))
+                    .child(label("暂停").text_color(WHITE).text_size(px(12.)))
+            },
+        ))
         .child(
             press(move || ui.close_quick())
                 .h(px(28.))
