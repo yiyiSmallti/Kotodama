@@ -52,6 +52,9 @@ struct Transition {
 pub(super) struct Progress {
     pub(super) milestones: BTreeMap<&'static str, Milestone>,
     step: u32,
+    // Some review aliases share the generic "click" milestone. The
+    // aggregate alone does not establish a history of ordinary clicks.
+    pub(super) guarded_click: bool,
     screen: Option<u64>,
     pending: Option<Pending>,
     repeated: Option<(Click, u8)>,
@@ -121,11 +124,18 @@ impl Dialogue {
     pub fn only_completed_clicks(&self) -> bool {
         let progress = &self.progress;
         progress.step > 0
+            && !progress.guarded_click
             && progress.pending.is_none()
             && progress
                 .milestones
                 .get("click")
                 .is_some_and(|entry| entry.done == progress.step && entry.unknown == 0)
+    }
+
+    /// Policy can require a human review even for a benign-looking
+    /// click, for example when it is inside a protected region.
+    pub fn reviewed_click(&mut self) {
+        self.progress.guarded_click = true;
     }
 
     /// After validation, before emitting any part of an actionable reply.
@@ -165,6 +175,10 @@ impl Dialogue {
             (Action::Click { .. } | Action::Key { .. }, "share") => "share",
             _ => kind,
         };
+        if matches!(action, Action::Click { .. }) {
+            self.progress.guarded_click |= crate::safety::review_intent(intent)
+                || !matches!(&click, Some(c) if c.button == MouseButton::Left && c.count == 1 && c.modifiers.is_empty());
+        }
         self.progress.pending = Some(Pending { kind, label, click });
         Ok(())
     }

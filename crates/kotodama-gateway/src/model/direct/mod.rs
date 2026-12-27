@@ -39,6 +39,8 @@ const MAX_STEPS: u32 = 64;
 pub(crate) const DIRECT_CHECK_PREFIX: &str = "direct-check-";
 const STEP_LIMIT: &str =
     "Reached the direct model action limit. Review progress before continuing.";
+pub(crate) const PROGRESS_PAUSE: &str =
+    "任务已暂停。模型只报告了勾选进度。核对画面后，可以说或输入「继续」。";
 pub(crate) const PAUSE_NOTICE: &str = "任务已暂停。检查当前画面后，可以说或输入「继续」。";
 const MISSING_FRAME: &str = "No fresh screenshot available. Check screen capture.";
 
@@ -393,7 +395,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                         );
                     }
                     if self.correcting_reply {
-                        dialogue::add_hint(system, "\nYour previous proposal was discarded. Its intent was null, a mark was incomplete or the format was invalid. No input was sent. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent.");
+                        dialogue::add_hint(system, "\nYour previous proposal was discarded. Its intent was null, a mark was incomplete, the format was invalid or a selection label included an exclusion. No input was sent. Do not repeat exclusions or plans in action captions. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent.");
                     }
                 }
                 Some(request)
@@ -430,18 +432,20 @@ Read only the current visible count. Return just {"text":"the count and its unit
         self.local_reply(reply, out);
     }
 
-    // Only a deliberate pause can retain non-sensitive unfinished work.
-    // A spoken display control can also have interrupted work at onset.
-    // Neither is an instruction to resume or repeat a desktop action.
+    // The desktop uses the same recoverable status for step limits.
+    fn pause_for_review(&mut self, out: &mut Vec<ModelOutput>, notice: &'static str) {
+        debug_assert!(self.dialogue.can_resume());
+        self.resumable = true;
+        self.fresh_only();
+        out.push(ModelOutput::Error {
+            message: notice.into(),
+        });
+        self.finish(out);
+    }
+
     fn pause(&mut self, out: &mut Vec<ModelOutput>, active: bool, idle: Option<&str>) {
         if active && self.dialogue.can_resume() {
-            self.resumable = true;
-            self.fresh_only();
-            // The desktop uses the same recoverable status for step limits.
-            out.push(ModelOutput::Error {
-                message: PAUSE_NOTICE.into(),
-            });
-            self.finish(out);
+            self.pause_for_review(out, PAUSE_NOTICE);
         } else if active {
             self.stop("已停手。本轮含敏感内容，如需继续请重新说明任务。", out);
         } else if let Some(reply) = idle {
@@ -601,6 +605,30 @@ Read only the current visible count. Return just {"text":"the count and its unit
         self.user(text, InputSource::Typed { last_frame_seq }, out)
     }
 
+    fn review(&mut self, action_id: &str) {
+        if let Phase::Acting { id, purpose, .. } = &mut self.phase {
+            if id == action_id {
+                *purpose = None;
+                self.pending_checks = None;
+                self.dialogue.reviewed_click();
+            }
+        }
+    }
+
+    fn resume_budget(&mut self, last_frame_seq: Option<u32>, out: &mut Vec<ModelOutput>) {
+        match self.phase {
+            Phase::Paused => {
+                self.revision += 1;
+                self.require_frame_after_input(InputSource::Typed { last_frame_seq });
+                self.dialogue.remember("Budget resumed. Reassess the current goal from the new screenshot. Do not replay interrupted actions.".into());
+                self.need_frame();
+            }
+            // A budget charge can precede TurnDone at the gateway.
+            Phase::FinishedAtLimit => self.finish(out),
+            _ => (),
+        }
+    }
+
     fn control(&mut self, control: ModelInput, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         match control {
             ModelInput::Interrupt {
@@ -625,17 +653,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                     }
                 }
             }
-            ModelInput::ResumeBudget if matches!(self.phase, Phase::Paused) => {
-                self.revision += 1;
-                self.fresh_only();
-                self.dialogue.remember("Budget resumed. Reassess the current goal from the new screenshot. Do not replay interrupted actions.".into());
-                self.need_frame();
-            }
-            // The gateway can observe the charge just before our TurnDone.
-            // If continuation wins that race, explicitly close the new epoch.
-            ModelInput::ResumeBudget if matches!(self.phase, Phase::FinishedAtLimit) => {
-                self.finish(out);
-            }
+            ModelInput::ResumeBudget => self.resume_budget(None, out),
             _ if matches!(self.phase, Phase::Paused) => (),
             ModelInput::UserText { text, .. } => {
                 self.typed(&text, None, out)?;
@@ -758,7 +776,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
             && match error {
                 dialogue::NULL_INTENT | dialogue::PARTIAL_MARK => true,
                 dialogue::BAD_REPLY => {
-                    self.steps > 0
+                    // An explicit resume resets the per-turn cap, not the
+                    // acknowledged task history. A new task still has none.
+                    (self.steps > 0 || self.list_task())
                         && self.stale == 0
                         && !self.teaching
                         && !self.dialogue.guidance
@@ -806,25 +826,61 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 english,
             }));
         }
+        self.complete_vision(&text, &[], out)
+    }
+
+    fn reject_proposal(&mut self, error: &'static str) -> Outcome<Option<ModelEvent>> {
+        if !self.can_recheck(error) {
+            return Err(error);
+        }
+        // Discard the entire proposal and anything queued before this
+        // decision. Re-observe once, with no candidates or copied labels.
+        self.correcting_reply = true;
+        self.pending_checks = None;
+        self.take_latest();
+        self.fresh_only();
+        self.need_frame();
+        Ok(None)
+    }
+
+    fn complete_vision(
+        &mut self,
+        text: &str,
+        offered: &[[u32; 3]],
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<Option<ModelEvent>> {
         let Phase::Thinking(frame) = self.phase else {
             return Ok(None);
         };
-        let reply = match Reply::parse(&text, self.size, self.teaching || self.dialogue.guidance) {
-            Err(dialogue::BAD_REPLY) if self.flash && self.steps == 0 && !self.correcting_reply => {
-                self.dialogue
-                    .bare_answer(&text)
-                    .ok_or(dialogue::BAD_REPLY)?
+        let reply = match Reply::parse(text, self.size, self.teaching || self.dialogue.guidance) {
+            Err(dialogue::BAD_REPLY)
+                if self.flash
+                    && self.steps == 0
+                    && !self.correcting_reply
+                    && self.dialogue.guidance =>
+            {
+                self.dialogue.bare_answer(text).ok_or(dialogue::BAD_REPLY)?
             }
-            Err(error) if self.can_recheck(error) => {
-                // Drop the entire rejected proposal. No text, point, action,
-                // intent or approval is carried into this new observation.
-                self.correcting_reply = true;
-                self.fresh_only();
-                self.need_frame();
+            Err(error) => return self.reject_proposal(error),
+            Ok(reply) => reply,
+        };
+        if self.list_task() {
+            if let Some(at) = self.dialogue.exclusion_click(&reply) {
+                if self.correcting_reply
+                    || offered
+                        .iter()
+                        .any(|&[_, x, y]| at == kotodama_proto::Point::new(x as i32, y as i32))
+                {
+                    return self.reject_proposal(dialogue::BAD_REPLY);
+                }
+            }
+            if self.dialogue.only_completed_clicks() && self.dialogue.selection_progress(&reply) {
+                // Progress alone does not authorize input. Preserve the task
+                // and require an explicit user decision on a fresh frame.
+                self.pause_for_review(out, PROGRESS_PAUSE);
                 return Ok(None);
             }
-            other => other?,
-        };
+        }
         self.correcting_reply = false;
         self.emit_reply(frame, reply, false, out)?;
         Ok(None)
@@ -899,10 +955,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         let after_interrupt = self.interrupt;
         let purpose = (matches!(reply.action, Some(kotodama_proto::Action::Click { .. }))
             && self.dialogue.can_resume()
-            && !matches!(
-                intent.as_str(),
-                "send_message" | "share" | "submit_form" | "permanent_delete" | "purchase"
-            )
+            && !crate::safety::review_intent(&intent)
             && !reply.text.trim().is_empty()
             && reply.text.len() <= 192)
             .then(|| reply.text.trim().to_owned());
@@ -1050,11 +1103,12 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                 Some(ModelIn::DirectText { text, last_frame_seq }) => {
                     session.typed(&text, last_frame_seq, &mut out)
                 }
+                Some(ModelIn::DirectResumeBudget { last_frame_seq }) => {
+                    session.resume_budget(Some(last_frame_seq), &mut out);
+                    Ok(())
+                }
                 Some(ModelIn::DirectReview(action_id)) => {
-                    if matches!(&session.phase, Phase::Acting { id, .. } if *id == action_id) {
-                        session.pending_checks = None;
-                        session.skip_checks = true;
-                    }
+                    session.review(&action_id);
                     Ok(())
                 }
                 Some(ModelIn::ContinueDecision(id)) => {
@@ -1114,6 +1168,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     let result = if accepted {
                         reply.and_then(|response| match response {
                             checks::Decision::Text(text) => session.complete(text, &mut out),
+                            checks::Decision::Fallback(text, boxes) => session.complete_vision(&text, &boxes, &mut out),
                             checks::Decision::Check(pick) => session.complete_pick(pick, &mut out),
                         })
                     } else {

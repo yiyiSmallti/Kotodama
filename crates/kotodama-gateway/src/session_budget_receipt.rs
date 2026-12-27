@@ -111,7 +111,7 @@ async fn reviewed_checkbox_requires_stable_pixels_and_a_dispatched_receipt() {
                     if r.action_id == id && r.status == ActionStatus::Stale
             ));
         } else {
-            let Out::Check(msg, claim) = client.try_recv().unwrap() else {
+            let Out::Check(msg, claim, _) = client.try_recv().unwrap() else {
                 panic!("expected an approved checkbox");
             };
             assert!(matches!(
@@ -148,6 +148,57 @@ fn checkbox(id: &str) -> Held {
         frame_seq: Some(1),
         crop: None,
         ask: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_cannot_claim_an_expired_check_before_the_gateway_tick() {
+    for (limit, checkpoint, elapsed) in [(5, false, 5), (5, true, 3), (0, false, 30)] {
+        let mut st = session();
+        st.strict_frame = true;
+        st.usage = Usage::new(limit, 0).checkpoints(checkpoint);
+        let (out, rx) = mpsc::channel(2);
+        let (io, peer) = tokio::io::duplex(2048);
+        let sink = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(peer, Role::Client, None).await;
+        st.held.push_back(checkbox("1"));
+        flush_actions(&mut st, &out).await;
+        assert!(st.queued_check.is_some());
+        // Make the writer ready at the exact deadline, before the
+        // session has an opportunity to close the claim channel.
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        drop(out);
+        write_out(sink, rx).await;
+        assert!(matches!(
+            peer.next().await.unwrap().unwrap(),
+            Message::Close(_)
+        ));
+        st.sync_check(false);
+        assert!(st.in_flight.is_empty() && st.usage.actions == 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_resume_preserves_the_last_pre_resume_sequence_only_for_the_direct_model() {
+    for direct in [true, false] {
+        let mut st = session();
+        st.direct = direct;
+        st.last_frame_seq = Some(u32::MAX);
+        let (link, mut backend) = link_pair(8);
+        let (out, _client) = mpsc::channel(8);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        st.usage.tick(Instant::now()).unwrap();
+        st.usage.resume_work = true;
+        on_client(&mut st, ClientMsg::ContinueBudget, &link.input, &out).await;
+        let expected = if direct {
+            ModelIn::DirectResumeBudget {
+                last_frame_seq: u32::MAX,
+            }
+        } else {
+            ModelIn::Control(ModelInput::ResumeBudget)
+        };
+        assert_eq!(backend.input.try_recv().unwrap(), expected);
+        assert!(backend.input.try_recv().is_err());
     }
 }
 
@@ -295,7 +346,7 @@ async fn budget_pause_settles_only_unclaimed_checks_locally() {
         let (out, mut client) = mpsc::channel(8);
         st.held.push_back(checkbox("1"));
         flush_actions(&mut st, &out).await;
-        let Out::Check(GatewayMsg::Action { action_id, .. }, claim) = client.try_recv().unwrap()
+        let Out::Check(GatewayMsg::Action { action_id, .. }, claim, _) = client.try_recv().unwrap()
         else {
             panic!()
         };

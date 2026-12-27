@@ -18,7 +18,7 @@ use super::{dialogue, Outcome, Request, Service, Session};
 mod tests;
 
 const HINT: &str = r#"
-For local empty_boxes [id,x,y] in the current screenshot you may instead return one selection object {"check":[1,3]} with no other fields. IDs are local to this image, NOT item numbers. For a request to check multiple ordinary, reversible list items, select ALL matching empty boxes on this page together, 1 to 5 different IDs in top-to-bottom order. Honor exclusions. Do not undo previous choices or select a header. Never include agreements, permissions, submissions or consequential operations. If unsure, or no matching empty boxes remain, use the normal single-step format for the next step, navigation or answer."#;
+For ordinary reversible items matching the user's selection, return ONLY {"check":[1,3]} using current empty_boxes [id,x,y]. Use this form even for one match. Include all matches on this page, 1 to 5 different IDs in top-to-bottom order. IDs are local to this image, not item numbers. Honor exclusions without repeating them in text. Never select headers, agreements, permissions, submissions or consequential actions. Never undo prior choices. If uncertain or no matching boxes remain, use the normal single-step format for navigation, review, clarification or a verified answer. Do not end a turn with a promise to keep selecting."#;
 const MAX: usize = 5;
 const TTL: Duration = Duration::from_secs(6);
 // Leave an opportunity for voice activity to cancel the next item, including
@@ -51,6 +51,9 @@ pub(super) struct Pick {
 
 pub(super) enum Decision {
     Text(String),
+    // Single-step fallback from an actual list offer. Its row locations
+    // can veto an ambiguous proposal, never grant permission to click.
+    Fallback(String, Vec<[u32; 3]>),
     Check(Pick),
 }
 
@@ -115,16 +118,19 @@ pub(super) struct Work {
 }
 
 impl Session {
-    pub(super) fn selection_work(&mut self) -> Work {
-        let pending = self.pending_checks.take();
-        let offer = self.strict_frame
+    pub(super) fn list_task(&self) -> bool {
+        self.strict_frame
             && self.flash
             && !self.teaching
-            && !self.correcting_reply
             && self.stale == 0
-            && !std::mem::take(&mut self.skip_checks)
             && self.speed != ModelSpeed::Thorough
-            && self.dialogue.can_group_checks();
+            && self.dialogue.can_group_checks()
+    }
+
+    pub(super) fn selection_work(&mut self) -> Work {
+        let pending = self.pending_checks.take();
+        let offer =
+            !self.correcting_reply && self.list_task() && !std::mem::take(&mut self.skip_checks);
         Work { pending, offer }
     }
 }
@@ -175,7 +181,7 @@ impl Work {
                         .ok()
                         .and_then(|body| serde_json::from_str::<Choice>(body).ok())
                         .and_then(|choice| select(choice, screen, source).ok());
-                    return Ok(pick.map_or(Decision::Text(text), Decision::Check));
+                    return Ok(pick.map_or_else(|| Decision::Fallback(text, ids), Decision::Check));
                 }
             }
         }
