@@ -41,6 +41,106 @@ pub(super) fn unclear_reply(text: &str) -> &'static str {
     }
 }
 
+/// A bare fragment does not tell us what to change in the old task. Be
+/// stricter with short, uncertain Mandarin dictation, but keep concrete
+/// references and edits usable. This never authorizes an action.
+fn unclear_interruption(words: &str, command: &str, confidence: Option<f64>) -> bool {
+    let short = if words.is_ascii() {
+        words.split_whitespace().count() <= 3
+    } else {
+        // A brief interruption can gain several spurious syllables during
+        // recognition. Leave longer corrections with names and clauses alone.
+        words.chars().filter(|c| c.is_alphanumeric()).count() <= 8
+    };
+    if !short {
+        return false;
+    }
+    if confidence.is_some_and(|score| score < 0.45) {
+        return true;
+    }
+    if !words
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
+        return false;
+    }
+    // A dropped word can turn "停止操作" into "操作". "助手" and
+    // "住手" sound alike. Never resume on these fragments without a target.
+    if matches!(
+        command,
+        "是否"
+            | "询问一下"
+            | "詢問一下"
+            | "其实会操作"
+            | "操作"
+            | "助手"
+            | "手"
+            | "行一下"
+            | "平下"
+            | "给问一下"
+            | "因为"
+            | "因為"
+            | "停不下来"
+            | "停不下來"
+            | "丢一下"
+            | "丟一下"
+    ) {
+        return true;
+    }
+    // Use the score for an open-ended name. A veto with no clear object
+    // must not be handed back to the model as a reason to keep working.
+    let veto = command.starts_with(['别', '別']);
+    if !veto && confidence.is_none_or(|score| score >= 0.8) {
+        return false;
+    }
+    let concrete = follow_up(command)
+        || super::resume_request(command)
+        || command.starts_with(['第', '左', '右'])
+        || explicit_action_request(command)
+        || [
+            "点",
+            "點",
+            "输入",
+            "輸入",
+            "打開",
+            "打开",
+            "勾选",
+            "勾選",
+            "选择",
+            "選擇",
+            "换到",
+            "換到",
+            "移到",
+            "往上",
+            "往下",
+            "改一下",
+            "别选",
+            "別選",
+            "不要选",
+            "不要選",
+            "保存",
+            "取消",
+        ]
+        .iter()
+        .any(|verb| command.starts_with(verb))
+        || command.ends_with(['色', '吗', '嗎', '呢'])
+        || matches!(
+            command,
+            "是" | "是的"
+                | "好"
+                | "好的"
+                | "可以"
+                | "不是"
+                | "不要停止"
+                | "不要停"
+                | "大一点"
+                | "小一点"
+                | "再大一点"
+                | "再小一点"
+        );
+    !concrete
+}
+
 impl InputSource {
     pub(super) fn stop_reply(&self, text: &str, active: bool) -> Option<&'static str> {
         let stopped = if text.is_ascii() {
@@ -82,6 +182,7 @@ impl InputSource {
                     | "停止任務"
                     | "停一停"
                     | "别点了"
+                    | "别再点了"
                     | "别动"
                     | "住手"
                     | "别再操作了"
@@ -96,32 +197,24 @@ impl InputSource {
         if !active {
             return None;
         }
-        if matches!(command, "等一下" | "等一等" | "等等" | "hold on" | "wait") {
+        if matches!(
+            command,
+            "等一下"
+                | "等一等"
+                | "等会"
+                | "等会儿"
+                | "等等"
+                | "让我想想"
+                | "算了"
+                | "不做了"
+                | "打住"
+                | "停不了"
+                | "hold on"
+                | "wait"
+        ) {
             return Some(stopped);
         }
-        // A dropped or misheard syllable can turn "停止操作" into "操作".
-        // Keep known fragments local even if there are no word scores.
-        let fragment = matches!(
-            command,
-            "是否"
-                | "询问一下"
-                | "詢問一下"
-                | "其实会操作"
-                | "操作"
-                | "手"
-                | "行一下"
-                | "平下"
-                | "给问一下"
-        );
-        // A low-confidence name in a long correction is common. Only guard
-        // short interruptions, where a single word can reverse the intent.
-        let short = if words.is_ascii() {
-            words.split_whitespace().count() <= 3
-        } else {
-            words.chars().filter(|c| c.is_alphanumeric()).count() <= 6
-        };
-        (fragment || (short && confidence.is_some_and(|score| score < 0.45)))
-            .then(|| unclear_reply(text))
+        unclear_interruption(words, command, *confidence).then(|| unclear_reply(text))
     }
 }
 

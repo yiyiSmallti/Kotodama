@@ -302,12 +302,16 @@ impl Session {
         self.finish(out);
     }
 
-    fn stop(&mut self, reply: &str, out: &mut Vec<ModelOutput>) {
+    fn disarm_task(&mut self, out: &mut Vec<ModelOutput>) {
         self.interruption = Interruption::Stopped;
         self.resumable = false;
         self.dialogue.clear();
         self.fresh_only();
         self.clear_marks(out);
+    }
+
+    fn stop(&mut self, reply: &str, out: &mut Vec<ModelOutput>) {
+        self.disarm_task(out);
         self.local_reply(reply, out);
     }
 
@@ -515,11 +519,21 @@ impl Session {
                 if matches!(self.phase, Phase::Acting { .. }) {
                     self.deferred_speech = Some(recording);
                 } else {
-                    self.phase = recording?.map_or(Phase::Transcribing, Phase::Audio);
+                    self.begin_transcription(recording)?;
                 }
             }
             ModelInput::ActionResult(result) => self.result(result, out)?,
             _ => (),
+        }
+        Ok(())
+    }
+
+    fn begin_transcription(&mut self, recording: Outcome<Option<Recording>>) -> Outcome<()> {
+        // A deferred recording can fail just after an action finishes. Attribute
+        // that failure to speech even when the previous phase was Acting.
+        self.phase = Phase::Transcribing;
+        if let Some(audio) = recording? {
+            self.phase = Phase::Audio(audio);
         }
         Ok(())
     }
@@ -581,7 +595,7 @@ impl Session {
         if self.speech.speaking() {
             self.phase = Phase::Listening;
         } else if let Some(recording) = self.deferred_speech.take() {
-            self.phase = recording?.map_or(Phase::Transcribing, Phase::Audio);
+            self.begin_transcription(recording)?;
         } else {
             self.need_frame();
         }
@@ -612,6 +626,9 @@ impl Session {
         confidence: Option<f64>,
         out: &mut Vec<ModelOutput>,
     ) -> Outcome<()> {
+        if text.trim().is_empty() {
+            return Err("没听清，请再说一次。");
+        }
         out.push(ModelOutput::UserTranscript {
             text: text.clone(),
             is_final: true,
@@ -720,6 +737,21 @@ impl Session {
     }
 
     fn fail(&mut self, message: &'static str, out: &mut Vec<ModelOutput>) {
+        // The missing instruction may have been Stop. Keep the diagnostic
+        // visible, but never let a bare retry start another desktop task.
+        if (self.continuing || self.resumable)
+            && matches!(
+                self.phase,
+                Phase::Listening | Phase::Audio(_) | Phase::Transcribing
+            )
+        {
+            self.disarm_task(out);
+            out.push(ModelOutput::Error {
+                message: format!("已停手。{message}"),
+            });
+            self.finish(out);
+            return;
+        }
         self.resumable = self.continuing
             && self.dialogue.can_resume()
             && matches!(self.phase, Phase::Thinking(_) | Phase::NeedFrame(_))

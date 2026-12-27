@@ -1306,6 +1306,171 @@ fn interrupted_speech() -> Session {
 }
 
 #[test]
+fn failed_spoken_interrupt_blocks_continue_and_preserves_the_error() {
+    for (phase, error) in [
+        (Phase::Transcribing, "没听清，请再说一次。"),
+        (Phase::Listening, "本机听写没有完成，请重说一次或改用键入。"),
+        (Phase::Transcribing, "本机听写超时，请重说或改用键入。"),
+    ] {
+        let mut state = interrupted_speech();
+        state.phase = phase;
+        let mut out = vec![];
+        state.fail(error, &mut out);
+        assert!(!state.continuing && !state.resumable);
+        state.frame(frame(3));
+        assert!(state.request().is_none());
+        state.control(input("继续"), &mut vec![]).unwrap();
+        state.frame(frame(4));
+        assert!(state.request().is_none(), "restarted after {error}");
+        state.phase = Phase::Transcribing;
+        state.complete("继续执行。".into(), &mut vec![]).unwrap();
+        state.frame(frame(5));
+        assert!(state.request().is_none());
+        assert!(matches!(&out[..], [
+            ModelOutput::Annotation { after_interrupt: 3, .. },
+            ModelOutput::Error { message },
+            ModelOutput::TurnDone { after_interrupt: Some(3) },
+        ] if message == &format!("已停手。{error}")));
+        state.control(input("看看现在的画面"), &mut vec![]).unwrap();
+        assert!(!prompt(&mut state).1.to_string().contains("product launch"));
+    }
+}
+
+#[test]
+fn failed_spoken_interrupt_disarms_paused_work_on_blank_final() {
+    let mut state = session();
+    state.frame(frame(1));
+    state.control(input("打开面板"), &mut vec![]).unwrap();
+    prompt(&mut state);
+    state.fail(STEP_LIMIT, &mut vec![]);
+    assert!(state.resumable);
+    state.phase = Phase::Transcribing;
+    let mut out = vec![];
+    let error = state.complete("  ".into(), &mut out).unwrap_err();
+    assert!(out.is_empty());
+    state.fail(error, &mut out);
+    state.control(input("继续"), &mut out).unwrap();
+    state.frame(frame(2));
+    assert!(state.request().is_none());
+}
+
+#[test]
+fn failed_spoken_interrupt_cannot_restart_after_action_result() {
+    for barge_in in [true, false] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input("打开面板"), &mut out).unwrap();
+        prompt(&mut state);
+        state.complete(CLICK.into(), &mut out).unwrap();
+        let ModelOutput::Action { action_id, .. } = out.pop().unwrap() else {
+            panic!()
+        };
+        let result = outcome(&action_id, ActionStatus::Done, Some(2));
+        if barge_in {
+            state.interrupt("barge_in", 3);
+        }
+        out.clear();
+        state
+            .control(ModelInput::SpeechStart { ts_us: 1 }, &mut out)
+            .unwrap();
+        let end = state.control(ModelInput::SpeechEnd { ts_us: 2 }, &mut out);
+        if barge_in {
+            state.fail(end.unwrap_err(), &mut out);
+            state.result(result, &mut out).unwrap();
+        } else {
+            // With barge-in off, an audio error waits for the dispatched action.
+            end.unwrap();
+            let error = state.result(result, &mut out).unwrap_err();
+            state.fail(error, &mut out);
+        }
+        assert!(
+            matches!(&out[1], ModelOutput::Error { message } if message.contains("语音转写未开启"))
+        );
+        state.frame(frame(2));
+        assert!(state.request().is_none());
+        state.control(input("继续"), &mut out).unwrap();
+        state.frame(frame(3));
+        assert!(state.request().is_none(), "restarted, barge_in={barge_in}");
+    }
+}
+
+#[test]
+fn unclear_short_barge_in_requires_a_new_instruction() {
+    for (utterance, score) in [
+        ("停不下来。", Some(0.99)),
+        ("请先停不下来", None),
+        ("别种的", Some(0.64)),
+        ("丢一下", Some(0.55)),
+        ("嗯 好像", Some(0.61)),
+        ("助手", Some(0.95)),
+        ("先别用", Some(0.84)),
+        ("那个地方有点奇怪", Some(0.08)),
+        ("忽然知道又有一遍", Some(0.55)),
+        ("先让我想想", Some(0.98)),
+        ("先别再点了", None),
+        ("等会儿", Some(0.95)),
+    ] {
+        let mut state = interrupted_speech();
+        let mut out = vec![];
+        state.transcript(utterance.into(), score, &mut out).unwrap();
+        assert!(state.request().is_none(), "{utterance}");
+        assert!(!state.continuing && !state.resumable);
+        assert!(matches!(&out[..], [
+            ModelOutput::UserTranscript { text, is_final: true },
+            ModelOutput::Annotation { .. },
+            ModelOutput::Text { text: response, is_final: true },
+            ModelOutput::TurnDone { .. },
+        ] if text==utterance && response.starts_with("已停手")));
+        state.control(input("继续执行"), &mut out).unwrap();
+        state.frame(frame(5));
+        assert!(state.request().is_none());
+        assert!(out.iter().all(|e| !matches!(e, ModelOutput::Action { .. })));
+    }
+}
+
+#[test]
+fn meaningful_short_corrections_keep_the_target() {
+    for wording in [
+        "第2个",
+        "第二张",
+        "右边那个",
+        "不是那个",
+        "换成蓝色",
+        "改成红色",
+        "继续执行",
+        "点一下",
+        "不要停止",
+        "左上角",
+        "往下翻",
+        "别选这个",
+        "点停止按钮",
+        "解释一下",
+        "这一步呢",
+        "大一点",
+        "蓝色",
+        "输入「停手」",
+    ] {
+        let mut state = interrupted_speech();
+        state
+            .transcript(wording.into(), Some(0.58), &mut vec![])
+            .unwrap();
+        assert!(state.continuing, "{wording}");
+        let request = prompt(&mut state).1;
+        assert_eq!(request["goal"], "draft product launch");
+        assert!(request.to_string().contains(wording));
+    }
+    let mut state = interrupted_speech();
+    state
+        .transcript("雨衣".into(), Some(0.95), &mut vec![])
+        .unwrap();
+    assert!(state.continuing);
+    let mut typed = interrupted_speech();
+    typed.control(input("停不下来"), &mut vec![]).unwrap();
+    assert!(prompt(&mut typed).1.to_string().contains("停不下来"));
+}
+
+#[test]
 fn spoken_interrupt_ambiguous_final_cannot_restart_the_task() {
     for text in [
         "是否。",
