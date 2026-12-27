@@ -137,7 +137,7 @@ impl Work {
         mut request: Request,
         service: &Service,
         live: &Weak<()>,
-        usage: &mut Vec<u64>,
+        usage: &mut dyn super::Charges,
     ) -> Outcome<Decision> {
         if self.offer {
             if let Request::Vision {
@@ -168,11 +168,14 @@ impl Work {
                     dialogue::add_hint(system, HINT);
                     let source = image.clone();
                     let text = service(request, live, usage)?;
-                    if let Ok(choice) = serde_json::from_str::<Choice>(dialogue::json_body(&text)?)
-                    {
-                        return select(choice, screen, source).map(Decision::Check);
-                    }
-                    return Ok(Decision::Text(text));
+                    // Only intercept a fully validated choice. Reply rejects
+                    // any "check" field, so passing the original text intact
+                    // preserves Session::complete's one-shot recheck policy.
+                    let pick = dialogue::json_body(&text)
+                        .ok()
+                        .and_then(|body| serde_json::from_str::<Choice>(body).ok())
+                        .and_then(|choice| select(choice, screen, source).ok());
+                    return Ok(pick.map_or(Decision::Text(text), Decision::Check));
                 }
             }
         }

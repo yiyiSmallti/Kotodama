@@ -111,12 +111,21 @@ async fn reviewed_checkbox_requires_stable_pixels_and_a_dispatched_receipt() {
                     if r.action_id == id && r.status == ActionStatus::Stale
             ));
         } else {
+            let Out::Check(msg, claim) = client.try_recv().unwrap() else {
+                panic!("expected an approved checkbox");
+            };
             assert!(matches!(
-                client.try_recv(),
-                Ok(Out::Json(GatewayMsg::Action { action_id, strict_frame: true, .. }))
+                msg,
+                GatewayMsg::Action { action_id, strict_frame: true, .. }
                     if action_id == id
             ));
+            // An early receipt is still invalid until the writer claims the action.
             on_client(&mut st, result(&id, ActionStatus::Done), &link.input, &out).await;
+            assert!(backend.input.try_recv().is_err() && st.usage.actions == 0);
+            claim.send(Instant::now()).unwrap();
+            on_client(&mut st, result(&id, ActionStatus::Done), &link.input, &out).await;
+            assert_eq!(st.usage.actions, 1);
+            assert!(st.queued_check.is_none() && st.direct_receipt.is_none());
             assert!(matches!(
                 backend.input.try_recv(),
                 Ok(ModelIn::Control(ModelInput::ActionResult(r)))
@@ -124,6 +133,205 @@ async fn reviewed_checkbox_requires_stable_pixels_and_a_dispatched_receipt() {
             ));
         }
         assert!(client.try_recv().is_err() && backend.input.try_recv().is_err());
+    }
+}
+
+fn checkbox(id: &str) -> Held {
+    Held {
+        action_id: format!("{DIRECT_CHECK_PREFIX}{id}"),
+        action: Action::Click {
+            at: Some(kotodama_proto::Point::new(10, 20)),
+            count: 1,
+            button: kotodama_proto::MouseButton::Left,
+            modifiers: vec![],
+        },
+        frame_seq: Some(1),
+        crop: None,
+        ask: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_writer_skips_cancelled_checkbox_and_sends_the_next_once() {
+    for correction in [false, true] {
+        let mut st = session();
+        st.strict_frame = true;
+        st.barge_in = false;
+        let (link, mut backend) = link_pair(16);
+        let (out, rx) = mpsc::channel(8);
+        let (io, peer) = tokio::io::duplex(64);
+        let sink = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(peer, Role::Client, None).await;
+        // One frame larger than the pipe blocks the actual writer until we read.
+        out.try_send(Out::Binary(vec![0; 128])).unwrap();
+        let mut writer = Box::pin(write_out(sink, rx));
+        assert!(writer.as_mut().now_or_never().is_none());
+        let first = checkbox("1");
+        let old = first.action_id.clone();
+        st.held.push_back(first);
+        flush_actions(&mut st, &out).await;
+        assert!(writer.as_mut().now_or_never().is_none());
+        let input = if correction {
+            ClientMsg::UserText {
+                text: "改选第三项".into(),
+                ts_us: 1,
+                receipt: None,
+            }
+        } else {
+            ClientMsg::Stop {
+                ts_us: 1,
+                reason: None,
+            }
+        };
+        on_client(&mut st, input, &link.input, &out).await;
+        assert!(st.queued_check.is_none() && st.direct_receipt.is_none());
+        assert!(st.in_flight.is_empty() && st.closed_ids.contains(&old));
+        assert_eq!(st.usage.actions, 0);
+        assert!(st.lat.speech_end_to_action.is_empty());
+        assert!(matches!(backend.input.try_recv(),
+            Ok(ModelIn::Control(ModelInput::ActionResult(r)))
+                if r.action_id == old && r.status == ActionStatus::Cancelled));
+        assert!(matches!(
+            backend.input.try_recv(),
+            Ok(ModelIn::Control(ModelInput::Interrupt {
+                interrupt_id: 1,
+                ..
+            }))
+        ));
+        if correction {
+            assert!(matches!(
+                backend.input.try_recv(),
+                Ok(ModelIn::DirectText { .. })
+            ));
+        } else {
+            st.begin_turn(0);
+        }
+        let second = checkbox("2");
+        let new = second.action_id.clone();
+        st.held.push_back(second);
+        flush_actions(&mut st, &out).await;
+        on_client(&mut st, result(&old, ActionStatus::Done), &link.input, &out).await;
+        assert!(backend.input.try_recv().is_err());
+        let read = async {
+            assert!(matches!(
+                peer.next().await.unwrap().unwrap(),
+                Message::Binary(_)
+            ));
+            for cancel in [true, false] {
+                let Message::Text(t) = peer.next().await.unwrap().unwrap() else {
+                    panic!()
+                };
+                let msg = serde_json::from_str::<GatewayMsg>(&t).unwrap();
+                if cancel {
+                    assert!(matches!(msg, GatewayMsg::Cancel { .. }));
+                } else {
+                    assert!(
+                        matches!(msg, GatewayMsg::Action { action_id, strict_frame: true, .. } if action_id == new)
+                    );
+                }
+            }
+            on_client(&mut st, result(&new, ActionStatus::Done), &link.input, &out).await;
+            drop(out);
+            assert!(matches!(
+                peer.next().await.unwrap().unwrap(),
+                Message::Close(_)
+            ));
+        };
+        tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(writer, read) })
+            .await
+            .unwrap();
+        assert_eq!(st.usage.actions, 1);
+        assert_eq!(st.lat.action_roundtrip.len(), 1);
+        assert!(
+            st.in_flight.is_empty() && st.direct_receipt.is_none() && st.queued_check.is_none()
+        );
+        assert!(matches!(backend.input.try_recv(),
+            Ok(ModelIn::Control(ModelInput::ActionResult(r)))
+                if r.action_id == new && r.status == ActionStatus::Done));
+        assert!(backend.input.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_queue_leaves_approved_check_interruptible() {
+    for stop in [false, true] {
+        let mut st = session();
+        st.strict_frame = true;
+        st.usage.tick(Instant::now()); // The initial usage report has already gone out.
+        st.direct_screen = Some((1, 0));
+        st.last_frame_seq = Some(1);
+        let (mut link, mut backend) = link_pair(8);
+        let (out, mut rx) = mpsc::channel(1);
+        out.try_send(Out::Binary(vec![])).unwrap();
+        st.held.push_back(checkbox("1"));
+        assert!(flush_actions(&mut st, &out).now_or_never().is_some());
+        assert!(st.ready_check() && st.queued_check.is_none());
+        if stop {
+            let mut cancel = Box::pin(interrupt(&mut st, "user_stop", &link.input, &out));
+            assert!(cancel.as_mut().now_or_never().is_none());
+            rx.try_recv().unwrap();
+            cancel.await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Out::Json(GatewayMsg::Cancel { .. }))
+            ));
+            assert!(matches!(backend.input.try_recv(),
+                Ok(ModelIn::Control(ModelInput::ActionResult(r))) if r.status == ActionStatus::Cancelled));
+        } else {
+            rx.try_recv().unwrap();
+            poll_session(&mut st, &mut link, &out).await;
+            assert!(matches!(rx.try_recv(), Ok(Out::Check(..))));
+        }
+        assert!(st.held.is_empty() && st.in_flight.is_empty() && st.usage.actions == 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_pause_settles_only_unclaimed_checks_locally() {
+    for sent in [false, true] {
+        let mut st = session();
+        st.strict_frame = true;
+        let (mut link, mut backend) = link_pair(16);
+        let (out, mut client) = mpsc::channel(8);
+        st.held.push_back(checkbox("1"));
+        flush_actions(&mut st, &out).await;
+        let Out::Check(GatewayMsg::Action { action_id, .. }, claim) = client.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        let mut claim = Some(claim);
+        if sent {
+            claim.take().unwrap().send(Instant::now()).unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tick(&mut st, &mut link, &out).await;
+        assert!(st.queued_check.is_none() && st.direct_receipt.is_none());
+        assert_eq!(st.in_flight.contains_key(&action_id), sent);
+        assert_eq!(st.usage.actions, u64::from(sent));
+        if let Some(claim) = claim {
+            assert!(claim.send(Instant::now()).is_err());
+            assert!(matches!(backend.input.try_recv(),
+                Ok(ModelIn::Control(ModelInput::ActionResult(r)))
+                    if r.action_id == action_id && r.status == ActionStatus::Cancelled));
+        }
+        assert!(matches!(backend.input.try_recv(),
+            Ok(ModelIn::Control(ModelInput::Interrupt { reason, .. })) if reason == "budget"));
+        for _ in 0..2 {
+            on_client(
+                &mut st,
+                result(&action_id, ActionStatus::Done),
+                &link.input,
+                &out,
+            )
+            .await;
+        }
+        if sent {
+            assert!(matches!(backend.input.try_recv(),
+                Ok(ModelIn::Control(ModelInput::ActionResult(r)))
+                    if r.action_id == action_id && r.status == ActionStatus::Done));
+        }
+        assert!(st.in_flight.is_empty() && st.closed_ids.contains(&action_id));
+        assert!(backend.input.try_recv().is_err());
     }
 }
 
@@ -212,6 +420,11 @@ async fn no_barge_in_keeps_dispatched_actions_but_supersedes_queued_proposals() 
 // Drive the real budget tick up to the next idle select. Neither endpoint
 // has any pending input, so no timer or socket has to win a race.
 async fn tick(st: &mut State, link: &mut ModelLink, out: &mpsc::Sender<Out>) {
+    poll_session(st, link, out).await;
+    assert!(st.usage.paused());
+}
+
+async fn poll_session(st: &mut State, link: &mut ModelLink, out: &mpsc::Sender<Out>) {
     let (io, _peer) = tokio::io::duplex(1024);
     let (_, mut stream) = WebSocketStream::from_raw_socket(io, Role::Server, None)
         .await
@@ -226,7 +439,6 @@ async fn tick(st: &mut State, link: &mut ModelLink, out: &mpsc::Sender<Out>) {
     )
     .now_or_never()
     .is_none());
-    assert!(st.usage.paused());
 }
 
 #[tokio::test(start_paused = true)]

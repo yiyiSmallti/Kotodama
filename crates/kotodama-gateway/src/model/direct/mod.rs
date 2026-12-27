@@ -94,7 +94,62 @@ pub(crate) fn guidance_correction(text: &str, previous: bool) -> bool {
 }
 
 type Outcome<T> = Result<T, &'static str>;
-type Service = Arc<dyn Fn(Request, &Weak<()>, &mut Vec<u64>) -> Outcome<String> + Send + Sync>;
+type Service = Arc<dyn Fn(Request, &Weak<()>, &mut dyn Charges) -> Outcome<String> + Send + Sync>;
+
+// Compatibility retries are still HTTP requests. Settle a billed rejection
+// before sending another image, using the same clearance as a fresh decision.
+// Only the session owns the gateway event stream.
+trait Charges {
+    fn push(&mut self, tokens: u64);
+    fn before_retry(&mut self) -> Outcome<()>;
+}
+
+struct RetryCheck {
+    revision: u64,
+    tokens: u64,
+    permit: tokio::sync::oneshot::Sender<()>,
+}
+
+struct WorkerCharges {
+    revision: u64,
+    checks: tokio::sync::mpsc::Sender<RetryCheck>,
+    remaining: Vec<u64>,
+}
+
+impl Charges for WorkerCharges {
+    fn push(&mut self, tokens: u64) {
+        self.remaining.push(tokens);
+    }
+
+    fn before_retry(&mut self) -> Outcome<()> {
+        const CANCELLED: &str = "Request cancelled";
+        let Some(&tokens) = self.remaining.last().filter(|&&n| n > 0) else {
+            return Ok(());
+        };
+        let (permit, wait) = tokio::sync::oneshot::channel();
+        self.checks
+            .blocking_send(RetryCheck {
+                revision: self.revision,
+                tokens,
+                permit,
+            })
+            .map_err(|_| CANCELLED)?;
+        // Ownership of this charge passed to the session, even on interrupt.
+        self.remaining.pop();
+        wait.blocking_recv().map_err(|_| CANCELLED)
+    }
+}
+
+#[cfg(test)]
+impl Charges for Vec<u64> {
+    fn push(&mut self, tokens: u64) {
+        Vec::push(self, tokens);
+    }
+
+    fn before_retry(&mut self) -> Outcome<()> {
+        Ok(())
+    }
+}
 
 pub(super) fn spawn(
     cfg: &Config,
@@ -972,6 +1027,8 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
     let mut preview = preview::Preview::default();
     let mut out = Vec::new();
     let mut waiting_for_budget = false;
+    let (checks, mut retry_checks) = tokio::sync::mpsc::channel::<RetryCheck>(2);
+    let mut retry_permit: Option<tokio::sync::oneshot::Sender<()>> = None;
     loop {
         let revision = session.revision;
         let mut check_budget = false;
@@ -1001,8 +1058,11 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     Ok(())
                 }
                 Some(ModelIn::ContinueDecision(id)) => {
-                    if id == revision {
+                    if id == revision && waiting_for_budget {
                         waiting_for_budget = false;
+                        if let Some(permit) = retry_permit.take() {
+                            let _ = permit.send(());
+                        }
                     }
                     Ok(())
                 }
@@ -1033,6 +1093,17 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
             Some(mark) = preview.jobs.join_next(), if !preview.jobs.is_empty() => {
                 if let Ok(Some(mark)) = mark {
                     preview.ready(&session, mark, &mut out);
+                }
+                Ok(())
+            }
+            Some(check) = retry_checks.recv() => {
+                let cost = ModelOutput::TokenUsage { tokens: check.tokens };
+                if events.send(ModelEvent::Output(cost)).await.is_err() {
+                    return;
+                }
+                if check.revision == revision {
+                    retry_permit = Some(check.permit);
+                    check_budget = true;
                 }
                 Ok(())
             }
@@ -1093,6 +1164,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         };
         if session.revision != revision {
             waiting_for_budget = false;
+            retry_permit = None;
             live = Arc::new(());
             preview.clear(&session, &mut out);
             preview.request(&session);
@@ -1137,10 +1209,14 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                 let service = service.clone();
                 let revision = session.revision;
                 let live = Arc::downgrade(&live);
+                let mut usage = WorkerCharges {
+                    revision,
+                    checks: checks.clone(),
+                    remaining: Vec::new(),
+                };
                 jobs.spawn_blocking(move || {
-                    let mut usage = Vec::new();
                     let reply = work.decide(request, &service, &live, &mut usage);
-                    (revision, usage, reply)
+                    (revision, usage.remaining, reply)
                 });
             }
         }

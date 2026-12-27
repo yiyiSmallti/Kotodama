@@ -28,7 +28,7 @@ use kotodama_proto::{
     ModelOutput, StreamGeometry, PROTOCOL_VERSION, STOP_MUTED,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
@@ -136,9 +136,30 @@ struct Held {
     ask: Option<(Action, String)>,
 }
 
+impl Held {
+    fn message(self, strict_frame: bool) -> GatewayMsg {
+        GatewayMsg::Action {
+            strict_frame,
+            action_id: self.action_id,
+            action: self.action,
+            frame_seq: self.frame_seq,
+            crop: self.crop,
+        }
+    }
+}
+
 struct FinishingTurn {
     generation: u64,
     text_pending: bool,
+}
+
+// Direct allows only one outstanding proposal. Closing this receiver races
+// atomically with the writer claiming it, even when the output queue is full.
+struct QueuedCheck {
+    id: String,
+    claimed: oneshot::Receiver<Instant>,
+    queued_at: Instant,
+    timeout: Duration,
 }
 
 struct State {
@@ -182,6 +203,7 @@ struct State {
     playback_until_us: Option<u64>,
     /// Actions sent to the client and not yet reported, with dispatch time.
     in_flight: HashMap<String, u64>,
+    queued_check: Option<QueuedCheck>,
     /// The current direct action only. Old actions can still report latency.
     direct_receipt: Option<(String, Instant)>,
     /// The one result read across a budget deadline, before the pause tick.
@@ -217,6 +239,36 @@ struct State {
 }
 
 impl State {
+    fn dispatched(&mut self, id: String, now: u64, deadline: Option<Instant>) {
+        if let Some(t) = self.pending_speech_end_action.take() {
+            self.lat.speech_end_to_action.push(now.saturating_sub(t));
+        }
+        self.usage.actions += 1;
+        if let Some(until) = deadline {
+            self.direct_receipt = Some((id.clone(), until));
+        }
+        self.in_flight.insert(id, now);
+    }
+
+    // Also collect a claim synchronously before handling a fast receipt.
+    // After close, try_recv still returns a claim that won the race.
+    fn sync_check(&mut self, close: bool) {
+        let Some(q) = &mut self.queued_check else {
+            return;
+        };
+        if close {
+            q.claimed.close();
+        }
+        if let Ok(at) = q.claimed.try_recv() {
+            let q = self.queued_check.take().unwrap();
+            let sent = self
+                .clock
+                .now_us()
+                .saturating_sub(at.elapsed().as_micros() as u64);
+            self.dispatched(q.id, sent, Some(at + q.timeout));
+        }
+    }
+
     fn stale_checkbox(&self, id: &str, frame: Option<u32>) -> bool {
         if !self.direct || !id.starts_with(DIRECT_CHECK_PREFIX) {
             return false;
@@ -228,12 +280,40 @@ impl State {
         };
         seq.wrapping_sub(since) >= 1 << 31 || last.wrapping_sub(seq) >= 1 << 31
     }
+
+    fn ready_check(&self) -> bool {
+        self.direct
+            && self.strict_frame
+            && self
+                .held
+                .front()
+                .is_some_and(|h| h.ask.is_none() && h.action_id.starts_with(DIRECT_CHECK_PREFIX))
+    }
+
+    fn queue_check(&mut self, slot: mpsc::Permit<'_, Out>) {
+        if self.usage.expired(Instant::now()) {
+            return;
+        }
+        let h = self.held.pop_front().unwrap();
+        let (tx, claimed) = oneshot::channel();
+        self.queued_check = Some(QueuedCheck {
+            id: h.action_id.clone(),
+            claimed,
+            queued_at: Instant::now(),
+            timeout: receipt_timeout(&h.action),
+        });
+        slot.send(Out::Check(h.message(true), tx));
+    }
+
     // With barge-in off, a dispatched input is allowed to finish. A
     // proposal still in the backend queue has no such right. Retire its
     // generation before a correction so a stale click or refusal cannot
     // overtake the new utterance.
     fn pending_direct_decision(&self) -> bool {
-        self.direct && (!self.held.is_empty() || self.model_active && self.direct_receipt.is_none())
+        self.direct
+            && (!self.held.is_empty()
+                || self.queued_check.is_some()
+                || self.model_active && self.direct_receipt.is_none())
     }
 
     fn hearing(&self) -> bool {
@@ -262,6 +342,7 @@ impl State {
     /// that is still being played counts, even if the model is done with it.
     fn busy(&self, now: u64) -> bool {
         self.model_active
+            || self.queued_check.is_some()
             || self.direct_receipt.is_some()
             || !self.direct && !self.in_flight.is_empty()
             || !self.held.is_empty()
@@ -274,7 +355,44 @@ impl State {
 #[derive(Debug)]
 enum Out {
     Json(GatewayMsg),
+    Check(GatewayMsg, oneshot::Sender<Instant>),
     Binary(Vec<u8>),
+}
+
+async fn write_out(
+    mut sink: impl futures_util::Sink<Message> + Unpin,
+    mut rx: mpsc::Receiver<Out>,
+) {
+    let json =
+        |m: GatewayMsg| Message::Text(serde_json::to_string(&m).expect("serializable").into());
+    while let Some(o) = rx.recv().await {
+        let result = match o {
+            Out::Json(m) => sink.send(json(m)).await,
+            Out::Binary(b) => sink.send(Message::Binary(b.into())).await,
+            Out::Check(m, claim) => {
+                let msg = json(m);
+                // Keep the check revocable until the sink is ready. No await
+                // between claiming the check and handing it to the transport.
+                if std::future::poll_fn(|cx| sink.poll_ready_unpin(cx))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if claim.send(Instant::now()).is_err() {
+                    continue;
+                }
+                if sink.start_send_unpin(msg).is_err() {
+                    break;
+                }
+                sink.flush().await
+            }
+        };
+        if result.is_err() {
+            break;
+        }
+    }
+    let _ = sink.send(Message::Close(None)).await;
 }
 
 pub async fn run_session<S>(
@@ -378,21 +496,8 @@ where
     };
 
     // 3. Writer task.
-    let (out_tx, mut out_rx) = mpsc::channel::<Out>(256);
-    let writer = tokio::spawn(async move {
-        while let Some(o) = out_rx.recv().await {
-            let msg = match o {
-                Out::Json(m) => {
-                    Message::Text(serde_json::to_string(&m).expect("serializable").into())
-                }
-                Out::Binary(b) => Message::Binary(b.into()),
-            };
-            if sink.send(msg).await.is_err() {
-                break;
-            }
-        }
-        let _ = sink.send(Message::Close(None)).await;
-    });
+    let (out_tx, out_rx) = mpsc::channel::<Out>(256);
+    let writer = tokio::spawn(write_out(sink, out_rx));
     let _ = out_tx
         .send(Out::Json(GatewayMsg::Welcome {
             strict_frame,
@@ -425,6 +530,7 @@ where
     .await;
 
     // 4. Teardown.
+    st.sync_check(true);
     let _ = model_in.try_send(ModelIn::Control(ModelInput::SessionEnd));
     model_video.close();
     drop(out_tx);
@@ -480,6 +586,7 @@ fn session_state(
         echo_tail_us: cfg.echo_tail_ms.saturating_mul(1000),
         playback_until_us: None,
         in_flight: HashMap::new(),
+        queued_check: None,
         direct_receipt: None,
         budget_receipt: None,
         held: VecDeque::new(),
@@ -530,6 +637,12 @@ where
         let _ = out.send(Out::Json(report)).await;
     }
     loop {
+        let now = Instant::now();
+        let queue_expired = st
+            .queued_check
+            .as_ref()
+            .is_some_and(|q| now >= q.queued_at + q.timeout || st.usage.expired(now));
+        st.sync_check(queue_expired || st.link_failed);
         if st.link_failed {
             let message =
                 "Model control queue unavailable. Reconnect before continuing.".to_string();
@@ -550,8 +663,12 @@ where
                 .await;
             anyhow::bail!(message);
         }
-        let deadline = st.direct_receipt.as_ref().map(|(_, until)| *until);
-        if deadline.is_some_and(|until| Instant::now() >= until) {
+        let deadline = st
+            .direct_receipt
+            .as_ref()
+            .map(|(_, until)| *until)
+            .or_else(|| st.queued_check.as_ref().map(|q| q.queued_at + q.timeout));
+        if deadline.is_some_and(|until| now >= until) {
             // Do not guess whether the action ran. Discard the deferred
             // correction, reject late results, and never replay on resume.
             if let Some((id, _)) = st.direct_receipt.take() {
@@ -572,7 +689,7 @@ where
         }
         if reporting {
             let token_pause_due = st.usage.token_pause_due();
-            if let Some(report) = st.usage.tick(Instant::now()) {
+            if let Some(report) = st.usage.tick(now) {
                 if st.usage.paused() {
                     // Never auto-resume an utterance whose final transcript
                     // was not accepted by the gateway before the deadline.
@@ -621,6 +738,17 @@ where
             }
         }
         tokio::select! {
+            slot = out.reserve(), if st.ready_check() => {
+                let Ok(slot) = slot else { return Ok(()) };
+                let h = st.held.front().unwrap();
+                if st.stale_checkbox(&h.action_id, h.frame_seq) {
+                    drop(slot);
+                    let h = st.held.pop_front().unwrap();
+                    refuse(st, h.action_id, ActionStatus::Stale, "checkbox screen changed", model_in).await;
+                } else {
+                    st.queue_check(slot);
+                }
+            }
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
             _ = tokio::time::sleep_until(st.usage.wake_at()), if reporting && !st.usage.paused() => {}
             msg = stream.next() => {
@@ -827,6 +955,8 @@ async fn on_media(
             to_model(st, model_in, ModelIn::Audio(a)).await;
             match vad_ev {
                 Some(VadEvent::SpeechStart { .. }) => {
+                    // Retire queued checks before the VAD notification can block.
+                    st.sync_check(true);
                     st.awaiting_transcript = false;
                     st.spoken_correction = st.busy(now) || st.workspace_pending.is_some();
                     st.spoken_follow_up |= st.guidance;
@@ -952,6 +1082,13 @@ async fn refuse(
 /// so the budget interrupt can cancel them and report their results.
 async fn flush_actions(st: &mut State, out: &mpsc::Sender<Out>) {
     while let Some(h) = st.held.front() {
+        if st.ready_check() {
+            // Wait for capacity in select! so Stop can still retire this check.
+            if let Ok(slot) = out.try_reserve() {
+                st.queue_check(slot);
+            }
+            return;
+        }
         let Ok(slot) = out.reserve().await else {
             return;
         };
@@ -967,25 +1104,11 @@ async fn flush_actions(st: &mut State, out: &mpsc::Sender<Out>) {
             return;
         }
         let h = st.held.pop_front().unwrap();
-        let now = st.clock.now_us();
-        if let Some(t) = st.pending_speech_end_action.take() {
-            st.lat.speech_end_to_action.push(now.saturating_sub(t));
-        }
-        st.usage.actions += 1;
-        st.in_flight.insert(h.action_id.clone(), now);
-        if st.direct {
-            st.direct_receipt = Some((
-                h.action_id.clone(),
-                Instant::now() + receipt_timeout(&h.action),
-            ));
-        }
-        slot.send(Out::Json(GatewayMsg::Action {
-            strict_frame: st.strict_frame && h.action_id.starts_with(DIRECT_CHECK_PREFIX),
-            action_id: h.action_id,
-            action: h.action,
-            frame_seq: h.frame_seq,
-            crop: h.crop,
-        }));
+        let deadline = st
+            .direct
+            .then(|| Instant::now() + receipt_timeout(&h.action));
+        st.dispatched(h.action_id.clone(), st.clock.now_us(), deadline);
+        slot.send(Out::Json(h.message(false)));
     }
 }
 
@@ -1013,6 +1136,7 @@ async fn interrupt(
         reason
     };
     st.lat.interrupts += 1;
+    st.sync_check(true);
     st.direct_receipt = None;
     st.awaiting_transcript = false;
     st.waiting_for_input = true;
@@ -1037,7 +1161,7 @@ async fn interrupt(
     }
     // Cancel cuts playback short. It cannot start or extend an echo tail.
     st.playback_until_us = st.playback_until_us.map(|end| end.min(now));
-    let cancelled = st.in_flight.len() + st.held.len();
+    let cancelled = st.in_flight.len() + st.held.len() + usize::from(st.queued_check.is_some());
     // Also acknowledge every idle Stop, before potentially backpressured model I/O.
     // Keep the budget UI while discarding a partial or unreviewed utterance.
     let client_reason = if reason == "incomplete_speech" {
@@ -1052,6 +1176,9 @@ async fn interrupt(
         }))
         .await;
     // Actions held back never reached the client: answer them here.
+    if let Some(q) = st.queued_check.take() {
+        refuse(st, q.id, ActionStatus::Cancelled, reason, model_in).await;
+    }
     for h in std::mem::take(&mut st.held) {
         refuse(st, h.action_id, ActionStatus::Cancelled, reason, model_in).await;
     }
@@ -1184,6 +1311,13 @@ async fn on_client(
         }
         ClientMsg::Hello { .. } => warn!("duplicate hello ignored"),
         ClientMsg::UserText { text, receipt, .. } => {
+            let cmd = text.trim();
+            let style = captions::parse(cmd);
+            let clear = kotodama_proto::clear_annotations_request(cmd);
+            if style.is_none() && !clear {
+                // A tracked correction can block on TextAccepted.
+                st.sync_check(true);
+            }
             // This is ordered with budget pauses on the same output pipe.
             // Dropped writes never get a receipt, including at the deadline.
             if let Some(receipt) = receipt {
@@ -1191,12 +1325,11 @@ async fn on_client(
                     .send(Out::Json(GatewayMsg::TextAccepted { receipt }))
                     .await;
             }
-            let cmd = text.trim();
-            if let Some(style) = captions::parse(cmd) {
+            if let Some(style) = style {
                 caption_command(st, style, out).await;
                 return;
             }
-            if kotodama_proto::clear_annotations_request(cmd) {
+            if clear {
                 // A clear is local and does not cancel an unrelated desktop task.
                 st.sketch_cleared = true;
                 let _ = out
@@ -1314,6 +1447,7 @@ async fn on_client(
             to_model(st, model_in, input).await;
         }
         ClientMsg::ActionResult(mut r) => {
+            st.sync_check(false);
             if st
                 .direct_receipt
                 .as_ref()
@@ -1343,7 +1477,7 @@ async fn on_client(
             approved,
         } => {
             // Only the first one has been asked about. An answer to anything else is late.
-            if st.held.front().is_none_or(|h| h.action_id != action_id) {
+            if st.ready_check() || st.held.front().is_none_or(|h| h.action_id != action_id) {
                 return;
             }
             if let Some(rec) = &st.rec {
@@ -1688,6 +1822,7 @@ async fn on_model(
                 });
             }
             if st.in_flight.contains_key(&action_id)
+                || st.queued_check.as_ref().is_some_and(|q| q.id == action_id)
                 || st.held.iter().any(|h| h.action_id == action_id)
                 || st.closed_ids.contains(&action_id)
             {

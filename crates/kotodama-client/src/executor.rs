@@ -63,6 +63,15 @@ impl FrameHint {
         (ts_us, self.next_seq.load(Ordering::SeqCst))
     }
 
+    // Mark the next sequence as the first usable one even if the pixels
+    // stay identical. Serialize external invalidations with capture's
+    // mark + sequence reservation so an older mark cannot overwrite one.
+    pub(crate) fn invalidate_strict(&self) {
+        let _boundary = self.finished_us.lock().unwrap();
+        self.mark_any_change();
+        self.force.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn mark_any_change(&self) {
         let seq = u64::from(self.next_seq.load(Ordering::SeqCst));
         self.any_change.store(seq + 1, Ordering::SeqCst);
@@ -73,15 +82,12 @@ impl FrameHint {
             let why = format!(
                 "screen changed substantially at frame {at}, after frame {seq} the action was planned on"
             );
-            return Err(Refused(ActionStatus::Stale, why));
+            return Err(Refused::stale(why));
         }
         if strict {
             let mark = self.any_change.load(Ordering::SeqCst);
             if mark != 0 && (1..1 << 31).contains(&((mark - 1) as u32).wrapping_sub(seq)) {
-                return Err(Refused(
-                    ActionStatus::Stale,
-                    "screen changed before strict action".into(),
-                ));
+                return Err(Refused::stale("screen changed before strict action"));
             }
         }
         Ok(())
@@ -152,6 +158,12 @@ impl Rig {
 /// Why an action does not run (any more).
 #[derive(Debug)]
 pub(crate) struct Refused(ActionStatus, String);
+
+impl Refused {
+    pub(crate) fn stale(why: impl Into<String>) -> Self {
+        Self(ActionStatus::Stale, why.into())
+    }
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -1015,11 +1027,7 @@ impl Hands {
         let res = (|| -> anyhow::Result<()> {
             ctx.check()?;
             if strict && job.frame_seq.is_none() {
-                return Err(Refused(
-                    ActionStatus::Stale,
-                    "strict action requires frame_seq".into(),
-                )
-                .into());
+                return Err(Refused::stale("strict action requires frame_seq").into());
             }
             // Give the user a chance to stop each action in a batch before
             // borrowing input or changing focus. Never delay a release.

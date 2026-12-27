@@ -225,6 +225,10 @@ trait Seat {
 
     /// The window that has the keyboard.
     fn focus(&mut self) -> Result<Option<Self::Window>>;
+    /// A strict press may have transferred focus without posting a click.
+    fn take_activation(&mut self) -> Option<Self::Window> {
+        None
+    }
     /// Gives a window the keyboard, and brings it to the front if it `raise`s.
     fn activate(&mut self, w: Self::Window, raise: bool) -> Result<()>;
     /// The window at that place, if a click gives it the keyboard.
@@ -973,6 +977,16 @@ impl<S: Seat> Borrow<S> {
             // The window that it was turned off for still has the keyboard.
             self.seat.plain(false)?;
             self.settle()?;
+            // A refused press never reached arrive(). Track the focus we
+            // borrowed before replaying guarded keys. A physical press or
+            // another switch means the user has chosen their own window.
+            if let Some(w) = self.seat.take_activation() {
+                let now = self.seat.focus()?;
+                if self.seat.holding()? || (now != Some(w) && now != self.seen) {
+                    self.theirs = now;
+                }
+                self.seen = now;
+            }
             self.pause()?;
             self.close()?;
         }
@@ -1230,6 +1244,7 @@ mod tests {
         cursor: (i32, i32),
         down: bool,
         focus: u32,
+        activation: Option<u32>,
         /// What is under the cursor, and what a click there gives the keyboard to.
         under: u32,
         click: Option<u32>,
@@ -1365,6 +1380,9 @@ mod tests {
         }
         fn focus(&mut self) -> Result<Option<u32>> {
             Ok(Some(self.0.borrow().focus).filter(|w| *w != 0))
+        }
+        fn take_activation(&mut self) -> Option<u32> {
+            self.0.borrow_mut().activation.take()
         }
         fn activate(&mut self, window: u32, raise: bool) -> Result<()> {
             let mut w = self.0.borrow_mut();
@@ -1747,6 +1765,25 @@ mod tests {
         act(&mut d, BUSY, write);
         assert_eq!(seat.log(), ["x in 2"]);
         assert_eq!(seat.state(), (1, vec![]));
+    }
+
+    #[test]
+    fn refused_activation_returns_guarded_keys_without_stealing_a_new_focus() {
+        for (now, held, expected) in [(2, false, 1), (3, false, 3), (2, true, 2)] {
+            let (mut d, seat) = driver();
+            assert!(d.begin(BUSY).unwrap());
+            d.aim().unwrap();
+            seat.user_types("a");
+            // The driver has focused window 2 but refuses before Down.
+            seat.0.borrow_mut().activation = Some(2);
+            seat.0.borrow_mut().focus = now;
+            seat.0.borrow_mut().down = held;
+            d.end();
+            assert_eq!(seat.state(), (expected, vec![]));
+            assert_eq!(seat.0.borrow().down, held);
+            assert_eq!(seat.log(), [format!("user's a in {expected}")]);
+            assert!(d.clicked.is_none() && d.tapped.is_none());
+        }
     }
 
     #[test]

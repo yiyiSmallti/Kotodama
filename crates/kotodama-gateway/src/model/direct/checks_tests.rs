@@ -229,6 +229,99 @@ fn indices_are_bounded_and_never_mixed_with_other_operations() {
     }
 }
 
+const INVALID_SELECTIONS: &[&str] = &[
+    "select the first row",
+    "[[1,2]]",
+    r#"{"check":[1,1]}"#,
+    r#"{"check":[1,4]}"#,
+    r#"{"check":[1],"action":{"type":"click","at":{"x":48,"y":120}}}"#,
+];
+
+fn selection_text(s: &mut Session, request: Request, raw: &'static str) -> String {
+    let service: Service = Arc::new(move |request, _, usage| {
+        let Request::Vision { user, .. } = request else {
+            panic!()
+        };
+        assert!(user.contains("\"empty_boxes\""));
+        usage.push(17);
+        Ok(raw.into())
+    });
+    let mut usage = vec![];
+    let Decision::Text(text) = s
+        .selection_work()
+        .decide(request, &service, &Weak::new(), &mut usage)
+        .unwrap()
+    else {
+        panic!("unexpected checkbox selection for {raw}")
+    };
+    assert_eq!(usage, [17]);
+    assert_eq!(text, raw);
+    text
+}
+
+#[test]
+fn invalid_first_selection_is_rejected_without_a_recheck() {
+    for &raw in INVALID_SELECTIONS {
+        let mut s = state();
+        let request = start(&mut s);
+        let text = selection_text(&mut s, request, raw);
+        let mut out = vec![];
+        assert_eq!(
+            s.complete(text, &mut out),
+            Err(dialogue::BAD_REPLY),
+            "{raw}"
+        );
+        assert!(out.is_empty() && s.steps == 0 && s.pending_checks.is_none());
+        s.frame(frame(2, false));
+        assert!(!s.correcting_reply && s.request().is_none());
+    }
+}
+
+#[test]
+fn invalid_selection_after_a_completed_click_gets_one_fresh_single_step() {
+    for &raw in INVALID_SELECTIONS {
+        let mut s = state();
+        let request = start(&mut s);
+        let click = selection_text(
+            &mut s,
+            request,
+            r#"{"intent":"select_item","action":{"type":"click","at":{"x":48,"y":52}}}"#,
+        );
+        let mut out = vec![];
+        s.complete(click, &mut out).unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!("missing first click")
+        };
+        out.clear();
+        s.result(done(&action_id, Some(2)), &mut out).unwrap();
+        s.frame(frame(2, true));
+        let request = s.request().unwrap();
+        let text = selection_text(&mut s, request, raw);
+        assert_eq!(s.complete(text, &mut out), Ok(None), "{raw}");
+        assert!(out.is_empty() && s.steps == 1 && s.pending_checks.is_none());
+        s.frame(frame(2, true));
+        assert!(s.request().is_none());
+        s.frame(frame(3, true));
+        let Some(Request::Vision {
+            image,
+            system,
+            user,
+            ..
+        }) = s.request()
+        else {
+            panic!("missing recheck for {raw}")
+        };
+        assert_eq!(image.seq, 3);
+        assert!(system.contains("one valid JSON object"));
+        assert!(!s.selection_work().offer);
+        let fields: Value = serde_json::from_str(&user).unwrap();
+        assert_eq!(fields["milestones"]["click"]["done"], 1);
+        assert_eq!(s.complete(raw.into(), &mut out), Err(dialogue::BAD_REPLY));
+        s.frame(frame(4, true));
+        assert!(s.request().is_none() && out.is_empty() && s.steps == 1);
+    }
+}
+
 #[test]
 fn never_reuses_old_frames_ids_receipts_or_a_changed_result() {
     let mut s = state();

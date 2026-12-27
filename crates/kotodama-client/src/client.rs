@@ -308,7 +308,9 @@ fn capture_loop(
         };
         let t0 = Instant::now();
         let started_us = clock.now_us();
-        match screen.capture() {
+        let captured = screen.capture();
+        let failed = captured.is_err();
+        match captured {
             Ok(frame) => {
                 if stop.load(Ordering::Acquire) || media.active() != Some(epoch) {
                     continue;
@@ -371,20 +373,103 @@ fn capture_loop(
                     out.put((epoch, video));
                 }
             }
-            Err(e) => warn!("screen capture failed: {e}"),
+            Err(e) => {
+                // We cannot vouch for the last image across a gap, even
+                // when the first good image looks exactly like it.
+                if media.strict_frame.load(Ordering::Acquire) && media.active() == Some(epoch) {
+                    hint.invalidate_strict();
+                }
+                warn!("screen capture failed: {e}");
+            }
         }
         let spent = t0.elapsed();
         if spent > period && !slow_warned {
             warn!("capture+encode takes {spent:?}, above the {period:?} frame period; lower --max-edge or --fps");
             slow_warned = true;
         }
-        // While an action just ran, poll fast so its effect is streamed promptly.
-        let wait = if hint.force.load(Ordering::Relaxed) {
+        // Poll fast after input, but don't spin on persistent capture errors.
+        let wait = if !failed && hint.force.load(Ordering::Relaxed) {
             Duration::from_millis(5)
         } else {
             period.saturating_sub(spent)
         };
         std::thread::park_timeout(wait);
+    }
+}
+
+#[test]
+fn strict_capture_gap_invalidates_immediately_and_resends_identical_pixels() {
+    struct Screen {
+        step: u8,
+        strict: bool,
+        hint: Arc<FrameHint>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl ScreenSource for Screen {
+        fn size(&self) -> Size {
+            Size::new(64, 48)
+        }
+
+        fn capture(&mut self) -> anyhow::Result<RawFrame> {
+            self.step += 1;
+            match self.step {
+                1 => {}
+                2 => {
+                    assert!(self.hint.check_frame(0, true).is_ok());
+                    anyhow::bail!("first missed capture");
+                }
+                3 | 4 => {
+                    // No new sequence has been assigned during the gap.
+                    assert_eq!(self.hint.next_seq.load(Ordering::SeqCst), 1);
+                    assert_eq!(self.hint.check_frame(0, true).is_err(), self.strict);
+                    assert!(self.hint.check_frame(0, false).is_ok());
+                    assert_eq!(self.hint.force.load(Ordering::SeqCst), self.strict);
+                    if self.step == 3 {
+                        anyhow::bail!("second missed capture");
+                    }
+                }
+                _ => self.stop.store(true, Ordering::Release),
+            }
+            Ok(RawFrame::solid(64, 48, [255; 3]))
+        }
+    }
+
+    for strict in [false, true] {
+        let media = MediaGate::default();
+        media.strict_frame.store(strict, Ordering::Release);
+        let hint = Arc::new(FrameHint::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let screen = Screen {
+            step: 0,
+            strict,
+            hint: hint.clone(),
+            stop: stop.clone(),
+        };
+        let cfg = ClientConfig {
+            max_fps: 1000.0,
+            idle_fps: 0.01,
+            stale_change_fraction: 0.0,
+            ..Default::default()
+        };
+        let geometry = cfg.geometry(screen.size());
+        let video = LatestSlot::new();
+        capture_loop(
+            Box::new(screen),
+            geometry,
+            cfg,
+            SessionClock::start(),
+            hint.clone(),
+            video.clone(),
+            LatestRaw::default(),
+            stop,
+            media,
+        );
+        let ((_, frame), _) = video.try_take().unwrap();
+        assert_eq!(frame.seq, u32::from(strict));
+        assert!(hint.check_frame(frame.seq, true).is_ok());
+        assert_eq!(hint.check_frame(0, true).is_err(), strict);
+        assert!(!hint.force.load(Ordering::SeqCst));
     }
 }
 
@@ -803,8 +888,7 @@ pub async fn run(
                         match &m {
                             GatewayMsg::Welcome { strict_frame: true, .. } if cfg.platform.eq_ignore_ascii_case("macos") => {
                                 media.strict_frame.store(true,Ordering::Release);
-                                hint.mark_any_change();
-                                hint.force.store(true,Ordering::SeqCst);
+                                hint.invalidate_strict();
                             }
                             GatewayMsg::Usage { paused: true, .. } if !budget_paused => {
                                 show_after_cancel = false;

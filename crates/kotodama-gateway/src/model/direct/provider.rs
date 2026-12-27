@@ -259,7 +259,7 @@ impl Provider {
         &self,
         request: Request,
         live: &Weak<()>,
-        usage: &mut Vec<u64>,
+        usage: &mut dyn super::Charges,
     ) -> super::Outcome<String> {
         let key = self.key()?;
         #[cfg(target_os = "macos")]
@@ -297,7 +297,7 @@ impl Provider {
         &self,
         request: Request,
         live: &Weak<()>,
-        usage: &mut Vec<u64>,
+        usage: &mut dyn super::Charges,
         mut send: impl FnMut(&str, &str, Vec<u8>) -> super::Outcome<(u16, Value)>,
     ) -> super::Outcome<String> {
         let effort_for = |speed, low, high| match speed {
@@ -348,6 +348,7 @@ impl Provider {
                     if before == rejected {
                         return Err("Direct model request failed. Check model and media support.");
                     }
+                    usage.before_retry()?;
                     continue;
                 }
                 300..=399 => return Err("Direct model redirects are disabled. Configure the final API base."),
@@ -382,11 +383,15 @@ fn rejects_parameter(body: &Value, parameter: &str) -> bool {
         let diagnostic = format!("{} {} {}", message, value["code"], value["type"])
             .to_ascii_lowercase()
             .replace('_', " ");
-        let named = value["param"] == parameter
-            || value["loc"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|p| p == parameter))
-            || diagnostic.contains(&parameter.replace('_', " "));
+        // A location supplied by the server takes priority over words
+        // elsewhere in the message, which may quote unrelated parameters.
+        let named = if let Some(param) = value["param"].as_str() {
+            param == parameter
+        } else if let Some(parts) = value["loc"].as_array() {
+            parts.iter().any(|p| p == parameter)
+        } else {
+            diagnostic.contains(&parameter.replace('_', " "))
+        };
         named
             && [
                 "unsupported",
@@ -398,6 +403,8 @@ fn rejects_parameter(body: &Value, parameter: &str) -> bool {
                 "not permitted",
                 "not allowed",
                 "extra forbidden",
+                "literal error",
+                "enum error",
                 "invalid parameter",
                 "invalid value",
                 "不支持",
@@ -708,6 +715,14 @@ mod tests {
         for (status, error) in [
             (400, json!({"error":"invalid request"})),
             (
+                400,
+                json!({"error":{"param":"messages","message":"Unsupported image type, response_format=json_object"}}),
+            ),
+            (
+                422,
+                json!({"detail":[{"loc":["body","messages"],"msg":"unsupported image, response format expected"}]}),
+            ),
+            (
                 422,
                 json!({"error":"invalid request","request":{"response_format":"json_object"}}),
             ),
@@ -743,6 +758,10 @@ mod tests {
         assert!(rejects_parameter(
             &json!({"error":{"param":"response_format","code":"unsupported_parameter"}}),
             "response_format"
+        ));
+        assert!(rejects_parameter(
+            &json!({"detail":[{"loc":["body","reasoning_effort"],"type":"literal_error","msg":"Input should be 'medium'"}]}),
+            "reasoning_effort"
         ));
         let mut cfg = config("https://example.test/v1");
         cfg.model = "GLM-5.3-Flash".into();
