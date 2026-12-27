@@ -98,15 +98,26 @@ impl Usage {
         self.next_report
     }
 
+    /// The writer can become ready before the session handles its timer.
+    /// Reports and ordinary 10% notices are not dispatch deadlines.
+    pub fn time_pause_at(&self) -> Option<Instant> {
+        let seconds = if self
+            .progress
+            .as_ref()
+            .is_some_and(|[time, _]| time.seen < 5)
+        {
+            self.increment.div_ceil(2)
+        } else {
+            self.limit
+        };
+        if seconds == 0 {
+            return None;
+        }
+        self.start.checked_add(Duration::from_secs(seconds))
+    }
+
     pub fn expired(&self, now: Instant) -> bool {
-        self.time_exhausted(now)
-            || self.token_pause_due()
-            || self.progress.as_ref().is_some_and(|[time, _]| {
-                time.half(
-                    now.saturating_duration_since(self.start).as_secs(),
-                    self.increment,
-                )
-            })
+        self.token_pause_due() || self.time_pause_at().is_some_and(|until| now >= until)
     }
 
     pub fn token_pause_due(&self) -> bool {

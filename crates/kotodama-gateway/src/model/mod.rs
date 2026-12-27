@@ -25,6 +25,11 @@ pub enum ModelIn {
         text: String,
         last_frame_seq: Option<u32>,
     },
+    /// The video slot can already contain the client's forced refresh
+    /// when the direct worker receives this ordered resume.
+    DirectResumeBudget {
+        last_frame_seq: u32,
+    },
     /// Internal acknowledgement for a billed direct request that would
     /// immediately lead to another request without a desktop action.
     ContinueDecision(u64),

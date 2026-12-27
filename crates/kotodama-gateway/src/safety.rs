@@ -202,6 +202,23 @@ pub(crate) fn review_goal(text: &str) -> bool {
     commit_goal(text).is_some() || sensitive_label(text)
 }
 
+/// Classify an intent without consuming the gateway's pending review.
+pub(crate) fn review_intent(intent: &str) -> bool {
+    intent_risk(intent).is_some()
+}
+
+fn intent_risk(intent: &str) -> Option<Risk> {
+    let lower = intent.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "sensitive_input" | "sensitive_data" | "credentials" => Some(Risk::Sensitive),
+        "payment" | "transfer_money" | "place_order" => Some(Risk::Payment),
+        "delete" => Some(Risk::Delete),
+        "post" | "grant_access" => Some(Risk::Share),
+        _ if sensitive_label(&lower) => Some(Risk::Sensitive),
+        _ => commit_goal(&lower),
+    }
+}
+
 fn commit_goal(text: &str) -> Option<Risk> {
     let word = |words: &[&str]| has_word(text, words);
     let phrase = |phrases: &[&str]| contains_any(text, phrases);
@@ -407,16 +424,7 @@ impl SemanticGuard {
     /// A model can raise a concern for one action. An unknown or "safe"
     /// label cannot cancel an existing concern.
     pub fn intent(&mut self, intent: &str) {
-        let lower = intent.trim().to_ascii_lowercase();
-        let risk = match lower.as_str() {
-            "sensitive_input" | "sensitive_data" | "credentials" => Some(Risk::Sensitive),
-            "payment" | "transfer_money" | "place_order" => Some(Risk::Payment),
-            "delete" => Some(Risk::Delete),
-            "post" | "grant_access" => Some(Risk::Share),
-            _ if sensitive_label(&lower) => Some(Risk::Sensitive),
-            _ => commit_goal(&lower),
-        };
-        self.next = self.next.or(risk);
+        self.next = self.next.or_else(|| intent_risk(intent));
     }
 
     /// `None` means no additional reason for review. The caller retains

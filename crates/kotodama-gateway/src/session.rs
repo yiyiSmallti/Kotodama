@@ -296,13 +296,20 @@ impl State {
         }
         let h = self.held.pop_front().unwrap();
         let (tx, claimed) = oneshot::channel();
+        let queued_at = Instant::now();
+        let timeout = receipt_timeout(&h.action);
+        let until = queued_at + timeout;
+        let expiry = self
+            .usage
+            .time_pause_at()
+            .map_or(until, |pause| pause.min(until));
         self.queued_check = Some(QueuedCheck {
             id: h.action_id.clone(),
             claimed,
-            queued_at: Instant::now(),
-            timeout: receipt_timeout(&h.action),
+            queued_at,
+            timeout,
         });
-        slot.send(Out::Check(h.message(true), tx));
+        slot.send(Out::Check(h.message(true), tx, expiry));
     }
 
     // With barge-in off, a dispatched input is allowed to finish. A
@@ -355,7 +362,7 @@ impl State {
 #[derive(Debug)]
 enum Out {
     Json(GatewayMsg),
-    Check(GatewayMsg, oneshot::Sender<Instant>),
+    Check(GatewayMsg, oneshot::Sender<Instant>, Instant),
     Binary(Vec<u8>),
 }
 
@@ -369,7 +376,7 @@ async fn write_out(
         let result = match o {
             Out::Json(m) => sink.send(json(m)).await,
             Out::Binary(b) => sink.send(Message::Binary(b.into())).await,
-            Out::Check(m, claim) => {
+            Out::Check(m, claim, expiry) => {
                 let msg = json(m);
                 // Keep the check revocable until the sink is ready. No await
                 // between claiming the check and handing it to the transport.
@@ -379,7 +386,8 @@ async fn write_out(
                 {
                     break;
                 }
-                if claim.send(Instant::now()).is_err() {
+                let now = Instant::now();
+                if now >= expiry || claim.send(now).is_err() {
                     continue;
                 }
                 if sink.start_send_unpin(msg).is_err() {
@@ -1269,10 +1277,14 @@ async fn on_client(
             if !st.usage.paused() {
                 return;
             }
-            if st.usage.resume_work
-                && !to_model(st, model_in, ModelIn::Control(ModelInput::ResumeBudget)).await
-            {
-                return;
+            if st.usage.resume_work {
+                let resume = match (st.direct, st.last_frame_seq) {
+                    (true, Some(last_frame_seq)) => ModelIn::DirectResumeBudget { last_frame_seq },
+                    _ => ModelIn::Control(ModelInput::ResumeBudget),
+                };
+                if !to_model(st, model_in, resume).await {
+                    return;
+                }
             }
             let resumed_at = Instant::now();
             if st.usage.resume(resumed_at) {
@@ -1923,7 +1935,7 @@ async fn on_model(
                 // The human sees the action in stream pixels, like every other one.
                 Verdict::Confirm => Some((checked, d.reason.unwrap_or_default())),
             };
-            if ask_for.is_some() && st.direct && action_id.starts_with(DIRECT_CHECK_PREFIX) {
+            if ask_for.is_some() && st.direct && matches!(action, Action::Click { .. }) {
                 to_model(st, model_in, ModelIn::DirectReview(action_id.clone())).await;
             }
             st.held.push_back(Held {
@@ -2055,9 +2067,10 @@ async fn on_model(
         }
         ModelOutput::Error { message } => {
             // Keep the desktop's existing recoverable-pause wire format.
-            // A deliberate pause is not a failed provider call.
-            if st.direct && message == crate::model::direct::PAUSE_NOTICE {
-                info!(session = %st.session_id, "direct task paused by user");
+            // A pause for user input is not a failed provider call.
+            use crate::model::direct::{PAUSE_NOTICE, PROGRESS_PAUSE};
+            if st.direct && matches!(message.as_str(), PAUSE_NOTICE | PROGRESS_PAUSE) {
+                info!(session = %st.session_id, "direct task awaiting user input");
             } else {
                 warn!(session = %st.session_id, "model error: {message}");
                 st.events.send(Event::ModelFailed {

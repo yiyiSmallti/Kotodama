@@ -112,7 +112,130 @@ pub(super) struct Dialogue {
     pub guidance: bool,
 }
 
+/// A short dictated name can differ in one interior character. Match the
+/// initial and the final noun exactly. Only vetoes use this comparison,
+/// never row selection, approval, or a change to the original goal.
+fn names_item(goal: &str, item: &str, suffix: bool) -> bool {
+    let n = item.chars().count();
+    if !(2..=24).contains(&n) || !item.chars().all(char::is_alphabetic) {
+        return false;
+    }
+    let item: Vec<_> = item.chars().collect();
+    let matches = |part: &[char]| {
+        part == item
+            || (n >= 4
+                && part[0] == item[0]
+                && part[n - 2..] == item[n - 2..]
+                && part
+                    .iter()
+                    .chain(&item)
+                    .all(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+                && part.iter().zip(&item).filter(|(a, b)| a != b).count() == 1)
+    };
+    let goal: Vec<_> = goal.chars().collect();
+    if suffix {
+        goal.windows(n).next_back().is_some_and(matches)
+    } else {
+        goal.windows(n).any(matches)
+    }
+}
+
 impl Dialogue {
+    /// A model sometimes restates an explicitly excluded item as "…，X跳过".
+    /// Keep the privacy veto on the entire proposal. Only this narrow form
+    /// can ask for a new decision, never authorize or relabel the old click.
+    pub(super) fn exclusion_click(&self, reply: &Reply) -> Option<kotodama_proto::Point> {
+        let Action::Click {
+            at: Some(at),
+            button: kotodama_proto::MouseButton::Left,
+            count: 1,
+            modifiers,
+        } = reply.action.as_ref()?
+        else {
+            return None;
+        };
+        if !modifiers.is_empty()
+            || !reply.annotations.is_empty()
+            || !matches!(
+                reply.intent.as_deref(),
+                Some("select_item" | "select_option" | "check_item" | "check_box" | "check_option")
+            )
+        {
+            return None;
+        }
+        let text = reply.text.trim().trim_end_matches('。');
+        let (caption, excluded) = text.strip_suffix("跳过")?.rsplit_once(['，', ',', '；'])?;
+        let excluded = excluded.trim();
+        let goal: String = self.goal.split_whitespace().collect();
+        let rest = caption.strip_prefix("勾选")?;
+        // Without punctuation in a transcript, require the named target
+        // immediately before the exclusion. A substring of a longer word
+        // (e.g. a negated label) is not an exclusion on its own.
+        let subject = rest
+            .strip_prefix("本页")
+            .unwrap_or(rest)
+            .split(['（', '(', '、'])
+            .next()?
+            .trim();
+        let boundary = |before: &str| {
+            before.is_empty()
+                || before.ends_with(['，', ',', '；', '。', ';'])
+                || names_item(before, subject, true)
+        };
+        if !(1..=48).contains(&rest.chars().count())
+            || !(2..=12).contains(&excluded.chars().count())
+            || !excluded.chars().all(char::is_alphabetic)
+            || !["的都不要选", "的不要选", "不要选"].iter().any(|end| {
+                goal.split_once(&format!("{excluded}{end}"))
+                    .is_some_and(|(before, _)| boundary(before))
+            })
+            || !rest
+                .chars()
+                .all(|c| c.is_ascii_digit() || "本页第项、（）() ".contains(c) || goal.contains(c))
+            || context::private(caption)
+            || crate::safety::review_goal(text)
+        {
+            return None;
+        }
+        Some(*at)
+    }
+
+    /// Match a local count followed by a promise to keep checking the
+    /// requested items. A question, completion or instruction to the user
+    /// must remain a normal final reply.
+    pub(super) fn selection_progress(&self, reply: &Reply) -> bool {
+        if reply.action.is_some()
+            || !reply.annotations.is_empty()
+            || reply.intent.as_deref().is_some_and(|s| !s.is_empty())
+            || context::private(&reply.text)
+            || crate::safety::review_goal(&reply.text)
+        {
+            return false;
+        }
+        let Some((progress, next)) = reply
+            .text
+            .trim()
+            .trim_end_matches('。')
+            .split_once(['，', ','])
+        else {
+            return false;
+        };
+        let Some((item, count)) = progress.split_once("已勾选") else {
+            return false;
+        };
+        let Some(target) = next.trim().strip_prefix("继续勾选") else {
+            return false;
+        };
+        let plain = |s: &str| {
+            s.chars()
+                .all(|c| c.is_ascii_digit() || "本页第项张个 ".contains(c))
+        };
+        plain(item)
+            && plain(count)
+            && progress.bytes().any(|c| c.is_ascii_digit())
+            && names_item(&self.goal, target, false)
+    }
+
     pub fn can_group_checks(&self) -> bool {
         self.platform.eq_ignore_ascii_case("macos")
             && self.can_resume()
@@ -121,6 +244,7 @@ impl Dialogue {
             && self.corrections.is_empty()
             && self.earlier.is_empty()
             && !self.guidance
+            && !self.progress.guarded_click
             && self.progress.unchanged_clicks() == 0
             && self.progress.repeated_screen_cycles() == 0
             && !coordinates(&self.goal)
