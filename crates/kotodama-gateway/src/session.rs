@@ -41,6 +41,17 @@ use crate::usage::Usage;
 use kotodama_proto::{Annotation, ModelSpeed};
 use tokio::time::Instant;
 
+// Direct mode issues just one action at a time. Include time for the
+// executor's user-takeover delay, and for deliberate per-character typing.
+// The timer starts on dispatch, never while a human is reviewing a proposal.
+fn receipt_timeout(action: &Action) -> Duration {
+    let characters = match action {
+        Action::TypeText { text } => text.chars().take(4_000).count() as u64,
+        _ => 0,
+    };
+    Duration::from_secs(30) + Duration::from_millis(30 * characters)
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     pub events: Events,
@@ -168,6 +179,8 @@ struct State {
     playback_until_us: Option<u64>,
     /// Actions sent to the client and not yet reported, with dispatch time.
     in_flight: HashMap<String, u64>,
+    /// The current direct action only. Old actions can still report latency.
+    direct_receipt: Option<(String, Instant)>,
     /// The first one waits for a yes or no, the others for the first one. Empty
     /// if the human has nothing to decide.
     held: VecDeque<Held>,
@@ -221,7 +234,8 @@ impl State {
     /// that is still being played counts, even if the model is done with it.
     fn busy(&self, now: u64) -> bool {
         self.model_active
-            || !self.in_flight.is_empty()
+            || self.direct_receipt.is_some()
+            || !self.direct && !self.in_flight.is_empty()
             || !self.held.is_empty()
             || self.playback_until_us.is_some_and(|end| now < end)
     }
@@ -384,6 +398,7 @@ where
         echo_tail_us: cfg.echo_tail_ms.saturating_mul(1000),
         playback_until_us: None,
         in_flight: HashMap::new(),
+        direct_receipt: None,
         held: VecDeque::new(),
         closed_ids: HashSet::new(),
         workspace_tools: Vec::new(),
@@ -486,6 +501,26 @@ where
                 .await;
             anyhow::bail!(message);
         }
+        let deadline = st.direct_receipt.as_ref().map(|(_, until)| *until);
+        if deadline.is_some_and(|until| Instant::now() >= until) {
+            // Do not guess whether the action ran. Discard the deferred
+            // correction, reject late results, and never replay on resume.
+            if let Some((id, _)) = st.direct_receipt.take() {
+                st.in_flight.remove(&id);
+                st.closed_ids.insert(id);
+            }
+            before_interrupt = model_events.len();
+            st.usage.resume_work = false;
+            st.finishing = None;
+            interrupt(st, "action_timeout", model_in, out).await;
+            let _ = out
+                .send(Out::Json(GatewayMsg::Error {
+                    message: "操作回执超时，已停手。操作结果未知，请核对画面后重新说明任务。"
+                        .into(),
+                }))
+                .await;
+            continue;
+        }
         if reporting {
             let token_pause_due = st.usage.token_pause_due();
             if let Some(report) = st.usage.tick(Instant::now()) {
@@ -532,6 +567,7 @@ where
             }
         }
         tokio::select! {
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
             _ = tokio::time::sleep_until(st.usage.wake_at()), if reporting && !st.usage.paused() => {}
             msg = stream.next() => {
                 let Some(msg) = msg else { return Ok(()) };
@@ -869,6 +905,12 @@ async fn flush_actions(st: &mut State, out: &mpsc::Sender<Out>) {
         }
         st.usage.actions += 1;
         st.in_flight.insert(h.action_id.clone(), now);
+        if st.direct {
+            st.direct_receipt = Some((
+                h.action_id.clone(),
+                Instant::now() + receipt_timeout(&h.action),
+            ));
+        }
         slot.send(Out::Json(GatewayMsg::Action {
             action_id: h.action_id,
             action: h.action,
@@ -902,6 +944,7 @@ async fn interrupt(
         reason
     };
     st.lat.interrupts += 1;
+    st.direct_receipt = None;
     st.awaiting_transcript = false;
     st.waiting_for_input = true;
     st.pending_speech_end = None;
@@ -1075,7 +1118,7 @@ async fn on_client(
                 caption_command(st, style, out).await;
                 return;
             }
-            if cmd == "/clear" {
+            if kotodama_proto::clear_annotations_request(cmd) {
                 let _ = out
                     .send(Out::Json(GatewayMsg::Annotation {
                         annotation: Annotation::default(),
@@ -1143,8 +1186,9 @@ async fn on_client(
             st.awaiting_transcript = false;
             st.spoken_follow_up = false;
             st.spoken_correction = false;
+            let pause = st.direct && crate::model::direct::pause_request(cmd);
             let retry = st.direct && crate::model::direct::resume_request(cmd);
-            st.guidance = if correction || retry {
+            st.guidance = if correction || retry || pause {
                 crate::model::direct::guidance_correction(cmd, previous)
             } else {
                 crate::model::direct::guidance_after(cmd, previous)
@@ -1152,7 +1196,8 @@ async fn on_client(
             if let Some(guard) = &mut st.semantic {
                 // A completed tutorial can still supply the target of "click
                 // that one". Carry review categories, never a permission.
-                if correction || retry || st.direct && crate::model::direct::follow_up(cmd) {
+                if correction || retry || pause || st.direct && crate::model::direct::follow_up(cmd)
+                {
                     guard.correction(&text);
                 } else {
                     guard.user_text(&text);
@@ -1172,6 +1217,7 @@ async fn on_client(
                 || st.busy(now)
                     && (st.barge_in
                         || st.guidance
+                        || pause
                         || st.direct && crate::model::direct::stop_request(cmd))
             {
                 interrupt(st, "new_user_text", model_in, out).await;
@@ -1185,6 +1231,13 @@ async fn on_client(
             .await;
         }
         ClientMsg::ActionResult(mut r) => {
+            if st
+                .direct_receipt
+                .as_ref()
+                .is_some_and(|(id, _)| *id == r.action_id)
+            {
+                st.direct_receipt = None;
+            }
             if let Some(sent) = st.in_flight.remove(&r.action_id) {
                 st.lat.action_roundtrip.push(now.saturating_sub(sent));
             } else if st.closed_ids.contains(&r.action_id) {
@@ -1625,23 +1678,32 @@ async fn on_model(
             assistant_text(st, text, is_final, out).await;
         }
         ModelOutput::UserTranscript { text, is_final } => {
-            // Accept only a complete natural-language colour request for a
-            // just-ended utterance. A transcript never grants permissions.
-            let style = (is_final
+            // A display control never replaces an interrupted task, clears
+            // its risk categories or authorizes input. Direct mode consumes
+            // it locally before scheduling the next vision request.
+            let natural = is_final
                 && std::mem::take(&mut st.awaiting_transcript)
-                && !text.trim_start().starts_with('/'))
-            .then(|| captions::parse(&text))
-            .flatten();
+                && !text.trim_start().starts_with('/');
+            let style = natural.then(|| captions::parse(&text)).flatten();
             if is_final {
+                let local = st.direct
+                    && natural
+                    && (style.is_some()
+                        || kotodama_proto::clear_annotations_request(&text)
+                        || crate::model::direct::pause_request(&text));
                 let retry = st.direct && crate::model::direct::resume_request(&text);
-                let correction = std::mem::take(&mut st.spoken_correction) || retry;
-                st.guidance |= if correction {
+                let correction = std::mem::take(&mut st.spoken_correction) || retry || local;
+                // “清除标注” contains a guidance keyword, but clearing the
+                // overlay must neither enable nor disable desktop input.
+                st.guidance |= if local {
+                    st.spoken_follow_up
+                } else if correction {
                     crate::model::direct::guidance_correction(&text, st.spoken_follow_up)
                 } else {
                     crate::model::direct::guidance_after(&text, st.spoken_follow_up)
                 };
                 st.spoken_follow_up = false;
-                if let Some(guard) = &mut st.semantic {
+                if let Some(guard) = st.semantic.as_mut().filter(|_| !local) {
                     if st.direct && !correction && crate::model::direct::follow_up(text.trim()) {
                         guard.correction(&text);
                     } else if st.direct && !correction {
@@ -1663,9 +1725,11 @@ async fn on_model(
                 .send(Out::Json(GatewayMsg::UserTranscript { text, is_final }))
                 .await;
             if let Some(style) = style {
-                st.guidance = true;
-                st.require_generation = true;
-                interrupt(st, "mode_change", model_in, out).await;
+                if !st.direct {
+                    st.guidance = true;
+                    st.require_generation = true;
+                    interrupt(st, "mode_change", model_in, out).await;
+                }
                 caption_command(st, style, out).await;
             }
         }
@@ -1696,11 +1760,17 @@ async fn on_model(
             let _ = out.send(Out::Json(GatewayMsg::TurnDone)).await;
         }
         ModelOutput::Error { message } => {
-            warn!(session = %st.session_id, "model error: {message}");
-            st.events.send(Event::ModelFailed {
-                message: message.clone(),
-                turn: true,
-            });
+            // Keep the desktop's existing recoverable-pause wire format.
+            // A deliberate pause is not a failed provider call.
+            if st.direct && message == crate::model::direct::PAUSE_NOTICE {
+                info!(session = %st.session_id, "direct task paused by user");
+            } else {
+                warn!(session = %st.session_id, "model error: {message}");
+                st.events.send(Event::ModelFailed {
+                    message: message.clone(),
+                    turn: true,
+                });
+            }
             let _ = out.send(Out::Json(GatewayMsg::Error { message })).await;
         }
     }

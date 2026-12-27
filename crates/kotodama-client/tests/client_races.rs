@@ -241,6 +241,13 @@ async fn late_actions_are_cancelled_once_and_never_replayed_on_resume() {
         p.user.send(UserInput::Text("/clear".into())).await.unwrap();
         assert!(matches!(p.read().await, ClientMsg::UserText { .. }));
         p.action("still muted", Cancelled).await;
+        for (receipt, text) in [(1, "clear annotations"), (2, "把字幕背景改成蓝色")] {
+            p.user.send(UserInput::Submit { text: text.into(), receipt }).await.unwrap();
+            assert!(matches!(p.read().await, ClientMsg::UserText { text: got, receipt: Some(id), .. }
+                if got == text && id == receipt));
+            p.send(GatewayMsg::TextAccepted { receipt }).await;
+            p.action(text, Cancelled).await;
+        }
         p.user.send(UserInput::Listen(true)).await.unwrap();
         // /clear is an ordered barrier and never starts a new turn.
         p.user.send(UserInput::Text("/clear".into())).await.unwrap();

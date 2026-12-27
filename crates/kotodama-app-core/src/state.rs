@@ -239,6 +239,17 @@ impl State {
             .is_some()
     }
 
+    /// The host must also check that the connected backend is direct. Only
+    /// matching helpers implement a local pause rather than a model prompt.
+    pub fn can_pause_task(&self) -> bool {
+        self.has_receipts()
+            && self.session_id.is_some()
+            && matches!(self.turn, Turn::Waiting | Turn::Replying)
+            && matches!(self.status(), Status::Idle | Status::Working)
+            && !self.speaking
+            && self.pending_stops.is_empty()
+    }
+
     /// This only offers a shortcut. It never extends a budget or grants an
     /// approval. The direct backend rechecks the retained task on receipt.
     pub fn can_retry_task(&self) -> bool {
@@ -325,9 +336,8 @@ impl State {
     }
 
     pub(crate) fn changes_task(text: &str) -> bool {
-        // Retrying an existing task or changing only the caption is not a
-        // replacement instruction. Use the same grammar as the gateway.
-        text.trim() != "/clear"
+        // A missed retry or cosmetic control leaves the original task intact.
+        !kotodama_proto::clear_annotations_request(text)
             && !kotodama_proto::resume_request(text)
             && kotodama_proto::captions::parse(text).is_none()
     }
@@ -348,7 +358,7 @@ impl State {
             return;
         }
         let (_, text) = self.pending_text.pop_front().unwrap();
-        if text.trim() == "/clear" {
+        if kotodama_proto::clear_annotations_request(&text) {
             self.sent += 1;
         } else if self.pending_stops.is_empty() {
             self.said(text);
@@ -363,14 +373,14 @@ impl State {
         // A write to the client can race a budget pause. Only a gateway
         // acknowledgement changes the mode shown by the UI.
         self.sent += 1;
-        // /clear only removes annotations. Only exact gateway preference
-        // commands can also preserve a retry. Speech is planner input.
+        // Caption and mode replies leave a retained task available for retry.
         let cmd = text.trim();
-        let preference = matches!(
-            cmd,
-            "/teach" | "/act" | "/speed fast" | "/speed balanced" | "/speed thorough"
-        );
-        if cmd != "/clear" && !(preference && self.has_retry_notice()) {
+        let keep_retry = self.has_retry_notice()
+            && (matches!(
+                cmd,
+                "/teach" | "/act" | "/speed fast" | "/speed balanced" | "/speed thorough"
+            ) || kotodama_proto::captions::parse(cmd).is_some());
+        if !kotodama_proto::clear_annotations_request(cmd) && !keep_retry {
             self.typed_since_app_stop = true;
             self.conversation.retain(|line| line.is_final);
             self.error = None;
@@ -754,6 +764,32 @@ mod tests {
     }
 
     #[test]
+    fn pause_requires_current_helpers_and_a_turn_without_voice_or_review() {
+        let mut s = State::default();
+        event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+        s.said("整理相册".into());
+        assert!(!s.can_pause_task());
+        s.gateway_version = Some(env!("CARGO_PKG_VERSION").into());
+        s.client_version = s.gateway_version.clone();
+        assert!(s.can_pause_task());
+        s.speaking = true;
+        assert!(!s.can_pause_task());
+        s.speaking = false;
+        s.event(question("check"));
+        assert!(!s.can_pause_task());
+        s.event(Event::Settled {
+            action_id: "check".into(),
+        });
+        s.event(Event::Working { on: true });
+        assert!(s.can_pause_task());
+        s.event(checkpoint(true));
+        assert!(!s.can_pause_task());
+        s.event(checkpoint(false));
+        s.event(Event::TurnDone);
+        assert!(!s.can_pause_task());
+    }
+
+    #[test]
     fn retained_failure_survives_preference_replies_and_annotation_clear() {
         use ModelSpeed::{Balanced, Fast, Thorough};
 
@@ -775,6 +811,7 @@ mod tests {
                 (" /act ", false, Thorough),
                 ("/speed balanced", false, Balanced),
                 ("/clear", false, Balanced),
+                ("请清除标注。", false, Balanced),
             ] {
                 let previous = (s.teaching, s.model_speed);
                 s.said(cmd.into());
@@ -784,7 +821,7 @@ mod tests {
                     s.event(cancel("mode_change"));
                     assert!(s.can_retry_task());
                 }
-                if cmd != "/clear" {
+                if !kotodama_proto::clear_annotations_request(cmd) {
                     s.event(Event::Preferences {
                         teaching,
                         model_speed: speed,
@@ -800,7 +837,7 @@ mod tests {
                 assert_eq!(s.error.as_ref(), Some(&message));
                 assert!(s.can_retry_task());
             }
-            assert_eq!(s.sent, 6);
+            assert_eq!(s.sent, 7);
             s.event(question("review"));
             s.said("/teach".into());
             s.event(cancel("mode_change"));
@@ -818,6 +855,9 @@ mod tests {
                 "/speed faster",
                 "/teach x",
                 "/clear x",
+                "click clear annotations",
+                "清除标注再继续",
+                "make captions red and save",
             ] {
                 let mut next = s.clone();
                 next.said(text.into());
@@ -830,6 +870,38 @@ mod tests {
                 is_final: true,
             });
             assert!(s.error.is_none() && !s.can_retry_task());
+        }
+    }
+
+    #[test]
+    fn caption_receipt_and_reply_preserve_the_retry_notice() {
+        for text in ["/caption reset", "把字幕背景改成蓝色", "make captions red"] {
+            let mut s = State::default();
+            s.event(Event::Connected {
+                session_id: "s".into(),
+            });
+            let notice = format!("{}请检查后继续。", kotodama_proto::DIRECT_TASK_PAUSED);
+            s.event(Event::Error {
+                message: notice.clone(),
+            });
+            s.event(Event::TurnDone);
+            s.submitted(1, text.into());
+            assert!(s.can_retry_task());
+            assert_eq!((s.sent, s.confirmed_sent), (0, 0));
+
+            s.event(Event::TextAccepted { receipt: 1 });
+            assert_eq!((s.sent, s.confirmed_sent), (1, 1));
+            assert_eq!(s.conversation.back().unwrap().text, text);
+            assert!(s.can_retry_task(), "lost retry on receipt of {text}");
+            s.event(Event::ModelText {
+                text: "字幕配色已更新".into(),
+                is_final: true,
+            });
+            assert!(s.can_retry_task(), "lost retry on reply to {text}");
+            s.event(Event::TurnDone);
+            assert_eq!(s.conversation.back().unwrap().text, "字幕配色已更新");
+            assert_eq!(s.error.as_ref(), Some(&notice));
+            assert!(s.can_retry_task());
         }
     }
 
@@ -1075,6 +1147,36 @@ mod tests {
     }
 
     const TOOL: &str = r#"{"type":"tool_confirm","number":7,"name":"write","args":{"path":"a"},"root":"dir","timeout_s":30}"#;
+
+    #[test]
+    fn accepted_clear_preserves_progress_and_approvals_until_the_next_typed_task() {
+        let mut s = State::default();
+        s.said("check the draft".into());
+        s.event(Event::ModelText {
+            text: "checking".into(),
+            is_final: false,
+        });
+        s.event(question("pending"));
+        event(&mut s, TOOL);
+        s.submitted(1, "把刚才的标注清掉".into());
+        s.submitted(2, "clear annotations and stop".into());
+        s.event(Event::TextAccepted { receipt: 1 });
+        s.event(Event::TextAccepted { receipt: 1 });
+        assert_eq!((s.sent, s.confirmed_sent), (2, 2));
+        assert_eq!(s.turn, Turn::Replying);
+        assert_eq!(s.conversation.len(), 2);
+        assert!(!s.conversation.back().unwrap().is_final);
+        assert_eq!(s.confirmations[0].action_id, "pending");
+        assert_eq!(s.tools[0].number, 7);
+
+        s.event(Event::TextAccepted { receipt: 2 });
+        assert_eq!((s.sent, s.confirmed_sent), (3, 3));
+        assert_eq!(s.turn, Turn::Waiting);
+        assert_eq!(
+            s.conversation.back().unwrap().text,
+            "clear annotations and stop"
+        );
+    }
 
     #[test]
     fn a_physical_stop_discards_old_approvals_but_not_the_next_request() {

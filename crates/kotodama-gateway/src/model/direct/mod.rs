@@ -22,6 +22,7 @@ use tokio::{task::JoinSet, time::Instant};
 
 use super::{BackendEnd, ModelEvent, ModelIn};
 use audio::{Recording, Speech};
+use context::InputSource;
 use dialogue::{Dialogue, Reply};
 pub use provider::Config;
 use provider::{Provider, Request};
@@ -30,6 +31,7 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STEPS: u32 = 64;
 const STEP_LIMIT: &str =
     "Reached the direct model action limit. Review progress before continuing.";
+pub(crate) const PAUSE_NOTICE: &str = "任务已暂停。检查当前画面后，可以说或输入「继续」。";
 const MISSING_FRAME: &str = "No fresh screenshot available. Check screen capture.";
 
 /// Shared read-only gate for typed requests and completed transcripts.
@@ -123,6 +125,16 @@ enum Phase {
     FinishedAtLimit,
 }
 
+#[derive(Default, PartialEq)]
+enum Interruption {
+    #[default]
+    None,
+    // A new utterance superseded a correction before its final arrived.
+    MissingFinal,
+    // A bare "continue" must not start a new desktop task after Stop.
+    Stopped,
+}
+
 struct Session {
     dialogue: Dialogue,
     speech: Speech,
@@ -139,6 +151,7 @@ struct Session {
     revision: u64,
     next_id: u64,
     continuing: bool,
+    interruption: Interruption,
     // A failed read or planning step never schedules a retry. Resume is
     // explicit and separate from both budget approval and an ordinary Stop.
     resumable: bool,
@@ -155,6 +168,7 @@ fn at_least(seq: u32, minimum: u32) -> bool {
 }
 
 pub(crate) use context::follow_up;
+pub(crate) use context::pause_request;
 pub(crate) use kotodama_proto::{resume_request, stop_request};
 
 impl Session {
@@ -191,6 +205,7 @@ impl Session {
             revision: 0,
             next_id: 0,
             continuing: false,
+            interruption: Interruption::None,
             resumable: false,
             flash: false,
             correcting_reply: false,
@@ -272,12 +287,89 @@ impl Session {
         }
     }
 
-    fn user(&mut self, text: &str, out: &mut Vec<ModelOutput>) -> Outcome<()> {
+    fn clear_marks(&self, out: &mut Vec<ModelOutput>) {
+        out.push(ModelOutput::Annotation {
+            annotation: Default::default(),
+            after_interrupt: self.interrupt,
+        });
+    }
+
+    fn local_reply(&mut self, text: &str, out: &mut Vec<ModelOutput>) {
+        out.push(ModelOutput::Text {
+            text: text.into(),
+            is_final: true,
+        });
+        self.finish(out);
+    }
+
+    fn stop(&mut self, reply: &str, out: &mut Vec<ModelOutput>) {
+        self.interruption = Interruption::Stopped;
+        self.resumable = false;
+        self.dialogue.clear();
+        self.fresh_only();
+        self.clear_marks(out);
+        self.local_reply(reply, out);
+    }
+
+    // Only a deliberate pause can retain non-sensitive unfinished work.
+    // A spoken display control can also have interrupted work at onset.
+    // Neither is an instruction to resume or repeat a desktop action.
+    fn pause(&mut self, out: &mut Vec<ModelOutput>, active: bool, idle: Option<&str>) {
+        if active && self.dialogue.can_resume() {
+            self.resumable = true;
+            self.fresh_only();
+            // The desktop uses the same recoverable status for step limits.
+            out.push(ModelOutput::Error {
+                message: PAUSE_NOTICE.into(),
+            });
+            self.finish(out);
+        } else if active {
+            self.stop("已停手。本轮含敏感内容，如需继续请重新说明任务。", out);
+        } else if let Some(reply) = idle {
+            self.local_reply(reply, out);
+        } else {
+            self.finish(out);
+        }
+    }
+
+    fn user(&mut self, text: &str, source: InputSource, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         self.revision += 1;
         self.correcting_reply = false;
         self.deferred_speech = None;
         let mut text = text.trim();
-        if std::mem::take(&mut self.resumable) && resume_request(text) {
+        let resumable = std::mem::take(&mut self.resumable);
+        let active = self.continuing || resumable;
+        let spoken = matches!(source, InputSource::Spoken { .. });
+        if spoken && self.interruption == Interruption::MissingFinal {
+            self.stop(context::unclear_reply(text), out);
+            return Ok(());
+        }
+        if spoken && !text.starts_with('/') {
+            if kotodama_proto::clear_annotations_request(text) {
+                self.clear_marks(out);
+                self.pause(out, active, Some("已清除标注。"));
+                return Ok(());
+            }
+            if kotodama_proto::captions::parse(text).is_some() {
+                // The gateway changes the style and sends the acknowledgement.
+                self.pause(out, active, None);
+                return Ok(());
+            }
+        }
+        if pause_request(text) {
+            self.pause(out, active, Some("当前没有正在执行的任务。"));
+            return Ok(());
+        }
+        if let Some(reply) = source.stop_reply(text, active) {
+            self.stop(reply, out);
+            return Ok(());
+        }
+        if self.interruption == Interruption::Stopped && resume_request(text) {
+            self.local_reply("上一项任务已停止。请说明接下来要做什么。", out);
+            return Ok(());
+        }
+        self.interruption = Interruption::None;
+        if resumable && resume_request(text) {
             self.continuing = true;
             self.dialogue.guidance |= self.teaching;
             self.dialogue.remember("User requested continuation after a pause. Reassess the latest screen and remaining work. Do not repeat any completed or uncertain operation.".into());
@@ -287,46 +379,13 @@ impl Session {
             self.need_frame();
             return Ok(());
         }
-        // In a spoken correction, the system can mishear short Mandarin
-        // stop requests. Err on the side of stopping for standalone homophones.
-        let uncertain_stop = matches!(self.phase, Phase::Transcribing)
-            && matches!(
-                text.trim_end_matches(['。', '！', '!', '.']),
-                "停守" | "听手" | "听一下" | "聽一下"
-            );
-        if stop_request(text) || uncertain_stop {
-            self.dialogue.clear();
-            self.fresh_only();
-            out.push(ModelOutput::Annotation {
-                annotation: Default::default(),
-                after_interrupt: self.interrupt,
-            });
-            out.push(ModelOutput::Text {
-                text: if text.is_ascii() {
-                    "Stopped."
-                } else {
-                    "已停手。"
-                }
-                .into(),
-                is_final: true,
-            });
-            self.finish(out);
-            return Ok(());
-        }
         if let Some(new) = context::reset_command(text) {
             self.dialogue.clear();
             self.continuing = false;
             text = new;
             if text.is_empty() {
-                out.push(ModelOutput::Annotation {
-                    annotation: Default::default(),
-                    after_interrupt: self.interrupt,
-                });
-                out.push(ModelOutput::Text {
-                    text: "已清空本次对话上下文。Conversation cleared.".into(),
-                    is_final: true,
-                });
-                self.finish(out);
+                self.clear_marks(out);
+                self.local_reply("已清空本次对话上下文。Conversation cleared.", out);
                 return Ok(());
             }
         }
@@ -345,6 +404,15 @@ impl Session {
         Ok(())
     }
 
+    fn note_superseded_speech(&mut self) {
+        if (self.continuing || self.resumable)
+            && (matches!(self.phase, Phase::Audio(_) | Phase::Transcribing)
+                || self.deferred_speech.is_some())
+        {
+            self.interruption = Interruption::MissingFinal;
+        }
+    }
+
     fn interrupt(&mut self, reason: &str, interrupt_id: u64) {
         // Switching to typing between turns keeps the sanitized reference
         // left by answered(). Never retain an interrupted or resumable task.
@@ -354,6 +422,9 @@ impl Session {
             && !self.resumable;
         self.revision += 1;
         self.interrupt = interrupt_id;
+        if reason == "barge_in" {
+            self.note_superseded_speech();
+        }
         self.deferred_speech = None;
         if reason != "barge_in" {
             self.speech.clear();
@@ -384,6 +455,7 @@ impl Session {
             ) {
                 if !between_turns {
                     self.dialogue.clear();
+                    self.interruption = Interruption::Stopped;
                 }
                 self.resumable = false;
             }
@@ -427,9 +499,10 @@ impl Session {
             _ if matches!(self.phase, Phase::Paused) => (),
             ModelInput::UserText { text, .. } => {
                 self.speech.clear();
-                self.user(&text, out)?;
+                self.user(&text, InputSource::Typed, out)?;
             }
             ModelInput::SpeechStart { .. } => {
+                self.note_superseded_speech();
                 self.revision += 1;
                 self.deferred_speech = None;
                 self.speech.start();
@@ -533,14 +606,22 @@ impl Session {
             }
     }
 
+    fn transcript(
+        &mut self,
+        text: String,
+        confidence: Option<f64>,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<()> {
+        out.push(ModelOutput::UserTranscript {
+            text: text.clone(),
+            is_final: true,
+        });
+        self.user(&text, InputSource::Spoken { confidence }, out)
+    }
+
     fn complete(&mut self, text: String, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         if matches!(self.phase, Phase::Transcribing) {
-            out.push(ModelOutput::UserTranscript {
-                text: text.clone(),
-                is_final: true,
-            });
-            self.user(&text, out)?;
-            return Ok(());
+            return self.transcript(text, None, out);
         }
         let Phase::Thinking(frame) = self.phase else {
             return Ok(());
@@ -730,9 +811,9 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                         out.push(ModelOutput::UserTranscript { text, is_final: false });
                         Ok(())
                     }
-                    Ok(dictation::Update::Final(text)) if matches!(session.phase, Phase::Transcribing) => {
+                    Ok(dictation::Update::Final { text, confidence }) if matches!(session.phase, Phase::Transcribing) => {
                         session.speech.clear();
-                        session.complete(text, &mut out)
+                        session.transcript(text, confidence, &mut out)
                     }
                     _ => Err(update.err().unwrap_or("本机听写提前结束，请重说一次。")),
                 }

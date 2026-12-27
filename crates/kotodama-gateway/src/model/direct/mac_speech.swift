@@ -4,8 +4,15 @@ import AVFoundation
 import Foundation
 import Speech
 
-private func emit(_ event: String, _ text: String) {
-    guard var data = try? JSONEncoder().encode(["event": event, "text": text]) else { return }
+private struct Message: Encodable {
+    let event: String
+    let text: String
+    let confidence: Double?
+}
+
+private func emit(_ event: String, _ text: String, confidence: Double? = nil) {
+    let value = Message(event: event, text: text, confidence: confidence)
+    guard var data = try? JSONEncoder().encode(value) else { return }
     data.append(10)
     FileHandle.standardOutput.write(data)
 }
@@ -45,18 +52,30 @@ private func feed(_ stream: AsyncStream<AnalyzerInput>.Continuation) throws {
 
 @available(macOS 26, *)
 private func transcribe<M: SpeechModule>(
-    _ module: M, text: @escaping @Sendable (M.Result) -> String
-) async throws -> String {
+    _ module: M, text: @escaping @Sendable (M.Result) -> AttributedString
+) async throws {
     let analyzer = SpeechAnalyzer(modules: [module])
     let (input, writer) = AsyncStream<AnalyzerInput>.makeStream()
     let output = Task.detached {
         var stable = ""
+        var confidence: Double?
         var last = ""
         var sent = Date.distantPast
         for try await result in module.results {
-            let value = stable + text(result)
+            let segment = text(result)
+            let value = stable + String(segment.characters)
             guard value.utf8.count <= 8192 else { throw Failure.tooLong }
-            if result.isFinal { stable = value }
+            if result.isFinal {
+                stable = value
+                // One uncertain word can change a short interruption. Ignore
+                // guessed punctuation and revisions of partial captions.
+                for run in segment.runs {
+                    guard let score = run.transcriptionConfidence, score.isFinite,
+                          segment[run.range].characters.contains(where: { $0.isLetter || $0.isNumber })
+                    else { continue }
+                    confidence = min(confidence ?? score, score)
+                }
+            }
             // Send a replacement caption, never a second user command.
             if value != last && !value.isEmpty && (result.isFinal || -sent.timeIntervalSinceNow >= 0.08) {
                 emit("partial", value)
@@ -64,15 +83,15 @@ private func transcribe<M: SpeechModule>(
                 sent = .now
             }
         }
-        return stable.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stable.trimmingCharacters(in: .whitespacesAndNewlines), confidence)
     }
     do {
         try await analyzer.start(inputSequence: input)
         try await Task.detached { try feed(writer) }.value
         try await analyzer.finalizeAndFinishThroughEndOfInput()
-        let result = try await output.value
+        let (result, confidence) = try await output.value
         guard !result.isEmpty else { throw Failure.empty }
-        return result
+        emit("final", result, confidence: confidence)
     } catch {
         writer.finish()
         output.cancel()
@@ -91,13 +110,15 @@ private func run(language: String, check: Bool) async throws {
        let selected = await SpeechTranscriber.supportedLocale(equivalentTo: locale),
        await SpeechTranscriber.installedLocales.contains(selected) {
         if check { emit("ready", selected.identifier); return }
-        let module = SpeechTranscriber(locale: selected, preset: .progressiveTranscription)
-        emit("final", try await transcribe(module) { String($0.text.characters) })
+        var preset = SpeechTranscriber.Preset.progressiveTranscription
+        preset.attributeOptions.insert(.transcriptionConfidence)
+        try await transcribe(SpeechTranscriber(locale: selected, preset: preset)) { $0.text }
     } else if let selected = await DictationTranscriber.supportedLocale(equivalentTo: locale),
               await DictationTranscriber.installedLocales.contains(selected) {
         if check { emit("ready", selected.identifier); return }
-        let module = DictationTranscriber(locale: selected, preset: .progressiveShortDictation)
-        emit("final", try await transcribe(module) { String($0.text.characters) })
+        var preset = DictationTranscriber.Preset.progressiveShortDictation
+        preset.attributeOptions.insert(.transcriptionConfidence)
+        try await transcribe(DictationTranscriber(locale: selected, preset: preset)) { $0.text }
     } else {
         throw Failure.language
     }

@@ -5,6 +5,126 @@ fn any(text: &str, snippets: &[&str]) -> bool {
     snippets.iter().any(|s| text.contains(s))
 }
 
+/// Input provenance is independent of the pending request. A typed command
+/// can arrive while the last dictation result is still in flight.
+pub(super) enum InputSource {
+    Typed,
+    Spoken { confidence: Option<f64> },
+}
+
+pub(crate) fn pause_request(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['。', '！', '!', '.', '，', ','])
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "暂停"
+            | "暫停"
+            | "先暂停"
+            | "暂停一下"
+            | "暂停操作"
+            | "暂停任务"
+            | "先暂停一下"
+            | "pause"
+            | "pause task"
+            | "pause the task"
+            | "please pause"
+    )
+}
+
+pub(super) fn unclear_reply(text: &str) -> &'static str {
+    if text.is_ascii() {
+        "Stopped. I didn't catch that. Please repeat the instruction."
+    } else {
+        "已停手。没听清新指令，请再说一次。"
+    }
+}
+
+impl InputSource {
+    pub(super) fn stop_reply(&self, text: &str, active: bool) -> Option<&'static str> {
+        let stopped = if text.is_ascii() {
+            "Stopped."
+        } else {
+            "已停手。"
+        };
+        if super::stop_request(text) {
+            return Some(stopped);
+        }
+        let Self::Spoken { confidence } = self else {
+            return None;
+        };
+        let words = text
+            .trim_end_matches(['。', '！', '!', '.', '？', '?', '，', ','])
+            .trim();
+        // Speech can add whitespace between Mandarin syllables. Never look
+        // for a stop as a substring of a quoted, negated or longer request.
+        let normalized = if words.is_ascii() {
+            words.to_ascii_lowercase()
+        } else {
+            words.split_whitespace().collect()
+        };
+        let words = normalized.as_str();
+        let polite = words.strip_prefix(['请', '請']).unwrap_or(words);
+        let command = polite.strip_prefix('先').unwrap_or(polite);
+        if super::stop_request(command)
+            || matches!(
+                command,
+                "停守"
+                    | "听手"
+                    | "听一下"
+                    | "聽一下"
+                    | "听下来"
+                    | "聽下來"
+                    | "停止执行"
+                    | "停止執行"
+                    | "停止任务"
+                    | "停止任務"
+                    | "停一停"
+                    | "别点了"
+                    | "别动"
+                    | "住手"
+                    | "别再操作了"
+                    | "stop it"
+                    | "stop working"
+                    | "stop the task"
+                    | "please stop now"
+            )
+        {
+            return Some(stopped);
+        }
+        if !active {
+            return None;
+        }
+        if matches!(command, "等一下" | "等一等" | "等等" | "hold on" | "wait") {
+            return Some(stopped);
+        }
+        // A dropped or misheard syllable can turn "停止操作" into "操作".
+        // Keep known fragments local even if there are no word scores.
+        let fragment = matches!(
+            command,
+            "是否"
+                | "询问一下"
+                | "詢問一下"
+                | "其实会操作"
+                | "操作"
+                | "手"
+                | "行一下"
+                | "平下"
+                | "给问一下"
+        );
+        // A low-confidence name in a long correction is common. Only guard
+        // short interruptions, where a single word can reverse the intent.
+        let short = if words.is_ascii() {
+            words.split_whitespace().count() <= 3
+        } else {
+            words.chars().filter(|c| c.is_alphanumeric()).count() <= 6
+        };
+        (fragment || (short && confidence.is_some_and(|score| score < 0.45)))
+            .then(|| unclear_reply(text))
+    }
+}
+
 pub(super) fn reset_command(text: &str) -> Option<&str> {
     let text = text.trim();
     let cmd = text.split_whitespace().next()?;

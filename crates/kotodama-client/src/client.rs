@@ -135,6 +135,34 @@ pub enum UserInput {
     Quit,
 }
 
+fn cosmetic_control(text: &str) -> bool {
+    kotodama_proto::clear_annotations_request(text)
+        || kotodama_proto::captions::parse(text).is_some()
+}
+
+#[test]
+fn only_annotation_and_caption_controls_bypass_typed_turn_handling() {
+    for text in [
+        " /clear\n",
+        "请把屏幕上的标注清掉。",
+        "Please clear the annotations!",
+        "/caption reset",
+        "把字幕背景改成蓝色",
+        "make captions red",
+    ] {
+        assert!(cosmetic_control(text), "{text}");
+    }
+    for text in [
+        "继续执行",
+        "/act",
+        "/clear later",
+        "click clear annotations",
+        "make captions red and save",
+    ] {
+        assert!(!cosmetic_control(text), "{text}");
+    }
+}
+
 pub type DriverFactory = Box<dyn FnOnce() -> anyhow::Result<Box<dyn InputDriver>> + Send>;
 
 pub struct ClientIo {
@@ -928,8 +956,9 @@ pub async fn run(
                         | UserInput::WorkspaceReply { .. }) if budget_paused => continue,
                     Some(UserInput::WorkspaceReply{number,approved})=>requests.answer(number,approved),
                     Some(UserInput::Text(text)) => {
-                        // The gateway handles /clear without starting or interrupting a turn.
-                        if text.trim() != "/clear" {
+                        // Cosmetic controls still need delivery, but must not cancel
+                        // a pending tool or rearm a stopped or muted turn.
+                        if !cosmetic_control(&text) {
                             requests.cancel();
                             muted_turn = false;
                             show_after_cancel = takeover.awaiting_cancel();

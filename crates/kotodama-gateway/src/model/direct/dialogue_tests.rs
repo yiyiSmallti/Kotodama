@@ -694,7 +694,7 @@ fn scrolling_shortcuts_and_different_clicks_remain_available() {
 
 #[test]
 fn session_gates_dispatch_and_stop_discards_pending_work() {
-    use super::super::{Session, Speech};
+    use super::super::{InputSource, Session, Speech};
     use kotodama_proto::{ActionResult, ModelInput, ModelOutput, StreamConfig, StreamGeometry};
 
     for stop in [false, true] {
@@ -713,7 +713,7 @@ fn session_gates_dispatch_and_stop_discards_pending_work() {
         };
         let mut s = Session::new(start, Speech::default()).unwrap();
         let mut out = Vec::new();
-        s.user("整理表格", &mut out).unwrap();
+        s.user("整理表格", InputSource::Typed, &mut out).unwrap();
         let reply = json!({"action":click(3), "intent":"open", "text":"点击菜单"}).to_string();
         for seq in [1, 3] {
             s.frame(frame(seq, 0));
@@ -746,9 +746,20 @@ fn session_gates_dispatch_and_stop_discards_pending_work() {
         if stop {
             s.control(ModelInput::ResumeBudget, &mut out).unwrap();
             assert!(s.request().is_none());
-            s.user("继续", &mut out).unwrap();
+            s.user("继续", InputSource::Typed, &mut out).unwrap();
+            assert!(s.request().is_none());
+            assert!(matches!(
+                &out[..],
+                [
+                    ModelOutput::Text { is_final: true, .. },
+                    ModelOutput::TurnDone { .. }
+                ]
+            ));
+            out.clear();
+            s.user("现在是什么画面", InputSource::Typed, &mut out)
+                .unwrap();
             let p = user_json(s.request().unwrap());
-            assert_eq!(p["goal"], "继续");
+            assert_eq!(p["goal"], "现在是什么画面");
             assert!(p["previous_turn_for_reference_only"].is_null());
             assert_eq!(p["milestones"], json!({}));
             assert_eq!(p["unchanged_screen_clicks"], 0);

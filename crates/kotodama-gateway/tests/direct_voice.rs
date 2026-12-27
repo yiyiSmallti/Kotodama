@@ -436,6 +436,60 @@ async fn spoken_retry_preserves_the_goal_and_submission_review() {
 }
 
 #[tokio::test]
+async fn pause_and_display_controls_do_not_infer_or_lose_the_submission_review() {
+    let (gateway, api, mut ws) = start(true).await;
+    let first = screen(&mut ws, 0).await;
+    let pcm = speak(&mut ws, 0, 8000).await;
+    let asr = recording(&mut ws, &api, &pcm).await;
+    transcribe(&mut ws, asr, SUBMISSION).await;
+    let (stale, _) = vision_request(&api, SUBMISSION, &first).await;
+
+    let pcm = speak(&mut ws, 7, 12000).await;
+    assert!(
+        matches!(next(&mut ws).await, GatewayMsg::Cancel { reason, .. } if reason == "barge_in")
+    );
+    let asr = recording(&mut ws, &api, &pcm).await;
+    transcribe(&mut ws, asr, "暂停一下。").await;
+    assert!(matches!(next(&mut ws).await, GatewayMsg::Error { message }
+        if kotodama_proto::direct_pause_summary(&message).is_some()));
+    assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+    // A stale answer arriving while paused must have no effect.
+    propose_navigation(stale).await;
+    for (seq, cmd) in [(14, "请清除标注。"), (21, "把字幕改成白字蓝底。")] {
+        screen_at(&mut ws, seq, 20_000 * u64::from(seq), [9, 8, 7]).await;
+        let pcm = speak(&mut ws, seq, 9000).await;
+        let asr = recording(&mut ws, &api, &pcm).await;
+        transcribe(&mut ws, asr, cmd).await;
+        if seq == 14 {
+            assert!(
+                matches!(next(&mut ws).await, GatewayMsg::Annotation { annotation }
+                if annotation.kind == kotodama_proto::AnnotationKind::Clear)
+            );
+        } else {
+            assert!(matches!(
+                next(&mut ws).await,
+                GatewayMsg::CaptionStyle { .. }
+            ));
+            assert!(matches!(
+                next(&mut ws).await,
+                GatewayMsg::AssistantText { is_final: true, .. }
+            ));
+        }
+        assert!(matches!(next(&mut ws).await, GatewayMsg::Error { message }
+            if kotodama_proto::direct_pause_summary(&message).is_some()));
+        assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+    }
+    let pcm = speak(&mut ws, 28, 9000).await;
+    let asr = recording(&mut ws, &api, &pcm).await;
+    transcribe(&mut ws, asr, "继续执行").await;
+    let fresh = screen_at(&mut ws, 35, 700_000, [14, 27, 90]).await;
+    let (vision, prompt) = vision_request(&api, SUBMISSION, &fresh).await;
+    assert!(!prompt.to_string().contains("标注。"));
+    require_submission_review(&mut ws, propose_navigation(vision).await).await;
+    gateway.finish(ws).await;
+}
+
+#[tokio::test]
 async fn unrelated_spoken_task_does_not_inherit_a_failed_submission() {
     let (gateway, mut ws, click) = failed_submission_then("打开首页", "打开首页").await;
     let event = next(&mut ws).await;

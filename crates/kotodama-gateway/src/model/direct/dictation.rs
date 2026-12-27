@@ -19,7 +19,10 @@ const UNSUPPORTED: &str = "本机听写需要 macOS 26 或更高版本，仍可�
 
 pub(super) enum Update {
     Partial(String),
-    Final(String),
+    Final {
+        text: String,
+        confidence: Option<f64>,
+    },
 }
 
 pub(super) struct Dictation {
@@ -34,7 +37,7 @@ impl Dictation {
         let (audio, rx) = mpsc::channel(512);
         let (tx, updates) = mpsc::channel(16);
         let worker = tokio::spawn(async move {
-            let result = recognize(&language, rx, &tx).await.map(Update::Final);
+            let result = recognize(&language, rx, &tx).await;
             let _ = tx.send(result).await;
         });
         Self {
@@ -88,13 +91,15 @@ fn helper() -> Outcome<PathBuf> {
 struct Message {
     event: String,
     text: String,
+    // Older helpers and some locales provide no word scores.
+    confidence: Option<f64>,
 }
 
 async fn recognize(
     language: &str,
     mut audio: mpsc::Receiver<Vec<u8>>,
     updates: &mpsc::Sender<Outcome<Update>>,
-) -> Outcome<String> {
+) -> Outcome<Update> {
     let mut child = Command::new(helper()?)
         .arg(language)
         .env_clear()
@@ -117,7 +122,11 @@ async fn recognize(
     let read = async {
         let mut result = None;
         while let Some(line) = lines.next_line().await.map_err(|_| FAILED)? {
-            let Message { event, text } = serde_json::from_str(&line).map_err(|_| FAILED)?;
+            let Message {
+                event,
+                text,
+                confidence,
+            } = serde_json::from_str(&line).map_err(|_| FAILED)?;
             if text.len() > 8192 || result.is_some() {
                 return Err(FAILED);
             }
@@ -125,7 +134,9 @@ async fn recognize(
                 "partial" => {
                     let _ = updates.try_send(Ok(Update::Partial(text)));
                 }
-                "final" if !text.trim().is_empty() => result = Some(text),
+                "final" if !text.trim().is_empty() => {
+                    result = Some(Update::Final { text, confidence });
+                }
                 "error" => return Err(match text.as_str() {
                     "language" => {
                         "本机没有对应的语音资源，请在系统设置的键盘听写中添加该语言，或改用键入。"
@@ -141,7 +152,7 @@ async fn recognize(
     };
     // Keep reading while writing: a stalled helper must never block the
     // gateway control lane. Let explicit helper errors end the turn early.
-    let (_, text) = tokio::try_join!(
+    let (_, transcript) = tokio::try_join!(
         async {
             write.await;
             Ok(())
@@ -151,5 +162,5 @@ async fn recognize(
     if !child.wait().await.map_err(|_| FAILED)?.success() {
         return Err(FAILED);
     }
-    Ok(text)
+    Ok(transcript)
 }

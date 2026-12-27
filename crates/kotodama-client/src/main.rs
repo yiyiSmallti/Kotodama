@@ -436,7 +436,10 @@ async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>) {
                 "ESCALATED: {reason}{}",
                 context.map(|c| format!(" {c}")).unwrap_or_default()
             ),
-            GatewayMsg::Error { message } => eprintln!("gateway error: {message}"),
+            GatewayMsg::Error { message } => match kotodama_proto::direct_pause_summary(&message) {
+                Some(summary) => eprintln!("{summary}"),
+                None => eprintln!("gateway error: {message}"),
+            },
             _ => {}
         }
     }

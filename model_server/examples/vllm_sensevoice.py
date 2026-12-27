@@ -231,6 +231,25 @@ class Desk:
         return await self.agent.dispatch(action, frame)
 
 
+def spoken_stop(text: str, interrupted: bool) -> str | None:
+    """Local replies for whole final utterances. Keep quotes and negations intact."""
+    words = " ".join(text.casefold().split()).rstrip(" .!?,。！？，…")
+    zh = words.replace(" ", "")
+    if interrupted and zh in {"是否", "询问一下", "先询问一下", "其实会操作", "操作", "手"}:
+        return "已停手。没听清新指令，请再说一次。"
+    if (
+        zh in {"别动了", "停守", "听手", "听一下", "聽一下"}
+        or (interrupted and zh in {"等一下", "先等一下", "先别动", "别动", "停一停", "别点了"})
+        or re.fullmatch(r"(?:please,? )?(?:stop(?: now| it| working| the task)?|cancel|pause)(?:,? please)?", words)
+        or re.fullmatch(
+            r"[请請]?先?(?:停|停下[来來]?|停手|停一下|停止(?:操作|[执執]行|任[务務])?|"
+            r"住手|[暂暫]停|取消(?:任[务務])?)", zh
+        )
+    ):
+        return "已停手。"
+    return None
+
+
 class VisionAgent(Session):
     brain: Brain
     asr: Asr | None = None
@@ -401,6 +420,18 @@ class VisionAgent(Session):
             self._resume = None
             if self._asr_gate:
                 await self.transcript("")
+            await self.turn_done()
+            return
+        if reply := spoken_stop(text, self._resume is not None):
+            # Reuse interrupt cleanup without cancelling the final transcript's own turn.
+            await self.on_interrupt("user_stop")
+            self._working = self._cut_short = None
+            self.state = TaskState()
+            self._goal = self._action_intent = ""
+            self._typed.clear()
+            self.tried.clear()
+            await self.transcript(text)
+            await self.say(reply)
             await self.turn_done()
             return
         await self.transcript(text)

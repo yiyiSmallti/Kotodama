@@ -805,13 +805,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missed_retry_and_caption_controls_do_not_cancel_retained_tasks() {
+    async fn missed_retry_and_cosmetic_controls_do_not_cancel_retained_tasks() {
         for (text, retry) in [
             ("继续执行", true),
             ("  retry! ", true),
             ("/clear", false),
+            ("清除标注", false),
+            ("Please clear all annotations!", true),
             ("/caption reset", false),
+            ("/caption reset", true),
             ("把字幕背景改成蓝色", false),
+            ("把字幕背景改成蓝色", true),
         ] {
             for timing in 0..3 {
                 let (mut worker, session) = with_receipts();
@@ -832,24 +836,35 @@ mod tests {
                 if timing < 2 {
                     post();
                 }
-                if timing == 0 {
-                    assert!(matches!(
-                        &flush(&mut worker).await[..],
-                        [Command::Submit { .. }]
-                    ));
-                }
+                let receipt = if timing == 0 {
+                    let commands = flush(&mut worker).await;
+                    let [Command::Submit { receipt, .. }] = &commands[..] else {
+                        panic!("{commands:?}")
+                    };
+                    Some(*receipt)
+                } else {
+                    None
+                };
                 worker.apply(CLIENT, usage(true));
                 if timing == 2 {
                     post();
                 }
                 assert!(flush(&mut worker).await.is_empty());
                 let paused = session.snapshot();
+                assert!(paused.budget_paused() && !paused.mic_on);
                 assert_ne!(paused.turn, crate::Turn::Stopped, "{text} at {timing}");
+                assert_eq!((paused.sent, paused.confirmed_sent), (1, 0));
                 session.continue_budget(&paused, false);
                 assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
                 worker.apply(CLIENT, usage(false));
-                assert_eq!(session.snapshot().can_retry_task(), retry);
-                assert_eq!(session.snapshot().sent, 1);
+                if let Some(receipt) = receipt {
+                    worker.apply(CLIENT, Output::Event(Event::TextAccepted { receipt }));
+                }
+                let resumed = session.snapshot();
+                assert!(!resumed.budget_paused() && !resumed.mic_on);
+                assert_eq!(resumed.can_retry_task(), retry);
+                assert_eq!((resumed.sent, resumed.confirmed_sent), (1, 0));
+                assert!(flush(&mut worker).await.is_empty());
             }
         }
     }

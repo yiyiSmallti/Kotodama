@@ -1130,18 +1130,26 @@ async fn desktop_delivery_receipts_are_ordered_before_pause_and_exclude_dropped_
         next_client(&mut client).await,
         Ok(GatewayMsg::Usage { paused: false, .. })
     ));
-    client.send(submitted("/clear", 11)).await.unwrap();
+    for (receipt, text) in [
+        (9, "请清除标注。"),
+        (10, "clear the annotations"),
+        (11, "/clear"),
+    ] {
+        client.send(submitted(text, receipt)).await.unwrap();
+    }
     client
         .send(submitted("look at the new sheet", 12))
         .await
         .unwrap();
-    assert_eq!(
-        serde_json::to_value(next_client(&mut client).await.unwrap()).unwrap(),
-        accepted(11)
-    );
-    assert!(
-        matches!(next_client(&mut client).await, Ok(GatewayMsg::Annotation { annotation }) if annotation.kind==AnnotationKind::Clear)
-    );
+    for receipt in 9..=11 {
+        assert_eq!(
+            serde_json::to_value(next_client(&mut client).await.unwrap()).unwrap(),
+            accepted(receipt)
+        );
+        assert!(
+            matches!(next_client(&mut client).await, Ok(GatewayMsg::Annotation { annotation }) if annotation.kind==AnnotationKind::Clear)
+        );
+    }
     // An idle clear must not close the stop controls for the queued question.
     assert_eq!(
         serde_json::to_value(next_client(&mut client).await.unwrap()).unwrap(),

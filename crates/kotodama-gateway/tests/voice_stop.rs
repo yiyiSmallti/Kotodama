@@ -205,6 +205,87 @@ async fn direct_typed_stop_cancels_a_dispatched_action_even_without_barge_in() {
 }
 
 #[tokio::test]
+async fn missing_direct_receipt_stops_without_replaying_or_timing_out_human_review() {
+    let (mut client, api) = direct_session(0).await;
+    send(&mut client, typed("提交申请")).await;
+    frame(&mut client, 1).await;
+    let proposal = json!({"intent":"submit_form","action":click(11)});
+    direct_reply(&api, &proposal.to_string(), 0).await;
+    let held = next(&mut client, "confirm_action").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(180)).await;
+    tokio::time::resume();
+    send(
+        &mut client,
+        json!({"type":"confirm_reply","action_id":held["action_id"],"approved":true}),
+    )
+    .await;
+    let sent = next(&mut client, "action").await;
+    assert_eq!(sent["action_id"], held["action_id"]);
+    // Never send the receipt. Neither a frame nor an unrelated receipt
+    // settles this action. A late success must not resurrect its goal.
+    frame(&mut client, 2).await;
+    send(
+        &mut client,
+        json!({"type":"action_result","action_id":"other","status":"done","ts_us":2}),
+    )
+    .await;
+    send(&mut client, json!({"type":"ping","ts_us":3})).await;
+    next(&mut client, "pong").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert_eq!(
+        next(&mut client, "cancel").await["reason"],
+        "action_timeout"
+    );
+    let error = next(&mut client, "error").await;
+    assert!(error["message"].as_str().unwrap().contains("结果未知"));
+    send(
+        &mut client,
+        json!({"type":"action_result","action_id":sent["action_id"],"status":"done","ts_us":4}),
+    )
+    .await;
+    send(&mut client, typed("继续执行")).await;
+    assert!(next(&mut client, "assistant_text").await["text"]
+        .as_str()
+        .unwrap()
+        .contains("已停止"));
+    next(&mut client, "turn_done").await;
+    frame(&mut client, 3).await;
+    send(&mut client, typed("看看当前时间")).await;
+    let fresh = direct_reply(&api, r#"{"text":"十点"}"#, 0).await;
+    assert_eq!(fresh["goal"], "看看当前时间");
+    assert!(!fresh.to_string().contains("提交申请"));
+    next(&mut client, "assistant_text").await;
+    next(&mut client, "turn_done").await;
+}
+
+#[tokio::test]
+async fn direct_typing_allows_deliberate_pacing_and_stop_retires_its_timer() {
+    let (mut client, api) = direct_session(0).await;
+    send(&mut client, typed("录入草稿")).await;
+    frame(&mut client, 1).await;
+    let proposal = json!({"intent":"draft","action":{"type":"type_text","text":"字".repeat(1000)}});
+    direct_reply(&api, &proposal.to_string(), 0).await;
+    let sent = next(&mut client, "action").await;
+    assert_eq!(sent["action"]["type"], "type_text");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(45)).await;
+    tokio::time::resume();
+    send(&mut client, typed("停手")).await;
+    assert_eq!(next(&mut client, "cancel").await["reason"], "new_user_text");
+    next(&mut client, "annotation").await;
+    next(&mut client, "assistant_text").await;
+    next(&mut client, "turn_done").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    send(&mut client, json!({"type":"ping","ts_us":5})).await;
+    next(&mut client, "pong").await;
+}
+
+#[tokio::test]
 async fn direct_typed_stop_while_paused_forgets_the_resumable_goal() {
     // Exercise the entire post-stop path with the protocol control first.
     for command in [json!({"type":"stop","ts_us":0}), typed("停手")] {
@@ -385,6 +466,12 @@ async fn direct_guide_then_mute_keeps_the_reference_and_its_review_not_permissio
         send(&mut client, typed(goal)).await;
         direct_reply(&api, r#"{"text":"在左下角。"}"#, 0).await;
         next(&mut client, "assistant_text").await;
+        next(&mut client, "turn_done").await;
+        send(&mut client, typed("请把屏幕上的标注清掉。")).await;
+        assert_eq!(
+            next(&mut client, "annotation").await["annotation"]["kind"],
+            "clear"
+        );
         next(&mut client, "turn_done").await;
         send(
             &mut client,
