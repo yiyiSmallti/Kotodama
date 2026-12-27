@@ -8,29 +8,8 @@ fn any(text: &str, snippets: &[&str]) -> bool {
 /// Input provenance is independent of the pending request. A typed command
 /// can arrive while the last dictation result is still in flight.
 pub(super) enum InputSource {
-    Typed,
+    Typed { last_frame_seq: Option<u32> },
     Spoken { confidence: Option<f64> },
-}
-
-pub(crate) fn pause_request(text: &str) -> bool {
-    matches!(
-        text.trim()
-            .trim_end_matches(['。', '！', '!', '.', '，', ','])
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "暂停"
-            | "暫停"
-            | "先暂停"
-            | "暂停一下"
-            | "暂停操作"
-            | "暂停任务"
-            | "先暂停一下"
-            | "pause"
-            | "pause task"
-            | "pause the task"
-            | "please pause"
-    )
 }
 
 pub(super) fn unclear_reply(text: &str) -> &'static str {
@@ -342,6 +321,116 @@ pub(super) fn identifier_question(goal: &str) -> bool {
     asked
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pointing {
+    Previous,
+    Moved,
+    Named,
+}
+
+// Only accept an interrogative destination. "把它移到右边" is an action.
+fn moved_target(text: &str) -> Option<&str> {
+    let text = text.trim_end_matches(['呢', '了', '去']);
+    let before = ["哪里", "哪儿", "哪边", "哪", "什么位置"]
+        .into_iter()
+        .find_map(|q| text.strip_suffix(q))?
+        .trim_end_matches('了');
+    ["移动到", "移到", "挪到", "换到", "跑到", "搬到"]
+        .into_iter()
+        .find_map(|verb| before.strip_suffix(verb))
+}
+
+fn english_pointing(text: &str) -> Option<Pointing> {
+    let lower = text
+        .to_ascii_lowercase()
+        .replace('’', "'")
+        .replace([',', '.', '!', '?'], " ");
+    let polite = [
+        "then", "please", "just", "only", "now", "can", "could", "you",
+    ];
+    let words: Vec<_> = lower
+        .split_whitespace()
+        .skip_while(|w| polite.contains(w))
+        .collect();
+    match words.as_slice() {
+        ["point", "out" | "to", ..]
+        | ["point", "it", "out", ..]
+        | ["circle", ..]
+        | ["show", "me", "where", ..]
+        | ["where", "is", ..]
+        | ["where's", ..] => (),
+        ["highlight" | "mark", "it"] => (),
+        ["highlight" | "mark", ..] if any(&lower, &["don't click", "do not click"]) => (),
+        _ => return None,
+    }
+    let generic = [
+        "out", "to", "me", "where", "is", "it", "that", "this", "the", "same", "one", "button",
+        "again", "now", "only", "please", "don't", "do", "not", "click",
+    ];
+    Some(if words[1..].iter().all(|w| generic.contains(w)) {
+        Pointing::Previous
+    } else {
+        Pointing::Named
+    })
+}
+
+// A connective ("然后", "then") alone must not attach an old subject to
+// a newly named button. Inherit only if the entire request is accounted for
+// by pointing, references to the same object and optional restrictions.
+pub(super) fn pointing(text: &str) -> Option<Pointing> {
+    if !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+        return english_pointing(text);
+    }
+    let compact: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace() && !matches!(c, '，' | ',' | '。' | '.' | '！' | '!' | '？' | '?')
+        })
+        .collect();
+    let moved = moved_target(&compact);
+    let marks = "圈出来 圈出 圈起来 圈一下 画个圈 画圈 画个箭头 标出来 标出 标一下 标记出来 \
+                 指出来 指出 指一下 指给我 在哪里 在哪儿 在什么位置";
+    let annotate = compact.contains("标注") && !any(&compact, &["标注为", "标注成"]);
+    if moved.is_none()
+        && !annotate
+        && !marks
+            .split_ascii_whitespace()
+            .any(|word| compact.contains(word))
+    {
+        return None;
+    }
+    let mut rest = moved.unwrap_or(&compact);
+    // On-device Mandarin dictation can render 只 as 支 before 圈出来.
+    // Only tolerate that prefix on a pointing request with a no-click
+    // clause. Still parse the entire remainder to detect a new target.
+    if let Some(after) = rest.strip_prefix('支') {
+        if marks.split_ascii_whitespace().any(|w| after.starts_with(w))
+            && any(after, &["不要点", "别点", "勿点", "不要操作", "不要动手"])
+        {
+            rest = after;
+        }
+    }
+    let modifiers = "然后 接下来 接着 现在 麻烦 请 你 能 帮我 给我 告诉我 只要 只需 只 再 先 把 \
+                     用红色 用蓝色 用红圈 用蓝圈 用 箭头 圆圈 圈 标注 刚才 刚刚 说 提到 那个 这个 它 被 的 \
+                     按钮 位置 看 一下 一遍 就好 就行 就 即可 可以 了 吗 呢 吧 不要 不用 别 勿 \
+                     点击 点 操作 动手";
+    while !rest.is_empty() {
+        let Some(next) = marks
+            .split_ascii_whitespace()
+            .chain(modifiers.split_ascii_whitespace())
+            .find_map(|word| rest.strip_prefix(word))
+        else {
+            return Some(Pointing::Named);
+        };
+        rest = next;
+    }
+    Some(if moved.is_some() {
+        Pointing::Moved
+    } else {
+        Pointing::Previous
+    })
+}
+
 pub(super) fn guidance(text: &str) -> bool {
     let lower = text.to_ascii_lowercase().replace('’', "'");
     let request = text.strip_prefix('请').unwrap_or(text);
@@ -352,10 +441,6 @@ pub(super) fn guidance(text: &str) -> bool {
         || any(
             text,
             &[
-                "在哪里",
-                "在哪儿",
-                "指给我",
-                "在什么位置",
                 "怎么开启",
                 "怎么打开",
                 "怎么用",
@@ -425,8 +510,7 @@ pub(super) fn guidance(text: &str) -> bool {
             text,
             &["哪里点", "点哪里", "点击哪里", "点击哪个", "点哪个"],
         )
-        || any(text, &["圈出", "指出", "标出", "画个箭头"])
-        || (text.contains("标注") && !any(text, &["标注为", "标注成"]))
+        || pointing(text).is_some()
         || any(
             &lower,
             &[
@@ -611,21 +695,26 @@ pub(super) fn explicit_action_request(text: &str) -> bool {
 }
 
 pub(crate) fn follow_up(text: &str) -> bool {
+    let text = text.trim();
     let lower = text.to_ascii_lowercase();
-    if [
-        "new task",
-        "new topic",
-        "start over",
-        "forget ",
-        "新任务",
-        "换个任务",
-        "换个话题",
-        "重新开始",
-    ]
-    .iter()
-    .any(|s| lower.starts_with(s))
+    if reset_command(text).is_some()
+        || [
+            "new task",
+            "new topic",
+            "start over",
+            "forget ",
+            "新任务",
+            "换个任务",
+            "换个话题",
+            "重新开始",
+        ]
+        .iter()
+        .any(|s| lower.starts_with(s))
     {
         return false;
+    }
+    if let Some(target) = pointing(text) {
+        return target != Pointing::Named;
     }
     let words = format!(" {} ", lower.replace(['.', ',', '!', '?'], " "));
     question(&lower)
@@ -774,20 +863,39 @@ pub(super) fn subject_only(answer: &str) -> bool {
     let Some((prefix, suffix)) = answer.split_once("确认") else {
         return false;
     };
-    let Some(next) = suffix
-        .strip_prefix("无误")
-        .unwrap_or(suffix)
-        .strip_prefix('后')
-    else {
+    let Some((checked, rest)) = suffix.split_once('后') else {
         return false;
     };
-    let next = next.strip_prefix('再').unwrap_or(next);
-    ["请", "请您", "请先", "请您先"]
+    if !matches!(checked, "" | "无误" | "信息无误" | "内容无误") {
+        return false;
+    }
+    let next = rest.strip_prefix('再').unwrap_or(rest);
+    // The reminder may put “yourself” before the check instead of
+    // before the click. Neither phrasing says the check has happened.
+    let directed_to_user = |s: &str| {
+        ["请", "请你", "请您", "您可以", "你可以"]
+            .iter()
+            .any(|intro| s.ends_with(intro))
+    };
+    let user_checks = ["自己", "自行", "亲自"]
         .iter()
-        .any(|s| prefix.ends_with(s))
-        && (next.starts_with("自行点击") || next.starts_with("手动点击"))
-        && !private(prefix)
-        && !private(suffix)
+        .filter_map(|s| prefix.strip_suffix(s))
+        .any(directed_to_user)
+        && matches!(
+            next.trim_end_matches(['。', '！', '.', '!']),
+            "操作" | "点击" | "手动点击"
+        );
+    let prompt = ["", "先", "在"]
+        .iter()
+        .filter_map(|s| prefix.strip_suffix(s))
+        .any(directed_to_user);
+    let separate_check = !checked.is_empty()
+        && (prefix.trim().is_empty() || prefix.trim_end().ends_with(['，', '。', ',']));
+    let user_clicks = (prompt || separate_check)
+        && ["自行点击", "手动点击", "自行操作", "手动操作"]
+            .iter()
+            .any(|verb| next.starts_with(verb));
+    (user_checks || user_clicks) && !private(prefix) && !private(suffix)
 }
 
 // Drop both sides if either side is sensitive. This deliberately errs on

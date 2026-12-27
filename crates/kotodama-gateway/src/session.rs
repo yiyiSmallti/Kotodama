@@ -181,6 +181,8 @@ struct State {
     in_flight: HashMap<String, u64>,
     /// The current direct action only. Old actions can still report latency.
     direct_receipt: Option<(String, Instant)>,
+    /// The one result read across a budget deadline, before the pause tick.
+    budget_receipt: Option<ActionResult>,
     /// The first one waits for a yes or no, the others for the first one. Empty
     /// if the human has nothing to decide.
     held: VecDeque<Held>,
@@ -367,54 +369,7 @@ where
         }))
         .await;
 
-    let mut safety = SafetyMonitor::new(cfg.policy.clone());
-    safety.set_geometry(stream_cfg.geometry);
-    let mut st = State {
-        review: link.review,
-        events: cfg.events,
-        session_id: session_id.clone(),
-        clock: SessionClock::start(),
-        safety,
-        semantic: cfg.semantic_safety.then(SemanticGuard::default),
-        usage: Usage::new(cfg.budget_seconds, cfg.budget_tokens)
-            .checkpoints(cfg.budget_checkpoints),
-        teaching: cfg.teaching,
-        guidance: false,
-        spoken_follow_up: false,
-        spoken_correction: false,
-        captions: captions::Style::default(),
-        direct: matches!(cfg.backend, BackendConfig::Direct(_)),
-        awaiting_transcript: false,
-        waiting_for_input: false,
-        discard_speech: false,
-        model_speed: cfg.model_speed,
-        require_generation: false,
-        link_failed: false,
-        finishing: None,
-        marks: VecDeque::new(),
-        vad: Vad::new(cfg.vad.clone()),
-        barge_in: cfg.barge_in,
-        echo_guard_db: cfg.echo_guard_db,
-        echo_tail_us: cfg.echo_tail_ms.saturating_mul(1000),
-        playback_until_us: None,
-        in_flight: HashMap::new(),
-        direct_receipt: None,
-        held: VecDeque::new(),
-        closed_ids: HashSet::new(),
-        workspace_tools: Vec::new(),
-        workspace_pending: None,
-        interrupt_id: 0,
-        model_active: false,
-        pending_speech_end: None,
-        pending_speech_end_action: None,
-        last_frame_seq: None,
-        geometry: stream_cfg.geometry,
-        crop_requests: HashMap::new(),
-        crop_images: HashMap::new(),
-        crops: VecDeque::new(),
-        lat: Latency::default(),
-        rec,
-    };
+    let mut st = session_state(cfg, &session_id, stream_cfg.geometry, link.review, rec);
 
     let ModelLink {
         input: model_in,
@@ -450,6 +405,64 @@ where
     }
     info!(session = %session_id, ?summary, "session closed");
     result.map(|_| summary)
+}
+
+fn session_state(
+    cfg: SessionConfig,
+    session_id: &str,
+    geometry: StreamGeometry,
+    review: Option<crate::model::local::Review>,
+    rec: Option<Recorder>,
+) -> State {
+    let mut safety = SafetyMonitor::new(cfg.policy.clone());
+    safety.set_geometry(geometry);
+    State {
+        review,
+        events: cfg.events,
+        session_id: session_id.to_owned(),
+        clock: SessionClock::start(),
+        safety,
+        semantic: cfg.semantic_safety.then(SemanticGuard::default),
+        usage: Usage::new(cfg.budget_seconds, cfg.budget_tokens)
+            .checkpoints(cfg.budget_checkpoints),
+        teaching: cfg.teaching,
+        guidance: false,
+        spoken_follow_up: false,
+        spoken_correction: false,
+        captions: captions::Style::default(),
+        direct: matches!(cfg.backend, BackendConfig::Direct(_)),
+        awaiting_transcript: false,
+        waiting_for_input: false,
+        discard_speech: false,
+        model_speed: cfg.model_speed,
+        require_generation: false,
+        link_failed: false,
+        finishing: None,
+        marks: VecDeque::new(),
+        vad: Vad::new(cfg.vad.clone()),
+        barge_in: cfg.barge_in,
+        echo_guard_db: cfg.echo_guard_db,
+        echo_tail_us: cfg.echo_tail_ms.saturating_mul(1000),
+        playback_until_us: None,
+        in_flight: HashMap::new(),
+        direct_receipt: None,
+        budget_receipt: None,
+        held: VecDeque::new(),
+        closed_ids: HashSet::new(),
+        workspace_tools: Vec::new(),
+        workspace_pending: None,
+        interrupt_id: 0,
+        model_active: false,
+        pending_speech_end: None,
+        pending_speech_end_action: None,
+        last_frame_seq: None,
+        geometry,
+        crop_requests: HashMap::new(),
+        crop_images: HashMap::new(),
+        crops: VecDeque::new(),
+        lat: Latency::default(),
+        rec,
+    }
 }
 
 /// Reads on after our Close until the client has closed, too, so that it gets to read why.
@@ -546,6 +559,11 @@ where
                         "budget"
                     };
                     interrupt(st, reason, model_in, out).await;
+                    // A successful result can trigger another request while acting.
+                    // Enqueue the interrupt first, then settle the dispatched ID.
+                    if let Some(result) = st.budget_receipt.take() {
+                        on_client(st, ClientMsg::ActionResult(result), model_in, out).await;
+                    }
                     if incomplete {
                         assistant_text(
                             st,
@@ -571,14 +589,12 @@ where
             _ = tokio::time::sleep_until(st.usage.wake_at()), if reporting && !st.usage.paused() => {}
             msg = stream.next() => {
                 let Some(msg) = msg else { return Ok(()) };
-                // Input can win a select on the exact deadline. Recheck before
-                // forwarding a frame or releasing any approved actions.
+                // Input can win a select on the exact deadline. Drop media here;
+                // on_client also checks the deadline after decoding a control.
                 if !st.usage.paused() && st.usage.expired(Instant::now()) {
                     if let Message::Text(t) = msg? {
                         if let Ok(m) = serde_json::from_str::<ClientMsg>(&t) {
-                            if matches!(m, ClientMsg::Stop { .. }) || typed_stop(&m) {
-                                on_client(st, m, model_in, out).await;
-                            }
+                            on_client(st, m, model_in, out).await;
                         }
                     }
                     continue;
@@ -1038,9 +1054,11 @@ async fn on_client(
     out: &mpsc::Sender<Out>,
 ) {
     let now = st.clock.now_us();
+    let paused = st.usage.paused();
+    let pause_due = !paused && st.usage.expired(Instant::now());
     // Paused input never starts a new turn. A stop, including at the exact
     // deadline, must still disarm the work that ContinueBudget would resume.
-    let m = if typed_stop(&m) && (st.usage.paused() || st.usage.expired(Instant::now())) {
+    let m = if (paused || pause_due) && typed_stop(&m) {
         ClientMsg::Stop {
             ts_us: now,
             reason: None,
@@ -1048,7 +1066,14 @@ async fn on_client(
     } else {
         m
     };
-    if st.usage.paused()
+    if pause_due && !matches!(m, ClientMsg::Stop { .. }) {
+        // The budget tick runs before any further client input.
+        if let ClientMsg::ActionResult(result) = m {
+            st.budget_receipt = Some(result);
+        }
+        return;
+    }
+    if paused
         && !matches!(
             m,
             ClientMsg::ContinueBudget
@@ -1223,12 +1248,15 @@ async fn on_client(
                 interrupt(st, "new_user_text", model_in, out).await;
             }
             st.begin_turn(now);
-            to_model(
-                st,
-                model_in,
-                ModelIn::Control(ModelInput::UserText { text, ts_us: now }),
-            )
-            .await;
+            let input = if st.direct {
+                ModelIn::DirectText {
+                    text,
+                    last_frame_seq: st.last_frame_seq,
+                }
+            } else {
+                ModelIn::Control(ModelInput::UserText { text, ts_us: now })
+            };
+            to_model(st, model_in, input).await;
         }
         ClientMsg::ActionResult(mut r) => {
             if st
@@ -1240,8 +1268,9 @@ async fn on_client(
             }
             if let Some(sent) = st.in_flight.remove(&r.action_id) {
                 st.lat.action_roundtrip.push(now.saturating_sub(sent));
-            } else if st.closed_ids.contains(&r.action_id) {
-                return; // already answered (e.g. cancelled while awaiting confirmation)
+            } else if st.usage.paused() || st.closed_ids.contains(&r.action_id) {
+                // During a pause only settle actions actually sent to the client.
+                return;
             }
             st.closed_ids.insert(r.action_id.clone());
             if let Some(rec) = &st.rec {
@@ -1775,3 +1804,7 @@ async fn on_model(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "session_budget_receipt.rs"]
+mod budget_receipt;

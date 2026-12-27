@@ -123,7 +123,7 @@ impl Session {
     /// The budget pause won a race with Send. Only disarm the exact pause
     /// observed by this editor, without ever queuing the draft itself.
     pub fn missed_draft(&self, paused: &State, text: &str) {
-        if paused.budget_paused() && !text.trim().is_empty() && State::changes_task(text) {
+        if paused.budget_paused() && !text.trim().is_empty() && paused.changes_task(text) {
             let _ = self.requests.send(Request::MissedDraft {
                 id: paused.resume_id,
             });
@@ -291,6 +291,7 @@ impl Worker {
             return Err(Failure::Fatal(AUDIO_RESTART.into()));
         }
         self.update(|s| {
+            s.direct = settings.gateway().model == "direct";
             s.teaching = settings.gateway().teaching;
             s.model_speed = settings.gateway().model_speed;
             s.extension_minutes = settings.gateway().budget_minutes;
@@ -514,8 +515,8 @@ impl Worker {
         let (command, stop) = {
             let s = self.state.lock().unwrap();
             if !s.accepts(&command) {
-                drop(s);
-                if matches!(command, Command::Say { ref text } if State::changes_task(text)) {
+                if matches!(command, Command::Say { ref text } if s.changes_task(text)) {
+                    drop(s);
                     self.update(State::missed_draft);
                 }
                 return Ok(());
@@ -792,6 +793,7 @@ mod tests {
 
     fn with_receipts() -> (Worker, Session) {
         let (worker, session) = connected();
+        worker.update(|s| s.direct = true);
         for who in [GATEWAY, CLIENT] {
             worker.apply(
                 who,
@@ -805,8 +807,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missed_retry_and_cosmetic_controls_do_not_cancel_retained_tasks() {
+    async fn missed_pause_retry_and_cosmetic_controls_do_not_cancel_retained_tasks() {
         for (text, retry) in [
+            ("暂停", false),
+            ("pause", false),
             ("继续执行", true),
             ("  retry! ", true),
             ("/clear", false),
@@ -817,6 +821,7 @@ mod tests {
             ("把字幕背景改成蓝色", false),
             ("把字幕背景改成蓝色", true),
         ] {
+            // Pause before the receipt, before the pipe write, or before enqueue.
             for timing in 0..3 {
                 let (mut worker, session) = with_receipts();
                 worker.update(|s| s.said("check the draft".into()));
@@ -832,6 +837,17 @@ mod tests {
                     );
                     assert!(session.snapshot().can_retry_task());
                 }
+                if text == "暂停" {
+                    worker.update(|s| {
+                        s.mode = Mode::Live;
+                        s.input_steps = 3;
+                        s.event(Event::ModelText {
+                            text: "正在核对".into(),
+                            is_final: false,
+                        });
+                    });
+                }
+                let before = session.snapshot();
                 let post = || session.send(Command::Say { text: text.into() });
                 if timing < 2 {
                     post();
@@ -852,8 +868,9 @@ mod tests {
                 assert!(flush(&mut worker).await.is_empty());
                 let paused = session.snapshot();
                 assert!(paused.budget_paused() && !paused.mic_on);
-                assert_ne!(paused.turn, crate::Turn::Stopped, "{text} at {timing}");
+                assert_eq!(paused.turn, before.turn, "{text} at {timing}");
                 assert_eq!((paused.sent, paused.confirmed_sent), (1, 0));
+                session.continue_budget(&paused, false);
                 session.continue_budget(&paused, false);
                 assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
                 worker.apply(CLIENT, usage(false));
@@ -862,11 +879,73 @@ mod tests {
                 }
                 let resumed = session.snapshot();
                 assert!(!resumed.budget_paused() && !resumed.mic_on);
+                assert_eq!(resumed.mic_resume_ready(), None);
+                assert_eq!(resumed.turn, before.turn);
+                assert_eq!(resumed.mode, before.mode);
+                assert_eq!(resumed.input_steps, before.input_steps);
+                assert_eq!(resumed.conversation.len(), 1);
+                assert_eq!(resumed.conversation[0].text, "check the draft");
                 assert_eq!(resumed.can_retry_task(), retry);
                 assert_eq!((resumed.sent, resumed.confirmed_sent), (1, 0));
                 assert!(flush(&mut worker).await.is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_missed_correction_or_non_direct_pause_still_disarms_work() {
+        for (direct, text) in [
+            (false, "暂停"),
+            (true, "暂停，改为只读，不要保存"),
+            (true, "点击暂停按钮"),
+            (true, "停手"),
+            (true, "不要保存"),
+        ] {
+            let (mut worker, session) = with_receipts();
+            worker.update(|s| {
+                s.direct = direct;
+                s.said("整理表格".into());
+            });
+            worker.apply(CLIENT, usage(true));
+            let shown = session.snapshot();
+            session.missed_draft(&shown, text);
+            assert!(flush(&mut worker).await.is_empty());
+            let paused = session.snapshot();
+            assert_eq!(paused.turn, crate::Turn::Stopped, "{text}");
+            session.continue_budget(&paused, false);
+            assert_eq!(
+                flush(&mut worker).await,
+                [Command::Stop, Command::ContinueBudget]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missed_pause_cannot_override_an_explicit_stop() {
+        let (mut worker, session) = with_receipts();
+        worker.update(|s| s.said("整理表格".into()));
+        session.send(Command::Say {
+            text: "暂停".into(),
+        });
+        session.send(Command::Stop);
+        assert!(matches!(
+            flush(&mut worker).await.as_slice(),
+            [Command::Submit { .. }, Command::Stop]
+        ));
+        worker.apply(CLIENT, usage(true));
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Cancelled {
+                reason: "user_stop".into(),
+            }),
+        );
+        let paused = session.snapshot();
+        assert_eq!(paused.turn, crate::Turn::Stopped);
+        session.continue_budget(&paused, false);
+        assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+        worker.apply(CLIENT, usage(false));
+        assert_eq!(session.snapshot().turn, crate::Turn::Stopped);
+        assert!(session.snapshot().mic_resume_ready().is_none());
     }
 
     #[tokio::test]

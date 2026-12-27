@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use kotodama_media::LatestSlot;
 use kotodama_proto::{
     ActionResult, ActionStatus, ModelInput, ModelOutput, ModelSpeed, Size, VideoFrame, STOP_MUTED,
 };
@@ -159,6 +160,7 @@ struct Session {
     correcting_reply: bool,
     steps: u32,
     stale: u32,
+    video: LatestSlot<VideoFrame>,
     latest: Option<(Arc<VideoFrame>, Instant)>,
     min_seq: Option<u32>,
 }
@@ -168,8 +170,7 @@ fn at_least(seq: u32, minimum: u32) -> bool {
 }
 
 pub(crate) use context::follow_up;
-pub(crate) use context::pause_request;
-pub(crate) use kotodama_proto::{resume_request, stop_request};
+pub(crate) use kotodama_proto::{pause_request, resume_request, stop_request};
 
 impl Session {
     fn new(start: ModelInput, speech: Speech) -> anyhow::Result<Self> {
@@ -211,6 +212,7 @@ impl Session {
             correcting_reply: false,
             steps: 0,
             stale: 0,
+            video: LatestSlot::default(),
             latest: None,
             min_seq: None,
         })
@@ -233,6 +235,12 @@ impl Session {
             return;
         }
         self.latest = Some((Arc::new(frame), Instant::now()));
+    }
+
+    fn take_latest(&mut self) {
+        if let Some((frame, _)) = self.video.try_take() {
+            self.frame(frame);
+        }
     }
 
     fn need_frame(&mut self) {
@@ -393,10 +401,24 @@ impl Session {
                 return Ok(());
             }
         }
+        let was_guiding = self.dialogue.guidance;
         self.dialogue.user(text, self.continuing)?;
         // Once a turn is read-only it stays so across preference changes
         // and budget approval. Only a new user request may start acting.
         self.dialogue.guidance |= self.teaching;
+        if was_guiding && !self.dialogue.guidance {
+            // For typed input the gateway knows the exact frame boundary.
+            // Speech is finalized here, so include any still-queued image.
+            if let InputSource::Typed {
+                last_frame_seq: Some(seq),
+            } = source
+            {
+                self.require_frame(seq.wrapping_add(1));
+            } else {
+                self.take_latest();
+                self.fresh_only();
+            }
+        }
         self.continuing = true;
         self.steps = 0;
         self.stale = 0;
@@ -466,6 +488,19 @@ impl Session {
         }
     }
 
+    fn typed(
+        &mut self,
+        text: &str,
+        last_frame_seq: Option<u32>,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<()> {
+        if matches!(self.phase, Phase::Paused) {
+            return Ok(());
+        }
+        self.speech.clear();
+        self.user(text, InputSource::Typed { last_frame_seq }, out)
+    }
+
     fn control(&mut self, control: ModelInput, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         match control {
             ModelInput::Interrupt {
@@ -502,8 +537,7 @@ impl Session {
             }
             _ if matches!(self.phase, Phase::Paused) => (),
             ModelInput::UserText { text, .. } => {
-                self.speech.clear();
-                self.user(&text, InputSource::Typed, out)?;
+                self.typed(&text, None, out)?;
             }
             ModelInput::SpeechStart { .. } => {
                 self.note_superseded_speech();
@@ -802,6 +836,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         video,
         events,
     } = end;
+    session.video = video;
     let mut jobs: JoinSet<(u64, Vec<u64>, Outcome<String>)> = JoinSet::new();
     let mut live = Arc::new(());
     let mut preview = preview::Preview::default();
@@ -820,6 +855,9 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
             msg = input.recv() => match msg {
                 None | Some(ModelIn::Control(ModelInput::SessionEnd)) => break,
                 Some(ModelIn::Control(msg)) => session.control(msg, &mut out),
+                Some(ModelIn::DirectText { text, last_frame_seq }) => {
+                    session.typed(&text, last_frame_seq, &mut out)
+                }
                 Some(ModelIn::ContinueDecision(id)) => {
                     if id == revision {
                         waiting_for_budget = false;
@@ -888,7 +926,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                 _ => Ok(()),
             },
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => Err(MISSING_FRAME),
-            frame = video.take() => match frame {
+            frame = session.video.take() => match frame {
                 Some((frame, _)) => {session.frame(frame); Ok(())},
                 None => break,
             },
@@ -928,9 +966,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         // A running blocking HTTP call cannot be preempted. Allow a new
         // correction to overtake it, cap resource use, discard old revisions.
         if !waiting_for_budget && input.is_empty() && jobs.len() < 2 {
-            if let Some((frame, _)) = video.try_take() {
-                session.frame(frame);
-            }
+            session.take_latest();
             if let Some(request) = session.request() {
                 let service = service.clone();
                 let revision = session.revision;

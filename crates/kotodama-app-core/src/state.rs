@@ -142,6 +142,8 @@ pub struct State {
     // A client-side stop can be reported after said() has recorded a
     // follow-up. Only the ordered dispatch receipt can resolve that race.
     typed_since_app_stop: bool,
+    // Only the direct gateway interprets a manual pause as a task control.
+    pub(crate) direct: bool,
     /// Preferences requested in this session, independent of any unsaved settings.
     pub teaching: bool,
     pub model_speed: ModelSpeed,
@@ -239,10 +241,12 @@ impl State {
             .is_some()
     }
 
-    /// The host must also check that the connected backend is direct. Only
-    /// matching helpers implement a local pause rather than a model prompt.
+    fn supports_task_pause(&self) -> bool {
+        self.direct && self.has_receipts()
+    }
+
     pub fn can_pause_task(&self) -> bool {
-        self.has_receipts()
+        self.supports_task_pause()
             && self.session_id.is_some()
             && matches!(self.turn, Turn::Waiting | Turn::Replying)
             && matches!(self.status(), Status::Idle | Status::Working)
@@ -335,9 +339,15 @@ impl State {
         }
     }
 
-    pub(crate) fn changes_task(text: &str) -> bool {
-        // A missed retry or cosmetic control leaves the original task intact.
-        !kotodama_proto::clear_annotations_request(text)
+    /// A budget pause already satisfies a missed manual pause. On other
+    /// backends the same text is ordinary input and must retain its guard.
+    pub fn is_task_pause(&self, text: &str) -> bool {
+        self.supports_task_pause() && kotodama_proto::pause_request(text)
+    }
+
+    pub(crate) fn changes_task(&self, text: &str) -> bool {
+        !self.is_task_pause(text)
+            && !kotodama_proto::clear_annotations_request(text)
             && !kotodama_proto::resume_request(text)
             && kotodama_proto::captions::parse(text).is_none()
     }
@@ -545,7 +555,7 @@ impl State {
                     if self
                         .pending_text
                         .iter()
-                        .any(|(_, text)| Self::changes_task(text))
+                        .any(|(_, text)| self.changes_task(text))
                     {
                         self.missed_draft();
                     }
@@ -768,10 +778,16 @@ mod tests {
         let mut s = State::default();
         event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
         s.said("整理相册".into());
+        s.direct = true;
         assert!(!s.can_pause_task());
+        assert!(!s.is_task_pause("暂停"));
+        s.direct = false;
         s.gateway_version = Some(env!("CARGO_PKG_VERSION").into());
         s.client_version = s.gateway_version.clone();
+        assert!(!s.can_pause_task());
+        s.direct = true;
         assert!(s.can_pause_task());
+        assert!(s.is_task_pause("暂停"));
         s.speaking = true;
         assert!(!s.can_pause_task());
         s.speaking = false;

@@ -19,6 +19,12 @@ use tokio::sync::mpsc;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelIn {
     Control(ModelInput),
+    /// Typed input for the in-process direct backend. Keep the boundary
+    /// observed on the client stream even if video overtakes the FIFO.
+    DirectText {
+        text: String,
+        last_frame_seq: Option<u32>,
+    },
     /// Internal acknowledgement for a billed direct request that would
     /// immediately lead to another request without a desktop action.
     ContinueDecision(u64),

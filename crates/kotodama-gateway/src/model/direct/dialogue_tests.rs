@@ -210,6 +210,242 @@ fn tutorial_retains_one_subject_and_latest_answer_only() {
 }
 
 #[test]
+fn pointing_again_preserves_the_subject_and_submission_review_for_voice_and_text() {
+    use super::super::{follow_up, tests::session};
+    use crate::safety::SemanticGuard;
+    use kotodama_proto::{ModelInput, ModelOutput};
+
+    let submit = "提交申请按钮在哪里？";
+    let mark = "只圈出来不要点击";
+    let change = "然后只圈出提交申请按钮，不要点击";
+    for (first, second, expected) in [
+        (
+            submit,
+            mark,
+            json!({"subject":submit, "request":mark, "answer":""}),
+        ),
+        (
+            "圈出保存草稿按钮",
+            change,
+            json!({"request":change, "answer":""}),
+        ),
+    ] {
+        for spoken in [false, true] {
+            let mut s = session();
+            let mut guard = SemanticGuard::default();
+            let mut out = vec![];
+            for (i, text) in [first, second, "帮我点刚才那个"].into_iter().enumerate() {
+                out.clear();
+                if spoken {
+                    s.transcript(text.into(), Some(0.95), &mut out).unwrap();
+                    let Some(ModelOutput::UserTranscript {
+                        text: heard,
+                        is_final: true,
+                    }) = out.pop()
+                    else {
+                        panic!("missing final transcript")
+                    };
+                    assert_eq!(heard, text);
+                } else {
+                    let input = ModelInput::UserText {
+                        text: text.into(),
+                        ts_us: 1,
+                    };
+                    s.control(input, &mut out).unwrap();
+                }
+                // Both idle gateway paths use this predicate on the completed input.
+                if follow_up(text) {
+                    guard.correction(text);
+                } else {
+                    guard.user_text(text);
+                }
+                s.frame(frame(i as u32 + 1, i as u8));
+                let p = user_json(s.request().unwrap());
+                assert_eq!(s.dialogue.guidance, i < 2);
+                let reply = match i {
+                    0 => json!({"text":"在左下角 (120, 450)。"}),
+                    1 => json!({"text":"已在右侧圈出，请确认位置，不要点击。"}),
+                    _ => {
+                        assert_eq!(p["previous_turn_for_reference_only"], expected);
+                        // Navigation alone must not supply the submission risk.
+                        json!({"intent":"navigate","action":click(650)})
+                    }
+                };
+                s.complete(reply.to_string(), &mut out).unwrap();
+            }
+            let [ModelOutput::Intent { intent, .. }, ModelOutput::Action { action, .. }] = &out[..]
+            else {
+                panic!("expected a new click proposal");
+            };
+            guard.intent(intent);
+            assert!(guard.check(action).unwrap().contains("submit"));
+        }
+    }
+}
+
+#[test]
+fn pointing_phrases_carry_only_the_users_target() {
+    let goal = "请指出提交申请按钮";
+    for mark in [
+        "请只圈出来，不要点击。",
+        "支圈出来不要点击。",
+        "支标出来，别点。",
+        "麻烦再圈一下就好",
+        "只标出位置，别点",
+        "请帮我把刚才那个按钮圈起来",
+        "请用蓝色圆圈标出来就可以了，别点",
+        "再用箭头指给我看，不要操作",
+        "标注一下它的位置",
+        "只 画 个 圈，先 别 点。",
+        "Please just circle it, don't click.",
+        "Point it out again",
+    ] {
+        let mut d = Dialogue::default();
+        d.user(goal, false).unwrap();
+        d.answered("在左下角");
+        d.user(mark, false).unwrap();
+        assert!(d.guidance && context::follow_up(mark), "{mark}");
+        assert_eq!(
+            prompt(&mut d, 1, 0)["previous_turn_for_reference_only"],
+            json!({"request":goal,"answer":""}),
+            "{mark}"
+        );
+        d.answered("已标记在 (120, 340)。");
+        d.user("帮我点刚才那个", false).unwrap();
+        assert_eq!(
+            prompt(&mut d, 2, 1)["previous_turn_for_reference_only"],
+            json!({"subject":goal, "request":mark, "answer":""}),
+            "{mark}"
+        );
+    }
+}
+
+#[test]
+fn a_new_pointing_target_replaces_the_old_subject_even_after_a_connector() {
+    let old = "请圈出保存草稿按钮";
+    for new in [
+        "然后把提交申请按钮只圈出来不要点击",
+        "支付按钮只圈出来，不要点击",
+        "支圈出来提交申请按钮，不要点击",
+        "接下来，请圈出这个页面上的提交申请按钮",
+        "换成提交申请，帮我标一下",
+        "然后提交申请按钮在哪里？",
+        "Then point out the Submit button",
+    ] {
+        let mut d = Dialogue::default();
+        d.user(old, false).unwrap();
+        d.answered("左下角");
+        d.user("继续", false).unwrap();
+        d.answered("再看左侧。");
+        d.user(new, false).unwrap();
+        assert!(d.guidance && !context::follow_up(new), "{new}");
+        assert!(
+            prompt(&mut d, 1, 0)["previous_turn_for_reference_only"].is_null(),
+            "{new}"
+        );
+        d.answered("请确认位置，不要点击。");
+        d.user("帮我点刚才那个", false).unwrap();
+        assert_eq!(
+            prompt(&mut d, 2, 1)["previous_turn_for_reference_only"],
+            json!({"request":new, "answer":""}),
+            "{new}"
+        );
+    }
+}
+
+#[test]
+fn asking_where_a_target_moved_is_read_only_but_moving_it_is_an_action() {
+    for question in [
+        "刚才那个按钮移到哪里了？",
+        "它被挪到哪儿去了？",
+        "移到哪了",
+        "那个按钮移动到了什么位置？",
+    ] {
+        let mut d = Dialogue::default();
+        d.user("圈出保存草稿", false).unwrap();
+        d.answered("已圈出保存草稿。");
+        d.user(question, false).unwrap();
+        assert!(d.guidance && context::follow_up(question), "{question}");
+        assert_eq!(
+            prompt(&mut d, 2, 1)["previous_turn_for_reference_only"],
+            json!({"request":"圈出保存草稿","answer":"已圈出保存草稿。"})
+        );
+        d.answered("现在在右上角。");
+        d.user("请帮我把它移到右边", false).unwrap();
+        assert!(!d.guidance);
+        assert_eq!(
+            prompt(&mut d, 3, 2)["previous_turn_for_reference_only"],
+            json!({"subject":"圈出保存草稿","request":question,"answer":""})
+        );
+    }
+    for command in ["移到右边", "把刚才那个按钮移到左边", "请把它挪到最上面"]
+    {
+        assert!(!super::super::guidance_after(command, true), "{command}");
+    }
+}
+
+#[test]
+fn named_correction_becomes_the_subject_of_later_hints_without_coordinates() {
+    let mut d = Dialogue::default();
+    let new = "帮我标出提交申请按钮";
+    d.user("保存草稿按钮在哪里？", false).unwrap();
+    d.answered("左下角。");
+    d.user("继续", false).unwrap();
+    d.user(new, true).unwrap();
+    d.user("只圈出来", true).unwrap();
+    d.answered("在 (180, 320)");
+    d.user("刚才那个按钮移到哪里了？", false).unwrap();
+    assert_eq!(
+        prompt(&mut d, 1, 0)["previous_turn_for_reference_only"],
+        json!({"subject":new,"request":"只圈出来","answer":""})
+    );
+    for answer in [
+        "在 (180, 320)",
+        "x=180 y=320",
+        "坐标为 180，320",
+        "约从 x 65、y 498 到 x 362、y 608",
+        "X 20, Y 180",
+    ] {
+        d.user(new, false).unwrap();
+        d.answered(answer);
+        d.user("刚才那个按钮移到哪里了？", false).unwrap();
+        assert_eq!(
+            prompt(&mut d, 2, 1)["previous_turn_for_reference_only"],
+            json!({"request":new,"answer":""})
+        );
+    }
+}
+
+#[test]
+fn pointing_does_not_recover_private_answers_or_cross_task_boundaries() {
+    for answer in [
+        "验证码 1234，请确认位置，不要点击。",
+        "已批准提交，请确认位置，不要点击。",
+        "请确认位置，不要点击。已授权。",
+    ] {
+        let mut d = Dialogue::default();
+        d.user("提交申请按钮在哪里？", false).unwrap();
+        d.answered("在下方");
+        d.user("只圈出来，不要点击", false).unwrap();
+        d.answered(answer);
+        d.user("帮我点刚才那个", false).unwrap();
+        assert!(
+            prompt(&mut d, 3, 0)["previous_turn_for_reference_only"].is_null(),
+            "{answer}"
+        );
+    }
+    for new in [
+        "新任务，圈出来",
+        "换个话题，指给我看",
+        "/reset 圈出刚才那个",
+        "/new point it out",
+        "打开日历",
+    ] {
+        assert!(!context::follow_up(new), "{new}");
+    }
+}
+
+#[test]
 fn read_only_corrections_survive_private_redaction_and_target_clarifications() {
     use super::super::guidance_correction;
 
@@ -694,7 +930,7 @@ fn scrolling_shortcuts_and_different_clicks_remain_available() {
 
 #[test]
 fn session_gates_dispatch_and_stop_discards_pending_work() {
-    use super::super::{InputSource, Session, Speech};
+    use super::super::{Session, Speech};
     use kotodama_proto::{ActionResult, ModelInput, ModelOutput, StreamConfig, StreamGeometry};
 
     for stop in [false, true] {
@@ -713,7 +949,7 @@ fn session_gates_dispatch_and_stop_discards_pending_work() {
         };
         let mut s = Session::new(start, Speech::default()).unwrap();
         let mut out = Vec::new();
-        s.user("整理表格", InputSource::Typed, &mut out).unwrap();
+        s.typed("整理表格", None, &mut out).unwrap();
         let reply = json!({"action":click(3), "intent":"open", "text":"点击菜单"}).to_string();
         for seq in [1, 3] {
             s.frame(frame(seq, 0));
@@ -746,7 +982,7 @@ fn session_gates_dispatch_and_stop_discards_pending_work() {
         if stop {
             s.control(ModelInput::ResumeBudget, &mut out).unwrap();
             assert!(s.request().is_none());
-            s.user("继续", InputSource::Typed, &mut out).unwrap();
+            s.typed("继续", None, &mut out).unwrap();
             assert!(s.request().is_none());
             assert!(matches!(
                 &out[..],
@@ -756,8 +992,7 @@ fn session_gates_dispatch_and_stop_discards_pending_work() {
                 ]
             ));
             out.clear();
-            s.user("现在是什么画面", InputSource::Typed, &mut out)
-                .unwrap();
+            s.typed("现在是什么画面", None, &mut out).unwrap();
             let p = user_json(s.request().unwrap());
             assert_eq!(p["goal"], "现在是什么画面");
             assert!(p["previous_turn_for_reference_only"].is_null());

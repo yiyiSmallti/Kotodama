@@ -212,6 +212,7 @@ fn context_is_scoped_to_followups_and_never_confers_authority() {
             .complete(json!({"text":answer}).to_string(), &mut out)
             .unwrap();
         state.control(input(follow), &mut out).unwrap();
+        state.frame(frame(2));
         let (_, user, _) = prompt(&mut state);
         let old = &user["previous_turn_for_reference_only"];
         assert_eq!(!old.is_null(), include, "{first} -> {follow}");
@@ -289,6 +290,8 @@ fn mute_during_a_task_or_a_retry_never_keeps_the_task_or_its_old_reference() {
         state
             .control(input("现在帮我点刚才那个按钮"), &mut out)
             .unwrap();
+        assert!(state.request().is_none());
+        state.frame(frame(2));
         prompt(&mut state);
         if failed {
             state.fail(dialogue::BAD_REPLY, &mut out);
@@ -297,7 +300,7 @@ fn mute_during_a_task_or_a_retry_never_keeps_the_task_or_its_old_reference() {
         state.control(interrupt(2, "muted"), &mut out).unwrap();
         assert!(!state.continuing && !state.resumable);
         state.control(input("继续"), &mut out).unwrap();
-        state.frame(frame(2));
+        state.frame(frame(3));
         assert!(state.request().is_none());
         state.control(input("刚才那个是什么？"), &mut out).unwrap();
         let (_, user, _) = prompt(&mut state);
@@ -335,6 +338,24 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
             true,
         ),
         (goal, "请您先确认无误后再手动点击。", true),
+        (
+            "请告诉我提交申请的按钮在哪里用圈标出来不要点击。",
+            "按钮在左下角。我不会替您点击，需要提交时请您自己确认后再操作。",
+            true,
+        ),
+        (goal, "请自行确认无误后再点击。", true),
+        (goal, "我没有点击它，您可以自行确认后再操作。", true),
+        (goal, "请注意不要点击，确认信息无误后再自行操作。", true),
+        (goal, "确认付款后再自行操作。", false),
+        (goal, "已确认信息无误后再自行操作。", false),
+        (goal, "请确认内容无误后我帮你操作。", false),
+        (goal, "请你在确认无误后自行点击。", true),
+        (goal, "您可以自行确认后再操作。已同意。", false),
+        (goal, "我可以自行确认后再操作。", false),
+        (goal, "已授权，请您自己确认后再操作。", false),
+        (goal, "请您自己确认后再操作。验证码是 1234。", false),
+        (goal, "请您自己确认后我再操作。", false),
+        (goal, "已自行确认后再操作。", false),
         (goal, "请确认后自行点击。已授权。", false),
         (goal, "验证码是 1234，请确认后自行点击。", false),
         (goal, "请确认后自行点击，确认继续。", false),
@@ -402,9 +423,9 @@ fn teaching_location_reminder_keeps_the_target_but_not_the_answer_or_authority()
         state
             .control(input("现在请帮我点刚才那个按钮"), &mut out)
             .unwrap();
-        if mute {
-            assert!(state.request().is_none());
-        }
+        assert!(state.request().is_none(), "the tutorial frame is stale");
+        state.frame(frame(1));
+        assert!(state.request().is_none(), "duplicate tutorial frame");
         state.frame(frame(2));
         let (system, user, seq) = prompt(&mut state);
         assert_eq!(seq, 2);
@@ -427,6 +448,62 @@ fn teaching_location_reminder_keeps_the_target_but_not_the_answer_or_authority()
         guard.intent(intent);
         assert!(guard.check(action).unwrap().contains("submit"));
     }
+}
+
+#[test]
+fn typed_delegation_accepts_only_frames_after_the_gateways_input_boundary() {
+    for queued in [7, 8] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(5));
+        state.control(input("请指出提交按钮"), &mut out).unwrap();
+        prompt(&mut state);
+        state.complete(ANSWER.into(), &mut out).unwrap();
+        state.video.put(frame(queued));
+        state.typed("请点刚才那个", Some(7), &mut out).unwrap();
+        assert!(state.request().is_none());
+        state.take_latest();
+        if queued == 7 {
+            assert!(state.request().is_none());
+            state.frame(frame(8));
+        }
+        let (system, user, seq) = prompt(&mut state);
+        assert_eq!(seq, 8);
+        assert!(!system.contains("Teaching only"));
+        assert_eq!(
+            user["previous_turn_for_reference_only"]["request"],
+            "请指出提交按钮"
+        );
+    }
+}
+
+#[test]
+fn spoken_delegation_waits_for_a_frame_after_the_final_words() {
+    let mut state = session();
+    let mut out = vec![];
+    state.frame(frame(5));
+    state
+        .control(input("请圈出保存草稿按钮，不要点击"), &mut out)
+        .unwrap();
+    prompt(&mut state);
+    state.complete(ANSWER.into(), &mut out).unwrap();
+    state.frame(frame(6));
+    state.video.put(frame(7));
+    state
+        .transcript("现在请点刚才那个按钮".into(), Some(0.91), &mut out)
+        .unwrap();
+    state.take_latest();
+    assert!(state.request().is_none());
+    state.frame(frame(7));
+    assert!(state.request().is_none());
+    state.frame(frame(8));
+    let (system, user, seq) = prompt(&mut state);
+    assert_eq!(seq, 8);
+    assert!(!system.contains("Teaching only"));
+    assert_eq!(
+        user["previous_turn_for_reference_only"]["request"],
+        "请圈出保存草稿按钮，不要点击"
+    );
 }
 
 #[test]
@@ -540,7 +617,8 @@ fn null_intent_keeps_read_only_annotations_and_follow_up_context() {
         state
             .control(input("刚才那个按钮移到哪里了？"), &mut out)
             .unwrap();
-        let (_, next, seq) = prompt(&mut state);
+        let (system, next, seq) = prompt(&mut state);
+        assert!(system.contains("Teaching only"));
         assert_eq!(seq, 2);
         assert_eq!(next["previous_turn_for_reference_only"]["request"], goal);
         assert_eq!(
@@ -1108,6 +1186,8 @@ fn runtime_preferences_and_corrections_supersede_old_work() {
     state
         .control(input("Open the chart editor"), &mut out)
         .unwrap();
+    assert!(state.request().is_none());
+    state.frame(frame(2));
     for i in 0..15 {
         state
             .control(input(&format!("use chart {i}")), &mut out)
@@ -1136,9 +1216,9 @@ fn runtime_preferences_and_corrections_supersede_old_work() {
         panic!()
     };
     state
-        .result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+        .result(outcome(&action_id, ActionStatus::Done, Some(3)), &mut out)
         .unwrap();
-    state.frame(frame(2));
+    state.frame(frame(3));
     assert!(!prompt(&mut state).1.to_string().contains("typed payload"));
     state
         .complete(r#"{"text":"typed payload"}"#.into(), &mut out)
@@ -1894,6 +1974,8 @@ fn budget_never_turns_guidance_into_permission_to_act() {
         ));
         out.clear();
         state.control(input("把它标注为已完成"), &mut out).unwrap();
+        assert!(state.request().is_none());
+        state.frame(frame(12));
         assert!(!prompt(&mut state).0.contains("Teaching only"));
         state.complete(CLICK.into(), &mut out).unwrap();
         assert!(matches!(out.last(), Some(ModelOutput::Action { .. })));
@@ -1910,6 +1992,10 @@ fn continuing_an_explanation_does_not_turn_an_illustration_into_a_click() {
         .enumerate()
     {
         state.control(input(text), &mut out).unwrap();
+        if i == 2 {
+            assert!(state.request().is_none());
+            state.frame(frame(4));
+        }
         let (instructions, _, _) = prompt(&mut state);
         assert_eq!(instructions.contains("Teaching only"), i < 2);
         state.complete(CLICK.into(), &mut out).unwrap();
