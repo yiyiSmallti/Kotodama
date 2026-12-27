@@ -38,6 +38,9 @@ pub struct FrameHint {
     /// Sequence number the next sent frame will carry.
     pub next_seq: AtomicU32,
     pub force: AtomicBool,
+    /// First acceptable capture start after a request to resume a task.
+    /// This is separate from the action boundary used by crops and receipts.
+    pub(crate) resume_min_us: AtomicU64,
     /// `seq + 1` of the first frame showing the latest large screen change
     /// (0 = none yet). Actions decided on an earlier frame are stale.
     pub change_mark: AtomicU64,

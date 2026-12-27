@@ -1855,6 +1855,71 @@ fn step_limit_cannot_emit_a_partial_success_or_a_mark() {
     assert!(out.is_empty());
 }
 
+fn paused_at_step_limit(boundary: u32) -> Session {
+    let mut state = session();
+    let mut out = vec![];
+    state.frame(frame(boundary.wrapping_sub(2)));
+    state.control(input("整理相册"), &mut out).unwrap();
+    prompt(&mut state);
+    state.steps = MAX_STEPS;
+    let error = state.complete(CLICK.into(), &mut out).unwrap_err();
+    assert_eq!(error, STEP_LIMIT);
+    state.fail(error, &mut out);
+    assert!(state.resumable);
+    // Direct has seen one frame during the pause and is behind the video slot.
+    state.frame(frame(boundary.wrapping_sub(1)));
+    state
+}
+
+#[test]
+fn typed_resume_keeps_only_queued_frames_after_the_gateway_boundary() {
+    for boundary in [7, u32::MAX] {
+        let next = boundary.wrapping_add(1);
+        for queued in [boundary, next] {
+            let mut state = paused_at_step_limit(boundary);
+            state.video.put(frame(queued));
+            state
+                .typed("继续执行", Some(boundary), &mut vec![])
+                .unwrap();
+            state.take_latest();
+            if queued == boundary {
+                assert!(state.request().is_none(), "used pre-resume frame {queued}");
+                state.frame(frame(next));
+            }
+            let (_, user, seq) = prompt(&mut state);
+            assert_eq!(seq, next);
+            assert_eq!(user["goal"], "整理相册");
+        }
+    }
+}
+
+#[test]
+fn spoken_resume_and_typing_without_a_boundary_wait_past_the_queued_frame() {
+    for queued in [7, u32::MAX] {
+        for spoken in [true, false] {
+            let mut state = paused_at_step_limit(queued);
+            state.video.put(frame(queued));
+            if spoken {
+                state.phase = Phase::Transcribing;
+                state
+                    .transcript("继续执行。".into(), Some(0.95), &mut vec![])
+                    .unwrap();
+            } else {
+                state.typed("继续执行", None, &mut vec![]).unwrap();
+            }
+            state.take_latest();
+            assert!(state.request().is_none(), "used queued frame {queued}");
+            state.frame(frame(queued));
+            assert!(state.request().is_none(), "used duplicate frame {queued}");
+            let next = queued.wrapping_add(1);
+            state.frame(frame(next));
+            let (_, user, seq) = prompt(&mut state);
+            assert_eq!(seq, next);
+            assert_eq!(user["goal"], "整理相册");
+        }
+    }
+}
+
 #[test]
 fn audio_is_opt_in_interruption_drops_recording_and_transcript_precedes_vision() {
     let mut state = session();

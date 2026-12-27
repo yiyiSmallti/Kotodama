@@ -257,6 +257,20 @@ impl Session {
         }
     }
 
+    fn require_frame_after_input(&mut self, source: InputSource) {
+        // A queued frame may already be newer than the typed input. Without
+        // a gateway boundary, include the queued image in what we discard.
+        if let InputSource::Typed {
+            last_frame_seq: Some(seq),
+        } = source
+        {
+            self.require_frame(seq.wrapping_add(1));
+        } else {
+            self.take_latest();
+            self.fresh_only();
+        }
+    }
+
     fn require_frame(&mut self, minimum: u32) {
         if self.min_seq.is_none_or(|old| at_least(minimum, old)) {
             self.min_seq = Some(minimum);
@@ -397,7 +411,7 @@ impl Session {
             self.continuing = true;
             self.dialogue.guidance |= self.teaching;
             self.dialogue.remember("User requested continuation after a pause. Reassess the latest screen and remaining work. Do not repeat any completed or uncertain operation.".into());
-            self.fresh_only();
+            self.require_frame_after_input(source);
             self.steps = 0;
             self.stale = 0;
             self.need_frame();
@@ -419,17 +433,7 @@ impl Session {
         // and budget approval. Only a new user request may start acting.
         self.dialogue.guidance |= self.teaching;
         if was_guiding && !self.dialogue.guidance {
-            // For typed input the gateway knows the exact frame boundary.
-            // Speech is finalized here, so include any still-queued image.
-            if let InputSource::Typed {
-                last_frame_seq: Some(seq),
-            } = source
-            {
-                self.require_frame(seq.wrapping_add(1));
-            } else {
-                self.take_latest();
-                self.fresh_only();
-            }
+            self.require_frame_after_input(source);
         }
         self.continuing = true;
         self.steps = 0;
