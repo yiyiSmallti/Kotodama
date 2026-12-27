@@ -131,6 +131,7 @@ async fn start_with_model(
     send(
         &mut ws,
         ClientMsg::Hello {
+            strict_frame: false,
             protocol: PROTOCOL_VERSION,
             stream: StreamConfig {
                 geometry: StreamGeometry::new(SIZE, SIZE),
@@ -585,6 +586,7 @@ async fn unrelated_spoken_task_does_not_inherit_a_failed_submission() {
     let (gateway, mut ws, click) = failed_submission_then("打开首页", "打开首页").await;
     let event = next(&mut ws).await;
     let GatewayMsg::Action {
+        strict_frame: false,
         action_id,
         action,
         frame_seq: Some(2),

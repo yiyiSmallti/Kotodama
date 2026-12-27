@@ -433,8 +433,12 @@ pub(super) fn pointing(text: &str) -> Option<Pointing> {
 
 pub(super) fn guidance(text: &str) -> bool {
     let lower = text.to_ascii_lowercase().replace('’', "'");
+    matches!(selection(&lower), Selection::ReadOnly) || other_guidance(text, &lower)
+}
+
+fn other_guidance(text: &str, lower: &str) -> bool {
     let request = text.strip_prefix('请').unwrap_or(text);
-    question(&lower)
+    question(lower)
         || identifier_question(text)
         || request.starts_with("只用文字答复")
         || request.starts_with("只用文字回答")
@@ -480,7 +484,7 @@ pub(super) fn guidance(text: &str) -> bool {
             ],
         )
         || any(
-            &lower,
+            lower,
             &[
                 "where is the ",
                 "where's the ",
@@ -512,7 +516,7 @@ pub(super) fn guidance(text: &str) -> bool {
         )
         || pointing(text).is_some()
         || any(
-            &lower,
+            lower,
             &[
                 "show me how",
                 "show me where",
@@ -522,7 +526,7 @@ pub(super) fn guidance(text: &str) -> bool {
             ],
         )
         || any(
-            &lower,
+            lower,
             &[
                 "where do i",
                 "where should i",
@@ -532,7 +536,7 @@ pub(super) fn guidance(text: &str) -> bool {
             ],
         )
         || any(
-            &lower,
+            lower,
             &[
                 "don't click",
                 "do not click",
@@ -583,13 +587,10 @@ pub(super) fn action_on_hold(text: &str) -> bool {
         )
 }
 
-// Require a direct delegation before leaving guidance. Reject qualifications
-// anywhere in the request before looking for a direct, leading instruction.
-pub(super) fn explicit_action_request(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase().replace('’', "'");
-    if lower.contains(['不', '别', '勿', '没', '再', '等', '若'])
+fn qualified_action(lower: &str) -> bool {
+    lower.contains(['不', '别', '勿', '没', '再', '等', '若'])
         || any(
-            &lower,
+            lower,
             &[
                 "禁止",
                 "暂缓",
@@ -625,12 +626,11 @@ pub(super) fn explicit_action_request(text: &str) -> bool {
                         | "ask"
                 )
             })
-    {
-        return false;
-    }
+}
+
+fn action_prefix(mut cmd: &str) -> (&str, bool) {
     // A time word alone (e.g. 现在按钮是灰色的) is not delegation. Consume
     // leading request words only, never action verbs inside quoted labels.
-    let mut cmd = lower.as_str();
     let mut delegated = false;
     while let Some(prefix) = [
         "现在可以",
@@ -668,6 +668,17 @@ pub(super) fn explicit_action_request(text: &str) -> bool {
         );
         cmd = cmd[prefix.len()..].trim_start_matches([' ', '，', ',']);
     }
+    (cmd, delegated)
+}
+
+// Require a direct delegation before leaving guidance. Reject qualifications
+// anywhere in the request before looking for a direct, leading instruction.
+pub(super) fn explicit_action_request(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase().replace('’', "'");
+    if qualified_action(&lower) {
+        return false;
+    }
+    let (cmd, delegated) = action_prefix(&lower);
     if cmd.starts_with("按钮") || cmd.starts_with("选项") {
         return false;
     }
@@ -898,6 +909,121 @@ pub(super) fn subject_only(answer: &str) -> bool {
     (user_checks || user_clicks) && !private(prefix) && !private(suffix)
 }
 
+enum Selection {
+    Other,
+    ReadOnly,
+    Multiple,
+}
+
+// Only a hold or an inspection also rules out ordinary single clicks.
+fn selection(lower: &str) -> Selection {
+    use Selection::*;
+    if lower.contains("勾选") {
+        let compact: String = lower.split_whitespace().collect();
+        let (lead, targets) = compact.split_once("勾选").unwrap();
+        let contains = |terms: &str| terms.split_ascii_whitespace().any(|s| compact.contains(s));
+        if any(
+            lead,
+            &["如何", "怎样", "怎么", "告诉我", "请问", "演示", "翻译"],
+        ) || ["不要", "别", "勿", "禁止"]
+            .iter()
+            .any(|s| lead.ends_with(s))
+            || contains("别动 不要动 等我 先问 如果 除非 暂缓 稍后 是什么意思")
+        {
+            return ReadOnly;
+        }
+        let all = lead.ends_with("全部") || lead.ends_with("全都");
+        let plural = ["所有", "全部", "每个", "每一项", "每张"]
+            .iter()
+            .any(|prefix| targets.starts_with(prefix));
+        let (_, delegated) = action_prefix(lead);
+        let imperative = delegated
+            || matches!(lead, "" | "逐页" | "全部" | "全都")
+            || all && lead.starts_with('把');
+        // Keep named exclusions ("…的都不要选") local to the target.
+        let tail = targets.replace("的都不要选", "").replace("的不要选", "");
+        if imperative
+            && (plural || all)
+            && !qualified_action(lead)
+            && !qualified_action(&tail)
+            && !targets.contains("勾选")
+            && !contains("是否 哪些 能否 可否 说明 翻译 一步一步 一次一个")
+        {
+            return Multiple;
+        }
+        return Other;
+    }
+
+    if !any(lower, &["tick ", "check ", "select "]) {
+        return Other;
+    }
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(i) = words
+        .windows(2)
+        .position(|w| matches!(w, ["tick" | "check", "all" | "every"] | ["select", "all"]))
+    else {
+        return Other;
+    };
+    let targets = &words[i + 2..];
+    let check = words[i] == "check";
+    let boxes = ["checkbox", "checkboxes", "boxes"];
+    if targets.is_empty()
+        || check && !targets.iter().any(|s| boxes.contains(s))
+        || words[i] == "select" && !targets.starts_with(&["checkboxes"])
+    {
+        return Other;
+    }
+    let has = |terms: &str| {
+        terms
+            .split_ascii_whitespace()
+            .any(|word| words.contains(&word))
+    };
+    if has("wait unless if until later when")
+        || words[..i].contains(&"how")
+        || any(
+            lower,
+            &[
+                "after i ",
+                "once i ",
+                "ask me",
+                "not yet",
+                "read only",
+                "read-only",
+            ],
+        )
+        || words[..i].contains(&"not")
+        || lower.starts_with("don't ")
+        || has("without") && has("changing modifying making clicking touching")
+        || check
+            && (has("whether") || lower.contains("to see ") || has("for") && has("errors missing"))
+    {
+        return ReadOnly;
+    }
+    // Require a leading imperative and, for "check", a box as the object.
+    if !matches!(&words[..i], [] | ["please"] | ["help", "me"] | ["please", "help", "me"])
+        || qualified_action(lower)
+        || check && !targets.last().is_some_and(|s| boxes.contains(s))
+        || has("agreement agreements agree terms accept subscribe delete uncheck remove how which should individually")
+    {
+        return Other;
+    }
+    Multiple
+}
+
+pub(super) fn multiple_checks(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase().replace('’', "'");
+    matches!(selection(&lower), Selection::Multiple)
+        && !other_guidance(text.trim(), &lower)
+        && !action_on_hold(&lower)
+        && !private(&lower)
+        && !crate::safety::review_goal(&lower)
+        && !lower.contains(['?', '？', '“', '”', '"', '「', '」', '‘', '\'', '`'])
+        && !any(&lower, &["权限", "条款", "协议", "订阅", "删除", "取消"])
+}
+
 // Drop both sides if either side is sensitive. This deliberately errs on
 // the side of forgetting. No stored prompts, typed payloads or action logs.
 pub(super) fn private(text: &str) -> bool {
@@ -1013,4 +1139,50 @@ pub(super) fn private(text: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::{guidance, multiple_checks};
+
+    #[test]
+    fn inspection_and_deferred_selection_forbid_even_single_clicks() {
+        for text in [
+            "如何勾选所有照片",
+            "勾选所有照片，但现在别动",
+            "先等我说开始再勾选全部文件",
+            "Check all boxes for missing labels without changing anything",
+            "Check all boxes for errors",
+            "How to tick all boxes",
+            "Check all boxes to see whether any are selected",
+            "When I say go, tick all boxes",
+            "Do not select all checkboxes",
+            "Tick all boxes when I say go",
+            "Please tick every red item only after I say go",
+        ] {
+            assert!(guidance(text), "{text}");
+            assert!(!multiple_checks(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn keeps_commands_with_exclusions_and_reports() {
+        for text in [
+            "请帮我整理这 26页相册竹页勾选所有横板照片竖版的都不要选全部选完把相册保存为本地草稿 ，然后读出照片章数和回值号码。",
+            "请逐页勾选所有横版照片，竖版的都不要选，完成后告诉我总共几项。",
+            "把这些文件全部勾选",
+            "Please check all missing boxes",
+        ] {
+            assert!(multiple_checks(text), "{text}");
+        }
+        for text in [
+            "我已勾选所有照片",
+            "Check all files when I say go",
+            "Select all files after I say go",
+            "打开相册，完成后告诉我如何排序",
+        ] {
+            assert!(!multiple_checks(text), "{text}");
+            assert!(!guidance(text), "{text}");
+        }
+    }
 }

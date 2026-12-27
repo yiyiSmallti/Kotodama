@@ -34,6 +34,7 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
 use crate::captions;
+use crate::model::direct::DIRECT_CHECK_PREFIX;
 use crate::model::{BackendConfig, ModelEvent, ModelIn, ModelLink};
 use crate::recorder::Recorder;
 use crate::safety::{SafetyMonitor, SafetyPolicy, SemanticGuard};
@@ -157,6 +158,7 @@ struct State {
     captions: captions::Style,
     /// Direct uses our VAD. External v1 peers may segment speech independently.
     direct: bool,
+    strict_frame: bool,
     awaiting_transcript: bool,
     /// An interrupt closed the previous reply. Do not reopen it with untagged
     /// output while waiting for a new request (including during barge-in).
@@ -200,6 +202,9 @@ struct State {
     pending_speech_end: Option<u64>,
     pending_speech_end_action: Option<u64>,
     last_frame_seq: Option<u32>,
+    /// First sequence of the current unchanged image. Direct checkbox
+    /// proposals are invalidated even by a small change during approval.
+    direct_screen: Option<(u32, u64)>,
     geometry: StreamGeometry,
     /// Crop requests sent to the client, with request time.
     crop_requests: HashMap<String, u64>,
@@ -212,6 +217,25 @@ struct State {
 }
 
 impl State {
+    fn stale_checkbox(&self, id: &str, frame: Option<u32>) -> bool {
+        if !self.direct || !id.starts_with(DIRECT_CHECK_PREFIX) {
+            return false;
+        }
+        let (Some((since, _)), Some(last), Some(seq)) =
+            (self.direct_screen, self.last_frame_seq, frame)
+        else {
+            return true;
+        };
+        seq.wrapping_sub(since) >= 1 << 31 || last.wrapping_sub(seq) >= 1 << 31
+    }
+    // With barge-in off, a dispatched input is allowed to finish. A
+    // proposal still in the backend queue has no such right. Retire its
+    // generation before a correction so a stale click or refusal cannot
+    // overtake the new utterance.
+    fn pending_direct_decision(&self) -> bool {
+        self.direct && (!self.held.is_empty() || self.model_active && self.direct_receipt.is_none())
+    }
+
     fn hearing(&self) -> bool {
         self.vad.is_speaking() && !self.discard_speech
     }
@@ -264,13 +288,14 @@ where
     let (mut sink, mut stream) = ws.split();
 
     // 1. Handshake: the first text message must be Hello.
-    let (stream_cfg, instructions) = loop {
+    let (stream_cfg, instructions, strict_frame) = loop {
         match stream.next().await {
             Some(Ok(Message::Text(t))) => match serde_json::from_str::<ClientMsg>(&t)? {
                 ClientMsg::Hello {
                     protocol,
                     stream: offered,
                     instructions,
+                    strict_frame,
                 } => {
                     if protocol != PROTOCOL_VERSION {
                         let msg = GatewayMsg::Error {
@@ -284,7 +309,7 @@ where
                         hear_out(&mut stream).await;
                         anyhow::bail!("client protocol mismatch");
                     }
-                    break (offered, instructions);
+                    break (offered, instructions, strict_frame);
                 }
                 other => anyhow::bail!("expected hello, got {other:?}"),
             },
@@ -302,7 +327,11 @@ where
         stream: stream_cfg.clone(),
         instructions: instructions.clone(),
     };
-    let link = match cfg.backend.open(start).await {
+    let strict_frame = strict_frame
+        && stream_cfg.platform.eq_ignore_ascii_case("macos")
+        && instructions.as_deref().is_none_or(|s| s.trim().is_empty())
+        && matches!(&cfg.backend, BackendConfig::Direct(cfg) if cfg.supports_checks());
+    let link = match cfg.backend.open_for_client(start, strict_frame).await {
         Ok(l) => l,
         Err(e) => {
             let message = format!("model backend unavailable: {e}");
@@ -366,12 +395,14 @@ where
     });
     let _ = out_tx
         .send(Out::Json(GatewayMsg::Welcome {
+            strict_frame,
             session_id: session_id.clone(),
             protocol: PROTOCOL_VERSION,
         }))
         .await;
 
     let mut st = session_state(cfg, &session_id, stream_cfg.geometry, link.review, rec);
+    st.strict_frame = strict_frame;
 
     let ModelLink {
         input: model_in,
@@ -433,6 +464,7 @@ fn session_state(
         spoken_correction: false,
         captions: captions::Style::default(),
         direct: matches!(cfg.backend, BackendConfig::Direct(_)),
+        strict_frame: false,
         awaiting_transcript: false,
         waiting_for_input: false,
         discard_speech: false,
@@ -459,6 +491,7 @@ fn session_state(
         pending_speech_end: None,
         pending_speech_end_action: None,
         last_frame_seq: None,
+        direct_screen: None,
         geometry,
         crop_requests: HashMap::new(),
         crop_images: HashMap::new(),
@@ -755,6 +788,15 @@ async fn on_media(
             if let Some(review) = &mut st.review {
                 review.observe(&f);
             }
+            if st.strict_frame {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut state = DefaultHasher::new();
+                (f.width, f.height, &f.jpeg).hash(&mut state);
+                let fingerprint = state.finish();
+                if st.direct_screen.is_none_or(|(_, old)| old != fingerprint) {
+                    st.direct_screen = Some((f.seq, fingerprint));
+                }
+            }
             st.lat.frames_in += 1;
             st.last_frame_seq = Some(f.seq);
             if let Some(r) = &st.rec {
@@ -803,7 +845,7 @@ async fn on_media(
                     if let Some(r) = &st.rec {
                         r.event(RecordEvent::SpeechStart { gw_us: now });
                     }
-                    if st.barge_in && st.busy(now) || st.direct && !st.held.is_empty() {
+                    if st.barge_in && st.busy(now) || st.pending_direct_decision() {
                         interrupt(st, "barge_in", model_in, out).await;
                     }
                     to_model(
@@ -938,6 +980,7 @@ async fn flush_actions(st: &mut State, out: &mpsc::Sender<Out>) {
             ));
         }
         slot.send(Out::Json(GatewayMsg::Action {
+            strict_frame: st.strict_frame && h.action_id.starts_with(DIRECT_CHECK_PREFIX),
             action_id: h.action_id,
             action: h.action,
             frame_seq: h.frame_seq,
@@ -1250,7 +1293,7 @@ async fn on_client(
             // actions first, even when ordinary corrections cannot barge in.
             if st.workspace_pending.is_some()
                 || st.hearing()
-                || st.direct && !st.held.is_empty()
+                || st.pending_direct_decision()
                 || st.busy(now)
                     && (st.barge_in
                         || st.guidance
@@ -1280,8 +1323,9 @@ async fn on_client(
             }
             if let Some(sent) = st.in_flight.remove(&r.action_id) {
                 st.lat.action_roundtrip.push(now.saturating_sub(sent));
-            } else if st.usage.paused() || st.closed_ids.contains(&r.action_id) {
-                // During a pause only settle actions actually sent to the client.
+            } else if st.direct || st.usage.paused() || st.closed_ids.contains(&r.action_id) {
+                // In particular, a direct action waiting for review has not
+                // run yet. Its id cannot serve as a completion receipt.
                 return;
             }
             st.closed_ids.insert(r.action_id.clone());
@@ -1310,6 +1354,18 @@ async fn on_client(
                 });
             }
             if approved {
+                if st.stale_checkbox(&action_id, st.held.front().and_then(|h| h.frame_seq)) {
+                    st.held.pop_front();
+                    refuse(
+                        st,
+                        action_id,
+                        ActionStatus::Stale,
+                        "checkbox changed during review",
+                        model_in,
+                    )
+                    .await;
+                    return;
+                }
                 if st
                     .review
                     .as_ref()
@@ -1659,6 +1715,17 @@ async fn on_model(
                     return;
                 }
             };
+            if st.stale_checkbox(&action_id, frame_seq) {
+                refuse(
+                    st,
+                    action_id,
+                    ActionStatus::Stale,
+                    "checkbox screen changed",
+                    model_in,
+                )
+                .await;
+                return;
+            }
             let mut d = st.safety.check(&checked, now);
             if st
                 .review
@@ -1721,6 +1788,9 @@ async fn on_model(
                 // The human sees the action in stream pixels, like every other one.
                 Verdict::Confirm => Some((checked, d.reason.unwrap_or_default())),
             };
+            if ask_for.is_some() && st.direct && action_id.starts_with(DIRECT_CHECK_PREFIX) {
+                to_model(st, model_in, ModelIn::DirectReview(action_id.clone())).await;
+            }
             st.held.push_back(Held {
                 action_id,
                 action,

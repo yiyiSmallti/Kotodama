@@ -2,6 +2,7 @@
 //! channel. Only the session can turn a current response into a desktop action.
 
 mod audio;
+mod checks;
 mod context;
 mod dialogue;
 mod dictation;
@@ -33,6 +34,9 @@ use provider::{Provider, Request};
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STEPS: u32 = 64;
+/// Only the in-process direct backend assigns these ids. The separate
+/// strict_frame capability is what asks the client for a freshness check.
+pub(crate) const DIRECT_CHECK_PREFIX: &str = "direct-check-";
 const STEP_LIMIT: &str =
     "Reached the direct model action limit. Review progress before continuing.";
 pub(crate) const PAUSE_NOTICE: &str = "任务已暂停。检查当前画面后，可以说或输入「继续」。";
@@ -92,7 +96,12 @@ pub(crate) fn guidance_correction(text: &str, previous: bool) -> bool {
 type Outcome<T> = Result<T, &'static str>;
 type Service = Arc<dyn Fn(Request, &Weak<()>, &mut Vec<u64>) -> Outcome<String> + Send + Sync>;
 
-pub(super) fn spawn(cfg: &Config, start: ModelInput, end: BackendEnd) -> anyhow::Result<()> {
+pub(super) fn spawn(
+    cfg: &Config,
+    start: ModelInput,
+    end: BackendEnd,
+    strict_frame: bool,
+) -> anyhow::Result<()> {
     let provider = Provider::new(cfg)?;
     cfg.validate()?;
     let speech = Speech::configured(
@@ -101,6 +110,7 @@ pub(super) fn spawn(cfg: &Config, start: ModelInput, end: BackendEnd) -> anyhow:
     );
     let mut session = Session::new(start, speech)?;
     session.flash = provider::is_flash(&cfg.model);
+    session.strict_frame = strict_frame;
     tokio::spawn(run(
         session,
         end,
@@ -161,7 +171,12 @@ struct Session {
     // explicit and separate from both budget approval and an ordinary Stop.
     resumable: bool,
     flash: bool,
+    strict_frame: bool,
     correcting_reply: bool,
+    // Debounced continuation of a single locally identified checkbox list.
+    // Never put deferred items in the gateway's approval or action queue.
+    pending_checks: Option<checks::Pending>,
+    skip_checks: bool,
     steps: u32,
     stale: u32,
     video: LatestSlot<VideoFrame>,
@@ -213,7 +228,10 @@ impl Session {
             interruption: Interruption::None,
             resumable: false,
             flash: false,
+            strict_frame: false,
             correcting_reply: false,
+            pending_checks: None,
+            skip_checks: false,
             steps: 0,
             stale: 0,
             video: LatestSlot::default(),
@@ -236,6 +254,7 @@ impl Session {
             || Size::new(frame.width.into(), frame.height.into()) != self.size
         {
             self.latest = None;
+            self.pending_checks = None;
             return;
         }
         self.latest = Some((Arc::new(frame), Instant::now()));
@@ -311,6 +330,13 @@ impl Session {
                     if self.flash {
                         dialogue::add_hint(system, "\nEven for 'only the code or receipt', return one JSON object. Put the answer in \"text\" as a JSON string, never bare text or a number. Keep all review and verification requirements.");
                     }
+                    if self.flash && self.dialogue.count_question() {
+                        dialogue::add_hint(
+                            system,
+                            r#"
+Read only the current visible count. Return just {"text":"the count and its unit"} in the user's language. No bare number, marks or inputs. If unclear, say so in "text". Do not infer the count from actions."#,
+                        );
+                    }
                     if self.correcting_reply {
                         dialogue::add_hint(system, "\nYour previous proposal was discarded. Its intent was null, a mark was incomplete or the format was invalid. No input was sent. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent.");
                     }
@@ -372,6 +398,8 @@ impl Session {
 
     fn user(&mut self, text: &str, source: InputSource, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         self.revision += 1;
+        self.pending_checks = None;
+        self.skip_checks = false;
         self.correcting_reply = false;
         self.deferred_speech = None;
         let mut text = text.trim();
@@ -464,6 +492,7 @@ impl Session {
             && !self.resumable;
         self.revision += 1;
         self.interrupt = interrupt_id;
+        self.pending_checks = None;
         if reason == "barge_in" {
             self.note_superseded_speech();
         }
@@ -529,6 +558,7 @@ impl Session {
                 model_speed,
             } => {
                 if (self.teaching, self.speed) != (teaching, model_speed) {
+                    self.pending_checks = None;
                     self.teaching = teaching;
                     self.speed = model_speed;
                     if self.continuing {
@@ -556,6 +586,7 @@ impl Session {
                 self.typed(&text, None, out)?;
             }
             ModelInput::SpeechStart { .. } => {
+                self.pending_checks = None;
                 self.note_superseded_speech();
                 self.revision += 1;
                 self.deferred_speech = None;
@@ -600,6 +631,18 @@ impl Session {
         };
         if id != &result.action_id {
             return Ok(());
+        }
+        if result.status == ActionStatus::Done
+            && result.error.is_none()
+            && result
+                .after_frame_seq
+                .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)))
+        {
+            if let Some(pending) = &mut self.pending_checks {
+                pending.verified_receipt();
+            }
+        } else {
+            self.pending_checks = None;
         }
         self.dialogue.action_result(Some(result.status));
         if let Some(label) = purpose
@@ -699,7 +742,7 @@ impl Session {
             // Never parse a drawing as a desktop action. The gateway decides
             // whether the whole drawing can be shown after counting usage.
             let annotations = sketch::parse(&text, self.size).ok_or(dialogue::BAD_REPLY)?;
-            let english = self.dialogue.sketch_in_english();
+            let english = self.dialogue.in_english();
             self.dialogue.answered("");
             self.finish(out);
             return Ok(Some(ModelEvent::DirectSketch {
@@ -728,6 +771,51 @@ impl Session {
             other => other?,
         };
         self.correcting_reply = false;
+        self.emit_reply(frame, reply, false, out)?;
+        Ok(None)
+    }
+
+    fn complete_pick(
+        &mut self,
+        pick: checks::Pick,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<Option<ModelEvent>> {
+        let Phase::Thinking(seq) = self.phase else {
+            return Ok(None);
+        };
+        self.take_latest();
+        if Instant::now() >= pick.expires
+            || seq != pick.source.seq
+            || !self.latest.as_ref().is_some_and(|(v, arrived)| {
+                arrived.elapsed() < FRAME_TIMEOUT
+                    && (Arc::ptr_eq(v, &pick.source) || v.jpeg == pick.source.jpeg)
+            })
+        {
+            // Even a single changed row invalidates every ID. The next
+            // decision uses the normal single-step prompt and a current image.
+            self.skip_checks = true;
+            self.need_frame();
+            return Ok(None);
+        };
+        let label = if self.dialogue.in_english() {
+            format!("Check item {}/{}", pick.number, pick.total)
+        } else {
+            format!("勾选本组第 {} 项，共 {} 项", pick.number, pick.total)
+        };
+        // Keep the original sequence. A later identical JPEG may have
+        // been preceded by a transient dialog or a client-side change.
+        self.emit_reply(seq, Reply::checkbox(pick.point, label), true, out)?;
+        self.pending_checks = pick.pending;
+        Ok(None)
+    }
+
+    fn emit_reply(
+        &mut self,
+        frame: u32,
+        reply: Reply,
+        checkbox: bool,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<()> {
         let intent = reply.intent.unwrap_or_default();
         if self.dialogue.quotes_instructions(&reply.text)
             || self.dialogue.quotes_instructions(&intent)
@@ -780,7 +868,11 @@ impl Session {
         if let Some(action) = reply.action {
             self.steps += 1;
             self.next_id += 1;
-            let action_id = format!("direct-{}", self.next_id);
+            let action_id = if checkbox {
+                format!("{DIRECT_CHECK_PREFIX}{}", self.next_id)
+            } else {
+                format!("direct-{}", self.next_id)
+            };
             self.phase = Phase::Acting {
                 id: action_id.clone(),
                 kind: action.kind(),
@@ -801,7 +893,7 @@ impl Session {
         } else {
             self.finish(out);
         }
-        Ok(None)
+        Ok(())
     }
 
     fn fail(&mut self, message: &'static str, out: &mut Vec<ModelOutput>) {
@@ -855,6 +947,7 @@ impl Session {
     }
 
     fn finish(&mut self, out: &mut Vec<ModelOutput>) {
+        self.pending_checks = None;
         self.phase = Phase::Idle;
         self.continuing = false;
         self.deferred_speech = None;
@@ -874,7 +967,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         events,
     } = end;
     session.video = video;
-    let mut jobs: JoinSet<(u64, Vec<u64>, Outcome<String>)> = JoinSet::new();
+    let mut jobs: JoinSet<(u64, Vec<u64>, Outcome<checks::Decision>)> = JoinSet::new();
     let mut live = Arc::new(());
     let mut preview = preview::Preview::default();
     let mut out = Vec::new();
@@ -886,6 +979,11 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
             Phase::NeedFrame(deadline) => Some(deadline),
             _ => None,
         };
+        let allow_at = if deadline.is_some() {
+            session.pending_checks.as_ref().and_then(|p| p.ready)
+        } else {
+            None
+        };
         let result = tokio::select! {
             biased;
             _ = events.closed() => return,
@@ -894,6 +992,13 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                 Some(ModelIn::Control(msg)) => session.control(msg, &mut out),
                 Some(ModelIn::DirectText { text, last_frame_seq }) => {
                     session.typed(&text, last_frame_seq, &mut out)
+                }
+                Some(ModelIn::DirectReview(action_id)) => {
+                    if matches!(&session.phase, Phase::Acting { id, .. } if *id == action_id) {
+                        session.pending_checks = None;
+                        session.skip_checks = true;
+                    }
+                    Ok(())
                 }
                 Some(ModelIn::ContinueDecision(id)) => {
                     if id == revision {
@@ -936,7 +1041,10 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     let accepted = id == revision;
                     let transcribing = accepted && matches!(session.phase, Phase::Transcribing);
                     let result = if accepted {
-                        reply.and_then(|text| session.complete(text, &mut out))
+                        reply.and_then(|response| match response {
+                            checks::Decision::Text(text) => session.complete(text, &mut out),
+                            checks::Decision::Check(pick) => session.complete_pick(pick, &mut out),
+                        })
                     } else {
                         Ok(None)
                     };
@@ -972,6 +1080,12 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                 _ => Ok(()),
             },
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => Err(MISSING_FRAME),
+            _ = tokio::time::sleep_until(allow_at.unwrap_or_else(Instant::now)), if allow_at.is_some() => {
+                if let Some(list) = &mut session.pending_checks {
+                    list.ready = None;
+                }
+                Ok(())
+            },
             frame = session.video.take() => match frame {
                 Some((frame, _)) => {session.frame(frame); Ok(())},
                 None => break,
@@ -1011,15 +1125,21 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         }
         // A running blocking HTTP call cannot be preempted. Allow a new
         // correction to overtake it, cap resource use, discard old revisions.
-        if !waiting_for_budget && input.is_empty() && jobs.len() < 2 {
+        let pacing = matches!(session.phase, Phase::NeedFrame(_))
+            && session
+                .pending_checks
+                .as_ref()
+                .is_some_and(|p| p.ready.is_some());
+        if !pacing && !waiting_for_budget && input.is_empty() && jobs.len() < 2 {
             session.take_latest();
             if let Some(request) = session.request() {
+                let work = session.selection_work();
                 let service = service.clone();
                 let revision = session.revision;
                 let live = Arc::downgrade(&live);
                 jobs.spawn_blocking(move || {
                     let mut usage = Vec::new();
-                    let reply = service(request, &live, &mut usage);
+                    let reply = work.decide(request, &service, &live, &mut usage);
                     (revision, usage, reply)
                 });
             }

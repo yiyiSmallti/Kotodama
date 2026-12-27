@@ -126,6 +126,7 @@ impl Peer {
 
     async fn action(&mut self, id: &str, expected: ActionStatus) -> ActionResult {
         self.send(GatewayMsg::Action {
+            strict_frame: false,
             action_id: id.into(),
             action: Action::TypeText { text: id.into() },
             frame_seq: None,

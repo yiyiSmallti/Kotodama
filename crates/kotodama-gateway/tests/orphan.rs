@@ -91,6 +91,7 @@ async fn session(addr: &str) -> Ws {
         .await
         .expect("the gateway never came up");
     let hello = ClientMsg::Hello {
+        strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry: StreamGeometry::new(Size::new(640, 480), Size::new(640, 480)),

@@ -24,6 +24,7 @@ async fn told(protocol: u32) -> String {
         .unwrap();
     let (mut tx, mut rx) = ws.split();
     let hello = ClientMsg::Hello {
+        strict_frame: false,
         protocol,
         stream: StreamConfig {
             geometry: StreamGeometry::new(Size::new(640, 480), Size::new(640, 480)),

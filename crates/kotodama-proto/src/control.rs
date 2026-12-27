@@ -282,6 +282,9 @@ pub enum ClientMsg {
     Hello {
         protocol: u32,
         stream: StreamConfig,
+        /// This client can guard a click against even a small frame change.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        strict_frame: bool,
         /// Optional standing instruction for the whole session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<String>,
@@ -367,11 +370,18 @@ pub enum GatewayMsg {
     Welcome {
         session_id: String,
         protocol: u32,
+        /// Enable precise frame observation for this session only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        strict_frame: bool,
     },
     /// Run this action now.
     Action {
         action_id: String,
         action: Action,
+        /// Extra freshness guard for a single uncropped click. Only sent
+        /// when the client opted in via Hello. Unknown to older v1 peers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        strict_frame: bool,
         /// Frame the model decided on; the client refuses the action as `stale`
         /// if the screen changed substantially since.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -678,6 +688,7 @@ mod tests {
     #[test]
     fn wire_shapes() {
         let m = GatewayMsg::Action {
+            strict_frame: false,
             action_id: "a1".into(),
             action: Action::MouseMove {
                 to: Point::new(1, 2),
@@ -709,6 +720,7 @@ mod tests {
     #[test]
     fn hello_roundtrip() {
         let hello = ClientMsg::Hello {
+            strict_frame: false,
             protocol: PROTOCOL_VERSION,
             stream: StreamConfig {
                 geometry: StreamGeometry::new(Size::new(2560, 1440), Size::new(1280, 720)),
@@ -720,7 +732,33 @@ mod tests {
             instructions: None,
         };
         let s = serde_json::to_string(&hello).unwrap();
+        assert!(!s.contains("strict_frame"));
         assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), hello);
+        let mut current = serde_json::to_value(&hello).unwrap();
+        current["strict_frame"] = serde_json::json!(true);
+        assert!(matches!(
+            serde_json::from_value::<ClientMsg>(current),
+            Ok(ClientMsg::Hello {
+                strict_frame: true,
+                ..
+            })
+        ));
+        let old = r#"{"type":"welcome","session_id":"legacy","protocol":1}"#;
+        assert!(matches!(
+            serde_json::from_str::<GatewayMsg>(old),
+            Ok(GatewayMsg::Welcome {
+                strict_frame: false,
+                ..
+            })
+        ));
+        let old_action = r#"{"type":"action","action_id":"direct-check-9","action":{"type":"click","at":{"x":8,"y":12}}}"#;
+        assert!(matches!(
+            serde_json::from_str::<GatewayMsg>(old_action),
+            Ok(GatewayMsg::Action {
+                strict_frame: false,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -217,17 +217,50 @@ type LatestRaw = Arc<Mutex<Option<RawCapture>>>;
 /// A capture, crop or queued packet must belong to the same running interval
 /// when it finishes, even if a pause and resume both occurred in the meantime.
 #[derive(Clone, Default)]
-struct MediaGate(Arc<AtomicU64>);
+struct MediaGate {
+    epoch: Arc<AtomicU64>,
+    strict_frame: Arc<AtomicBool>,
+}
 
 impl MediaGate {
     fn active(&self) -> Option<u64> {
-        let n = self.0.load(Ordering::Acquire);
+        let n = self.epoch.load(Ordering::Acquire);
         (n & 1 == 0).then_some(n)
     }
 
-    fn transition(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
+    // The coarse transmission grid may miss a one-pixel text edit. Compare
+    // against the existing crop buffer on negotiated sessions only. No
+    // additional images are retained or sent because of this check.
+    fn changed(&self, raw: &LatestRaw, current: &RawFrame, grid_changed: bool) -> bool {
+        if !self.strict_frame.load(Ordering::Acquire) {
+            return false;
+        }
+        if grid_changed {
+            return true;
+        }
+        let last = raw.lock().unwrap().as_ref().map(|r| r.frame.clone());
+        last.is_none_or(|prev| prev.size() != current.size() || prev.rgba != current.rgba)
     }
+
+    fn transition(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn precise_comparison_catches_a_single_missed_pixel_only_when_negotiated() {
+    let media = MediaGate::default();
+    let mut screen = RawFrame::solid(128, 96, [255; 3]);
+    let raw = Arc::new(Mutex::new(Some(RawCapture {
+        frame: Arc::new(screen.clone()),
+        frame_seq: Some(1),
+        ts_us: 0,
+    })));
+    assert!(!media.changed(&raw, &screen, true));
+    media.strict_frame.store(true, Ordering::Release);
+    assert!(!media.changed(&raw, &screen, false));
+    screen.rgba[4 * (105 + 128 * 41)] = 0;
+    assert!(media.changed(&raw, &screen, false));
 }
 
 enum Outbound {
@@ -289,6 +322,9 @@ fn capture_loop(
                     continue;
                 }
                 let change = detector.observe(&frame);
+                if media.changed(&raw, &frame, !change.is_static()) {
+                    hint.mark_any_change();
+                }
                 if cfg.stale_change_fraction > 0.0 && change.fraction >= cfg.stale_change_fraction {
                     hint.mark_large_change();
                 }
@@ -550,6 +586,7 @@ pub async fn run(
     let (mut sink, mut stream) = ws.split();
 
     let hello = ClientMsg::Hello {
+        strict_frame: cfg.platform.eq_ignore_ascii_case("macos"),
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry,
@@ -764,6 +801,11 @@ pub async fn run(
                             }
                         }
                         match &m {
+                            GatewayMsg::Welcome { strict_frame: true, .. } if cfg.platform.eq_ignore_ascii_case("macos") => {
+                                media.strict_frame.store(true,Ordering::Release);
+                                hint.mark_any_change();
+                                hint.force.store(true,Ordering::SeqCst);
+                            }
                             GatewayMsg::Usage { paused: true, .. } if !budget_paused => {
                                 show_after_cancel = false;
                                 media.transition();
@@ -826,8 +868,12 @@ pub async fn run(
                                 }
                                 continue;
                             }
-                            GatewayMsg::Action { action_id, action, frame_seq, crop: None } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
-                            GatewayMsg::Action { action_id, action, frame_seq, crop: Some(crop_id) } => {
+                            GatewayMsg::Action { action_id, action, frame_seq, strict_frame: true, crop } => {
+                                let seq = frame_seq.filter(|_| crop.is_none() && media.strict_frame.load(Ordering::Acquire));
+                                executor.submit_strict(action_id.clone(), action.clone(), seq)
+                            }
+                            GatewayMsg::Action { action_id, action, frame_seq, strict_frame: false, crop: None } => executor.submit(action_id.clone(), action.clone(), *frame_seq),
+                            GatewayMsg::Action { action_id, action, frame_seq, crop: Some(crop_id), .. } => {
                                 let info = crops.lock().unwrap().iter().rev().find(|c| &c.req_id == crop_id).cloned();
                                 match info {
                                     Some(info) => executor.submit_in_crop(action_id.clone(), action.clone(), *frame_seq, info),

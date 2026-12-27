@@ -49,6 +49,9 @@ pub(super) fn recoverable(message: &str) -> bool {
 }
 
 impl Config {
+    pub(crate) fn supports_checks(&self) -> bool {
+        is_flash(&self.model)
+    }
     pub fn valid_speech_language(language: &str) -> bool {
         matches!(language, "auto" | "zh-CN" | "zh-TW" | "en-US" | "off")
     }
@@ -137,6 +140,7 @@ impl Request {
         &self,
         model: &str,
         effort: Option<&str>,
+        json_object: bool,
     ) -> Result<(&'static str, &'static str, Vec<u8>), &'static str> {
         let (mut body, encode_error) = match self {
             Self::Vision {
@@ -191,6 +195,9 @@ impl Request {
                 return Ok(("audio/transcriptions", content_type, body));
             }
         };
+        if json_object {
+            body["response_format"] = json!({"type":"json_object"});
+        }
         if let Some(effort) = effort {
             body["reasoning_effort"] = effort.into();
         }
@@ -304,10 +311,18 @@ impl Provider {
             Request::Sketch { speed, .. } => effort_for(speed, 4, 8),
             Request::Transcribe(_) => (None, 0),
         };
-        let mut effort = effort.filter(|_| self.unsupported.load(Ordering::Relaxed) & bit == 0);
-        let mut fallback = false;
+        // Flash sometimes switches to prose at the end of a long task,
+        // which would cost another full vision request. Ask for JSON without
+        // relaxing the local schema, intent, or receipt checks.
+        const JSON_OBJECT: u8 = 16;
+        let unsupported = self.unsupported.load(Ordering::Relaxed);
+        let mut effort = effort.filter(|_| unsupported & bit == 0);
+        let mut json_object = matches!(request, Request::Vision { .. })
+            && is_flash(&self.model)
+            && unsupported & JSON_OBJECT == 0;
+        let mut rejected = 0;
         loop {
-            let (path, content_type, body) = request.encode(&self.model, effort)?;
+            let (path, content_type, body) = request.encode(&self.model, effort, json_object)?;
             // An interrupt also prevents queued work and compatibility retries.
             if live.strong_count() == 0 {
                 return Err("Request cancelled");
@@ -316,13 +331,23 @@ impl Provider {
             if let Some(tokens) = reported_tokens(&json["usage"]) {
                 usage.push(tokens);
             }
-            // Retry only explicit rejections of this optional parameter. A
+            // Retry only explicit rejections of optional parameters. A
             // generic failure or a possibly accepted request is never replayed.
             match status {
                 200..=299 => (),
-                400 | 422 if effort.is_some() && rejects_effort(&json) => {
-                    effort = None;
-                    fallback = true;
+                400 | 422 => {
+                    let before = rejected;
+                    if json_object && rejects_parameter(&json, "response_format") {
+                        json_object = false;
+                        rejected |= JSON_OBJECT;
+                    }
+                    if effort.is_some() && rejects_parameter(&json, "reasoning_effort") {
+                        effort = None;
+                        rejected |= bit;
+                    }
+                    if before == rejected {
+                        return Err("Direct model request failed. Check model and media support.");
+                    }
                     continue;
                 }
                 300..=399 => return Err("Direct model redirects are disabled. Configure the final API base."),
@@ -333,22 +358,59 @@ impl Provider {
                 _ => return Err("Direct model request failed. Check model and media support."),
             }
             let text = content(&json, matches!(request, Request::Transcribe(_)))?;
-            if fallback {
-                self.unsupported.fetch_or(bit, Ordering::Relaxed);
+            if rejected != 0 {
+                self.unsupported.fetch_or(rejected, Ordering::Relaxed);
             }
             return Ok(text);
         }
     }
 }
 
-fn rejects_effort(body: &Value) -> bool {
+fn rejects_parameter(body: &Value, parameter: &str) -> bool {
+    // A generic error may echo the entire original request. Only look at the
+    // diagnostic, and require evidence that this specific field was rejected.
     let error = body
         .get("error")
         .or_else(|| body.get("detail"))
-        .unwrap_or(body)
-        .to_string()
-        .to_ascii_lowercase();
-    error.contains("reasoning_effort") || error.contains("reasoning effort")
+        .unwrap_or(body);
+    let rejected = |value: &Value| {
+        let message = value
+            .as_str()
+            .or_else(|| value.get("message")?.as_str())
+            .or_else(|| value.get("msg")?.as_str())
+            .unwrap_or_default();
+        let diagnostic = format!("{} {} {}", message, value["code"], value["type"])
+            .to_ascii_lowercase()
+            .replace('_', " ");
+        let named = value["param"] == parameter
+            || value["loc"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|p| p == parameter))
+            || diagnostic.contains(&parameter.replace('_', " "));
+        named
+            && [
+                "unsupported",
+                "not supported",
+                "not support",
+                "unknown",
+                "unexpected",
+                "unrecognized",
+                "not permitted",
+                "not allowed",
+                "extra forbidden",
+                "invalid parameter",
+                "invalid value",
+                "不支持",
+                "未知参数",
+                "无效参数",
+            ]
+            .iter()
+            .any(|s| diagnostic.contains(s))
+    };
+    match error {
+        Value::Array(items) => items.iter().any(rejected),
+        _ => rejected(error),
+    }
 }
 
 fn reported_tokens(usage: &Value) -> Option<u64> {
@@ -593,11 +655,135 @@ mod tests {
             ("not-glm-5.3-flash", 500),
             ("other", 500),
         ] {
-            let (_, _, bytes) = vision(ModelSpeed::Balanced).encode(model, None).unwrap();
+            let (_, _, bytes) = vision(ModelSpeed::Balanced)
+                .encode(model, None, false)
+                .unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["max_tokens"], expected);
             assert_eq!(body["model"], model);
         }
+    }
+
+    #[test]
+    fn flash_json_support_is_independent_from_effort_and_never_replays_a_generic_error() {
+        let mut cfg = config("http://127.0.0.1:3425/v1");
+        cfg.model = "glm/glm-5.3-flash".into();
+        let p = Provider::new(&cfg).unwrap();
+        let live = Arc::new(());
+        let mut usage = vec![];
+        let mut calls = vec![];
+        for speed in [ModelSpeed::Fast, ModelSpeed::Fast, ModelSpeed::Thorough] {
+            let answer = p
+                .perform(vision(speed), &Arc::downgrade(&live), &mut usage, |_, _, bytes| {
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    calls.push((body["response_format"].clone(), body["reasoning_effort"].clone()));
+                    match calls.len() {
+                        1 => Ok((422, json!({
+                            "error":"unsupported response_format", "usage":{"total_tokens":2}
+                        }))),
+                        2 => Ok((400, json!({
+                            "detail":"reasoning effort not supported", "usage":{"total_tokens":3}
+                        }))),
+                        _ => Ok((200, json!({
+                            "choices":[{"message":{"content":"answer"}}], "usage":{"total_tokens":7}
+                        }))),
+                    }
+                })
+                .unwrap();
+            assert_eq!(answer, "answer");
+        }
+        assert_eq!(
+            calls,
+            [
+                (json!({"type":"json_object"}), json!("low")),
+                (Value::Null, json!("low")),
+                (Value::Null, Value::Null),
+                (Value::Null, Value::Null),
+                (Value::Null, json!("high")),
+            ]
+        );
+        assert_eq!(usage, [2, 3, 7, 7, 7]);
+
+        let p = Provider::new(&cfg).unwrap();
+        for (status, error) in [
+            (400, json!({"error":"invalid request"})),
+            (
+                422,
+                json!({"error":"invalid request","request":{"response_format":"json_object"}}),
+            ),
+            (
+                400,
+                json!({"error":{"message":"bad request","param":"other","input":{"response_format":{}}}}),
+            ),
+            (503, json!({"error":"response_format not supported"})),
+        ] {
+            let mut sent = 0;
+            let result = p.perform(
+                vision(ModelSpeed::Balanced),
+                &Arc::downgrade(&live),
+                &mut usage,
+                |_, _, bytes| {
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["response_format"], json!({"type":"json_object"}));
+                    sent += 1;
+                    Ok((status, error.clone()))
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(sent, 1);
+        }
+    }
+
+    #[test]
+    fn flash_format_fallback_handles_both_options_and_respects_cancellation() {
+        assert!(rejects_parameter(
+            &json!({"detail":[{"loc":["body","response_format"],"type":"extra_forbidden"}]}),
+            "response_format"
+        ));
+        assert!(rejects_parameter(
+            &json!({"error":{"param":"response_format","code":"unsupported_parameter"}}),
+            "response_format"
+        ));
+        let mut cfg = config("https://example.test/v1");
+        cfg.model = "GLM-5.3-Flash".into();
+        let p = Provider::new(&cfg).unwrap();
+        let mut live = Some(Arc::new(()));
+        let weak = Arc::downgrade(live.as_ref().unwrap());
+        let mut usage = vec![];
+        let cancelled = p.perform(vision(ModelSpeed::Fast), &weak, &mut usage, |_, _, _| {
+            assert!(live.take().is_some());
+            Ok((
+                422,
+                json!({"detail":"unsupported response format","usage":{"total_tokens":3}}),
+            ))
+        });
+        assert_eq!(cancelled, Err("Request cancelled"));
+        let live = Arc::new(());
+        let mut calls = vec![];
+        for request in [vision(ModelSpeed::Fast), sketch(ModelSpeed::Fast)] {
+            p.perform(request, &Arc::downgrade(&live), &mut usage, |_, _, bytes| {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                calls.push((body["response_format"].clone(), body["reasoning_effort"].clone()));
+                if calls.len() == 1 {
+                    return Ok((400, json!({
+                        "error":{"message":"unknown fields response_format and reasoning_effort"},
+                        "usage":{"total_tokens":5}
+                    })));
+                }
+                Ok((200, json!({
+                    "choices":[{"message":{"content":"answer"}}], "usage":{"total_tokens":8}
+                })))
+            }).unwrap();
+        }
+        assert_eq!(
+            calls,
+            [
+                (json!({"type":"json_object"}), json!("low")),
+                (Value::Null, Value::Null),
+                (Value::Null, json!("low")),
+            ]
+        );
+        assert_eq!(usage, [3, 5, 8, 8]);
     }
 
     #[test]
@@ -619,6 +805,7 @@ mod tests {
                 assert_eq!(body["messages"][0]["role"], "system");
                 assert_eq!(body["messages"][1]["content"][0]["text"], "看这里");
                 assert_eq!(body["messages"][1]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,/9j/2Q==");
+                assert!(body.get("response_format").is_none());
                 calls.push(body["reasoning_effort"].clone());
                 if calls.len() == 1 {
                     return Ok((422, json!({"error":{"message":"reasoning_effort not supported"},"usage":{"total_tokens":1}})));

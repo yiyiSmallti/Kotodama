@@ -92,6 +92,19 @@ struct Source(CFRetained<CGEventSource>);
 // SAFETY: it belongs to no thread, and only the desk has it.
 unsafe impl Send for Source {}
 
+// The cursor move and event construction can outlive the last frame check.
+// Once a button is down its release and the return trip must always run.
+fn post_mouse(timing: &ActionTiming, what: CGEventType, post: impl FnOnce()) -> Result<()> {
+    if matches!(
+        what,
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
+    ) {
+        timing.check_strict_frame()?;
+    }
+    post();
+    Ok(())
+}
+
 pub struct Desk {
     keep_off: KeepOff,
     timing: ActionTiming,
@@ -302,7 +315,14 @@ impl Desk {
         })
     }
 
-    fn mouse(&self, what: CGEventType, b: MouseButton, at: Way, with: Flags) -> Result<()> {
+    fn mouse(
+        &self,
+        what: CGEventType,
+        b: MouseButton,
+        at: Way,
+        with: Flags,
+        clicks: Option<i64>,
+    ) -> Result<()> {
         let b = match b {
             MouseButton::Left => CGMouseButton::Left,
             MouseButton::Right => CGMouseButton::Right,
@@ -312,13 +332,14 @@ impl Desk {
         let e = e.context("no event")?;
         CGEvent::set_flags(Some(&e), with);
         let presses = !matches!(what, CGEventType::MouseMoved);
-        if let Some((.., n)) = self.last.filter(|_| presses) {
+        if let Some(n) = clicks.filter(|_| presses) {
             // Programs count clicks by what the event says.
             let field = CGEventField::MouseEventClickState;
             CGEvent::set_integer_value_field(Some(&e), field, n);
         }
-        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
-        Ok(())
+        post_mouse(&self.timing, what, || {
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
+        })
     }
 
     fn go(&self, at: Way, with: Flags) -> Result<()> {
@@ -328,7 +349,13 @@ impl Desk {
             Some(MouseButton::Right) => CGEventType::RightMouseDragged,
             Some(MouseButton::Middle) => CGEventType::OtherMouseDragged,
         };
-        self.mouse(what, self.button.unwrap_or(MouseButton::Left), at, with)
+        self.mouse(
+            what,
+            self.button.unwrap_or(MouseButton::Left),
+            at,
+            with,
+            self.last.map(|l| l.3),
+        )
     }
 
     fn click(&mut self, b: MouseButton, down: bool, at: Way, with: Flags) -> Result<()> {
@@ -340,14 +367,19 @@ impl Desk {
             (MouseButton::Middle, true) => CGEventType::OtherMouseDown,
             (MouseButton::Middle, false) => CGEventType::OtherMouseUp,
         };
-        if down {
+        let last = if down {
             let again = self.last.filter(|(t, button, place, _)| {
                 t.elapsed() < DOUBLE && *button == b && !off(*place, at)
             });
-            self.last = Some((Instant::now(), b, at, again.map_or(1, |l| l.3 + 1)));
-        }
+            Some((Instant::now(), b, at, again.map_or(1, |l| l.3 + 1)))
+        } else {
+            self.last
+        };
+        self.mouse(what, b, at, with, last.map(|l| l.3))?;
+        // A refused press must not start a drag or count toward a double click.
+        self.last = last;
         self.button = down.then_some(b);
-        self.mouse(what, b, at, with)
+        Ok(())
     }
 
     fn wheel(&self, dx: i32, dy: i32, at: Way, with: Flags) -> Result<()> {
@@ -479,7 +511,9 @@ impl Seat for Desk {
             self.before = menus();
             self.came.clear();
             self.keep_off.mouse(to.unwrap_or(at))?;
-            self.go_ahead(to.unwrap_or(at))?;
+            let activated = self.go_ahead(to.unwrap_or(at));
+            self.timing.check_strict_frame()?;
+            activated?;
             // That took a moment.
             at = self.cursor()?;
         }
@@ -504,7 +538,16 @@ impl Seat for Desk {
                     way = (0, 0);
                     self.go(at, Flags::empty())?;
                 }
-                Act::Down(b) => self.click(b, true, at, flags)?,
+                Act::Down(b) => {
+                    if let Err(err) = self.click(b, true, at, flags) {
+                        // The batch will miss its Back and the caller hasn't
+                        // recorded a loan yet. Undo only our own movement.
+                        if way != (0, 0) {
+                            let _ = self.go(minus(at, way), Flags::empty());
+                        }
+                        return Err(err);
+                    }
+                }
                 Act::Up(b) => self.click(b, false, at, flags)?,
                 Act::Wheel(dx, dy) => self.wheel(dx, dy, at, flags)?,
             }
@@ -693,6 +736,55 @@ impl Seat for Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_change_refuses_a_strict_down_without_affecting_ordinary_clicks() {
+        use std::sync::{atomic::Ordering, Arc};
+        let hint = Arc::new(crate::executor::FrameHint::default());
+        let timing = ActionTiming {
+            strict_frame: Some((hint.clone(), 7)),
+            ..Default::default()
+        };
+        let mut sent = 0;
+        let down = CGEventType::LeftMouseDown;
+        post_mouse(&timing, down, || sent += 1).unwrap();
+        hint.next_seq.store(8, Ordering::SeqCst);
+        hint.mark_large_change();
+        let err = post_mouse(&timing, down, || sent += 1).unwrap_err();
+        assert!(err.is::<crate::executor::Refused>());
+        assert_eq!(sent, 1);
+        post_mouse(&ActionTiming::default(), down, || sent += 1).unwrap();
+        assert_eq!(sent, 2);
+    }
+
+    #[test]
+    fn strict_frame_is_checked_at_post_only_for_down_events() {
+        use std::sync::{atomic::Ordering, Arc};
+        let hint = Arc::new(crate::executor::FrameHint::default());
+        let timing = ActionTiming {
+            strict_frame: Some((hint.clone(), 7)),
+            ..Default::default()
+        };
+        let mut posted = Vec::new();
+        post_mouse(&timing, CGEventType::MouseMoved, || {
+            posted.push("move");
+            // Simulate a list refresh after activation, while aiming.
+            hint.next_seq.store(8, Ordering::SeqCst);
+            hint.mark_any_change();
+        })
+        .unwrap();
+        for down in [
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+        ] {
+            let err = post_mouse(&timing, down, || posted.push("down")).unwrap_err();
+            assert!(err.is::<crate::executor::Refused>());
+        }
+        post_mouse(&timing, CGEventType::LeftMouseUp, || posted.push("up")).unwrap();
+        post_mouse(&timing, CGEventType::MouseMoved, || posted.push("back")).unwrap();
+        assert_eq!(posted, ["move", "up", "back"]);
+    }
 
     #[test]
     fn a_second_window_in_the_same_app_is_not_the_key_target() {

@@ -28,6 +28,8 @@ pub enum ModelIn {
     /// Internal acknowledgement for a billed direct request that would
     /// immediately lead to another request without a desktop action.
     ContinueDecision(u64),
+    /// Human review of this item invalidates any remaining list candidates.
+    DirectReview(String),
     Audio(AudioChunk),
     /// Full-resolution crop image; always right after its `ModelInput::Crop`.
     Crop(VideoFrame),
@@ -120,10 +122,18 @@ impl BackendConfig {
 
     /// Opens a session. `start` must be [`ModelInput::SessionStart`].
     pub async fn open(&self, start: ModelInput) -> anyhow::Result<ModelLink> {
+        self.open_for_client(start, false).await
+    }
+
+    pub(crate) async fn open_for_client(
+        &self,
+        start: ModelInput,
+        strict_frame: bool,
+    ) -> anyhow::Result<ModelLink> {
         let (mut link, end) = link_pair(1024);
         match self {
             BackendConfig::Local => link.review = Some(local::spawn(start, end)?),
-            BackendConfig::Direct(cfg) => direct::spawn(cfg, start, end)?,
+            BackendConfig::Direct(cfg) => direct::spawn(cfg, start, end, strict_frame)?,
             BackendConfig::Ws { url } => ws::spawn(url, start, end).await?,
             BackendConfig::Mock(cfg) => mock::spawn(cfg.clone(), start, end),
         }

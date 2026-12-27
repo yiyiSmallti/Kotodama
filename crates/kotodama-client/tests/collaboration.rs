@@ -68,6 +68,7 @@ async fn connect(listener: TcpListener, workspace: bool) -> Ws {
     send(
         &mut ws,
         &GatewayMsg::Welcome {
+            strict_frame: false,
             protocol: PROTOCOL_VERSION,
             session_id: "local".into(),
         },
@@ -87,6 +88,7 @@ fn usage(paused: bool) -> GatewayMsg {
 
 fn action(id: &str, action: Action) -> GatewayMsg {
     GatewayMsg::Action {
+        strict_frame: false,
         action_id: id.into(),
         action,
         frame_seq: None,
@@ -737,6 +739,7 @@ async fn resume_invalidates_previous_crop_coordinates() {
     c.deliver(usage(true)).await;
     c.resume().await;
     c.deliver(GatewayMsg::Action {
+        strict_frame: false,
         action_id: "stale".into(),
         action: Action::MouseMove {
             to: Point::new(1, 1),
