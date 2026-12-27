@@ -181,7 +181,7 @@ impl Work {
                         .ok()
                         .and_then(|body| serde_json::from_str::<Choice>(body).ok())
                         .and_then(|choice| select(choice, screen, source).ok());
-                    return Ok(pick.map_or_else(|| Decision::Fallback(text, ids), Decision::Check));
+                    return Ok(pick.map_or(Decision::Fallback(text, ids), Decision::Check));
                 }
             }
         }
