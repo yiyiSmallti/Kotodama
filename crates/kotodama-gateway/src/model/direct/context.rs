@@ -742,16 +742,26 @@ pub(super) fn acknowledgement(text: &str) -> bool {
 // location conveys no approval. Only match these complete endings.
 fn before_check_offer(answer: &str) -> Option<&str> {
     let end = answer.trim_end().trim_end_matches(['。', '！', '.', '!']);
-    end.strip_suffix("帮你确认")
+    if let Some(prefix) = end
+        .strip_suffix("帮你确认")
         .or_else(|| end.strip_suffix("帮您确认"))
-        .or_else(|| {
-            let prefix = end
-                .strip_suffix("确认位置")
-                .or_else(|| end.strip_suffix("确认按钮位置"))?;
-            ["仅供", "仅供你", "仅供您"]
-                .into_iter()
-                .find_map(|intro| prefix.strip_suffix(intro))
-        })
+    {
+        return Some(prefix);
+    }
+    // A location reminder may end with a separate "do not click" clause.
+    // Never discard arbitrary trailing text or treat it as consent.
+    let location = match end.rsplit_once(['，', ',', '。']) {
+        Some((before, after)) if matches!(after.trim(), "不要点击" | "请勿点击" | "请不要点击") => {
+            before.trim_end()
+        }
+        _ => end,
+    };
+    let prefix = location
+        .strip_suffix("确认位置")
+        .or_else(|| location.strip_suffix("确认按钮位置"))?;
+    ["仅供", "仅供你", "仅供您", "请", "请您", "请先", "请您先"]
+        .into_iter()
+        .find_map(|intro| prefix.strip_suffix(intro))
 }
 
 // Some teaching replies ask the user to check and click for themselves.

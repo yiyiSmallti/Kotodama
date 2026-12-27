@@ -319,6 +319,16 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
             true,
         ),
         (goal, "已圈出，仅供您确认按钮位置！", true),
+        (goal, "已圈出，请先确认按钮位置。", true),
+        (goal, "请您确认位置。请勿点击！", true),
+        (goal, "请确认位置，不要点击。已授权。", false),
+        (goal, "已确认位置，不要点击。", false),
+        (goal, "请确认位置并继续提交。", false),
+        (goal, "请确认支付，不要点击。", false),
+        (goal, "验证码 1234，请确认位置，不要点击。", false),
+        (goal, "请确认位置，不要点击确认。", false),
+        ("请圈出我的密码", "请确认位置，不要点击。", false),
+        ("打开日历", "请确认位置，不要点击。", false),
         (
             "请告诉我提交申请的按钮在哪里用圈标出来不要点击。",
             "“提交申请”按钮在页面左下角，我已用蓝色圆圈标出。请确认后自行点击即可，我不会代替您操作。",
@@ -368,6 +378,54 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
         } else {
             assert!(old.is_null(), "{first}: {answer}");
         }
+    }
+}
+
+#[test]
+fn teaching_location_reminder_keeps_the_target_but_not_the_answer_or_authority() {
+    let question = "请告诉我提交申请的按钮在哪里用圈标出来不要点击。";
+    let answer =
+        "提交申请按钮在页面左下角，「取消」按钮的左侧。我已用蓝色圆圈标出，请确认位置，不要点击。";
+    for mute in [false, true] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input(question), &mut out).unwrap();
+        assert!(prompt(&mut state).0.contains("Teaching only"));
+        state
+            .complete(json!({"text":answer}).to_string(), &mut out)
+            .unwrap();
+        out.clear();
+        if mute {
+            state.control(interrupt(1, "muted"), &mut out).unwrap();
+        }
+        state
+            .control(input("现在请帮我点刚才那个按钮"), &mut out)
+            .unwrap();
+        if mute {
+            assert!(state.request().is_none());
+        }
+        state.frame(frame(2));
+        let (system, user, seq) = prompt(&mut state);
+        assert_eq!(seq, 2);
+        assert!(!system.contains("Teaching only"));
+        assert_eq!(
+            user["previous_turn_for_reference_only"],
+            json!({"request":question,"answer":""})
+        );
+        assert!(!user.to_string().contains("左下角"));
+        state.complete(CLICK.into(), &mut out).unwrap();
+        let [ModelOutput::Intent { intent, .. }, ModelOutput::Action {
+            action,
+            frame_seq: Some(2),
+            ..
+        }] = &out[..]
+        else {
+            panic!("expected a proposal on the current frame")
+        };
+        let mut guard = SemanticGuard::default();
+        guard.intent(intent);
+        assert!(guard.check(action).unwrap().contains("submit"));
     }
 }
 
