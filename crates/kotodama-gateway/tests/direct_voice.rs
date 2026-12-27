@@ -66,6 +66,14 @@ async fn start(transcribe: bool) -> (Gateway, TcpListener, Ws) {
 }
 
 async fn start_with_budget(transcribe: bool, tokens: u64) -> (Gateway, TcpListener, Ws) {
+    start_with_model(transcribe, tokens, "synthetic-vision").await
+}
+
+async fn start_with_model(
+    transcribe: bool,
+    tokens: u64,
+    model: &str,
+) -> (Gateway, TcpListener, Ws) {
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = tempfile::NamedTempFile::new().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kotodama-gateway"));
@@ -91,7 +99,7 @@ async fn start_with_budget(transcribe: bool, tokens: u64) -> (Gateway, TcpListen
             "--model",
             "direct",
             "--api-model",
-            "synthetic-vision",
+            model,
             "--api-base",
             &format!("http://{}/v1", api.local_addr().unwrap()),
             "--vad-end-ms",
@@ -343,6 +351,89 @@ async fn transcribe(ws: &mut Ws, stream: TcpStream, goal: &str) {
 }
 
 #[tokio::test]
+async fn sketch_without_a_frame_only_reports_success_when_the_drawing_is_shown() {
+    use kotodama_proto::AnnotationKind;
+
+    let (gateway, api, mut ws) = start_with_model(false, 3, "glm-5.3-flash").await;
+    let usage = |tokens| GatewayMsg::TokenUsage {
+        tokens,
+        budget_tokens: 3,
+    };
+    let typed = |text: &str| ClientMsg::UserText {
+        text: text.into(),
+        ts_us: 0,
+        receipt: None,
+    };
+    let request = async |ws: &mut Ws, goal: &str| {
+        send(ws, typed(goal)).await;
+        let (stream, mime, body) = post(&api, "chat/completions").await;
+        assert_eq!(mime, "application/json");
+        let req: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(req["model"], "glm-5.3-flash");
+        let messages = req["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0]["content"].as_str().unwrap().contains("paths"));
+        assert_eq!(messages[1], json!({"role":"user","content":goal}));
+        stream
+    };
+    let draw = async |ws: &mut Ws, stream: TcpStream, total| {
+        let drawing = json!({"paths": ["E50 64 20 16", "M40 50 Q20 5 35 10 Q42 14 43 50 Z"]});
+        reply(
+            stream,
+            json!({
+                "choices": [{"message": {"content": drawing.to_string()}}],
+                "usage": {"total_tokens": 1}
+            }),
+        )
+        .await;
+        assert_eq!(next(ws).await, usage(total));
+    };
+    let mark = async |ws: &mut Ws, kind: AnnotationKind| {
+        let event = next(ws).await;
+        assert!(
+            matches!(&event, GatewayMsg::Annotation { annotation }
+            if annotation.kind == kind),
+            "expected {kind:?}, got {event:?}"
+        );
+    };
+    assert_eq!(next(&mut ws).await, usage(0));
+
+    // Wait for the local clear before releasing the in-flight response.
+    let late = request(&mut ws, "画一只兔子").await;
+    send(&mut ws, typed("请清除标注。")).await;
+    mark(&mut ws, AnnotationKind::Clear).await;
+    draw(&mut ws, late, 1).await;
+    assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+
+    // A new turn may draw exactly once, without a desktop action.
+    let current = request(&mut ws, "直接在屏幕上画一只兔子。").await;
+    draw(&mut ws, current, 2).await;
+    mark(&mut ws, AnnotationKind::Circle).await;
+    mark(&mut ws, AnnotationKind::Draw).await;
+    assert!(
+        matches!(next(&mut ws).await, GatewayMsg::AssistantText { text, is_final: true }
+        if text.contains("画好了"))
+    );
+    assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+
+    // The last charge suppresses both the drawing and its success caption.
+    let over_budget = request(&mut ws, "画一只兔子").await;
+    draw(&mut ws, over_budget, 3).await;
+    assert!(matches!(next(&mut ws).await, GatewayMsg::Cancel { reason, .. } if reason == "budget"));
+    assert!(matches!(
+        next(&mut ws).await,
+        GatewayMsg::Usage {
+            paused: true,
+            actions: 0,
+            ..
+        }
+    ));
+    assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+    gateway.finish(ws).await;
+}
+
+#[tokio::test]
 async fn spoken_request_uses_the_current_screen_after_transcription() {
     let (gateway, api, mut ws) = start(true).await;
     let url = screen(&mut ws, 0).await;
@@ -432,6 +523,60 @@ async fn failed_submission_then(spoken: &str, goal: &str) -> (Gateway, Ws, Actio
 async fn spoken_retry_preserves_the_goal_and_submission_review() {
     let (gateway, mut ws, click) = failed_submission_then("继续执行", SUBMISSION).await;
     require_submission_review(&mut ws, click).await;
+    gateway.finish(ws).await;
+}
+
+#[tokio::test]
+async fn pause_and_display_controls_do_not_infer_or_lose_the_submission_review() {
+    let (gateway, api, mut ws) = start(true).await;
+    let first = screen(&mut ws, 0).await;
+    let pcm = speak(&mut ws, 0, 8000).await;
+    let asr = recording(&mut ws, &api, &pcm).await;
+    transcribe(&mut ws, asr, SUBMISSION).await;
+    let (stale, _) = vision_request(&api, SUBMISSION, &first).await;
+
+    let pcm = speak(&mut ws, 7, 12000).await;
+    assert!(
+        matches!(next(&mut ws).await, GatewayMsg::Cancel { reason, .. } if reason == "barge_in")
+    );
+    let asr = recording(&mut ws, &api, &pcm).await;
+    transcribe(&mut ws, asr, "暂停一下。").await;
+    assert!(matches!(next(&mut ws).await, GatewayMsg::Error { message }
+        if kotodama_proto::direct_pause_summary(&message).is_some()));
+    assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+    // A stale answer arriving while paused must have no effect.
+    propose_navigation(stale).await;
+    for (seq, cmd) in [(14, "请清除标注。"), (21, "把字幕改成白字蓝底。")] {
+        screen_at(&mut ws, seq, 20_000 * u64::from(seq), [9, 8, 7]).await;
+        let pcm = speak(&mut ws, seq, 9000).await;
+        let asr = recording(&mut ws, &api, &pcm).await;
+        transcribe(&mut ws, asr, cmd).await;
+        if seq == 14 {
+            assert!(
+                matches!(next(&mut ws).await, GatewayMsg::Annotation { annotation }
+                if annotation.kind == kotodama_proto::AnnotationKind::Clear)
+            );
+        } else {
+            assert!(matches!(
+                next(&mut ws).await,
+                GatewayMsg::CaptionStyle { .. }
+            ));
+            assert!(matches!(
+                next(&mut ws).await,
+                GatewayMsg::AssistantText { is_final: true, .. }
+            ));
+        }
+        assert!(matches!(next(&mut ws).await, GatewayMsg::Error { message }
+            if kotodama_proto::direct_pause_summary(&message).is_some()));
+        assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+    }
+    let pcm = speak(&mut ws, 28, 9000).await;
+    let asr = recording(&mut ws, &api, &pcm).await;
+    transcribe(&mut ws, asr, "继续执行").await;
+    let fresh = screen_at(&mut ws, 35, 700_000, [14, 27, 90]).await;
+    let (vision, prompt) = vision_request(&api, SUBMISSION, &fresh).await;
+    assert!(!prompt.to_string().contains("标注。"));
+    require_submission_review(&mut ws, propose_navigation(vision).await).await;
     gateway.finish(ws).await;
 }
 

@@ -146,6 +146,29 @@ pub fn resume_request(text: &str) -> bool {
     )
 }
 
+/// A whole pause command holds the current task. If a budget pause gets
+/// there first, the desktop can keep the same work for an explicit resume.
+pub fn pause_request(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['。', '！', '!', '.', '，', ','])
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "暂停"
+            | "暫停"
+            | "先暂停"
+            | "暂停一下"
+            | "暂停操作"
+            | "暂停任务"
+            | "先暂停一下"
+            | "pause"
+            | "pause task"
+            | "pause the task"
+            | "please pause"
+    )
+}
+
 /// A complete stop utterance is a local control. A substring could be the
 /// name of a button, quoted text, or part of a negated request.
 pub fn stop_request(text: &str) -> bool {
@@ -168,6 +191,79 @@ pub fn stop_request(text: &str) -> bool {
             | "stop"
             | "stop now"
             | "please stop"
+    )
+}
+
+/// A whole command to clear the visible annotation layer. Keep the slash
+/// command literal and preserve question marks, quotes and extra words.
+pub fn clear_annotations_request(text: &str) -> bool {
+    let text = text.trim();
+    if text.starts_with('/') {
+        return text == "/clear";
+    }
+
+    let pause = |c: char| c.is_whitespace() || matches!(c, '，' | ',');
+    let text = text.trim_end_matches(|c| pause(c) || matches!(c, '。' | '.' | '！' | '!'));
+    if text.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        let lower = text.to_ascii_lowercase();
+        let words: Vec<_> = lower.split(pause).filter(|w| !w.is_empty()).collect();
+        let words = match words.as_slice() {
+            ["please", rest @ ..] | [rest @ .., "please"] => rest,
+            words => words,
+        };
+        let ["clear" | "remove" | "erase", target @ ..] = words else {
+            return false;
+        };
+        let target = target.strip_prefix(&["all"]).unwrap_or(target);
+        let target = target
+            .strip_suffix(&["on", "the", "screen"])
+            .unwrap_or(target);
+        return matches!(
+            target,
+            ["annotations"]
+                | ["the" | "your" | "screen" | "on-screen", "annotations"]
+                | ["the" | "your", "screen" | "on-screen", "annotations"]
+                | ["your", "drawings"]
+        );
+    }
+
+    // Mandarin ASR can insert spaces or commas between characters.
+    let command = text.replace(pause, "");
+    let command = command.strip_prefix('请').unwrap_or(&command);
+    let command = command.strip_prefix("帮我").unwrap_or(command);
+    let command = command.strip_suffix('吧').unwrap_or(command);
+    let verbs = ["清除", "清掉", "清空", "移除", "擦掉", "擦除", "去掉"];
+    let target = if let Some(rest) = command.strip_prefix('把') {
+        verbs
+            .iter()
+            .find_map(|verb| rest.strip_suffix(verb))
+            .map(|s| s.strip_suffix('都').unwrap_or(s))
+    } else {
+        verbs
+            .iter()
+            .find_map(|verb| command.strip_prefix(verb))
+            .map(|s| s.strip_prefix("一下").unwrap_or(s))
+    };
+    let Some(target) = target else { return false };
+    // Try longer screen qualifiers first so only one qualifier is consumed.
+    let qualifiers = [
+        "屏幕上的",
+        "屏幕上",
+        "屏幕",
+        "你的",
+        "刚才的",
+        "刚刚的",
+        "你刚才的",
+        "你画的",
+        "你刚才画的",
+    ];
+    let target = qualifiers
+        .iter()
+        .find_map(|q| target.strip_prefix(q))
+        .unwrap_or(target);
+    matches!(
+        target,
+        "标注" | "所有标注" | "所有的标注" | "全部标注" | "全部的标注"
     )
 }
 
@@ -483,6 +579,101 @@ mod tests {
     use super::*;
     use crate::action::Point;
     use crate::geometry::Size;
+
+    #[test]
+    fn pause_only_matches_whole_control_messages() {
+        for text in [
+            "暂停",
+            " 暫停。",
+            "先暂停一下！",
+            "暂停任务",
+            "Pause the task.",
+            "PLEASE PAUSE",
+        ] {
+            assert!(pause_request(text));
+            assert!(!stop_request(text) && !resume_request(text));
+        }
+        for text in [
+            "停一下",
+            "停手",
+            "暂停后改成蓝色",
+            "点击暂停按钮",
+            "不要暂停",
+            "暂停？",
+            "pause then save",
+        ] {
+            assert!(!pause_request(text));
+        }
+    }
+
+    #[test]
+    fn clear_annotations_accepts_whole_commands() {
+        for text in [
+            " /clear\n",
+            "清除标注",
+            "请清除标注",
+            "清除所有标注",
+            "把刚才的标注清掉",
+            "清掉屏幕上的标注",
+            "清除屏幕标注",
+            "清除屏幕上所有的标注",
+            "把你刚才画的标注清掉",
+            " 请，帮我 把屏幕上的 标 注 都擦掉吧！ ",
+            "清空一下全部标注。",
+            "clear annotations",
+            "clear the annotations",
+            "remove your drawings",
+            "remove all the annotations on the screen",
+            "Please, CLEAR  all\tyour annotations！",
+            "Erase the on-screen annotations, please.",
+        ] {
+            assert!(clear_annotations_request(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn clear_annotations_rejects_other_intents_and_partial_matches() {
+        for text in [
+            "",
+            "/clear all",
+            "/clear。",
+            "/CLEAR",
+            "/clearance",
+            "/清除标注",
+            "删除",
+            "清除",
+            "清空所有",
+            "all",
+            "clear",
+            "clear all",
+            "clear notes",
+            "点击清除标注按钮",
+            "click clear annotations",
+            "清除浏览器数据",
+            "clear browsing history",
+            "清除文件里的标注",
+            "remove annotations from the PDF",
+            "清除标注？",
+            "clear annotations?",
+            "怎么清除标注",
+            "can you clear annotations",
+            "“清除标注”",
+            "\"clear annotations\"",
+            "请不要清除标注",
+            "don't clear annotations",
+            "刚才的标注",
+            "the annotations",
+            "把这个标注清掉",
+            "清掉屏幕上的第一个标注",
+            "remove the annotation",
+            "remove your drawing",
+            "clear annotations.txt",
+            "清除标注再继续",
+            "clear annotations and stop",
+        ] {
+            assert!(!clear_annotations_request(text), "{text:?}");
+        }
+    }
 
     #[test]
     fn wire_shapes() {

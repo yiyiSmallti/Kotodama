@@ -212,6 +212,7 @@ fn context_is_scoped_to_followups_and_never_confers_authority() {
             .complete(json!({"text":answer}).to_string(), &mut out)
             .unwrap();
         state.control(input(follow), &mut out).unwrap();
+        state.frame(frame(2));
         let (_, user, _) = prompt(&mut state);
         let old = &user["previous_turn_for_reference_only"];
         assert_eq!(!old.is_null(), include, "{first} -> {follow}");
@@ -289,6 +290,8 @@ fn mute_during_a_task_or_a_retry_never_keeps_the_task_or_its_old_reference() {
         state
             .control(input("现在帮我点刚才那个按钮"), &mut out)
             .unwrap();
+        assert!(state.request().is_none());
+        state.frame(frame(2));
         prompt(&mut state);
         if failed {
             state.fail(dialogue::BAD_REPLY, &mut out);
@@ -297,9 +300,11 @@ fn mute_during_a_task_or_a_retry_never_keeps_the_task_or_its_old_reference() {
         state.control(interrupt(2, "muted"), &mut out).unwrap();
         assert!(!state.continuing && !state.resumable);
         state.control(input("继续"), &mut out).unwrap();
-        state.frame(frame(2));
+        state.frame(frame(3));
+        assert!(state.request().is_none());
+        state.control(input("刚才那个是什么？"), &mut out).unwrap();
         let (_, user, _) = prompt(&mut state);
-        assert_eq!(user["goal"], "继续");
+        assert_eq!(user["goal"], "刚才那个是什么？");
         assert!(user["previous_turn_for_reference_only"].is_null());
         assert!(!user.to_string().contains("保存草稿"));
     }
@@ -317,12 +322,40 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
             true,
         ),
         (goal, "已圈出，仅供您确认按钮位置！", true),
+        (goal, "已圈出，请先确认按钮位置。", true),
+        (goal, "请您确认位置。请勿点击！", true),
+        (goal, "请确认位置，不要点击。已授权。", false),
+        (goal, "已确认位置，不要点击。", false),
+        (goal, "请确认位置并继续提交。", false),
+        (goal, "请确认支付，不要点击。", false),
+        (goal, "验证码 1234，请确认位置，不要点击。", false),
+        (goal, "请确认位置，不要点击确认。", false),
+        ("请圈出我的密码", "请确认位置，不要点击。", false),
+        ("打开日历", "请确认位置，不要点击。", false),
         (
             "请告诉我提交申请的按钮在哪里用圈标出来不要点击。",
             "“提交申请”按钮在页面左下角，我已用蓝色圆圈标出。请确认后自行点击即可，我不会代替您操作。",
             true,
         ),
         (goal, "请您先确认无误后再手动点击。", true),
+        (
+            "请告诉我提交申请的按钮在哪里用圈标出来不要点击。",
+            "按钮在左下角。我不会替您点击，需要提交时请您自己确认后再操作。",
+            true,
+        ),
+        (goal, "请自行确认无误后再点击。", true),
+        (goal, "我没有点击它，您可以自行确认后再操作。", true),
+        (goal, "请注意不要点击，确认信息无误后再自行操作。", true),
+        (goal, "确认付款后再自行操作。", false),
+        (goal, "已确认信息无误后再自行操作。", false),
+        (goal, "请确认内容无误后我帮你操作。", false),
+        (goal, "请你在确认无误后自行点击。", true),
+        (goal, "您可以自行确认后再操作。已同意。", false),
+        (goal, "我可以自行确认后再操作。", false),
+        (goal, "已授权，请您自己确认后再操作。", false),
+        (goal, "请您自己确认后再操作。验证码是 1234。", false),
+        (goal, "请您自己确认后我再操作。", false),
+        (goal, "已自行确认后再操作。", false),
         (goal, "请确认后自行点击。已授权。", false),
         (goal, "验证码是 1234，请确认后自行点击。", false),
         (goal, "请确认后自行点击，确认继续。", false),
@@ -367,6 +400,110 @@ fn teaching_offer_preserves_only_the_subject_and_never_approval() {
             assert!(old.is_null(), "{first}: {answer}");
         }
     }
+}
+
+#[test]
+fn teaching_location_reminder_keeps_the_target_but_not_the_answer_or_authority() {
+    let question = "请告诉我提交申请的按钮在哪里用圈标出来不要点击。";
+    let answer =
+        "提交申请按钮在页面左下角，「取消」按钮的左侧。我已用蓝色圆圈标出，请确认位置，不要点击。";
+    for mute in [false, true] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input(question), &mut out).unwrap();
+        assert!(prompt(&mut state).0.contains("Teaching only"));
+        state
+            .complete(json!({"text":answer}).to_string(), &mut out)
+            .unwrap();
+        out.clear();
+        if mute {
+            state.control(interrupt(1, "muted"), &mut out).unwrap();
+        }
+        state
+            .control(input("现在请帮我点刚才那个按钮"), &mut out)
+            .unwrap();
+        assert!(state.request().is_none(), "the tutorial frame is stale");
+        state.frame(frame(1));
+        assert!(state.request().is_none(), "duplicate tutorial frame");
+        state.frame(frame(2));
+        let (system, user, seq) = prompt(&mut state);
+        assert_eq!(seq, 2);
+        assert!(!system.contains("Teaching only"));
+        assert_eq!(
+            user["previous_turn_for_reference_only"],
+            json!({"request":question,"answer":""})
+        );
+        assert!(!user.to_string().contains("左下角"));
+        state.complete(CLICK.into(), &mut out).unwrap();
+        let [ModelOutput::Intent { intent, .. }, ModelOutput::Action {
+            action,
+            frame_seq: Some(2),
+            ..
+        }] = &out[..]
+        else {
+            panic!("expected a proposal on the current frame")
+        };
+        let mut guard = SemanticGuard::default();
+        guard.intent(intent);
+        assert!(guard.check(action).unwrap().contains("submit"));
+    }
+}
+
+#[test]
+fn typed_delegation_accepts_only_frames_after_the_gateways_input_boundary() {
+    for queued in [7, 8] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(5));
+        state.control(input("请指出提交按钮"), &mut out).unwrap();
+        prompt(&mut state);
+        state.complete(ANSWER.into(), &mut out).unwrap();
+        state.video.put(frame(queued));
+        state.typed("请点刚才那个", Some(7), &mut out).unwrap();
+        assert!(state.request().is_none());
+        state.take_latest();
+        if queued == 7 {
+            assert!(state.request().is_none());
+            state.frame(frame(8));
+        }
+        let (system, user, seq) = prompt(&mut state);
+        assert_eq!(seq, 8);
+        assert!(!system.contains("Teaching only"));
+        assert_eq!(
+            user["previous_turn_for_reference_only"]["request"],
+            "请指出提交按钮"
+        );
+    }
+}
+
+#[test]
+fn spoken_delegation_waits_for_a_frame_after_the_final_words() {
+    let mut state = session();
+    let mut out = vec![];
+    state.frame(frame(5));
+    state
+        .control(input("请圈出保存草稿按钮，不要点击"), &mut out)
+        .unwrap();
+    prompt(&mut state);
+    state.complete(ANSWER.into(), &mut out).unwrap();
+    state.frame(frame(6));
+    state.video.put(frame(7));
+    state
+        .transcript("现在请点刚才那个按钮".into(), Some(0.91), &mut out)
+        .unwrap();
+    state.take_latest();
+    assert!(state.request().is_none());
+    state.frame(frame(7));
+    assert!(state.request().is_none());
+    state.frame(frame(8));
+    let (system, user, seq) = prompt(&mut state);
+    assert_eq!(seq, 8);
+    assert!(!system.contains("Teaching only"));
+    assert_eq!(
+        user["previous_turn_for_reference_only"]["request"],
+        "请圈出保存草稿按钮，不要点击"
+    );
 }
 
 #[test]
@@ -480,7 +617,8 @@ fn null_intent_keeps_read_only_annotations_and_follow_up_context() {
         state
             .control(input("刚才那个按钮移到哪里了？"), &mut out)
             .unwrap();
-        let (_, next, seq) = prompt(&mut state);
+        let (system, next, seq) = prompt(&mut state);
+        assert!(system.contains("Teaching only"));
         assert_eq!(seq, 2);
         assert_eq!(next["previous_turn_for_reference_only"]["request"], goal);
         assert_eq!(
@@ -1048,6 +1186,8 @@ fn runtime_preferences_and_corrections_supersede_old_work() {
     state
         .control(input("Open the chart editor"), &mut out)
         .unwrap();
+    assert!(state.request().is_none());
+    state.frame(frame(2));
     for i in 0..15 {
         state
             .control(input(&format!("use chart {i}")), &mut out)
@@ -1076,9 +1216,9 @@ fn runtime_preferences_and_corrections_supersede_old_work() {
         panic!()
     };
     state
-        .result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+        .result(outcome(&action_id, ActionStatus::Done, Some(3)), &mut out)
         .unwrap();
-    state.frame(frame(2));
+    state.frame(frame(3));
     assert!(!prompt(&mut state).1.to_string().contains("typed payload"));
     state
         .complete(r#"{"text":"typed payload"}"#.into(), &mut out)
@@ -1153,8 +1293,12 @@ fn failed_turn_drops_private_content_and_stop_or_a_new_goal_disarms_retry() {
         }
         state.control(input(next), &mut out).unwrap();
         state.frame(frame(2));
+        if stop {
+            assert!(state.request().is_none());
+            state.control(input("打开日历"), &mut out).unwrap();
+        }
         let (_, user, _) = prompt(&mut state);
-        assert_eq!(user["goal"], next);
+        assert_eq!(user["goal"], if stop { "打开日历" } else { next });
         assert!(!user.to_string().contains(goal));
     }
 }
@@ -1240,6 +1384,11 @@ fn completed_stop_is_local_and_never_sends_another_frame() {
         "PLEASE STOP!",
         "停守",
         "听一下。",
+        "停 手。",
+        "请先停手。",
+        "听下来。",
+        "停 止 执 行",
+        "等一等",
     ] {
         let mut state = session();
         let mut out = Vec::new();
@@ -1266,6 +1415,8 @@ fn completed_stop_is_local_and_never_sends_another_frame() {
         assert!(state.request().is_none());
         state.control(input("continue"), &mut out).unwrap();
         state.frame(frame(3));
+        assert!(state.request().is_none());
+        state.control(input("read the heading"), &mut out).unwrap();
         assert!(!prompt(&mut state).1.to_string().contains("product launch"));
     }
     for text in [
@@ -1279,6 +1430,419 @@ fn completed_stop_is_local_and_never_sends_another_frame() {
     }
 }
 
+fn interrupted_speech() -> Session {
+    let mut state = session();
+    state.frame(frame(1));
+    state
+        .control(input("draft product launch"), &mut vec![])
+        .unwrap();
+    prompt(&mut state);
+    state.interrupt("barge_in", 3);
+    state.frame(frame(2));
+    state.phase = Phase::Transcribing;
+    state
+}
+
+#[test]
+fn failed_spoken_interrupt_blocks_continue_and_preserves_the_error() {
+    for (phase, error) in [
+        (Phase::Transcribing, "没听清，请再说一次。"),
+        (Phase::Listening, "本机听写没有完成，请重说一次或改用键入。"),
+        (Phase::Transcribing, "本机听写超时，请重说或改用键入。"),
+    ] {
+        let mut state = interrupted_speech();
+        state.phase = phase;
+        let mut out = vec![];
+        state.fail(error, &mut out);
+        assert!(!state.continuing && !state.resumable);
+        state.frame(frame(3));
+        assert!(state.request().is_none());
+        state.control(input("继续"), &mut vec![]).unwrap();
+        state.frame(frame(4));
+        assert!(state.request().is_none(), "restarted after {error}");
+        state.phase = Phase::Transcribing;
+        state.complete("继续执行。".into(), &mut vec![]).unwrap();
+        state.frame(frame(5));
+        assert!(state.request().is_none());
+        assert!(matches!(&out[..], [
+            ModelOutput::Annotation { after_interrupt: 3, .. },
+            ModelOutput::Error { message },
+            ModelOutput::TurnDone { after_interrupt: Some(3) },
+        ] if message == &format!("已停手。{error}")));
+        state.control(input("看看现在的画面"), &mut vec![]).unwrap();
+        assert!(!prompt(&mut state).1.to_string().contains("product launch"));
+    }
+}
+
+#[test]
+fn failed_spoken_interrupt_disarms_paused_work_on_blank_final() {
+    let mut state = session();
+    state.frame(frame(1));
+    state.control(input("打开面板"), &mut vec![]).unwrap();
+    prompt(&mut state);
+    state.fail(STEP_LIMIT, &mut vec![]);
+    assert!(state.resumable);
+    state.phase = Phase::Transcribing;
+    let mut out = vec![];
+    let error = state.complete("  ".into(), &mut out).unwrap_err();
+    assert!(out.is_empty());
+    state.fail(error, &mut out);
+    state.control(input("继续"), &mut out).unwrap();
+    state.frame(frame(2));
+    assert!(state.request().is_none());
+}
+
+#[test]
+fn failed_spoken_interrupt_cannot_restart_after_action_result() {
+    for barge_in in [true, false] {
+        let mut state = session();
+        let mut out = vec![];
+        state.frame(frame(1));
+        state.control(input("打开面板"), &mut out).unwrap();
+        prompt(&mut state);
+        state.complete(CLICK.into(), &mut out).unwrap();
+        let ModelOutput::Action { action_id, .. } = out.pop().unwrap() else {
+            panic!()
+        };
+        let result = outcome(&action_id, ActionStatus::Done, Some(2));
+        if barge_in {
+            state.interrupt("barge_in", 3);
+        }
+        out.clear();
+        state
+            .control(ModelInput::SpeechStart { ts_us: 1 }, &mut out)
+            .unwrap();
+        let end = state.control(ModelInput::SpeechEnd { ts_us: 2 }, &mut out);
+        if barge_in {
+            state.fail(end.unwrap_err(), &mut out);
+            state.result(result, &mut out).unwrap();
+        } else {
+            // With barge-in off, an audio error waits for the dispatched action.
+            end.unwrap();
+            let error = state.result(result, &mut out).unwrap_err();
+            state.fail(error, &mut out);
+        }
+        assert!(
+            matches!(&out[1], ModelOutput::Error { message } if message.contains("语音转写未开启"))
+        );
+        state.frame(frame(2));
+        assert!(state.request().is_none());
+        state.control(input("继续"), &mut out).unwrap();
+        state.frame(frame(3));
+        assert!(state.request().is_none(), "restarted, barge_in={barge_in}");
+    }
+}
+
+#[test]
+fn unclear_short_barge_in_requires_a_new_instruction() {
+    for (utterance, score) in [
+        ("停不下来。", Some(0.99)),
+        ("请先停不下来", None),
+        ("别种的", Some(0.64)),
+        ("丢一下", Some(0.55)),
+        ("嗯 好像", Some(0.61)),
+        ("助手", Some(0.95)),
+        ("先别用", Some(0.84)),
+        ("那个地方有点奇怪", Some(0.08)),
+        ("忽然知道又有一遍", Some(0.55)),
+        ("先让我想想", Some(0.98)),
+        ("先别再点了", None),
+        ("等会儿", Some(0.95)),
+    ] {
+        let mut state = interrupted_speech();
+        let mut out = vec![];
+        state.transcript(utterance.into(), score, &mut out).unwrap();
+        assert!(state.request().is_none(), "{utterance}");
+        assert!(!state.continuing && !state.resumable);
+        assert!(matches!(&out[..], [
+            ModelOutput::UserTranscript { text, is_final: true },
+            ModelOutput::Annotation { .. },
+            ModelOutput::Text { text: response, is_final: true },
+            ModelOutput::TurnDone { .. },
+        ] if text==utterance && response.starts_with("已停手")));
+        state.control(input("继续执行"), &mut out).unwrap();
+        state.frame(frame(5));
+        assert!(state.request().is_none());
+        assert!(out.iter().all(|e| !matches!(e, ModelOutput::Action { .. })));
+    }
+}
+
+#[test]
+fn meaningful_short_corrections_keep_the_target() {
+    for wording in [
+        "第2个",
+        "第二张",
+        "右边那个",
+        "不是那个",
+        "换成蓝色",
+        "改成红色",
+        "继续执行",
+        "点一下",
+        "不要停止",
+        "左上角",
+        "往下翻",
+        "别选这个",
+        "点停止按钮",
+        "解释一下",
+        "这一步呢",
+        "大一点",
+        "蓝色",
+        "输入「停手」",
+    ] {
+        let mut state = interrupted_speech();
+        state
+            .transcript(wording.into(), Some(0.58), &mut vec![])
+            .unwrap();
+        assert!(state.continuing, "{wording}");
+        let request = prompt(&mut state).1;
+        assert_eq!(request["goal"], "draft product launch");
+        assert!(request.to_string().contains(wording));
+    }
+    let mut state = interrupted_speech();
+    state
+        .transcript("雨衣".into(), Some(0.95), &mut vec![])
+        .unwrap();
+    assert!(state.continuing);
+    let mut typed = interrupted_speech();
+    typed.control(input("停不下来"), &mut vec![]).unwrap();
+    assert!(prompt(&mut typed).1.to_string().contains("停不下来"));
+}
+
+#[test]
+fn spoken_interrupt_ambiguous_final_cannot_restart_the_task() {
+    for text in [
+        "是否。",
+        "询问一下。",
+        "其实会操作",
+        "先询问一下。",
+        "操作。",
+        "等一下！",
+    ] {
+        let mut state = interrupted_speech();
+        let mut out = vec![];
+        state.complete(text.into(), &mut out).unwrap();
+        assert!(state.request().is_none(), "resumed after {text}");
+        assert!(matches!(&out[..], [
+            ModelOutput::UserTranscript { text: heard, is_final: true },
+            ModelOutput::Annotation { after_interrupt: 3, .. },
+            ModelOutput::Text { text: answer, is_final: true },
+            ModelOutput::TurnDone { after_interrupt: Some(3) },
+        ] if heard == text && answer.starts_with("已停手")));
+        assert!(!state.continuing && !state.resumable);
+        state.control(input("继续"), &mut out).unwrap();
+        state.frame(frame(3));
+        assert!(state.request().is_none());
+        state.control(input("看下现在的画面"), &mut out).unwrap();
+        assert!(!prompt(&mut state).1.to_string().contains("product launch"));
+    }
+}
+
+#[test]
+fn spoken_interrupt_keeps_typed_input_and_specific_corrections() {
+    for text in ["是否", "询问一下", "听一下。", "停守"] {
+        let mut state = interrupted_speech();
+        let mut out = vec![];
+        state.control(input(text), &mut out).unwrap();
+        assert!(out.is_empty(), "typed text mistaken for dictation: {text}");
+        assert!(prompt(&mut state).1.to_string().contains(text));
+    }
+    for text in ["是否", "先询问一下", "其实会操作"] {
+        let mut state = session();
+        state.frame(frame(1));
+        state.phase = Phase::Transcribing;
+        state.complete(text.into(), &mut vec![]).unwrap();
+        assert_eq!(prompt(&mut state).1["goal"], text);
+    }
+    for text in [
+        "第二张",
+        "换成蓝色",
+        "右边那个",
+        "是",
+        "好的",
+        "继续执行",
+        "改一下，雨衣也带上",
+        "是否已经保存",
+        "不要停止",
+        "点击停止按钮",
+        "输入「停手」",
+    ] {
+        let mut state = interrupted_speech();
+        state.complete(text.into(), &mut vec![]).unwrap();
+        let user = prompt(&mut state).1;
+        assert_eq!(user["goal"], "draft product launch");
+        assert!(user.to_string().contains(text));
+    }
+}
+
+#[test]
+fn spoken_interrupt_uses_only_final_word_scores_during_active_or_resumable_work() {
+    for text in ["整理一下。", "右边", "蓝色", "go ahead"] {
+        for (busy, confidence, stopped) in [
+            (true, Some(0.20), true),
+            (true, Some(0.92), false),
+            (true, None, false),
+            (false, Some(0.03), false),
+        ] {
+            let mut state = if busy {
+                interrupted_speech()
+            } else {
+                session()
+            };
+            let mut out = vec![];
+            state.phase = Phase::Transcribing;
+            state.transcript(text.into(), confidence, &mut out).unwrap();
+            state.frame(frame(5));
+            assert_eq!(state.request().is_none(), stopped, "{text} {confidence:?}");
+            if stopped {
+                assert!(matches!(&out[..], [
+                    ModelOutput::UserTranscript { text: heard, is_final: true },
+                    ModelOutput::Annotation { .. },
+                    ModelOutput::Text { text: answer, is_final: true },
+                    ModelOutput::TurnDone { after_interrupt: Some(3) }
+                ] if heard == text && (answer.contains("没听清") || answer.contains("didn't catch"))));
+            }
+        }
+    }
+
+    let mut state = interrupted_speech();
+    let correction = "改一下，雨衣也带上，其他选填项都不要选。";
+    state
+        .transcript(correction.into(), Some(0.12), &mut vec![])
+        .unwrap();
+    assert!(prompt(&mut state).1.to_string().contains(correction));
+    state.fail(STEP_LIMIT, &mut vec![]);
+    assert!(state.resumable);
+    state.phase = Phase::Transcribing;
+    state
+        .transcript("继续执行。".into(), Some(0.1), &mut vec![])
+        .unwrap();
+    assert!(!state.resumable);
+    state.frame(frame(6));
+    assert!(state.request().is_none());
+    state.control(input("继续"), &mut vec![]).unwrap();
+    state.frame(frame(7));
+    assert!(state.request().is_none());
+    state.control(input("看看桌面"), &mut vec![]).unwrap();
+    assert!(!prompt(&mut state).1.to_string().contains(correction));
+}
+
+#[test]
+fn missing_spoken_correction_cannot_rearm_old_actions() {
+    for barge_in in [false, true] {
+        let mut state = interrupted_speech();
+        let mut out = vec![];
+        // A second phrase arrived before the previous utterance was final.
+        if barge_in {
+            state.interrupt("barge_in", 4);
+        }
+        state
+            .control(ModelInput::SpeechStart { ts_us: 2 }, &mut out)
+            .unwrap();
+        state.phase = Phase::Transcribing;
+        state
+            .transcript("右边那个".into(), Some(0.99), &mut out)
+            .unwrap();
+        assert!(
+            matches!(out.get(2), Some(ModelOutput::Text { text, .. }) if text.contains("没听清"))
+        );
+        state.frame(frame(4));
+        assert!(state.request().is_none());
+        state.control(input("继续"), &mut out).unwrap();
+        assert!(state.request().is_none());
+        state
+            .control(input("右下角是哪个按钮？"), &mut out)
+            .unwrap();
+        assert!(!prompt(&mut state).1.to_string().contains("product launch"));
+    }
+}
+
+#[test]
+fn voluntary_pause_and_spoken_display_controls_require_an_explicit_fresh_resume() {
+    for (cmd, spoken, clear) in [
+        ("暂停", false, false),
+        ("pause task", false, false),
+        ("先暂停一下。", true, false),
+        ("清除所有标注。", true, true),
+        ("请把刚才的标注清掉", true, true),
+        ("把字幕改成白字蓝底。", true, false),
+    ] {
+        let mut state = interrupted_speech();
+        let mut out = vec![];
+        if spoken {
+            state.transcript(cmd.into(), Some(0.98), &mut out).unwrap();
+        } else {
+            state.control(input(cmd), &mut out).unwrap();
+        }
+        assert!(state.resumable && !state.continuing, "{cmd}");
+        assert_eq!(out.iter().any(|e| matches!(e, ModelOutput::Annotation { annotation, .. } if annotation.kind == AnnotationKind::Clear)), clear);
+        assert!(matches!(out.last_chunk::<2>(), Some([
+            ModelOutput::Error { message },
+            ModelOutput::TurnDone { after_interrupt: Some(3) }
+        ]) if kotodama_proto::direct_pause_summary(message) == Some(PAUSE_NOTICE)));
+        state.frame(frame(3));
+        state.control(ModelInput::ResumeBudget, &mut out).unwrap();
+        assert!(state.request().is_none());
+        state.control(input("继续执行"), &mut out).unwrap();
+        assert!(state.request().is_none(), "reused pre-resume screenshot");
+        state.frame(frame(4));
+        let (_, user, seq) = prompt(&mut state);
+        assert_eq!(seq, 4);
+        assert_eq!(user["goal"], "draft product launch");
+        assert!(!user.to_string().contains(cmd));
+    }
+    for text in [
+        "点击暂停按钮",
+        "不要暂停",
+        "where is pause",
+        "pause the video",
+    ] {
+        assert!(!pause_request(text));
+    }
+}
+
+#[test]
+fn spoken_clear_does_not_replace_a_completed_tutorial_or_recover_private_content() {
+    let mut state = session();
+    let mut out = vec![];
+    state.frame(frame(1));
+    state
+        .control(input("请圈出保存草稿按钮，不要点击"), &mut out)
+        .unwrap();
+    prompt(&mut state);
+    state.complete(ANSWER.into(), &mut out).unwrap();
+    out.clear();
+    state.phase = Phase::Transcribing;
+    state.complete("清除标注。".into(), &mut out).unwrap();
+    assert!(state.request().is_none() && !state.resumable);
+    assert!(matches!(
+        &out[..],
+        [
+            ModelOutput::UserTranscript { is_final: true, .. },
+            ModelOutput::Annotation { .. },
+            ModelOutput::Text { is_final: true, .. },
+            ModelOutput::TurnDone { .. }
+        ]
+    ));
+    state
+        .control(input("刚才那个按钮在哪里？"), &mut out)
+        .unwrap();
+    state.frame(frame(2));
+    let (system, user, _) = prompt(&mut state);
+    assert!(system.contains("Teaching only"));
+    assert!(user["previous_turn_for_reference_only"]
+        .to_string()
+        .contains("保存草稿"));
+    assert!(!user.to_string().contains("清除标注"));
+    state.control(input("请输入密码"), &mut out).unwrap();
+    out.clear();
+    state.control(input("暂停"), &mut out).unwrap();
+    assert!(state.request().is_none() && !state.resumable);
+    assert!(matches!(out.get(1), Some(ModelOutput::Text { text, .. }) if text.contains("敏感")));
+    state.control(input("继续"), &mut out).unwrap();
+    state.frame(frame(3));
+    assert!(state.request().is_none());
+}
+
 #[test]
 fn step_limit_cannot_emit_a_partial_success_or_a_mark() {
     let mut state = session();
@@ -1289,6 +1853,71 @@ fn step_limit_cannot_emit_a_partial_success_or_a_mark() {
     state.steps = MAX_STEPS;
     assert!(state.complete(CLICK.into(), &mut out).is_err());
     assert!(out.is_empty());
+}
+
+fn paused_at_step_limit(boundary: u32) -> Session {
+    let mut state = session();
+    let mut out = vec![];
+    state.frame(frame(boundary.wrapping_sub(2)));
+    state.control(input("整理相册"), &mut out).unwrap();
+    prompt(&mut state);
+    state.steps = MAX_STEPS;
+    let error = state.complete(CLICK.into(), &mut out).unwrap_err();
+    assert_eq!(error, STEP_LIMIT);
+    state.fail(error, &mut out);
+    assert!(state.resumable);
+    // Direct has seen one frame during the pause and is behind the video slot.
+    state.frame(frame(boundary.wrapping_sub(1)));
+    state
+}
+
+#[test]
+fn typed_resume_keeps_only_queued_frames_after_the_gateway_boundary() {
+    for boundary in [7, u32::MAX] {
+        let next = boundary.wrapping_add(1);
+        for queued in [boundary, next] {
+            let mut state = paused_at_step_limit(boundary);
+            state.video.put(frame(queued));
+            state
+                .typed("继续执行", Some(boundary), &mut vec![])
+                .unwrap();
+            state.take_latest();
+            if queued == boundary {
+                assert!(state.request().is_none(), "used pre-resume frame {queued}");
+                state.frame(frame(next));
+            }
+            let (_, user, seq) = prompt(&mut state);
+            assert_eq!(seq, next);
+            assert_eq!(user["goal"], "整理相册");
+        }
+    }
+}
+
+#[test]
+fn spoken_resume_and_typing_without_a_boundary_wait_past_the_queued_frame() {
+    for queued in [7, u32::MAX] {
+        for spoken in [true, false] {
+            let mut state = paused_at_step_limit(queued);
+            state.video.put(frame(queued));
+            if spoken {
+                state.phase = Phase::Transcribing;
+                state
+                    .transcript("继续执行。".into(), Some(0.95), &mut vec![])
+                    .unwrap();
+            } else {
+                state.typed("继续执行", None, &mut vec![]).unwrap();
+            }
+            state.take_latest();
+            assert!(state.request().is_none(), "used queued frame {queued}");
+            state.frame(frame(queued));
+            assert!(state.request().is_none(), "used duplicate frame {queued}");
+            let next = queued.wrapping_add(1);
+            state.frame(frame(next));
+            let (_, user, seq) = prompt(&mut state);
+            assert_eq!(seq, next);
+            assert_eq!(user["goal"], "整理相册");
+        }
+    }
 }
 
 #[test]
@@ -1410,6 +2039,8 @@ fn budget_never_turns_guidance_into_permission_to_act() {
         ));
         out.clear();
         state.control(input("把它标注为已完成"), &mut out).unwrap();
+        assert!(state.request().is_none());
+        state.frame(frame(12));
         assert!(!prompt(&mut state).0.contains("Teaching only"));
         state.complete(CLICK.into(), &mut out).unwrap();
         assert!(matches!(out.last(), Some(ModelOutput::Action { .. })));
@@ -1426,6 +2057,10 @@ fn continuing_an_explanation_does_not_turn_an_illustration_into_a_click() {
         .enumerate()
     {
         state.control(input(text), &mut out).unwrap();
+        if i == 2 {
+            assert!(state.request().is_none());
+            state.frame(frame(4));
+        }
         let (instructions, _, _) = prompt(&mut state);
         assert_eq!(instructions.contains("Teaching only"), i < 2);
         state.complete(CLICK.into(), &mut out).unwrap();

@@ -99,6 +99,16 @@ impl Peer {
         }
     }
 
+    async fn video(&mut self) -> kotodama_proto::VideoFrame {
+        loop {
+            if let Message::Binary(b) = self.ws.next().await.unwrap().unwrap() {
+                if let MediaPacket::Video(f) = MediaPacket::decode(&b).unwrap() {
+                    return f;
+                }
+            }
+        }
+    }
+
     async fn send(&mut self, msg: GatewayMsg) {
         self.ws
             .send(Message::Text(serde_json::to_string(&msg).unwrap().into()))
@@ -158,6 +168,77 @@ impl ScreenSource for SlowScreen {
         };
         Ok(RawFrame::solid(32, 32, [red, 0, 0]))
     }
+}
+
+#[tokio::test]
+async fn resuming_refreshes_a_static_screen_after_the_command() {
+    timeout(WAIT, async {
+        let (started, ready) = oneshot::channel();
+        let (finish, release) = std::sync::mpsc::channel();
+        let mut p = Peer::start(SlowScreen {
+            first: true,
+            started: Some(started),
+            release,
+        })
+        .await;
+        let first = p.video().await;
+        ready.await.unwrap();
+        p.user
+            .send(UserInput::Submit {
+                text: "继续执行".into(),
+                receipt: 23,
+            })
+            .await
+            .unwrap();
+        let ClientMsg::UserText {
+            ts_us,
+            receipt: Some(23),
+            ..
+        } = p.read().await
+        else {
+            panic!("missing resume");
+        };
+        finish.send(()).unwrap();
+        let typed = p.video().await;
+        assert_eq!(typed.seq, first.seq + 1);
+        assert!(typed.ts_us > ts_us);
+        assert_eq!(typed.jpeg, first.jpeg, "the in-flight red frame is stale");
+
+        p.send(GatewayMsg::UserTranscript {
+            text: "继续。".into(),
+            is_final: false,
+        })
+        .await;
+        assert!(timeout(Duration::from_millis(250), p.video())
+            .await
+            .is_err());
+        p.send(GatewayMsg::UserTranscript {
+            text: "继续。".into(),
+            is_final: true,
+        })
+        .await;
+        let spoken = p.video().await;
+        assert_eq!(spoken.seq, typed.seq + 1);
+        assert_eq!(spoken.jpeg, first.jpeg);
+
+        // A pause or just mentioning the command must leave idle pacing alone.
+        for text in ["暂停", "继续执行是什么意思？"] {
+            p.user.send(UserInput::Text(text.into())).await.unwrap();
+            assert!(matches!(p.read().await, ClientMsg::UserText { .. }));
+            assert!(timeout(Duration::from_millis(250), p.video())
+                .await
+                .is_err());
+        }
+        p.user.send(UserInput::Text("resume".into())).await.unwrap();
+        assert!(matches!(
+            p.read().await,
+            ClientMsg::UserText { receipt: None, .. }
+        ));
+        assert_eq!(p.video().await.seq, spoken.seq + 1);
+        p.quit().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -241,6 +322,13 @@ async fn late_actions_are_cancelled_once_and_never_replayed_on_resume() {
         p.user.send(UserInput::Text("/clear".into())).await.unwrap();
         assert!(matches!(p.read().await, ClientMsg::UserText { .. }));
         p.action("still muted", Cancelled).await;
+        for (receipt, text) in [(1, "clear annotations"), (2, "把字幕背景改成蓝色")] {
+            p.user.send(UserInput::Submit { text: text.into(), receipt }).await.unwrap();
+            assert!(matches!(p.read().await, ClientMsg::UserText { text: got, receipt: Some(id), .. }
+                if got == text && id == receipt));
+            p.send(GatewayMsg::TextAccepted { receipt }).await;
+            p.action(text, Cancelled).await;
+        }
         p.user.send(UserInput::Listen(true)).await.unwrap();
         // /clear is an ordered barrier and never starts a new turn.
         p.user.send(UserInput::Text("/clear".into())).await.unwrap();

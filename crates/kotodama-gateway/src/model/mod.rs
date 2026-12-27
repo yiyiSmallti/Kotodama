@@ -19,6 +19,12 @@ use tokio::sync::mpsc;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelIn {
     Control(ModelInput),
+    /// Typed input for the in-process direct backend. Keep the boundary
+    /// observed on the client stream even if video overtakes the FIFO.
+    DirectText {
+        text: String,
+        last_frame_seq: Option<u32>,
+    },
     /// Internal acknowledgement for a billed direct request that would
     /// immediately lead to another request without a desktop action.
     ContinueDecision(u64),
@@ -34,6 +40,13 @@ pub enum ModelEvent {
     CheckBudget {
         revision: u64,
         after_interrupt: u64,
+    },
+    /// All strokes of one standalone drawing and its completion message
+    /// share a single admission decision. This is not a wire-protocol variant.
+    DirectSketch {
+        after_interrupt: u64,
+        annotations: Vec<kotodama_proto::Annotation>,
+        english: bool,
     },
     /// Error text has no epoch in protocol v1. Keep it for the direct backend.
     DirectError {

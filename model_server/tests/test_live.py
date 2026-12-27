@@ -136,6 +136,149 @@ def test_stream_uses_agreement_and_only_final_enters_task():
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("text", [
+    "停", "停手。", "请停一下！", "停止操作", "别动了", "停守", "听手", "听一下", "聽一下",
+    "STOP!", "Please stop.", "Stop now", "stop, please", "stop the task",
+])
+def test_final_spoken_stop_clears_paused_work_without_inference(text):
+    async def go():
+        a = agent(lambda _: text, None, stream_speech=False)
+        a._paused = bridge.TaskState("old goal")
+        await show(a, 1, "red")
+        await a.on_speech_start(0)
+        await audio(a)
+        await a.on_speech_end(1)
+        await a._turn
+        assert a.ws.messages("user_transcript") == [dict(type="user_transcript", text=text, is_final=True)]
+        assert len(a.ws.messages("text")) == len(a.ws.messages("turn_done")) == 1
+        assert a.ws.messages("text")[0]["text"] == "已停手。"
+        assert a._paused is a._resume is None
+        await a.on_text("/resume")
+        await a._turn
+        assert "No paused task" in a.ws.messages("text")[-1]["text"]
+        assert not a.ws.messages("action") and not a.ws.messages("error")
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("source,text", [
+    ("idle", "是否"), ("idle", "询问一下"), ("idle", "先询问一下"), ("idle", "其实会操作"),
+    ("idle", "操作"), ("idle", "手"), ("idle", "等一下"), ("idle", "先等一下"),
+    ("idle", "先别动"), ("idle", "别动"), ("idle", "停一停"), ("idle", "别点了"),
+    ("typed", "停止操作"), ("typed", "stop"), ("typed", "是否"),
+    ("typed", "别动了"), ("typed", "先等一下"), ("typed", "手"),
+    ("spoken", "改点第二个"), ("spoken", "停止按钮旁边那个"), ("spoken", "先询问一下用户"),
+    ("spoken", "别动这个"), ("spoken", "操作第二个"), ("spoken", "“手”"), ("spoken", "先停一停"),
+    ("spoken", "不要停止"), ("spoken", "don't stop"), ("spoken", "“停手”"), ("spoken", '"stop"'),
+    ("spoken", "听一下录音"), ("spoken", "click the stop button"),
+])
+def test_only_whole_spoken_stops_or_ambiguous_interruptions_are_local(source, text):
+    async def go():
+        prompts = []
+
+        async def brain(images, prompt):
+            prompts.append(prompt)
+            if len(prompts) == 1 and source != "idle":
+                await asyncio.Event().wait()
+            return Reply("ok")
+
+        words = iter(["停", text])
+        a = agent(lambda _: next(words), brain)
+        await show(a, 1, "red")
+        if source != "idle":
+            await a.on_text("Export Q4")
+            await wait_for(lambda: prompts)
+        reason = "new_user_text" if source == "typed" else "barge_in"
+        await a._dispatch_json(dict(type="interrupt", reason=reason, interrupt_id=1))
+        if source == "typed":
+            await a.on_text(text)
+        else:
+            await a.on_speech_start(0)
+            await audio(a)  # A partial "停" must not discard a later correction.
+            await a.on_speech_end(1)
+        await asyncio.wait_for(a._turn, 2)
+        assert len(prompts) == (1 if source == "idle" else 2)
+        assert f": {text}\n" in prompts[-1] and ("Export Q4" in prompts[-1]) == (source != "idle")
+        assert not a.ws.messages("error")
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("prefix", [None, COMMAND])
+@pytest.mark.parametrize("text,clarify", [
+    ("停止操作", False), ("STOP", False), ("听手", False), ("别动了", False),
+    ("等一下", False), ("先等一下", False), ("先别动", False), ("别动", False), ("停一停", False), ("别点了", False),
+    ("是否？", True), ("询问一下", True), ("先询问一下", True), ("其实会操作", True), ("操作", True), ("手", True),
+])
+def test_final_stop_or_unclear_barge_in_drops_pending_action(prefix, text, clarify):
+    async def go():
+        calls = []
+
+        async def brain(images, prompt):
+            calls.append((images[0][0], prompt))
+            if len(calls) == 1:
+                return Reply(calls=[Call("key", {"keys": ["Return"]})])
+            return MOVE if images[0][0] == "preview" else Reply("ok")
+
+        # Even two matching pointer hypotheses can't authorize input during a correction.
+        words = iter([prefix or text, prefix or text, text])
+        a = agent(lambda _: next(words), brain, early_move=True)
+        await show(a, 1, "red")
+        await a.on_text("Export Q4")
+        await wait_for(lambda: a.ws.messages("action"))
+        old, = a.ws.messages("action")
+        await a._dispatch_json(dict(type="interrupt", reason="barge_in", interrupt_id=7))
+        await a.on_speech_start(0)
+        await audio(a)
+        await audio(a)
+        await a._listening.preview
+        assert a._resume is a.state and not a.ws.messages("turn_done")
+        assert a.ws.messages("action") == [old]
+        await a.on_speech_end(1)
+        await a._turn
+        assert a._resume is a._paused is a._cut_short is None
+        assert not a.state.goal and not a._results and not a.reflexes.armed
+        assert not a._action_intent and not a.tried.has_uncertain_action
+        assert a.ws.messages("user_transcript")[-1] == dict(type="user_transcript", text=text, is_final=True)
+        assert a.ws.messages("turn_done") == [dict(type="turn_done", after_interrupt=7)]
+        reply, = a.ws.messages("text")
+        assert reply["text"] == ("已停手。没听清新指令，请再说一次。" if clarify else "已停手。")
+        await a.on_action_result(dict(action_id=old["action_id"], status="done"))
+        await show(a, 2, "blue")
+        await a.on_text("Open calendar")
+        await a._turn
+        assert [kind for kind, _ in calls] == ["screen", "preview", "screen"]
+        assert "Export Q4" not in calls[-1][1] and "Open calendar" in calls[-1][1]
+        assert a.ws.messages("action") == [old] and not a.ws.messages("error")
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("text", ["停一下", "是否"])
+def test_spoken_stop_discards_interrupted_workspace_request(text):
+    async def go():
+        a = agent(lambda _: text, None, stream_speech=False)
+        a.workspace_tools = {"ls"}
+
+        async def work(goal, history):
+            await a.workspace_call("ls", {})
+
+        a.work = work
+        await a.on_text("List the files")
+        await wait_for(lambda: a._workspace_waiters)
+        request, = a.ws.messages("workspace_call")
+        await a._dispatch_json(dict(type="interrupt", reason="barge_in", interrupt_id=3))
+        await a.on_speech_start(0)
+        await a.on_speech_end(1)
+        await asyncio.wait_for(a._turn, 1)
+        assert not a._workspace_waiters and a._resume is a._paused is None
+        await a._dispatch_json(dict(type="workspace_result", req_id=request["req_id"], result={"ok": True}))
+        assert a.ws.messages("workspace_call") == [request] and not a.ws.messages("error")
+        assert a.ws.messages("turn_done") == [dict(type="turn_done", after_interrupt=3)]
+
+    asyncio.run(go())
+
+
 @pytest.mark.parametrize("private", [
     "find my verification code", "find my PIN 1 2 3 4", "find my API key", "find my 验证码", "find my １２３４",
 ])

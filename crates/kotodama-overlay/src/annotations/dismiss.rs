@@ -112,9 +112,7 @@ impl Dismiss {
         let armed = std::mem::replace(&mut self.armed, down && hit.is_some());
         if armed && !down {
             if let Some(button) = hit {
-                let n = layer.items.len();
-                layer.items.retain(|i| i.key != button.key);
-                layer.dirty |= layer.items.len() != n;
+                layer.dismiss(button.key);
             }
         }
     }
@@ -261,6 +259,38 @@ mod tests {
         d.input(&mut layer, hit, true);
         d.input(&mut layer, hit, false);
         assert_eq!(layer.items.len(), 1);
+    }
+
+    #[test]
+    fn a_sketch_button_closes_only_its_own_live_group() {
+        let mut layer = Annotations::default();
+        let ordinary = mark(Kind::Circle, &[[100, 100], [200, 200]]);
+        layer.apply(ordinary.clone(), 0.0);
+        let mut outline = mark(Kind::Draw, &[[100, 100], [200, 200]]);
+        outline.id = "kotodama-sketch-0".into();
+        let mut eye = ordinary.clone();
+        eye.id = "kotodama-sketch-1".into();
+        let mut d = Dismiss::default();
+        let p = [150, 150];
+        layer.apply(outline.clone(), 0.0);
+        layer.apply(eye.clone(), 0.0);
+        d.update(&layer, Some(p), SCREEN, 1.0, ISLE);
+        let hit = center(d.shown.unwrap());
+        d.input(&mut layer, hit, true);
+        layer.apply(outline, 1.0);
+        layer.apply(eye, 1.0);
+        layer.dirty = false;
+        d.input(&mut layer, hit, false);
+        assert!(!layer.dirty());
+        assert_eq!(layer.items.len(), 3);
+
+        assert!(d.update(&layer, Some(p), SCREEN, 1.0, ISLE));
+        let hit = center(d.shown.unwrap());
+        d.input(&mut layer, hit, true);
+        d.input(&mut layer, hit, false);
+        assert!(layer.dirty());
+        assert_eq!(layer.items.len(), 1);
+        assert_eq!(layer.items[0].mark, ordinary);
     }
 
     #[test]

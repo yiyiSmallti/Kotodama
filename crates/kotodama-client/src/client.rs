@@ -135,6 +135,34 @@ pub enum UserInput {
     Quit,
 }
 
+fn cosmetic_control(text: &str) -> bool {
+    kotodama_proto::clear_annotations_request(text)
+        || kotodama_proto::captions::parse(text).is_some()
+}
+
+#[test]
+fn only_annotation_and_caption_controls_bypass_typed_turn_handling() {
+    for text in [
+        " /clear\n",
+        "请把屏幕上的标注清掉。",
+        "Please clear the annotations!",
+        "/caption reset",
+        "把字幕背景改成蓝色",
+        "make captions red",
+    ] {
+        assert!(cosmetic_control(text), "{text}");
+    }
+    for text in [
+        "继续执行",
+        "/act",
+        "/clear later",
+        "click clear annotations",
+        "make captions red and save",
+    ] {
+        assert!(!cosmetic_control(text), "{text}");
+    }
+}
+
 pub type DriverFactory = Box<dyn FnOnce() -> anyhow::Result<Box<dyn InputDriver>> + Send>;
 
 pub struct ClientIo {
@@ -205,6 +233,7 @@ impl MediaGate {
 enum Outbound {
     Control(Message),
     During(u64, Message),
+    Resume(u64, Message),
 }
 
 /// The session can also end by dropping its future (while the capture thread
@@ -237,6 +266,7 @@ fn capture_loop(
     let mut detector = ChangeDetector::new(32, 6);
     let period = sched.poll_interval();
     let mut slow_warned = false;
+    let mut refreshed_after = 0;
     while !stop.load(Ordering::Acquire) {
         let Some(epoch) = media.active() else {
             // The session loop wakes us on resume or shutdown.
@@ -254,14 +284,19 @@ fn capture_loop(
                 // floor, or discard a capture straddling the action. In
                 // particular it must not consume the forced refresh.
                 let last = hint.finished_us.lock().unwrap();
-                if last.is_some_and(|end| started_us <= end) {
+                let resume_min = hint.resume_min_us.load(Ordering::Acquire);
+                if started_us < resume_min || last.is_some_and(|end| started_us <= end) {
                     continue;
                 }
                 let change = detector.observe(&frame);
                 if cfg.stale_change_fraction > 0.0 && change.fraction >= cfg.stale_change_fraction {
                     hint.mark_large_change();
                 }
-                let force = hint.force.swap(false, Ordering::SeqCst);
+                // A resume requires one new capture even on a static screen.
+                // A capture already in progress must not consume this request.
+                let force =
+                    hint.force.swap(false, Ordering::SeqCst) || resume_min > refreshed_after;
+                refreshed_after = resume_min;
                 let sent = sched
                     .should_send(started_us, !change.is_static(), force)
                     .then(|| hint.next_seq.fetch_add(1, Ordering::SeqCst));
@@ -606,20 +641,38 @@ pub async fn run(
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<Outbound>(512);
     let video_w = video.clone();
     let writer_media = media.clone();
+    let refresh_for_resume = {
+        let hint = hint.clone();
+        let thread = capture.handle.thread().clone();
+        move || {
+            hint.resume_min_us
+                .fetch_max(clock.now_us().saturating_add(1), Ordering::Release);
+            thread.unpark();
+        }
+    };
+    let writer_hint = hint.clone();
+    let writer_refresh = refresh_for_resume.clone();
     let writer = tokio::spawn(async move {
         loop {
             let next = tokio::select! {
                 biased;
                 m = ctl_rx.recv() => match m { Some(m) => m, None => break },
                 v = video_w.take() => match v {
+                    // Encoding or queueing may have straddled a resume.
+                    Some(((_, f), _)) if f.ts_us < writer_hint.resume_min_us.load(Ordering::Acquire) => continue,
                     Some(((epoch, f), _)) => Outbound::During(epoch, Message::Binary(MediaPacket::Video(f).encode().into())),
                     None => break,
                 },
             };
             let msg = match next {
                 Outbound::Control(msg) => msg,
+                Outbound::Resume(epoch, msg) if writer_media.active() == Some(epoch) => {
+                    // The writer now owns this message. Video cannot overtake it.
+                    writer_refresh();
+                    msg
+                }
                 Outbound::During(epoch, msg) if writer_media.active() == Some(epoch) => msg,
-                Outbound::During(..) => continue,
+                Outbound::During(..) | Outbound::Resume(..) => continue,
             };
             let close = matches!(msg, Message::Close(_));
             if sink.send(msg).await.is_err() || close {
@@ -638,6 +691,9 @@ pub async fn run(
             | ClientMsg::ContinueBudget
             | ClientMsg::Ping { .. }
             | ClientMsg::ActionResult(_) => Some(Outbound::Control(msg)),
+            ClientMsg::UserText { ref text, .. } if kotodama_proto::resume_request(text) => {
+                media.active().map(|epoch| Outbound::Resume(epoch, msg))
+            }
             _ => media.active().map(|epoch| Outbound::During(epoch, msg)),
         };
         async move {
@@ -751,6 +807,11 @@ pub async fn run(
                                 takeover.turn(true, clock.now_us());
                             }
                             GatewayMsg::Vad { speaking: true, .. } => takeover.addressed(false),
+                            GatewayMsg::UserTranscript { text, is_final: true }
+                                if !budget_paused && !muted_turn && !mic.muted
+                                    && !takeover.awaiting_cancel() && kotodama_proto::resume_request(text) => {
+                                refresh_for_resume();
+                            }
                             _ => {}
                         }
                         // Submitting can immediately report work and a result.
@@ -928,8 +989,9 @@ pub async fn run(
                         | UserInput::WorkspaceReply { .. }) if budget_paused => continue,
                     Some(UserInput::WorkspaceReply{number,approved})=>requests.answer(number,approved),
                     Some(UserInput::Text(text)) => {
-                        // The gateway handles /clear without starting or interrupting a turn.
-                        if text.trim() != "/clear" {
+                        // Cosmetic controls still need delivery, but must not cancel
+                        // a pending tool or rearm a stopped or muted turn.
+                        if !cosmetic_control(&text) {
                             requests.cancel();
                             muted_turn = false;
                             show_after_cancel = takeover.awaiting_cancel();

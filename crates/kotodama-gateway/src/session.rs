@@ -41,6 +41,17 @@ use crate::usage::Usage;
 use kotodama_proto::{Annotation, ModelSpeed};
 use tokio::time::Instant;
 
+// Direct mode issues just one action at a time. Include time for the
+// executor's user-takeover delay, and for deliberate per-character typing.
+// The timer starts on dispatch, never while a human is reviewing a proposal.
+fn receipt_timeout(action: &Action) -> Duration {
+    let characters = match action {
+        Action::TypeText { text } => text.chars().take(4_000).count() as u64,
+        _ => 0,
+    };
+    Duration::from_secs(30) + Duration::from_millis(30 * characters)
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     pub events: Events,
@@ -160,6 +171,7 @@ struct State {
     /// The previous generation can finish sending its final text when a usage report wins the race.
     finishing: Option<FinishingTurn>,
     marks: VecDeque<u64>,
+    sketch_cleared: bool,
     vad: Vad,
     barge_in: bool,
     echo_guard_db: f32,
@@ -168,6 +180,10 @@ struct State {
     playback_until_us: Option<u64>,
     /// Actions sent to the client and not yet reported, with dispatch time.
     in_flight: HashMap<String, u64>,
+    /// The current direct action only. Old actions can still report latency.
+    direct_receipt: Option<(String, Instant)>,
+    /// The one result read across a budget deadline, before the pause tick.
+    budget_receipt: Option<ActionResult>,
     /// The first one waits for a yes or no, the others for the first one. Empty
     /// if the human has nothing to decide.
     held: VecDeque<Held>,
@@ -211,6 +227,7 @@ impl State {
     }
 
     fn begin_turn(&mut self, now: u64) {
+        self.sketch_cleared = false;
         self.waiting_for_input = false;
         self.pending_speech_end = Some(now);
         self.pending_speech_end_action = Some(now);
@@ -221,7 +238,8 @@ impl State {
     /// that is still being played counts, even if the model is done with it.
     fn busy(&self, now: u64) -> bool {
         self.model_active
-            || !self.in_flight.is_empty()
+            || self.direct_receipt.is_some()
+            || !self.direct && !self.in_flight.is_empty()
             || !self.held.is_empty()
             || self.playback_until_us.is_some_and(|end| now < end)
     }
@@ -353,53 +371,7 @@ where
         }))
         .await;
 
-    let mut safety = SafetyMonitor::new(cfg.policy.clone());
-    safety.set_geometry(stream_cfg.geometry);
-    let mut st = State {
-        review: link.review,
-        events: cfg.events,
-        session_id: session_id.clone(),
-        clock: SessionClock::start(),
-        safety,
-        semantic: cfg.semantic_safety.then(SemanticGuard::default),
-        usage: Usage::new(cfg.budget_seconds, cfg.budget_tokens)
-            .checkpoints(cfg.budget_checkpoints),
-        teaching: cfg.teaching,
-        guidance: false,
-        spoken_follow_up: false,
-        spoken_correction: false,
-        captions: captions::Style::default(),
-        direct: matches!(cfg.backend, BackendConfig::Direct(_)),
-        awaiting_transcript: false,
-        waiting_for_input: false,
-        discard_speech: false,
-        model_speed: cfg.model_speed,
-        require_generation: false,
-        link_failed: false,
-        finishing: None,
-        marks: VecDeque::new(),
-        vad: Vad::new(cfg.vad.clone()),
-        barge_in: cfg.barge_in,
-        echo_guard_db: cfg.echo_guard_db,
-        echo_tail_us: cfg.echo_tail_ms.saturating_mul(1000),
-        playback_until_us: None,
-        in_flight: HashMap::new(),
-        held: VecDeque::new(),
-        closed_ids: HashSet::new(),
-        workspace_tools: Vec::new(),
-        workspace_pending: None,
-        interrupt_id: 0,
-        model_active: false,
-        pending_speech_end: None,
-        pending_speech_end_action: None,
-        last_frame_seq: None,
-        geometry: stream_cfg.geometry,
-        crop_requests: HashMap::new(),
-        crop_images: HashMap::new(),
-        crops: VecDeque::new(),
-        lat: Latency::default(),
-        rec,
-    };
+    let mut st = session_state(cfg, &session_id, stream_cfg.geometry, link.review, rec);
 
     let ModelLink {
         input: model_in,
@@ -435,6 +407,65 @@ where
     }
     info!(session = %session_id, ?summary, "session closed");
     result.map(|_| summary)
+}
+
+fn session_state(
+    cfg: SessionConfig,
+    session_id: &str,
+    geometry: StreamGeometry,
+    review: Option<crate::model::local::Review>,
+    rec: Option<Recorder>,
+) -> State {
+    let mut safety = SafetyMonitor::new(cfg.policy.clone());
+    safety.set_geometry(geometry);
+    State {
+        review,
+        events: cfg.events,
+        session_id: session_id.to_owned(),
+        clock: SessionClock::start(),
+        safety,
+        semantic: cfg.semantic_safety.then(SemanticGuard::default),
+        usage: Usage::new(cfg.budget_seconds, cfg.budget_tokens)
+            .checkpoints(cfg.budget_checkpoints),
+        teaching: cfg.teaching,
+        guidance: false,
+        spoken_follow_up: false,
+        spoken_correction: false,
+        captions: captions::Style::default(),
+        direct: matches!(cfg.backend, BackendConfig::Direct(_)),
+        awaiting_transcript: false,
+        waiting_for_input: false,
+        discard_speech: false,
+        model_speed: cfg.model_speed,
+        require_generation: false,
+        link_failed: false,
+        finishing: None,
+        marks: VecDeque::new(),
+        sketch_cleared: false,
+        vad: Vad::new(cfg.vad.clone()),
+        barge_in: cfg.barge_in,
+        echo_guard_db: cfg.echo_guard_db,
+        echo_tail_us: cfg.echo_tail_ms.saturating_mul(1000),
+        playback_until_us: None,
+        in_flight: HashMap::new(),
+        direct_receipt: None,
+        budget_receipt: None,
+        held: VecDeque::new(),
+        closed_ids: HashSet::new(),
+        workspace_tools: Vec::new(),
+        workspace_pending: None,
+        interrupt_id: 0,
+        model_active: false,
+        pending_speech_end: None,
+        pending_speech_end_action: None,
+        last_frame_seq: None,
+        geometry,
+        crop_requests: HashMap::new(),
+        crop_images: HashMap::new(),
+        crops: VecDeque::new(),
+        lat: Latency::default(),
+        rec,
+    }
 }
 
 /// Reads on after our Close until the client has closed, too, so that it gets to read why.
@@ -486,6 +517,26 @@ where
                 .await;
             anyhow::bail!(message);
         }
+        let deadline = st.direct_receipt.as_ref().map(|(_, until)| *until);
+        if deadline.is_some_and(|until| Instant::now() >= until) {
+            // Do not guess whether the action ran. Discard the deferred
+            // correction, reject late results, and never replay on resume.
+            if let Some((id, _)) = st.direct_receipt.take() {
+                st.in_flight.remove(&id);
+                st.closed_ids.insert(id);
+            }
+            before_interrupt = model_events.len();
+            st.usage.resume_work = false;
+            st.finishing = None;
+            interrupt(st, "action_timeout", model_in, out).await;
+            let _ = out
+                .send(Out::Json(GatewayMsg::Error {
+                    message: "操作回执超时，已停手。操作结果未知，请核对画面后重新说明任务。"
+                        .into(),
+                }))
+                .await;
+            continue;
+        }
         if reporting {
             let token_pause_due = st.usage.token_pause_due();
             if let Some(report) = st.usage.tick(Instant::now()) {
@@ -511,6 +562,11 @@ where
                         "budget"
                     };
                     interrupt(st, reason, model_in, out).await;
+                    // A successful result can trigger another request while acting.
+                    // Enqueue the interrupt first, then settle the dispatched ID.
+                    if let Some(result) = st.budget_receipt.take() {
+                        on_client(st, ClientMsg::ActionResult(result), model_in, out).await;
+                    }
                     if incomplete {
                         assistant_text(
                             st,
@@ -532,17 +588,16 @@ where
             }
         }
         tokio::select! {
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
             _ = tokio::time::sleep_until(st.usage.wake_at()), if reporting && !st.usage.paused() => {}
             msg = stream.next() => {
                 let Some(msg) = msg else { return Ok(()) };
-                // Input can win a select on the exact deadline. Recheck before
-                // forwarding a frame or releasing any approved actions.
+                // Input can win a select on the exact deadline. Drop media here;
+                // on_client also checks the deadline after decoding a control.
                 if !st.usage.paused() && st.usage.expired(Instant::now()) {
                     if let Message::Text(t) = msg? {
                         if let Ok(m) = serde_json::from_str::<ClientMsg>(&t) {
-                            if matches!(m, ClientMsg::Stop { .. }) || typed_stop(&m) {
-                                on_client(st, m, model_in, out).await;
-                            }
+                            on_client(st, m, model_in, out).await;
                         }
                     }
                     continue;
@@ -591,6 +646,13 @@ where
                     Some(ModelEvent::CheckBudget { revision, after_interrupt }) => {
                         if st.direct && !paused && after_interrupt == st.interrupt_id {
                             to_model(st, model_in, ModelIn::ContinueDecision(revision)).await;
+                        }
+                    }
+                    Some(ModelEvent::DirectSketch { after_interrupt, annotations, english }) => {
+                        // Check the charge and cancellation once for the entire figure.
+                        // Never forward a success caption on its own after a pause.
+                        if st.direct && !paused && !st.waiting_for_input && after_interrupt == st.interrupt_id {
+                            show_sketch(st, annotations, english, out).await;
                         }
                     }
                     Some(ModelEvent::DirectError { after_interrupt, message }) => {
@@ -869,6 +931,12 @@ async fn flush_actions(st: &mut State, out: &mpsc::Sender<Out>) {
         }
         st.usage.actions += 1;
         st.in_flight.insert(h.action_id.clone(), now);
+        if st.direct {
+            st.direct_receipt = Some((
+                h.action_id.clone(),
+                Instant::now() + receipt_timeout(&h.action),
+            ));
+        }
         slot.send(Out::Json(GatewayMsg::Action {
             action_id: h.action_id,
             action: h.action,
@@ -902,6 +970,7 @@ async fn interrupt(
         reason
     };
     st.lat.interrupts += 1;
+    st.direct_receipt = None;
     st.awaiting_transcript = false;
     st.waiting_for_input = true;
     st.pending_speech_end = None;
@@ -995,9 +1064,11 @@ async fn on_client(
     out: &mpsc::Sender<Out>,
 ) {
     let now = st.clock.now_us();
+    let paused = st.usage.paused();
+    let pause_due = !paused && st.usage.expired(Instant::now());
     // Paused input never starts a new turn. A stop, including at the exact
     // deadline, must still disarm the work that ContinueBudget would resume.
-    let m = if typed_stop(&m) && (st.usage.paused() || st.usage.expired(Instant::now())) {
+    let m = if (paused || pause_due) && typed_stop(&m) {
         ClientMsg::Stop {
             ts_us: now,
             reason: None,
@@ -1005,7 +1076,14 @@ async fn on_client(
     } else {
         m
     };
-    if st.usage.paused()
+    if pause_due && !matches!(m, ClientMsg::Stop { .. }) {
+        // The budget tick runs before any further client input.
+        if let ClientMsg::ActionResult(result) = m {
+            st.budget_receipt = Some(result);
+        }
+        return;
+    }
+    if paused
         && !matches!(
             m,
             ClientMsg::ContinueBudget
@@ -1075,7 +1153,9 @@ async fn on_client(
                 caption_command(st, style, out).await;
                 return;
             }
-            if cmd == "/clear" {
+            if kotodama_proto::clear_annotations_request(cmd) {
+                // A clear is local and does not cancel an unrelated desktop task.
+                st.sketch_cleared = true;
                 let _ = out
                     .send(Out::Json(GatewayMsg::Annotation {
                         annotation: Annotation::default(),
@@ -1143,8 +1223,9 @@ async fn on_client(
             st.awaiting_transcript = false;
             st.spoken_follow_up = false;
             st.spoken_correction = false;
+            let pause = st.direct && crate::model::direct::pause_request(cmd);
             let retry = st.direct && crate::model::direct::resume_request(cmd);
-            st.guidance = if correction || retry {
+            st.guidance = if correction || retry || pause {
                 crate::model::direct::guidance_correction(cmd, previous)
             } else {
                 crate::model::direct::guidance_after(cmd, previous)
@@ -1152,7 +1233,8 @@ async fn on_client(
             if let Some(guard) = &mut st.semantic {
                 // A completed tutorial can still supply the target of "click
                 // that one". Carry review categories, never a permission.
-                if correction || retry || st.direct && crate::model::direct::follow_up(cmd) {
+                if correction || retry || pause || st.direct && crate::model::direct::follow_up(cmd)
+                {
                     guard.correction(&text);
                 } else {
                     guard.user_text(&text);
@@ -1172,23 +1254,35 @@ async fn on_client(
                 || st.busy(now)
                     && (st.barge_in
                         || st.guidance
+                        || pause
                         || st.direct && crate::model::direct::stop_request(cmd))
             {
                 interrupt(st, "new_user_text", model_in, out).await;
             }
             st.begin_turn(now);
-            to_model(
-                st,
-                model_in,
-                ModelIn::Control(ModelInput::UserText { text, ts_us: now }),
-            )
-            .await;
+            let input = if st.direct {
+                ModelIn::DirectText {
+                    text,
+                    last_frame_seq: st.last_frame_seq,
+                }
+            } else {
+                ModelIn::Control(ModelInput::UserText { text, ts_us: now })
+            };
+            to_model(st, model_in, input).await;
         }
         ClientMsg::ActionResult(mut r) => {
+            if st
+                .direct_receipt
+                .as_ref()
+                .is_some_and(|(id, _)| *id == r.action_id)
+            {
+                st.direct_receipt = None;
+            }
             if let Some(sent) = st.in_flight.remove(&r.action_id) {
                 st.lat.action_roundtrip.push(now.saturating_sub(sent));
-            } else if st.closed_ids.contains(&r.action_id) {
-                return; // already answered (e.g. cancelled while awaiting confirmation)
+            } else if st.usage.paused() || st.closed_ids.contains(&r.action_id) {
+                // During a pause only settle actions actually sent to the client.
+                return;
             }
             st.closed_ids.insert(r.action_id.clone());
             if let Some(rec) = &st.rec {
@@ -1306,6 +1400,62 @@ async fn assistant_text(st: &State, text: String, is_final: bool, out: &mpsc::Se
         .await;
 }
 
+fn admit_marks(marks: &mut VecDeque<u64>, now: u64, count: usize) -> bool {
+    while marks
+        .front()
+        .is_some_and(|t| now.saturating_sub(*t) >= 1_000_000)
+    {
+        marks.pop_front();
+    }
+    if count == 0 || count > 32usize.saturating_sub(marks.len()) {
+        return false;
+    }
+    marks.extend(std::iter::repeat_n(now, count));
+    true
+}
+
+async fn show_sketch(
+    st: &mut State,
+    annotations: Vec<Annotation>,
+    english: bool,
+    out: &mpsc::Sender<Out>,
+) {
+    if st.sketch_cleared
+        || annotations.is_empty()
+        || annotations.len() > 12
+        || annotations
+            .iter()
+            .any(|a| a.validate(st.geometry.stream).is_err())
+    {
+        return;
+    }
+    mark_first_output(st);
+    if !admit_marks(&mut st.marks, st.clock.now_us(), annotations.len()) {
+        let msg = if english {
+            "Too many marks at once. Please try again shortly."
+        } else {
+            "标注太密集，这次没有画出来。请稍后再试。"
+        };
+        assistant_text(st, msg.into(), true, out).await;
+        return;
+    }
+    for annotation in annotations {
+        if out
+            .send(Out::Json(GatewayMsg::Annotation { annotation }))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    let message = if english {
+        "Sketch ready. Say “clear annotations” to dismiss it."
+    } else {
+        "画好了。说“清除标注”就能清掉。"
+    };
+    assistant_text(st, message.into(), true, out).await;
+}
+
 async fn on_model(
     st: &mut State,
     o: ModelOutput,
@@ -1375,17 +1525,9 @@ async fn on_model(
             {
                 return;
             }
-            while st
-                .marks
-                .front()
-                .is_some_and(|t| now.saturating_sub(*t) >= 1_000_000)
-            {
-                st.marks.pop_front();
-            }
-            if st.marks.len() >= 32 {
+            if !admit_marks(&mut st.marks, now, 1) {
                 return;
             }
-            st.marks.push_back(now);
             mark_first_output(st);
             let _ = out
                 .send(Out::Json(GatewayMsg::Annotation { annotation }))
@@ -1625,23 +1767,32 @@ async fn on_model(
             assistant_text(st, text, is_final, out).await;
         }
         ModelOutput::UserTranscript { text, is_final } => {
-            // Accept only a complete natural-language colour request for a
-            // just-ended utterance. A transcript never grants permissions.
-            let style = (is_final
+            // A display control never replaces an interrupted task, clears
+            // its risk categories or authorizes input. Direct mode consumes
+            // it locally before scheduling the next vision request.
+            let natural = is_final
                 && std::mem::take(&mut st.awaiting_transcript)
-                && !text.trim_start().starts_with('/'))
-            .then(|| captions::parse(&text))
-            .flatten();
+                && !text.trim_start().starts_with('/');
+            let style = natural.then(|| captions::parse(&text)).flatten();
             if is_final {
+                let local = st.direct
+                    && natural
+                    && (style.is_some()
+                        || kotodama_proto::clear_annotations_request(&text)
+                        || crate::model::direct::pause_request(&text));
                 let retry = st.direct && crate::model::direct::resume_request(&text);
-                let correction = std::mem::take(&mut st.spoken_correction) || retry;
-                st.guidance |= if correction {
+                let correction = std::mem::take(&mut st.spoken_correction) || retry || local;
+                // “清除标注” contains a guidance keyword, but clearing the
+                // overlay must neither enable nor disable desktop input.
+                st.guidance |= if local {
+                    st.spoken_follow_up
+                } else if correction {
                     crate::model::direct::guidance_correction(&text, st.spoken_follow_up)
                 } else {
                     crate::model::direct::guidance_after(&text, st.spoken_follow_up)
                 };
                 st.spoken_follow_up = false;
-                if let Some(guard) = &mut st.semantic {
+                if let Some(guard) = st.semantic.as_mut().filter(|_| !local) {
                     if st.direct && !correction && crate::model::direct::follow_up(text.trim()) {
                         guard.correction(&text);
                     } else if st.direct && !correction {
@@ -1663,9 +1814,11 @@ async fn on_model(
                 .send(Out::Json(GatewayMsg::UserTranscript { text, is_final }))
                 .await;
             if let Some(style) = style {
-                st.guidance = true;
-                st.require_generation = true;
-                interrupt(st, "mode_change", model_in, out).await;
+                if !st.direct {
+                    st.guidance = true;
+                    st.require_generation = true;
+                    interrupt(st, "mode_change", model_in, out).await;
+                }
                 caption_command(st, style, out).await;
             }
         }
@@ -1696,12 +1849,37 @@ async fn on_model(
             let _ = out.send(Out::Json(GatewayMsg::TurnDone)).await;
         }
         ModelOutput::Error { message } => {
-            warn!(session = %st.session_id, "model error: {message}");
-            st.events.send(Event::ModelFailed {
-                message: message.clone(),
-                turn: true,
-            });
+            // Keep the desktop's existing recoverable-pause wire format.
+            // A deliberate pause is not a failed provider call.
+            if st.direct && message == crate::model::direct::PAUSE_NOTICE {
+                info!(session = %st.session_id, "direct task paused by user");
+            } else {
+                warn!(session = %st.session_id, "model error: {message}");
+                st.events.send(Event::ModelFailed {
+                    message: message.clone(),
+                    turn: true,
+                });
+            }
             let _ = out.send(Out::Json(GatewayMsg::Error { message })).await;
         }
     }
+}
+
+#[cfg(test)]
+#[path = "session_budget_receipt.rs"]
+mod budget_receipt;
+
+#[test]
+fn sketch_rate_limit_reserves_all_strokes_or_none() {
+    let mut marks = VecDeque::new();
+    assert!(admit_marks(&mut marks, 10, 25));
+    assert!(!admit_marks(&mut marks, 11, 12));
+    assert_eq!(marks.len(), 25);
+    assert!(admit_marks(&mut marks, 12, 7));
+    assert!(!admit_marks(&mut marks, 1_000_009, 1));
+    assert!(admit_marks(&mut marks, 1_000_010, 12));
+    assert_eq!(marks.len(), 19);
+    assert_eq!(marks.front(), Some(&12));
+    assert!(!admit_marks(&mut marks, 1_000_010, 0));
+    assert!(!admit_marks(&mut marks, 1_000_010, usize::MAX));
 }

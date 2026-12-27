@@ -10,11 +10,12 @@ use super::{context, Phase, Session};
 
 const ID: &str = "kotodama-speech-preview";
 
+// Previews and numeric readback share the slot so that optional Vision
+// requests cannot pile up, even when the caller has stopped waiting.
+pub(super) static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 // First use can load several seconds' worth of system resources. Warm only
 // on local audio input, with a blank image, never a frame from the user.
-// Share the slot with real previews so slow Vision calls cannot pile up.
-static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-
 #[cfg(target_os = "macos")]
 pub(super) fn warm_up() {
     static ONCE: std::sync::Once = std::sync::Once::new();

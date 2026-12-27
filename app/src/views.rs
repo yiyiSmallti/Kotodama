@@ -459,6 +459,14 @@ fn composer(ui: Ui, composing: Signal<bool>) -> impl IntoElement {
                         .flex_1(),
                     )
                     .child(when(
+                        move || ui.offers_pause(),
+                        move || {
+                            control("暂停", move || ui.command(QuickCommand::PauseTask))
+                                .accessibility_label("暂停任务")
+                                .disabled(move || !ui.can_command())
+                        },
+                    ))
+                    .child(when(
                         move || ui.controls.get().connected,
                         move || {
                             press(move || ui.stop())

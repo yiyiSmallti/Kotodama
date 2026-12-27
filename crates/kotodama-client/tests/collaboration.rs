@@ -397,6 +397,30 @@ async fn clear_only_erases_marks_and_preserves_approvals() {
     send(&mut c.ws, &tool("write1", "write")).await;
     c.deliver(GatewayMsg::Pong { ts_us: 1 }).await;
     c.clear("/clear").await;
+    c.clear("请把屏幕上的标注清掉。").await;
+    let caption = "把字幕背景改成蓝色";
+    c.user
+        .send(UserInput::Submit {
+            text: caption.into(),
+            receipt: 7,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(control(&mut c.ws).await,
+        ClientMsg::UserText { text, receipt: Some(7), .. } if text == caption));
+    c.deliver(GatewayMsg::TextAccepted { receipt: 7 }).await;
+    c.deliver(GatewayMsg::CaptionStyle {
+        text_color: Some([255; 3]),
+        background: Some([0, 0, 255]),
+    })
+    .await;
+    c.deliver(GatewayMsg::AssistantText {
+        text: "字幕配色已更新".into(),
+        is_final: true,
+    })
+    .await;
+    c.text("/caption reset").await;
+    assert_eq!(c.display.sent.load(Ordering::SeqCst), 0);
     c.user
         .send(UserInput::WorkspaceReply {
             number: 1,
@@ -413,6 +437,8 @@ async fn clear_only_erases_marks_and_preserves_approvals() {
     );
     c.deliver(review("pending")).await;
     c.clear("  /clear\n").await;
+    c.clear("Please clear the annotations!").await;
+    c.text("make captions red").await;
     c.user
         .send(UserInput::Confirm {
             action_id: "pending".into(),
@@ -427,15 +453,15 @@ async fn clear_only_erases_marks_and_preserves_approvals() {
             approved: false,
         }
     );
-    c.user
-        .send(UserInput::Text("/clear later".into()))
-        .await
-        .unwrap();
-    assert!(matches!(
-        control(&mut c.ws).await,
-        ClientMsg::UserText { .. }
-    ));
-    assert_eq!(c.display.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(c.display.sent.load(Ordering::SeqCst), 0);
+    for text in [
+        "/clear later",
+        "click clear annotations",
+        "make captions red and save",
+    ] {
+        c.text(text).await;
+    }
+    assert_eq!(c.display.sent.load(Ordering::SeqCst), 3);
     c.quit().await;
     assert!(!dir.path().join("dry-run.txt").exists());
 }
@@ -473,6 +499,8 @@ async fn island_input_marks_the_first_typed_turn_even_before_cancel_arrives() {
         assert_eq!(reason.as_deref(), muted.then_some(STOP_MUTED));
         let cause = if muted { "muted" } else { "stopped" };
         c.clear("/clear").await;
+        c.clear("清除标注").await;
+        c.text("make captions red").await;
         assert_eq!(*c.display.island.lock().unwrap(), [cause]);
         check_audio(&mut c, if muted { 0 } else { 1234 }).await;
         for prompt in ["new question", "correction"] {
@@ -918,11 +946,23 @@ async fn paused_gateway_cannot_restart_the_session_or_request_work() {
         .send(UserInput::Text("ignored".into()))
         .await
         .unwrap();
+    c.user
+        .send(UserInput::Submit {
+            text: "清除标注".into(),
+            receipt: 73,
+        })
+        .await
+        .unwrap();
+    c.user
+        .send(UserInput::Text("/caption reset".into()))
+        .await
+        .unwrap();
     c.user.send(UserInput::Stop).await.unwrap();
     assert!(matches!(
         control(&mut c.ws).await,
         ClientMsg::Stop { reason: None, .. }
     ));
+    c.cancel("user_stop").await;
     c.user.send(UserInput::ContinueBudget).await.unwrap();
     c.user.send(UserInput::ContinueBudget).await.unwrap();
     assert_eq!(control(&mut c.ws).await, ClientMsg::ContinueBudget);
@@ -930,6 +970,9 @@ async fn paused_gateway_cannot_restart_the_session_or_request_work() {
         .await
         .is_err());
     c.deliver(usage(false)).await;
+    assert_eq!(c.display.sent.load(Ordering::SeqCst), 0);
+    c.text("next task").await;
+    assert_eq!(c.display.sent.load(Ordering::SeqCst), 1);
     c.quit().await;
 }
 

@@ -178,6 +178,7 @@ pub enum QuickCommand {
     Teaching(bool),
     Speed(ModelSpeed),
     Clear,
+    PauseTask,
     RetryTask,
 }
 
@@ -190,6 +191,7 @@ impl QuickCommand {
             Self::Speed(ModelSpeed::Balanced) => "/speed balanced",
             Self::Speed(ModelSpeed::Thorough) => "/speed thorough",
             Self::Clear => "/clear",
+            Self::PauseTask => "暂停",
             Self::RetryTask => "继续执行",
         }
     }
@@ -408,10 +410,17 @@ enum Delivery {
     Waiting,
     Clear,
     Edited,
+    AlreadyPaused,
     Interrupted,
 }
 
-const PAUSED_DRAFT: &str = "未送达，草稿已保留。恢复会话后请确认再发送。";
+fn paused_draft_notice(s: &State, text: &str) -> &'static str {
+    if s.is_task_pause(text) {
+        "会话已因用量暂停，草稿已保留，无需重发暂停指令。"
+    } else {
+        "未送达，草稿已保留。恢复会话后请确认再发送。"
+    }
+}
 
 fn send_overtaken_by_pause(shown: Controls, current: Controls, text: &str) -> bool {
     current.paused && shown.can_send(text, false)
@@ -432,7 +441,16 @@ impl Pending {
         // Coalesced notifications can contain both acceptance and pause.
         // A local write to an older helper still cannot prove delivery.
         if status == Status::Paused && confirmed <= self.sent {
-            Delivery::Interrupted
+            // The budget banner covers a missed pause button. A typed
+            // pause still needs a receipt before we can clear the draft.
+            if self.editor.is_none()
+                && retry == self.retry
+                && self.text == QuickCommand::PauseTask.text()
+            {
+                Delivery::AlreadyPaused
+            } else {
+                Delivery::Interrupted
+            }
         } else if sent != self.sent {
             if draft == self.text {
                 Delivery::Clear
@@ -689,14 +707,14 @@ impl Ui {
                 Delivery::Interrupted => {
                     self.error
                         .set(Some(if p.editor.is_some() && s.budget_paused() {
-                            PAUSED_DRAFT.into()
+                            paused_draft_notice(&s, &p.text).into()
                         } else if p.editor.is_some() {
                             "发送中断，已保留草稿".into()
                         } else {
                             "会话指令未送达".into()
                         }))
                 }
-                Delivery::Edited => {}
+                Delivery::Edited | Delivery::AlreadyPaused => {}
                 Delivery::Clear => {
                     if let Some(editor) = p.editor {
                         self.draft(editor).set(String::new());
@@ -764,13 +782,25 @@ impl Ui {
             && self.pending.with(Option::is_none)
     }
 
+    pub fn offers_pause(self) -> bool {
+        // The quick panel can mount before the first connection. Read the
+        // signal first so a non-reactive safety snapshot cannot short-circuit
+        // the subscription to future turns.
+        self.state.get().can_pause_task() && self.running_safety.get().direct
+    }
+
     pub fn offers_retry(self) -> bool {
-        self.running_safety.get().direct && self.state.get().can_retry_task()
+        self.state.get().can_retry_task() && self.running_safety.get().direct
     }
 
     pub fn command(self, command: QuickCommand) {
         let Some(s) = self.connected() else { return };
         if !self.can_command() || s.budget_paused() {
+            return;
+        }
+        if command == QuickCommand::PauseTask
+            && (!self.offers_pause() || !s.can_pause_task() || s.sent != self.state.get().sent)
+        {
             return;
         }
         if command == QuickCommand::RetryTask
@@ -880,7 +910,7 @@ impl Ui {
                 }
                 if send_overtaken_by_pause(self.controls.get(), controls, &text) {
                     session.missed_draft(&s, &text);
-                    self.error.set(Some(PAUSED_DRAFT.into()));
+                    self.error.set(Some(paused_draft_notice(&s, &text).into()));
                     return;
                 }
                 if !controls.can_send(&text, false) {
@@ -1138,6 +1168,7 @@ mod tests {
             (QuickCommand::Teaching(true), "/teach"),
             (QuickCommand::Teaching(false), "/act"),
             (QuickCommand::Clear, "/clear"),
+            (QuickCommand::PauseTask, "暂停"),
             (QuickCommand::RetryTask, "继续执行"),
             (QuickCommand::Speed(ModelSpeed::Fast), "/speed fast"),
             (QuickCommand::Speed(ModelSpeed::Thorough), "/speed thorough"),
@@ -1315,6 +1346,44 @@ mod tests {
         }
         assert_eq!(example("direct", "native", "auto"), None);
         assert_eq!(example("wss://example.test", "native", "on"), None);
+    }
+
+    #[test]
+    fn budget_pause_satisfies_only_the_pending_pause_button() {
+        let pause = Pending {
+            editor: None,
+            text: QuickCommand::PauseTask.text().into(),
+            sent: 2,
+            retry: 0,
+        };
+        let missed = |p: &Pending| p.delivery(2, 0, Status::Paused, "未发送的中文草稿", 2);
+        assert_eq!(missed(&pause), Delivery::AlreadyPaused);
+        assert_eq!(
+            pause.delivery(2, 1, Status::Paused, "", 2),
+            Delivery::Interrupted
+        );
+        assert_eq!(
+            pause.delivery(2, 0, Status::Failed, "", 2),
+            Delivery::Interrupted
+        );
+        for text in [QuickCommand::RetryTask.text(), "/teach", "暂停，然后只读"] {
+            assert_eq!(
+                missed(&Pending {
+                    text: text.into(),
+                    ..pause.clone()
+                }),
+                Delivery::Interrupted
+            );
+        }
+        let typed = Pending {
+            editor: Some(Editor::Quick),
+            ..pause
+        };
+        assert_eq!(missed(&typed), Delivery::Interrupted);
+        assert_eq!(
+            typed.delivery(3, 0, Status::Paused, "暂停", 3),
+            Delivery::Clear
+        );
     }
 
     #[test]
