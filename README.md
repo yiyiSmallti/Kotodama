@@ -138,6 +138,8 @@ click 640 360; type hello world; key ctrl+s; say done
 
 指定语言时，原始语音只在 Mac 听写，文字和画面会发往所选模型服务。本机网关也可能转发给上游。自动模式若设置了 `KOTODAMA_TRANSCRIPTION_MODEL`，会把音频交给同一 API 转写。
 
+还可以说“直接在屏幕上画一只兔子”。直连 GLM-5.3-Flash 时，单独的[简笔画](docs/app.md#屏幕简笔画)会显示在屏幕浮层里，可以整幅关掉，不会改动下方的文档。
+
 ### 连接实时模型服务
 
 1. **让模型服务实现[实时模型协议](docs/realtime-model-protocol.md)。** 用 Python 的话，从 [`model_server/`](model_server/README.md) 的模板改起最快，

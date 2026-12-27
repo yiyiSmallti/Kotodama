@@ -16,6 +16,19 @@ const LIMIT: usize = 32;
 const ACCENT: [u8; 3] = [255, 157, 80];
 const INK: [u8; 3] = [15, 17, 24];
 
+// Only canonical stroke IDs belong to the single replaceable sketch.
+fn sketch_index(mark: &Annotation) -> Option<u8> {
+    if !matches!(mark.kind, Kind::Draw | Kind::Circle) {
+        return None;
+    }
+    match mark.id.strip_prefix("kotodama-sketch-")?.as_bytes() {
+        [digit @ b'0'..=b'9'] => Some(digit - b'0'),
+        b"10" => Some(10),
+        b"11" => Some(11),
+        _ => None,
+    }
+}
+
 struct Item {
     // Protocol IDs may be absent or reused between a press and a release.
     key: u64,
@@ -32,8 +45,14 @@ pub(crate) struct Annotations {
 }
 
 impl Annotations {
+    fn remove_sketch(&mut self) {
+        self.items.retain(|i| sketch_index(&i.mark).is_none());
+    }
+
     pub fn apply(&mut self, mark: Annotation, now: f64) {
-        if !mark.id.is_empty() {
+        if sketch_index(&mark) == Some(0) {
+            self.remove_sketch();
+        } else if !mark.id.is_empty() {
             let n = self.items.len();
             self.items.retain(|i| i.mark.id != mark.id);
             self.dirty |= self.items.len() != n;
@@ -55,6 +74,19 @@ impl Annotations {
             until,
             note: None,
         });
+        self.dirty = true;
+    }
+
+    fn dismiss(&mut self, key: u64) {
+        // A replacement can reuse the same protocol ID between down and up.
+        let Some(pos) = self.items.iter().position(|i| i.key == key) else {
+            return;
+        };
+        if sketch_index(&self.items[pos].mark).is_some() {
+            self.remove_sketch();
+        } else {
+            self.items.remove(pos);
+        }
         self.dirty = true;
     }
 
@@ -314,6 +346,55 @@ mod tests {
         }
         let i = (y as u32 * b.w + x as u32) as usize * 4;
         b.px[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn only_canonical_draw_and_circle_ids_belong_to_a_sketch() {
+        for (kind, id) in [
+            (Kind::Circle, "focus"),
+            (Kind::Circle, "sketch-0"),
+            (Kind::Circle, "kotodama-sketch-00"),
+            (Kind::Draw, "kotodama-sketch-+1"),
+            (Kind::Circle, "kotodama-sketch-12"),
+            (Kind::Draw, "kotodama-sketch-1a"),
+            (Kind::Arrow, "kotodama-sketch-11"),
+            (Kind::Clear, "kotodama-sketch-0"),
+        ] {
+            let mut other = mark(kind, &[]);
+            other.id = id.into();
+            assert_eq!(sketch_index(&other), None, "{kind:?} {id}");
+        }
+    }
+
+    #[test]
+    fn shorter_sketch_replaces_all_old_strokes_and_preserves_other_marks() {
+        let mut layer = Annotations::default();
+        let mut ordinary = mark(Kind::Circle, &[[10, 10], [20, 20]]);
+        ordinary.id = "focus".into();
+        layer.apply(ordinary.clone(), 0.0);
+        for count in [12, 4] {
+            for i in 0..count {
+                let kind = if i % 2 == 0 { Kind::Circle } else { Kind::Draw };
+                let mut stroke = mark(kind, &[[count, i], [40, 40]]);
+                stroke.id = format!("kotodama-sketch-{i}");
+                layer.apply(stroke, 0.0);
+            }
+            assert_eq!(layer.items.len(), 1 + count as usize);
+            assert_eq!(layer.items[0].mark, ordinary);
+            for (i, item) in layer.items.iter().skip(1).enumerate() {
+                assert_eq!(sketch_index(&item.mark), Some(i as u8));
+                assert_eq!(item.mark.points[0].x, count);
+            }
+        }
+        // Protocol Clear still targets one exact ID, even for stroke zero.
+        let mut clear = mark(Kind::Clear, &[]);
+        clear.id = "kotodama-sketch-0".into();
+        layer.apply(clear, 1.0);
+        assert_eq!(layer.items.len(), 4);
+        assert_eq!(layer.items[0].mark, ordinary);
+        assert_eq!(sketch_index(&layer.items[1].mark), Some(1));
+        layer.apply(Annotation::default(), 2.0);
+        assert!(layer.is_empty());
     }
 
     #[test]

@@ -41,6 +41,13 @@ pub enum ModelEvent {
         revision: u64,
         after_interrupt: u64,
     },
+    /// All strokes of one standalone drawing and its completion message
+    /// share a single admission decision. This is not a wire-protocol variant.
+    DirectSketch {
+        after_interrupt: u64,
+        annotations: Vec<kotodama_proto::Annotation>,
+        english: bool,
+    },
     /// Error text has no epoch in protocol v1. Keep it for the direct backend.
     DirectError {
         after_interrupt: u64,

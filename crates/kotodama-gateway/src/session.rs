@@ -171,6 +171,7 @@ struct State {
     /// The previous generation can finish sending its final text when a usage report wins the race.
     finishing: Option<FinishingTurn>,
     marks: VecDeque<u64>,
+    sketch_cleared: bool,
     vad: Vad,
     barge_in: bool,
     echo_guard_db: f32,
@@ -226,6 +227,7 @@ impl State {
     }
 
     fn begin_turn(&mut self, now: u64) {
+        self.sketch_cleared = false;
         self.waiting_for_input = false;
         self.pending_speech_end = Some(now);
         self.pending_speech_end_action = Some(now);
@@ -439,6 +441,7 @@ fn session_state(
         link_failed: false,
         finishing: None,
         marks: VecDeque::new(),
+        sketch_cleared: false,
         vad: Vad::new(cfg.vad.clone()),
         barge_in: cfg.barge_in,
         echo_guard_db: cfg.echo_guard_db,
@@ -643,6 +646,13 @@ where
                     Some(ModelEvent::CheckBudget { revision, after_interrupt }) => {
                         if st.direct && !paused && after_interrupt == st.interrupt_id {
                             to_model(st, model_in, ModelIn::ContinueDecision(revision)).await;
+                        }
+                    }
+                    Some(ModelEvent::DirectSketch { after_interrupt, annotations, english }) => {
+                        // Check the charge and cancellation once for the entire figure.
+                        // Never forward a success caption on its own after a pause.
+                        if st.direct && !paused && !st.waiting_for_input && after_interrupt == st.interrupt_id {
+                            show_sketch(st, annotations, english, out).await;
                         }
                     }
                     Some(ModelEvent::DirectError { after_interrupt, message }) => {
@@ -1144,6 +1154,8 @@ async fn on_client(
                 return;
             }
             if kotodama_proto::clear_annotations_request(cmd) {
+                // A clear is local and does not cancel an unrelated desktop task.
+                st.sketch_cleared = true;
                 let _ = out
                     .send(Out::Json(GatewayMsg::Annotation {
                         annotation: Annotation::default(),
@@ -1388,6 +1400,62 @@ async fn assistant_text(st: &State, text: String, is_final: bool, out: &mpsc::Se
         .await;
 }
 
+fn admit_marks(marks: &mut VecDeque<u64>, now: u64, count: usize) -> bool {
+    while marks
+        .front()
+        .is_some_and(|t| now.saturating_sub(*t) >= 1_000_000)
+    {
+        marks.pop_front();
+    }
+    if count == 0 || count > 32usize.saturating_sub(marks.len()) {
+        return false;
+    }
+    marks.extend(std::iter::repeat_n(now, count));
+    true
+}
+
+async fn show_sketch(
+    st: &mut State,
+    annotations: Vec<Annotation>,
+    english: bool,
+    out: &mpsc::Sender<Out>,
+) {
+    if st.sketch_cleared
+        || annotations.is_empty()
+        || annotations.len() > 12
+        || annotations
+            .iter()
+            .any(|a| a.validate(st.geometry.stream).is_err())
+    {
+        return;
+    }
+    mark_first_output(st);
+    if !admit_marks(&mut st.marks, st.clock.now_us(), annotations.len()) {
+        let msg = if english {
+            "Too many marks at once. Please try again shortly."
+        } else {
+            "标注太密集，这次没有画出来。请稍后再试。"
+        };
+        assistant_text(st, msg.into(), true, out).await;
+        return;
+    }
+    for annotation in annotations {
+        if out
+            .send(Out::Json(GatewayMsg::Annotation { annotation }))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    let message = if english {
+        "Sketch ready. Say “clear annotations” to dismiss it."
+    } else {
+        "画好了。说“清除标注”就能清掉。"
+    };
+    assistant_text(st, message.into(), true, out).await;
+}
+
 async fn on_model(
     st: &mut State,
     o: ModelOutput,
@@ -1457,17 +1525,9 @@ async fn on_model(
             {
                 return;
             }
-            while st
-                .marks
-                .front()
-                .is_some_and(|t| now.saturating_sub(*t) >= 1_000_000)
-            {
-                st.marks.pop_front();
-            }
-            if st.marks.len() >= 32 {
+            if !admit_marks(&mut st.marks, now, 1) {
                 return;
             }
-            st.marks.push_back(now);
             mark_first_output(st);
             let _ = out
                 .send(Out::Json(GatewayMsg::Annotation { annotation }))
@@ -1808,3 +1868,18 @@ async fn on_model(
 #[cfg(test)]
 #[path = "session_budget_receipt.rs"]
 mod budget_receipt;
+
+#[test]
+fn sketch_rate_limit_reserves_all_strokes_or_none() {
+    let mut marks = VecDeque::new();
+    assert!(admit_marks(&mut marks, 10, 25));
+    assert!(!admit_marks(&mut marks, 11, 12));
+    assert_eq!(marks.len(), 25);
+    assert!(admit_marks(&mut marks, 12, 7));
+    assert!(!admit_marks(&mut marks, 1_000_009, 1));
+    assert!(admit_marks(&mut marks, 1_000_010, 12));
+    assert_eq!(marks.len(), 19);
+    assert_eq!(marks.front(), Some(&12));
+    assert!(!admit_marks(&mut marks, 1_000_010, 0));
+    assert!(!admit_marks(&mut marks, 1_000_010, usize::MAX));
+}

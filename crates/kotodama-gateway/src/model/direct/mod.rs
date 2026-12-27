@@ -9,6 +9,9 @@ mod preview;
 mod provider;
 #[cfg(target_os = "macos")]
 mod readback;
+mod sketch;
+#[cfg(test)]
+mod sketch_flow_tests;
 
 use std::{
     sync::{Arc, Weak},
@@ -115,6 +118,7 @@ enum Phase {
     Transcribing,
     NeedFrame(Instant),
     Thinking(u32),
+    Sketching,
     Acting {
         id: String,
         kind: &'static str,
@@ -269,6 +273,14 @@ impl Session {
                 Some(Request::Transcribe(audio))
             }
             Phase::NeedFrame(_) => {
+                // A standalone drawing uses only the session geometry. No
+                // screenshot needs to be ready or attached to the request.
+                if self.flash && self.steps == 0 {
+                    if let Some(request) = self.dialogue.sketch_request(self.speed) {
+                        self.phase = Phase::Sketching;
+                        return Some(request);
+                    }
+                }
                 let (image, arrived) = self.latest.as_ref()?;
                 if arrived.elapsed() > FRAME_TIMEOUT
                     || self.min_seq.is_some_and(|min| !at_least(image.seq, min))
@@ -457,7 +469,7 @@ impl Session {
         }
         let working = matches!(
             self.phase,
-            Phase::NeedFrame(_) | Phase::Thinking(_) | Phase::Acting { .. }
+            Phase::NeedFrame(_) | Phase::Thinking(_) | Phase::Sketching | Phase::Acting { .. }
         );
         if let Phase::Acting { kind, .. } = self.phase {
             self.dialogue.action_result(None);
@@ -518,7 +530,7 @@ impl Session {
                     if self.continuing {
                         self.dialogue.guidance |= teaching;
                     }
-                    if matches!(self.phase, Phase::Thinking(_)) {
+                    if matches!(self.phase, Phase::Thinking(_) | Phase::Sketching) {
                         self.revision += 1;
                         self.need_frame();
                     }
@@ -670,12 +682,30 @@ impl Session {
         self.user(&text, InputSource::Spoken { confidence }, out)
     }
 
-    fn complete(&mut self, text: String, out: &mut Vec<ModelOutput>) -> Outcome<()> {
+    fn complete(
+        &mut self,
+        text: String,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<Option<ModelEvent>> {
         if matches!(self.phase, Phase::Transcribing) {
-            return self.transcript(text, None, out);
+            self.transcript(text, None, out)?;
+            return Ok(None);
+        }
+        if matches!(self.phase, Phase::Sketching) {
+            // Never parse a drawing as a desktop action. The gateway decides
+            // whether the whole drawing can be shown after counting usage.
+            let annotations = sketch::parse(&text, self.size).ok_or(dialogue::BAD_REPLY)?;
+            let english = self.dialogue.sketch_in_english();
+            self.dialogue.answered("");
+            self.finish(out);
+            return Ok(Some(ModelEvent::DirectSketch {
+                after_interrupt: self.interrupt,
+                annotations,
+                english,
+            }));
         }
         let Phase::Thinking(frame) = self.phase else {
-            return Ok(());
+            return Ok(None);
         };
         let reply = match Reply::parse(&text, self.size, self.teaching || self.dialogue.guidance) {
             Err(dialogue::BAD_REPLY) if self.flash && self.steps == 0 && !self.correcting_reply => {
@@ -689,7 +719,7 @@ impl Session {
                 self.correcting_reply = true;
                 self.fresh_only();
                 self.need_frame();
-                return Ok(());
+                return Ok(None);
             }
             other => other?,
         };
@@ -767,7 +797,7 @@ impl Session {
         } else {
             self.finish(out);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn fail(&mut self, message: &'static str, out: &mut Vec<ModelOutput>) {
@@ -788,7 +818,10 @@ impl Session {
         }
         self.resumable = self.continuing
             && self.dialogue.can_resume()
-            && matches!(self.phase, Phase::Thinking(_) | Phase::NeedFrame(_))
+            && matches!(
+                self.phase,
+                Phase::Thinking(_) | Phase::Sketching | Phase::NeedFrame(_)
+            )
             && (provider::recoverable(message)
                 || matches!(
                     message,
@@ -901,7 +934,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     let result = if accepted {
                         reply.and_then(|text| session.complete(text, &mut out))
                     } else {
-                        Ok(())
+                        Ok(None)
                     };
                     // Register the final spoken goal (and its review rules)
                     // before its cost can suspend the turn. No desktop output
@@ -920,7 +953,16 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                             return;
                         }
                     }
-                    result
+                    match result {
+                        Ok(Some(event)) => {
+                            if events.send(event).await.is_err() {
+                                return;
+                            }
+                            Ok(())
+                        }
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) if e.is_panic() => Err("Direct model worker stopped"),
                 _ => Ok(()),

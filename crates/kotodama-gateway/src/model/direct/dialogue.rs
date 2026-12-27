@@ -113,6 +113,31 @@ pub(super) struct Dialogue {
 }
 
 impl Dialogue {
+    pub fn sketch_request(&self, speed: ModelSpeed) -> Option<Request> {
+        if self.private
+            || self.previous.is_some()
+            || !self.corrections.is_empty()
+            || self.progress.has_action_attempt()
+            || !super::sketch::requested(&self.goal)
+        {
+            return None;
+        }
+        let mut system = super::sketch::SYSTEM.to_owned();
+        if !self.instructions.is_empty() {
+            system.push_str(STANDING);
+            system.push_str(&self.instructions);
+        }
+        Some(Request::Sketch {
+            system,
+            user: self.goal.clone(),
+            speed,
+        })
+    }
+
+    pub fn sketch_in_english(&self) -> bool {
+        self.goal.is_ascii()
+    }
+
     pub fn can_resume(&self) -> bool {
         !self.private && !self.goal.is_empty()
     }

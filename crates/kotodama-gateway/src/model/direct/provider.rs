@@ -124,6 +124,11 @@ pub(super) enum Request {
         #[cfg(target_os = "macos")]
         check_number: bool,
     },
+    Sketch {
+        system: String,
+        user: String,
+        speed: ModelSpeed,
+    },
     Transcribe(Recording),
 }
 
@@ -133,7 +138,7 @@ impl Request {
         model: &str,
         effort: Option<&str>,
     ) -> Result<(&'static str, &'static str, Vec<u8>), &'static str> {
-        match self {
+        let (mut body, encode_error) = match self {
             Self::Vision {
                 system,
                 user,
@@ -150,7 +155,7 @@ impl Request {
                 } else {
                     *tokens
                 };
-                let mut body = json!({
+                let body = json!({
                     "model": model, "stream": false, "max_tokens": tokens,
                     "messages": [
                         {"role":"system", "content":system},
@@ -160,20 +165,40 @@ impl Request {
                         ]}
                     ]
                 });
-                if let Some(effort) = effort {
-                    body["reasoning_effort"] = effort.into();
-                }
-                Ok((
-                    "chat/completions",
-                    "application/json",
-                    serde_json::to_vec(&body).map_err(|_| "Cannot encode vision request")?,
-                ))
+                (body, "Cannot encode vision request")
+            }
+            Self::Sketch {
+                system,
+                user,
+                speed,
+            } => {
+                // The sketch budget already includes reasoning, even for Flash.
+                let tokens = match speed {
+                    ModelSpeed::Thorough => 4096,
+                    ModelSpeed::Fast | ModelSpeed::Balanced => 2048,
+                };
+                let body = json!({
+                    "model": model, "stream": false, "max_tokens": tokens,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user}
+                    ]
+                });
+                (body, "Cannot encode sketch request")
             }
             Self::Transcribe(recording) => {
                 let (content_type, body) = recording.multipart()?;
-                Ok(("audio/transcriptions", content_type, body))
+                return Ok(("audio/transcriptions", content_type, body));
             }
+        };
+        if let Some(effort) = effort {
+            body["reasoning_effort"] = effort.into();
         }
+        Ok((
+            "chat/completions",
+            "application/json",
+            serde_json::to_vec(&body).map_err(|_| encode_error)?,
+        ))
     }
 }
 
@@ -268,16 +293,16 @@ impl Provider {
         usage: &mut Vec<u64>,
         mut send: impl FnMut(&str, &str, Vec<u8>) -> super::Outcome<(u16, Value)>,
     ) -> super::Outcome<String> {
+        let effort_for = |speed, low, high| match speed {
+            ModelSpeed::Fast => (Some("low"), low),
+            ModelSpeed::Thorough => (Some("high"), high),
+            ModelSpeed::Balanced => (None, 0),
+        };
+        // Cache effort support separately for image and text-only requests.
         let (effort, bit) = match request {
-            Request::Vision {
-                speed: ModelSpeed::Fast,
-                ..
-            } => (Some("low"), 1),
-            Request::Vision {
-                speed: ModelSpeed::Thorough,
-                ..
-            } => (Some("high"), 2),
-            _ => (None, 0),
+            Request::Vision { speed, .. } => effort_for(speed, 1, 2),
+            Request::Sketch { speed, .. } => effort_for(speed, 4, 8),
+            Request::Transcribe(_) => (None, 0),
         };
         let mut effort = effort.filter(|_| self.unsupported.load(Ordering::Relaxed) & bit == 0);
         let mut fallback = false;
@@ -388,6 +413,129 @@ mod tests {
                 jpeg: vec![255, 216, 255, 217],
             }),
         }
+    }
+
+    fn sketch(speed: ModelSpeed) -> Request {
+        Request::Sketch {
+            system: "Return drawing commands".into(),
+            user: "直接在屏幕上画一只兔子".into(),
+            speed,
+        }
+    }
+
+    #[test]
+    fn sketch_sends_only_text_with_a_fixed_budget_for_each_speed() {
+        let mut cfg = config("https://example.test/v1");
+        cfg.model = "glm/GLM-5.3-Flash".into();
+        let provider = Provider::new(&cfg).unwrap();
+        let live = Arc::new(());
+        let mut usage = vec![];
+        for (speed, tokens, effort) in [
+            (ModelSpeed::Fast, 2048, Some("low")),
+            (ModelSpeed::Balanced, 2048, None),
+            (ModelSpeed::Thorough, 4096, Some("high")),
+        ] {
+            let answer = provider
+                .perform(sketch(speed), &Arc::downgrade(&live), &mut usage, |path, mime, bytes| {
+                    assert_eq!(path, "chat/completions");
+                    assert_eq!(mime, "application/json");
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    let mut expected = json!({
+                        "model": cfg.model, "stream": false, "max_tokens": tokens,
+                        "messages": [
+                            {"role": "system", "content": "Return drawing commands"},
+                            {"role": "user", "content": "直接在屏幕上画一只兔子"}
+                        ]
+                    });
+                    if let Some(effort) = effort {
+                        expected["reasoning_effort"] = effort.into();
+                    }
+                    assert_eq!(body, expected);
+                    Ok((200, json!({
+                        "choices": [{"finish_reason":"stop","message":{"content":"drawing"}}],
+                        "usage": {"prompt_tokens":3,"completion_tokens":7}
+                    })))
+                })
+                .unwrap();
+            assert_eq!(answer, "drawing");
+        }
+        assert_eq!(usage, [10, 10, 10]);
+    }
+
+    #[test]
+    fn sketch_fallback_preserves_budget_and_charges_truncated_replies() {
+        let provider = Provider::new(&config("https://example.test/v1")).unwrap();
+        let live = Arc::new(());
+        let mut usage = vec![];
+        let mut calls = 0;
+        let result = provider.perform(
+            sketch(ModelSpeed::Thorough),
+            &Arc::downgrade(&live),
+            &mut usage,
+            |_, _, bytes| {
+                calls += 1;
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["max_tokens"], 4096);
+                if calls == 1 {
+                    assert_eq!(body["reasoning_effort"], "high");
+                    return Ok((
+                        422,
+                        json!({"error":"unsupported reasoning_effort","usage":{"total_tokens":1}}),
+                    ));
+                }
+                assert!(body.get("reasoning_effort").is_none());
+                Ok((
+                    200,
+                    json!({
+                        "choices":[{"finish_reason":"length","message":{"content":"partial"}}],
+                        "usage":{"total_tokens":4100}
+                    }),
+                ))
+            },
+        );
+        assert_eq!(result, Err(INVALID_REPLY));
+        assert_eq!(calls, 2);
+        assert_eq!(usage, [1, 4100]);
+    }
+
+    #[test]
+    fn sketch_fallback_does_not_disable_vision_effort() {
+        let provider = Provider::new(&config("https://example.test/v1")).unwrap();
+        let live = Arc::new(());
+        let mut usage = vec![];
+        let mut efforts = vec![];
+        for request in [
+            sketch(ModelSpeed::Fast),
+            sketch(ModelSpeed::Fast),
+            vision(ModelSpeed::Fast),
+            sketch(ModelSpeed::Thorough),
+        ] {
+            provider
+                .perform(
+                    request,
+                    &Arc::downgrade(&live),
+                    &mut usage,
+                    |_, _, bytes| {
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        efforts.push(body["reasoning_effort"].clone());
+                        if efforts.len() == 1 {
+                            return Ok((400, json!({"error":"unsupported reasoning_effort"})));
+                        }
+                        Ok((200, json!({"choices":[{"message":{"content":"ok"}}]})))
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            efforts,
+            [
+                json!("low"),
+                Value::Null,
+                Value::Null,
+                json!("low"),
+                json!("high")
+            ]
+        );
     }
 
     #[test]
@@ -533,17 +681,19 @@ mod tests {
             assert!(!error.contains("private"));
             assert_eq!(usage, [9]);
         }
-        let mut usage = vec![];
-        let mut live = Some(Arc::new(()));
-        let weak = Arc::downgrade(live.as_ref().unwrap());
-        let result = provider.perform(vision(ModelSpeed::Fast), &weak, &mut usage, |_, _, _| {
-            assert!(live.take().is_some());
-            Ok((
-                400,
-                json!({"error":"unsupported reasoning_effort", "usage":{"total_tokens":12}}),
-            ))
-        });
-        assert!(result.is_err());
-        assert_eq!(usage, [12]);
+        for request in [vision(ModelSpeed::Fast), sketch(ModelSpeed::Fast)] {
+            let mut usage = vec![];
+            let mut live = Some(Arc::new(()));
+            let weak = Arc::downgrade(live.as_ref().unwrap());
+            let result = provider.perform(request, &weak, &mut usage, |_, _, _| {
+                assert!(live.take().is_some());
+                Ok((
+                    400,
+                    json!({"error":"unsupported reasoning_effort", "usage":{"total_tokens":12}}),
+                ))
+            });
+            assert_eq!(result, Err("Request cancelled"));
+            assert_eq!(usage, [12]);
+        }
     }
 }
