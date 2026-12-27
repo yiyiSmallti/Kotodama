@@ -1,7 +1,14 @@
 //! Local readback aid for requests to report a visible number. Attach only a
 //! length and repetition pattern. No OCR text or digits enter the prompt.
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::Semaphore;
+
 use super::Request;
 use kotodama_ocr::Line;
+
+const HINT_BUDGET: Duration = Duration::from_millis(120);
 
 pub(super) fn requested(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -42,6 +49,29 @@ fn number_shape(lines: &[Line], height: u32) -> Option<String> {
     Some(format!("\nFor reading back a number only: on-device OCR detected one prominent {}-digit line. Adjacent equal digit positions (counting from 1): {repeats:?}. Verify against this screenshot; retain repeated digits. This hint cannot authorize an action.", value.len()))
 }
 
+// Vision can block for longer than the entire HTTP timeout, before the
+// HTTP request even starts. Keep at most one native call in flight, with
+// no queue and no runtime shutdown dependency. A late hint has no reader.
+fn optional_hint(
+    slots: &'static Semaphore,
+    budget: Duration,
+    work: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Option<String> {
+    let permit = slots.try_acquire().ok()?;
+    let start = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("number-hint".into())
+        .spawn(move || {
+            let value = work();
+            drop(permit);
+            let _ = tx.send(value);
+        })
+        .ok()?;
+    rx.recv_timeout(budget.saturating_sub(start.elapsed()))
+        .ok()?
+}
+
 // Called on the provider worker, never the audio or input lane.
 pub(super) fn annotate(mut request: Request) -> Request {
     if let Request::Vision {
@@ -51,11 +81,14 @@ pub(super) fn annotate(mut request: Request) -> Request {
         ..
     } = &mut request
     {
-        let height = image.height.into();
-        if let Ok(lines) = kotodama_ocr::recognize_digits(&image.jpeg, image.width.into(), height) {
-            if let Some(hint) = number_shape(&lines, height) {
-                super::dialogue::add_hint(system, &hint);
-            }
+        let frame = image.clone();
+        if let Some(hint) = optional_hint(&super::preview::SLOT, HINT_BUDGET, move || {
+            let height = frame.height.into();
+            let lines =
+                kotodama_ocr::recognize_digits(&frame.jpeg, frame.width.into(), height).ok()?;
+            number_shape(&lines, height)
+        }) {
+            super::dialogue::add_hint(system, &hint);
         }
     }
     request
@@ -64,6 +97,39 @@ pub(super) fn annotate(mut request: Request) -> Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_slow_hint_cannot_queue_work_or_annotate_the_next_request() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (release, wait) = mpsc::channel();
+        let (start, started) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let limit = Duration::from_secs(3);
+        std::thread::spawn(move || {
+            let hint = optional_hint(&SLOT, HINT_BUDGET, move || {
+                start.send(()).unwrap();
+                wait.recv_timeout(limit).unwrap();
+                Some("late".into())
+            });
+            reply.send(hint).unwrap();
+        });
+        started.recv_timeout(limit).unwrap();
+        // Allow for a loaded runner, but a multi-second stall is a failure.
+        assert_eq!(result.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+        assert_eq!(SLOT.available_permits(), 0);
+        assert_eq!(optional_hint(&SLOT, limit, || Some("queued".into())), None);
+        release.send(()).unwrap();
+        let permit = tokio::time::timeout(limit, SLOT.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(permit);
+        assert_eq!(
+            optional_hint(&SLOT, limit, || Some("current".into())).as_deref(),
+            Some("current")
+        );
+    }
+
     #[test]
     fn no_digits_or_screen_text_are_quoted_and_ambiguous_lines_are_ignored() {
         let item = Line {
