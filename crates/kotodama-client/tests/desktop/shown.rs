@@ -10,7 +10,7 @@ use kotodama_client::ui::{Monitor, Stage};
 use kotodama_client::watch::Watch;
 use kotodama_client::UserInput;
 use kotodama_media::RawFrame;
-use kotodama_proto::{Action, GatewayMsg, MouseButton, Size, StreamGeometry};
+use kotodama_proto::{Action, GatewayMsg, Size, StreamGeometry};
 
 use crate::desk::*;
 use crate::system;
@@ -289,7 +289,10 @@ fn under_the_pointer(d: &mut Desk) {
         d.page.count("pressed") == 2,
         "the user's click goes through",
     );
-    d.act(click(d.page.at(BLANK), MouseButton::Left, 1, &[]));
+    #[cfg(target_os = "macos")]
+    d.click_after_user(|| with(|s| s.streamed()));
+    #[cfg(windows)]
+    d.click(BLANK);
 }
 
 fn what_it_costs(d: &mut Desk) {
