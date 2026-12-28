@@ -9,7 +9,7 @@
 //! 0      2    magic  = b"KT"
 //! 2      1    version = 1
 //! 3      1    kind   (1 = video/jpeg, 2 = audio in pcm_s16le, 3 = audio out pcm_s16le,
-//!                     4 = crop/jpeg: a 1:1 region of the screen requested by the model)
+//!                     4 = crop/jpeg, 5 = tagged model audio: u64 audio_epoch before PCM)
 //! 4      4    seq    (per-kind sequence number)
 //! 8      8    ts_us  (sender's monotonic clock, microseconds since session start)
 //! 16     2    a      (video/crop: width,  audio: sample rate / 10)
@@ -35,6 +35,8 @@ pub enum MediaKind {
     /// A full-resolution region of the screen (answer to `request_crop`).
     /// `seq` is the crop's `crop_seq`; its metadata arrives as a `crop` JSON message just before.
     Crop = 4,
+    /// Model to gateway only. The gateway unwraps it for v1 desktop clients.
+    TaggedAudioOut = 5,
 }
 
 impl MediaKind {
@@ -44,6 +46,7 @@ impl MediaKind {
             2 => Some(Self::AudioIn),
             3 => Some(Self::AudioOut),
             4 => Some(Self::Crop),
+            5 => Some(Self::TaggedAudioOut),
             _ => None,
         }
     }
@@ -61,6 +64,8 @@ pub enum MediaError {
     Kind(u8),
     #[error("audio payload has odd length {0}")]
     OddAudio(usize),
+    #[error("invalid tagged audio format or incomplete frame")]
+    AudioFormat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +98,7 @@ pub enum MediaPacket {
     Video(VideoFrame),
     AudioIn(AudioChunk),
     AudioOut(AudioChunk),
+    TaggedAudioOut { audio_epoch: u64, chunk: AudioChunk },
     Crop(VideoFrame),
 }
 
@@ -100,7 +106,9 @@ impl MediaPacket {
     pub fn ts_us(&self) -> u64 {
         match self {
             MediaPacket::Video(v) | MediaPacket::Crop(v) => v.ts_us,
-            MediaPacket::AudioIn(a) | MediaPacket::AudioOut(a) => a.ts_us,
+            MediaPacket::AudioIn(a)
+            | MediaPacket::AudioOut(a)
+            | MediaPacket::TaggedAudioOut { chunk: a, .. } => a.ts_us,
         }
     }
 
@@ -126,8 +134,12 @@ impl MediaPacket {
                 c.channels,
                 c.samples.len() * 2,
             ),
-            MediaPacket::AudioOut(c) => (
-                MediaKind::AudioOut,
+            MediaPacket::AudioOut(c) | MediaPacket::TaggedAudioOut { chunk: c, .. } => (
+                if matches!(self, MediaPacket::TaggedAudioOut { .. }) {
+                    MediaKind::TaggedAudioOut
+                } else {
+                    MediaKind::AudioOut
+                },
                 c.seq,
                 c.ts_us,
                 (c.sample_rate / 10) as u16,
@@ -135,7 +147,13 @@ impl MediaPacket {
                 c.samples.len() * 2,
             ),
         };
-        let mut out = Vec::with_capacity(HEADER_LEN + payload_len);
+        let tag = if let Self::TaggedAudioOut { audio_epoch, .. } = self {
+            Some(audio_epoch.to_le_bytes())
+        } else {
+            None
+        };
+        let mut out =
+            Vec::with_capacity(HEADER_LEN + payload_len + if tag.is_some() { 8 } else { 0 });
         out.extend_from_slice(&MAGIC);
         out.push(VERSION);
         out.push(kind as u8);
@@ -143,9 +161,14 @@ impl MediaPacket {
         out.extend_from_slice(&ts.to_le_bytes());
         out.extend_from_slice(&a.to_le_bytes());
         out.extend_from_slice(&b.to_le_bytes());
+        if let Some(bytes) = tag {
+            out.extend_from_slice(&bytes);
+        }
         match self {
             MediaPacket::Video(v) | MediaPacket::Crop(v) => out.extend_from_slice(&v.jpeg),
-            MediaPacket::AudioIn(c) | MediaPacket::AudioOut(c) => {
+            MediaPacket::AudioIn(c)
+            | MediaPacket::AudioOut(c)
+            | MediaPacket::TaggedAudioOut { chunk: c, .. } => {
                 for s in &c.samples {
                     out.extend_from_slice(&s.to_le_bytes());
                 }
@@ -185,7 +208,22 @@ impl MediaPacket {
                     MediaPacket::Video(f)
                 }
             }
-            MediaKind::AudioIn | MediaKind::AudioOut => {
+            MediaKind::AudioIn | MediaKind::AudioOut | MediaKind::TaggedAudioOut => {
+                let (epoch, payload) = if kind == MediaKind::TaggedAudioOut {
+                    let (tag, samples) = payload
+                        .split_at_checked(8)
+                        .ok_or(MediaError::Short(buf.len()))?;
+                    if !(800..=19200).contains(&a)
+                        || !(1..=2).contains(&b)
+                        || samples.is_empty()
+                        || !samples.len().is_multiple_of(2 * b as usize)
+                    {
+                        return Err(MediaError::AudioFormat);
+                    }
+                    (Some(u64::from_le_bytes(tag.try_into().unwrap())), samples)
+                } else {
+                    (None, payload)
+                };
                 if !payload.len().is_multiple_of(2) {
                     return Err(MediaError::OddAudio(payload.len()));
                 }
@@ -202,7 +240,9 @@ impl MediaPacket {
                     channels: b,
                     samples,
                 };
-                if kind == MediaKind::AudioIn {
+                if let Some(audio_epoch) = epoch {
+                    MediaPacket::TaggedAudioOut { audio_epoch, chunk }
+                } else if kind == MediaKind::AudioIn {
                     MediaPacket::AudioIn(chunk)
                 } else {
                     MediaPacket::AudioOut(chunk)
@@ -215,6 +255,33 @@ impl MediaPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_speech_tag_is_little_endian_and_not_pcm() {
+        let chunk = AudioChunk {
+            seq: 15,
+            ts_us: 230,
+            sample_rate: 24000,
+            channels: 2,
+            samples: vec![1, -2],
+        };
+        let packet = MediaPacket::TaggedAudioOut {
+            audio_epoch: 0x0807060504030201,
+            chunk,
+        };
+        let bytes = packet.encode();
+        assert_eq!(&bytes[..4], b"KT\x01\x05");
+        assert_eq!(&bytes[20..], &[1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 254, 255]);
+        assert_eq!(MediaPacket::decode(&bytes).unwrap(), packet);
+        for n in 0..bytes.len() {
+            assert!(MediaPacket::decode(&bytes[..n]).is_err());
+        }
+        for i in [16, 18] {
+            let mut bad = bytes.clone();
+            bad[i..i + 2].fill(0);
+            assert!(MediaPacket::decode(&bad).is_err());
+        }
+    }
 
     #[test]
     fn video_roundtrip() {

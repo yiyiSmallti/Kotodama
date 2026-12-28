@@ -13,23 +13,24 @@
 //! clicking into whatever is there now. Strict actions also reject small
 //! changes, including those observed while the driver activates a window.
 
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use kotodama_media::SessionClock;
 use kotodama_proto::{
-    Action, ActionResult, ActionSpeed, ActionStatus, CropInfo, MouseButton, Point, ScrollDirection,
-    StreamGeometry,
+    Action, ActionResult, ActionSpeed, ActionStatus, CropInfo, MacApp, MouseButton, Point,
+    ScrollDirection, StreamGeometry,
 };
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
-use crate::input::{is_modifier, parse_combo, ActionTiming, Dir, InputDriver, User};
+use crate::input::{is_modifier, parse_combo, ActionTiming, Dir, InputDriver, Sharing, User};
 use crate::keep_off::KeepOff;
-use crate::takeover::Takeover;
+use crate::takeover::{Takeover, PARTIAL_INPUT, USER_INPUT};
 use crate::watch::Watch;
 
 /// Shared with the capture loop: lets the executor ask for a fresh frame right
@@ -50,14 +51,42 @@ pub struct FrameHint {
     // Serialize the action boundary with assigning frame numbers, never with
     // screen capture or JPEG encoding. Both timestamps use the session clock.
     pub(crate) finished_us: Mutex<Option<u64>>,
+    // Capture *starts*, including unchanged images. Do not use receipt time
+    // or the time JPEG encoding finished as evidence that a hand had rested.
+    captures: Mutex<VecDeque<(u32, u64)>>,
+    pub(crate) observe_windows: OnceLock<Box<dyn Fn(u32) + Send + Sync>>,
 }
 
 impl FrameHint {
-    fn finish(&self, clock: SessionClock, status: ActionStatus) -> (u64, u32) {
+    pub(crate) fn reserve(&self, started_us: u64) -> u32 {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let mut captures = self.captures.lock().unwrap();
+        if captures.len() >= 512 {
+            captures.pop_front();
+        }
+        captures.push_back((seq, started_us));
+        seq
+    }
+
+    fn source_us(&self, job: &Job) -> u64 {
+        let crop = job.crop.as_ref().map(|c| c.ts_us);
+        let Some(seq) = job.frame_seq else {
+            return crop.unwrap_or(0);
+        };
+        let frames = self.captures.lock().unwrap();
+        let time = frames
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == seq)
+            .map_or(0, |f| f.1);
+        crop.map_or(time, |ts| ts.min(time))
+    }
+
+    fn finish(&self, clock: SessionClock, refresh: bool) -> (u64, u32) {
         let mut last = self.finished_us.lock().unwrap();
         let ts_us = clock.now_us();
         *last = Some(ts_us);
-        if matches!(status, ActionStatus::Done | ActionStatus::Stale) {
+        if refresh {
             self.force.store(true, Ordering::SeqCst);
         }
         (ts_us, self.next_seq.load(Ordering::SeqCst))
@@ -119,6 +148,19 @@ struct Job {
     /// Points are in this crop's pixels.
     crop: Option<CropInfo>,
     epoch: u64,
+}
+
+fn map_point(geometry: StreamGeometry, crop: Option<&CropInfo>, p: Point) -> Point {
+    let Some(crop) = crop else {
+        return geometry.to_screen(p);
+    };
+    // Crop pixels map directly to the screen, bypassing the stream grid.
+    let q = crop.to_screen(p);
+    let s = geometry.screen;
+    Point::new(
+        q.x.clamp(0, s.width as i32 - 1),
+        q.y.clamp(0, s.height as i32 - 1),
+    )
 }
 
 enum Order {
@@ -297,6 +339,7 @@ impl Glide {
 struct HeldButton {
     button: MouseButton,
     from: Option<Point>,
+    sharing: Option<Arc<Sharing>>,
 }
 
 fn target(driver: &mut dyn InputDriver, rig: &Rig) -> anyhow::Result<Point> {
@@ -375,6 +418,7 @@ impl Ctx<'_> {
         if self.rig.takeover.held(self.rig.clock.now_us()) || self.rig.takeover.awaiting_cancel() {
             return no("the user took over the mouse/keyboard");
         }
+        self.timing.check_user()?;
         if let Some(seq) = self.frame_seq {
             self.rig
                 .hint
@@ -422,29 +466,19 @@ impl Ctx<'_> {
         r
     }
 
-    fn wait(&mut self, d: Duration) {
+    fn wait(&mut self, d: Duration) -> Result<(), Refused> {
         let start = Instant::now();
-        while start.elapsed() < d && !self.cancelled() {
+        while start.elapsed() < d {
+            self.check()?;
             self.driver.rest(self.user());
             self.timing
                 .pause(LOOK.min(d.saturating_sub(start.elapsed())));
         }
+        Ok(())
     }
 
     fn map(&self, p: Point) -> Point {
-        match self.crop {
-            // Crop pixels map to the screen exactly, without going through the
-            // coarser stream grid.
-            Some(c) => {
-                let q = c.to_screen(p);
-                let s = self.rig.geometry.screen;
-                Point::new(
-                    q.x.clamp(0, s.width as i32 - 1),
-                    q.y.clamp(0, s.height as i32 - 1),
-                )
-            }
-            None => self.rig.geometry.to_screen(p),
-        }
+        map_point(self.rig.geometry, self.crop, p)
     }
 
     fn allowed(&self, p: Point) -> anyhow::Result<()> {
@@ -528,7 +562,7 @@ impl Ctx<'_> {
         let start = Instant::now();
         while self.rig.keep_off.keyboard().is_err() && start.elapsed() < SETTLE {
             self.check()?;
-            self.wait(LOOK);
+            self.wait(LOOK)?;
         }
         self.check()?;
         Ok(())
@@ -547,20 +581,22 @@ impl Ctx<'_> {
     fn click(&mut self, b: MouseButton, count: u32) -> anyhow::Result<()> {
         self.free()?;
         self.clear(|c, at| {
-            if let Some(p) = at {
-                c.rig.watch.pressed(p);
-            }
             if !c.rig.keep_off.enabled() || c.driver.checks_clicks() {
                 c.pointer()?;
                 c.check()?;
-                return c.driver.click(b, count);
+                c.driver.click(b, count)?;
+            } else {
+                for _ in 0..count {
+                    c.check()?;
+                    c.pointer()?;
+                    c.check()?;
+                    c.driver.click(b, 1)?;
+                    c.timing.sent_input();
+                    c.frame_seq = None;
+                }
             }
-            for _ in 0..count {
-                c.check()?;
-                c.pointer()?;
-                c.check()?;
-                c.driver.click(b, 1)?;
-                c.frame_seq = None;
+            if let Some(p) = at {
+                c.rig.watch.pressed(p);
             }
             Ok(())
         })
@@ -578,9 +614,14 @@ impl Ctx<'_> {
             // A driver can still refuse while waiting for the user's mouse.
             // A failed press gives us no button to release on cancellation.
             c.driver.button(b, Dir::Press)?;
+            c.timing.sent_input();
             // The drag itself may change the screen. Always allow its cleanup.
             c.frame_seq = None;
-            *c.down = Some(HeldButton { button: b, from });
+            *c.down = Some(HeldButton {
+                button: b,
+                from,
+                sharing: c.timing.sharing.clone(),
+            });
             if let Some(p) = at {
                 c.rig.watch.pressed(p);
             }
@@ -618,7 +659,10 @@ impl Ctx<'_> {
                 .and_then(|_| self.check().map_err(Into::into))
                 .and_then(|_| self.driver.key(k, Dir::Press))
             {
-                Ok(()) => pressed.push(k.clone()),
+                Ok(()) => {
+                    self.timing.sent_input();
+                    pressed.push(k.clone());
+                }
                 Err(e) => {
                     res = Err(e);
                     break;
@@ -751,6 +795,7 @@ impl Ctx<'_> {
                         c.pointer()?;
                         c.check()?;
                         c.driver.scroll(dx.signum(), dy.signum())?;
+                        c.timing.sent_input();
                         c.frame_seq = None;
                     }
                     Ok(())
@@ -790,6 +835,7 @@ impl Ctx<'_> {
                     match self.driver.text(&next)? {
                         0 => self.share_keyboard()?,
                         n => {
+                            self.timing.sent_input();
                             (done, self.since) = (done + n, None);
                             if done < chars.len() {
                                 self.timing.pause(self.pace.between_keys);
@@ -811,6 +857,7 @@ impl Ctx<'_> {
                     self.rig.keep_off.keyboard()?;
                     self.check()?;
                     if self.driver.chord(&mods, &rest)? {
+                        self.timing.sent_input();
                         (left, self.since) = (left - 1, None);
                         if left > 0 {
                             self.timing.pause(self.pace.between_keys);
@@ -849,8 +896,19 @@ impl Ctx<'_> {
                     }
                 })
             }
+            Action::LaunchApp { app } => {
+                // A launch takes global focus even with a virtual pointer.
+                // Never call keyboard(): that would reactivate the old window.
+                if self.rig.takeover.apart() {
+                    self.my_turn()?;
+                }
+                self.check()?;
+                self.driver.launch_app(*app)?;
+                self.timing.sent_input();
+                Ok(())
+            }
             Action::Wait { duration_ms } => {
-                self.wait(Duration::from_millis(*duration_ms));
+                self.wait(Duration::from_millis(*duration_ms))?;
                 Ok(())
             }
         }
@@ -894,6 +952,9 @@ impl Marked {
 }
 
 impl InputDriver for Marked {
+    fn launch_app(&mut self, app: MacApp) -> anyhow::Result<()> {
+        self.heed(|d| d.launch_app(app))
+    }
     fn checks_clicks(&self) -> bool {
         self.inner.checks_clicks()
     }
@@ -995,6 +1056,121 @@ struct Hands {
 }
 
 impl Hands {
+    fn plan(&mut self, job: &Job) -> anyhow::Result<()> {
+        if let Action::LaunchApp { app } = job.action {
+            // The gateway verifies the named request. This client only
+            // accepts its dedicated route, never an ordinary model action.
+            if !job.strict_frame
+                || job.frame_seq.is_none()
+                || job.crop.is_some()
+                || !job
+                    .id
+                    .strip_prefix("direct-check-nav-")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(Refused(
+                    ActionStatus::Blocked,
+                    "launch_app requires direct navigation".into(),
+                )
+                .into());
+            }
+            if self.down.is_some() {
+                return Err(Refused(
+                    ActionStatus::Blocked,
+                    "cannot launch an app during a drag".into(),
+                )
+                .into());
+            }
+            self.timing.authorized_app = Some(app);
+        }
+        if !self.rig.takeover.apart()
+            || matches!(job.action, Action::Wait { .. } | Action::MouseUp { .. })
+        {
+            return Ok(());
+        }
+        let mut points: Vec<_> = job
+            .action
+            .points()
+            .into_iter()
+            .map(|p| map_point(self.rig.geometry, job.crop.as_ref(), p))
+            .collect();
+        if matches!(
+            job.action,
+            Action::Click { at: None, .. }
+                | Action::Scroll { at: None, .. }
+                | Action::MouseDown { .. }
+        ) {
+            points.extend(self.driver.cursor()?);
+        }
+        let frame = job
+            .crop
+            .as_ref()
+            .and_then(|c| c.frame_seq)
+            .or(job.frame_seq);
+        let target = if self.timing.authorized_app.is_some() {
+            // Switching apps can disrupt the user in any window.
+            Some(Box::new(|_| true) as crate::takeover::InputTarget)
+        } else {
+            self.driver
+                .inner
+                .input_target(&points, self.rig.user(), frame)?
+        };
+        if let Some(mut target) = target {
+            let mut source_us = self.rig.hint.source_us(job);
+            let prior = self.timing.sharing.take();
+            let holding = prior.is_some();
+            if let Some(down) = prior {
+                source_us = source_us.min(down.source_us);
+                target = Box::new(move |input| (down.target)(input) || target(input));
+            }
+            self.timing.sharing = Some(Arc::new(Sharing {
+                target,
+                takeover: self.rig.takeover.clone(),
+                clock: self.rig.clock,
+                source_us,
+                yielded: AtomicBool::new(false),
+                sent: AtomicBool::new(holding),
+            }));
+        }
+        Ok(())
+    }
+
+    /// The action has already been discarded and all loans released. Delay
+    /// only its stale receipt so that one long drag does not spend the
+    /// gateway's retry budget. Never retry the command locally.
+    fn yield_to_user(&mut self) -> (ActionStatus, Option<String>) {
+        let sharing = self.timing.sharing.as_ref().unwrap();
+        let partial = sharing.sent.load(Ordering::SeqCst);
+        let stopped = || {
+            self.timing.cancelled()
+                || self.rig.takeover.awaiting_cancel()
+                || self.rig.takeover.held(self.rig.clock.now_us())
+        };
+        if !partial && sharing.busy() && !stopped() {
+            self.rig.watch.yielding();
+            let since = self.rig.clock.now_us();
+            while !stopped()
+                && self.rig.clock.now_us().saturating_sub(since) < PATIENCE_US
+                && sharing.busy()
+            {
+                self.driver.rest(self.rig.user());
+                self.timing.pause(LOOK);
+            }
+        }
+        if stopped() {
+            return (
+                ActionStatus::Cancelled,
+                Some("cancelled during handoff".into()),
+            );
+        }
+        if partial {
+            // Stale means no input was sent. Never invite a replay of a
+            // click, a prefix of a string, or a drag already in progress.
+            return (ActionStatus::Cancelled, Some(PARTIAL_INPUT.into()));
+        }
+        (ActionStatus::Stale, Some(USER_INPUT.into()))
+    }
+
     fn let_go(&mut self) {
         if let Some(held) = self.down.take() {
             if let Err(e) = let_go(&mut self.driver, &self.rig, held) {
@@ -1004,14 +1180,37 @@ impl Hands {
         self.driver.leave();
     }
 
+    fn rest(&mut self) -> Option<Duration> {
+        // MouseDown and MouseUp can be separate jobs. Continue observing
+        // the press window even with an empty queue or an idle driver.
+        if let Some(share) = self.down.as_ref().and_then(|b| b.sharing.clone()) {
+            if share.check().is_err() {
+                self.let_go();
+                self.driver.end();
+                self.rig.hint.finish(self.rig.clock, true);
+            } else {
+                self.driver.rest(self.rig.user());
+                return Some(LOOK);
+            }
+        }
+        self.driver.rest(self.rig.user())
+    }
+
     fn run(&mut self, job: &Job) -> (ActionStatus, Option<String>) {
         let idle = matches!(job.action, Action::Wait { .. });
         let strict = job.strict_frame && !idle && !matches!(job.action, Action::MouseUp { .. });
         self.timing.my_epoch = job.epoch;
+        self.timing.authorized_app = None;
+        self.timing.sharing = self.down.as_ref().and_then(|b| b.sharing.clone());
         self.timing.strict_frame = job
             .frame_seq
             .filter(|_| strict)
             .map(|seq| (self.rig.hint.clone(), seq));
+        let planned = if self.timing.cancelled() {
+            Ok(())
+        } else {
+            self.plan(job)
+        };
         self.driver.inner.start_action(self.timing.clone());
         let mut ctx = Ctx {
             driver: &mut self.driver,
@@ -1026,13 +1225,14 @@ impl Hands {
         };
         let res = (|| -> anyhow::Result<()> {
             ctx.check()?;
+            planned?;
             if strict && job.frame_seq.is_none() {
                 return Err(Refused::stale("strict action requires frame_seq").into());
             }
             // Give the user a chance to stop each action in a batch before
             // borrowing input or changing focus. Never delay a release.
             if !idle && ctx.down.is_none() && !matches!(job.action, Action::MouseUp { .. }) {
-                ctx.wait(self.pace.before_action);
+                ctx.wait(self.pace.before_action)?;
                 ctx.check()?;
             }
             // If there is only one pointer, the user has to be done with it before it moves.
@@ -1042,13 +1242,30 @@ impl Hands {
             ctx.run(&job.action)
         })();
         let cancelled = ctx.cancelled();
+        // If a later press of a multiple click was refused, the first one
+        // already reached the application. Give back focus and do not tell
+        // the model that nothing ran.
+        if let Some(share) = &self.timing.sharing {
+            if share.sent.load(Ordering::SeqCst)
+                && matches!(
+                    res.as_ref().err().and_then(|e| e.downcast_ref::<Refused>()),
+                    Some(Refused(ActionStatus::Stale, _))
+                )
+            {
+                share.yielded.store(true, Ordering::SeqCst);
+            }
+        }
         // Even a stale MouseUp must release our own button. A rejected
         // MouseDown never transferred ownership, so there is nothing to undo.
         if (res.is_err() || cancelled) && self.down.is_some() {
             self.let_go();
         }
-        if !idle {
+        if !idle || self.timing.yielded() {
             self.driver.end();
+        }
+        if res.is_err() && self.timing.yielded() {
+            self.driver.leave();
+            return self.yield_to_user();
         }
         let e = match res {
             Ok(()) if cancelled => {
@@ -1102,6 +1319,9 @@ impl Executor {
             .spawn(move || {
                 let mut hands = match make_driver() {
                     Ok(mut inner) => {
+                        if rig.takeover.apart() {
+                            inner.watch_frames(&rig.hint);
+                        }
                         if rig.keep_off.enabled() {
                             inner.protect(rig.keep_off.clone());
                         }
@@ -1117,8 +1337,7 @@ impl Executor {
                             timing: ActionTiming {
                                 speed,
                                 epoch: ep,
-                                my_epoch: 0,
-                                strict_frame: None,
+                                ..Default::default()
                             },
                             pace: Pace::new(speed),
                             down: None,
@@ -1136,7 +1355,7 @@ impl Executor {
                         None => rx.recv().ok(),
                         Some(t) => match rx.recv_timeout(t) {
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                nap = hands.driver.rest(hands.rig.user());
+                                nap = hands.rest();
                                 continue;
                             }
                             order => order.ok(),
@@ -1158,7 +1377,9 @@ impl Executor {
                     let (status, error) = hands.run(&job);
                     debug!(id = %job.id, kind = job.action.kind(), ?status, "action finished");
                     let hint = &hands.rig.hint;
-                    let (ts_us, after) = hint.finish(hands.rig.clock, status);
+                    let refresh = matches!(status, ActionStatus::Done | ActionStatus::Stale)
+                        || error.as_deref() == Some(PARTIAL_INPUT);
+                    let (ts_us, after) = hint.finish(hands.rig.clock, refresh);
                     let r = ActionResult {
                         action_id: job.id,
                         status,
@@ -1273,6 +1494,28 @@ mod tests {
     /// Driver that shares its log with the test.
     struct Shared(Arc<Mutex<DryRunDriver>>);
     impl InputDriver for Shared {
+        fn launch_app(&mut self, app: MacApp) -> anyhow::Result<()> {
+            self.0.lock().unwrap().launch_app(app)
+        }
+        fn input_target(
+            &mut self,
+            points: &[Point],
+            _: User,
+            _: Option<u32>,
+        ) -> anyhow::Result<Option<crate::takeover::InputTarget>> {
+            // A Retina display with its origin left of the primary. Two windows
+            // meet at desktop x=400. The keyboard belongs to the left window.
+            let left = points.is_empty() || points.iter().any(|&p| self.to_os(p).0 < 400);
+            let right = points.iter().any(|&p| self.to_os(p).0 >= 400);
+            let keys = points.is_empty();
+            Ok(Some(Box::new(move |input| match input {
+                crate::takeover::Interaction::Keyboard => left,
+                crate::takeover::Interaction::Pointer { at: (x, _), .. } => {
+                    !keys && if x < 400 { left } else { right }
+                }
+            })))
+        }
+
         fn to_os(&self, p: Point) -> (i32, i32) {
             (p.x / 2 - 100, p.y / 2 + 40)
         }
@@ -1349,6 +1592,384 @@ mod tests {
             glide,
             keep_off: Default::default(),
         }
+    }
+
+    fn virtual_click(x: i32) -> Action {
+        Action::Click {
+            at: Some(Point::new(x, 30)),
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_app_accepts_only_direct_navigation_and_dry_run_only_logs() {
+        let (ex, log, mut rx, hint) = setup();
+        let launch = Action::LaunchApp {
+            app: MacApp::TextEdit,
+        };
+        for id in [
+            "ordinary",
+            "direct-check-read-scroll-1",
+            "direct-check-nav",
+            "model-direct-check-nav-1",
+            "DIRECT-CHECK-NAV-2",
+        ] {
+            ex.submit(id.into(), launch.clone(), None);
+            let r = rx.recv().await.unwrap();
+            assert_eq!(
+                (r.action_id.as_str(), r.status),
+                (id, ActionStatus::Blocked)
+            );
+        }
+        ex.submit_in_crop(
+            "direct-check-nav-5".into(),
+            launch.clone(),
+            None,
+            test_crop(),
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Blocked);
+        assert!(log.lock().unwrap().log.is_empty());
+        ex.submit_strict("direct-check-nav-6".into(), launch, Some(hint.reserve(1)));
+        ex.submit(
+            "ordinary".into(),
+            Action::TypeText { text: "ok".into() },
+            None,
+        );
+        ex.submit(
+            "direct-check-read-scroll-7".into(),
+            Action::Scroll {
+                at: None,
+                direction: ScrollDirection::Down,
+                amount: 1,
+            },
+            None,
+        );
+        for _ in 0..3 {
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        }
+        assert_eq!(
+            log.lock().unwrap().log,
+            ["launch_app TextEdit", "text ok", "scroll 0 1"]
+        );
+        assert!(hint.force.load(Ordering::SeqCst));
+        ex.quit().await;
+    }
+
+    #[tokio::test]
+    async fn launch_app_respects_frame_and_cancel_boundaries() {
+        let (ex, log, mut rx, hint) = setup();
+        let launch = Action::LaunchApp { app: MacApp::Notes };
+        let seq = hint.reserve(1);
+        hint.mark_any_change();
+        ex.submit_strict("direct-check-nav-1".into(), launch.clone(), Some(seq));
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Stale);
+        ex.submit("wait".into(), Action::Wait { duration_ms: 5000 }, None);
+        ex.submit("direct-check-nav-2".into(), launch.clone(), None);
+        ex.cancel_all();
+        for _ in 0..2 {
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Cancelled);
+        }
+        assert!(log.lock().unwrap().log.is_empty());
+        ex.submit(
+            "direct-check-nav-3".into(),
+            launch.clone(),
+            Some(hint.reserve(2)),
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Blocked);
+        ex.submit_strict("direct-check-nav-4".into(), launch.clone(), None);
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Blocked);
+        ex.submit_strict(
+            "direct-check-nav-u".into(),
+            launch.clone(),
+            Some(hint.reserve(3)),
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Blocked);
+        ex.submit_strict("direct-check-nav-5".into(), launch, Some(hint.reserve(4)));
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        assert_eq!(log.lock().unwrap().log, ["launch_app Notes"]);
+        ex.quit().await;
+    }
+
+    #[tokio::test]
+    async fn launch_app_yields_even_to_input_in_another_window() {
+        let model = Arc::new(Takeover::connected(true));
+        let clock = SessionClock::start();
+        let (ex, log, mut rx, hint) = setup_with(|r, _| {
+            r.takeover = model.clone();
+            r.clock = clock;
+        });
+        let seq = hint.reserve(clock.now_us());
+        model.pointer_input((900, 200), None, clock.now_us());
+        let launch = Action::LaunchApp {
+            app: MacApp::Finder,
+        };
+        ex.submit_strict("direct-check-nav-1".into(), launch.clone(), Some(seq));
+        let r = rx.recv().await.unwrap();
+        assert_eq!(r.status, ActionStatus::Stale);
+        assert_eq!(r.error.as_deref(), Some(USER_INPUT));
+        assert!(log.lock().unwrap().log.is_empty());
+        ex.submit_strict(
+            "direct-check-nav-2".into(),
+            launch,
+            Some(hint.reserve(clock.now_us())),
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        assert_eq!(log.lock().unwrap().log, ["launch_app Finder"]);
+        ex.quit().await;
+    }
+
+    #[tokio::test]
+    async fn launch_app_never_switches_focus_mid_drag() {
+        let (ex, log, mut rx, hint) = setup();
+        ex.submit(
+            "down".into(),
+            Action::MouseDown {
+                button: MouseButton::Left,
+            },
+            None,
+        );
+        ex.submit_strict(
+            "direct-check-nav-1".into(),
+            Action::LaunchApp {
+                app: MacApp::Safari,
+            },
+            Some(hint.reserve(1)),
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Blocked);
+        assert_eq!(
+            log.lock().unwrap().log,
+            ["button left press", "button left release"]
+        );
+        ex.quit().await;
+    }
+
+    #[tokio::test]
+    async fn same_window_yields_once_then_only_a_new_image_can_click() {
+        struct Cover {
+            model: Arc<Takeover>,
+            clock: SessionClock,
+            once: AtomicBool,
+            yielded: AtomicU32,
+            pressed: AtomicU32,
+        }
+        impl Watch for Cover {
+            fn make_way(&self, _: Point) -> bool {
+                if !self.once.swap(true, Ordering::SeqCst) {
+                    self.model
+                        .pointer_input((-80, 200), None, self.clock.now_us());
+                }
+                true
+            }
+            fn yielding(&self) {
+                self.yielded.fetch_add(1, Ordering::SeqCst);
+            }
+            fn pressed(&self, _: Point) {
+                self.pressed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let clock = SessionClock::start();
+        let model = Arc::new(Takeover::connected(true));
+        let watch = Arc::new(Cover {
+            model: model.clone(),
+            clock,
+            once: AtomicBool::new(false),
+            yielded: AtomicU32::new(0),
+            pressed: AtomicU32::new(0),
+        });
+        let (ex, log, mut rx, hint) = setup_with(|r, _| {
+            r.takeover = model.clone();
+            r.clock = clock;
+            r.watch = watch.clone();
+        });
+        let old = hint.reserve(clock.now_us());
+        ex.submit("first".into(), virtual_click(130), Some(old));
+        ex.submit_strict("queued".into(), virtual_click(140), Some(old));
+        ex.submit("other".into(), virtual_click(810), Some(old));
+        for id in ["first", "queued"] {
+            let r = rx.recv().await.unwrap();
+            assert_eq!((r.action_id.as_str(), r.status), (id, ActionStatus::Stale));
+            assert_eq!(r.error.as_deref(), Some(USER_INPUT));
+            assert_eq!(r.after_frame_seq, Some(old + 1));
+            assert!(r.ts_us >= 250_000, "no resampling during the gesture");
+        }
+        assert_eq!(watch.yielded.load(Ordering::SeqCst), 1);
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        assert_eq!(watch.pressed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            log.lock().unwrap().log,
+            ["move 260 60", "move 1620 60", "button left click"]
+        );
+        assert!(hint.force.load(Ordering::SeqCst));
+        assert!(!model.held(clock.now_us()) && !model.awaiting_cancel());
+        assert_eq!(ex.epoch.load(Ordering::SeqCst), 0);
+        // Encoding finished late. A different frame number is not evidence
+        // that capture *started* after the user's pause.
+        let during = hint.reserve(10);
+        let fresh = hint.reserve(clock.now_us());
+        ex.submit("late".into(), virtual_click(155), Some(during));
+        ex.submit_in_crop(
+            "old-crop".into(),
+            virtual_click(4),
+            Some(fresh),
+            test_crop(),
+        );
+        ex.submit("missing".into(), virtual_click(170), None);
+        ex.submit_strict("fresh".into(), virtual_click(201), Some(fresh));
+        for _ in 0..3 {
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Stale);
+        }
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        assert_eq!(watch.pressed.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            &log.lock().unwrap().log[3..],
+            ["move 402 60", "button left click"]
+        );
+        ex.quit().await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_drag_releases_only_the_model_button_and_stops_moving() {
+        struct Grab(Arc<Takeover>, SessionClock, AtomicU32);
+        impl Watch for Grab {
+            fn moved(&self, _: Point) {
+                if self.2.fetch_add(1, Ordering::SeqCst) == 1 {
+                    self.0.pointer_input((750, 20), None, self.1.now_us());
+                }
+            }
+        }
+        let model = Arc::new(Takeover::new(true));
+        let (ex, log, mut rx, hint) = setup_with(|r, _| {
+            r.takeover = model.clone();
+            r.watch = Arc::new(Grab(model.clone(), r.clock, AtomicU32::new(0)));
+        });
+        ex.submit(
+            "drag".into(),
+            Action::Drag {
+                from: Point::new(10, 0),
+                to: Point::new(850, 0),
+                modifiers: vec!["shift".into()],
+            },
+            Some(hint.reserve(0)),
+        );
+        let r = rx.recv().await.unwrap();
+        assert_eq!(r.status, ActionStatus::Cancelled);
+        assert_eq!(r.error.as_deref(), Some(PARTIAL_INPUT));
+        assert_eq!(
+            log.lock().unwrap().log,
+            [
+                "move 20 0",
+                "key shift press",
+                "button left press",
+                "move 160 0",
+                "button left release",
+                "key shift release",
+            ]
+        );
+        ex.quit().await;
+    }
+
+    #[tokio::test]
+    async fn manual_input_releases_a_loan_even_between_jobs() {
+        let model = Arc::new(Takeover::new(true));
+        let clock = SessionClock::start();
+        let (ex, log, mut rx, hint) = setup_with(|r, log| {
+            r.takeover = model.clone();
+            r.clock = clock;
+            log.lock().unwrap().pos = Some(Point::new(30, 30));
+        });
+        ex.submit(
+            "down".into(),
+            Action::MouseDown {
+                button: MouseButton::Left,
+            },
+            Some(hint.reserve(0)),
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        model.pointer_input((60, 60), None, clock.now_us());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while log.lock().unwrap().log.len() < 2 {
+                tokio::time::sleep(LOOK).await;
+            }
+        })
+        .await
+        .unwrap();
+        ex.quit().await;
+        assert_eq!(
+            log.lock().unwrap().log,
+            ["button left press", "button left release"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_during_a_local_handoff_never_schedules_an_auto_resume() {
+        struct Notice(tokio::sync::mpsc::UnboundedSender<()>);
+        impl Watch for Notice {
+            fn yielding(&self) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let (tx, mut notice) = tokio::sync::mpsc::unbounded_channel();
+        let model = Arc::new(Takeover::connected(true));
+        let (ex, log, mut rx, hint) = setup_with(|r, _| {
+            r.takeover = model.clone();
+            r.watch = Arc::new(Notice(tx));
+        });
+        model.pointer_input((-50, 30), None, 500_000);
+        ex.submit("held".into(), virtual_click(10), Some(hint.reserve(1)));
+        tokio::time::timeout(Duration::from_secs(2), notice.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        model.stopping("user_stop");
+        ex.cancel_all();
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Cancelled);
+        assert!(!hint.force.load(Ordering::SeqCst));
+        assert!(model.awaiting_cancel());
+        assert!(model.acknowledged("user_stop"));
+        ex.quit().await;
+        assert!(log.lock().unwrap().log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn typing_intervention_drops_the_suffix_without_inviting_a_replay() {
+        struct Typed(Arc<Takeover>, SessionClock, AtomicU32);
+        impl Watch for Typed {
+            fn typed(&self) {
+                if self.2.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let mut s = InputSample::default();
+                    s.theirs.key = true;
+                    s.theirs.letter = true;
+                    crate::takeover::Detector::default().poll(
+                        s,
+                        self.1.now_us(),
+                        &self.0,
+                        true,
+                        &Default::default(),
+                    );
+                }
+            }
+        }
+        let (ex, log, mut rx, hint) = setup_with(|r, _| {
+            r.takeover = Arc::new(Takeover::new(true));
+            r.watch = Arc::new(Typed(r.takeover.clone(), r.clock, AtomicU32::new(0)));
+        });
+        let prefix = "甲".repeat(32);
+        ex.submit(
+            "type".into(),
+            Action::TypeText {
+                text: format!("{prefix}乙"),
+            },
+            Some(hint.reserve(0)),
+        );
+        let r = rx.recv().await.unwrap();
+        assert_eq!(r.status, ActionStatus::Cancelled);
+        assert_eq!(r.error.as_deref(), Some(PARTIAL_INPUT));
+        assert!(hint.force.load(Ordering::SeqCst));
+        ex.quit().await;
+        assert_eq!(log.lock().unwrap().log, [format!("text {prefix}")]);
     }
 
     #[tokio::test]

@@ -129,6 +129,10 @@ impl Client {
             self.event(),
             json!({"type":"mic","available":false,"on":false})
         );
+        assert_eq!(
+            self.event(),
+            json!({"type":"speaker","available":false,"on":false})
+        );
     }
 }
 
@@ -181,6 +185,7 @@ async fn connect(workspace: Option<&Path>) -> (Client, Ws) {
     send(
         &mut ws,
         GatewayMsg::Welcome {
+            audio_routes: false,
             strict_frame: false,
             session_id: "s".into(),
             protocol: 1,
@@ -299,6 +304,7 @@ async fn bad_lines_do_not_end_the_session() {
         json!({"type":"mic","available":false,"on":false})
     );
     assert!(matches!(read(&mut ws).await, ClientMsg::Stop { reason: Some(r), .. } if r=="muted"));
+    assert_eq!(client.event(), json!({"type":"island_stop","muted":true}));
     send(
         &mut ws,
         GatewayMsg::UserTranscript {
@@ -325,6 +331,34 @@ async fn bad_lines_do_not_end_the_session() {
         json!({"type":"model_text","text":"第一行\n第二行","final":true})
     );
     assert_eq!(client.event(), json!({"type":"turn_done"}));
+    client.command(json!({"type":"quit"}));
+    client.finish();
+}
+
+#[tokio::test]
+async fn speaker_commands_without_an_output_report_unavailable_and_leave_review_open() {
+    let (mut client, mut ws) = connected().await;
+    send(&mut ws, question("audio")).await;
+    assert_eq!(client.event()["action_id"], "audio");
+    for on in [false, true] {
+        client.command(json!({"type":"speaker","on":on}));
+        assert_eq!(
+            client.event(),
+            json!({"type":"speaker","available":false,"on":false})
+        );
+    }
+    client.command(json!({"type":"confirm","action_id":"audio","approved":true}));
+    assert_eq!(
+        read(&mut ws).await,
+        ClientMsg::ConfirmReply {
+            action_id: "audio".into(),
+            approved: true,
+        }
+    );
+    assert_eq!(
+        client.event(),
+        json!({"type":"settled","action_id":"audio"})
+    );
     client.command(json!({"type":"quit"}));
     client.finish();
 }

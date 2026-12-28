@@ -131,6 +131,8 @@ async fn start_with_model(
     send(
         &mut ws,
         ClientMsg::Hello {
+            audio_routes: false,
+            voice_replies: false,
             strict_frame: false,
             protocol: PROTOCOL_VERSION,
             stream: StreamConfig {
@@ -450,6 +452,35 @@ async fn spoken_request_uses_the_current_screen_after_transcription() {
     gateway.finish(ws).await;
 }
 
+#[tokio::test]
+async fn ending_a_session_does_not_wait_for_discarded_http_work() {
+    let (gateway, api, mut ws) = start(false).await;
+    let url = screen(&mut ws, 1).await;
+    let goal = "Check the title";
+    send(
+        &mut ws,
+        ClientMsg::UserText {
+            text: goal.into(),
+            ts_us: 2,
+            receipt: None,
+        },
+    )
+    .await;
+    let (mut held, _) = vision_request(&api, goal, &url).await;
+    // Do not reply. Closing the app session must still drain the event
+    // pipe, reap its gateway and close the upstream connection.
+    let began = std::time::Instant::now();
+    gateway.finish(ws).await;
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        timeout(WAIT, held.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
 // Keep the proposed click identical across retries, new tasks and budget
 // resumes. Only the user's request can contribute the submission risk.
 async fn propose_navigation(vision: TcpStream) -> Action {
@@ -508,7 +539,7 @@ async fn failed_submission_then(spoken: &str, goal: &str) -> (Gateway, Ws, Actio
     .await;
     let error = next(&mut ws).await;
     assert!(
-        matches!(&error, GatewayMsg::Error { message } if message.contains("继续")),
+        matches!(&error, GatewayMsg::Error { message, .. } if message.contains("继续")),
         "{error:?}"
     );
     assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
@@ -546,8 +577,10 @@ async fn pause_and_display_controls_do_not_infer_or_lose_the_submission_review()
     );
     let asr = recording(&mut ws, &api, &pcm).await;
     transcribe(&mut ws, asr, "暂停一下。").await;
-    assert!(matches!(next(&mut ws).await, GatewayMsg::Error { message }
-        if kotodama_proto::direct_pause_summary(&message).is_some()));
+    assert!(
+        matches!(next(&mut ws).await, GatewayMsg::Error { message, .. }
+        if kotodama_proto::direct_pause_summary(&message).is_some())
+    );
     assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
     // A stale answer arriving while paused must have no effect.
     propose_navigation(stale).await;
@@ -571,8 +604,10 @@ async fn pause_and_display_controls_do_not_infer_or_lose_the_submission_review()
                 GatewayMsg::AssistantText { is_final: true, .. }
             ));
         }
-        assert!(matches!(next(&mut ws).await, GatewayMsg::Error { message }
-            if kotodama_proto::direct_pause_summary(&message).is_some()));
+        assert!(
+            matches!(next(&mut ws).await, GatewayMsg::Error { message, .. }
+            if kotodama_proto::direct_pause_summary(&message).is_some())
+        );
         assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
     }
     let pcm = speak(&mut ws, 28, 9000).await;
@@ -852,7 +887,7 @@ async fn disabled_transcription_never_uploads_and_typing_still_works() {
     tokio::select! {
         _ = api.accept() => panic!("audio upload without transcription opt-in"),
         event = next(&mut ws) => {
-            let GatewayMsg::Error { message } = event else { panic!("unexpected {event:?}") };
+            let GatewayMsg::Error { message, .. } = event else { panic!("unexpected {event:?}") };
             assert!(message.contains("KOTODAMA_TRANSCRIPTION_MODEL"), "{message}");
         }
     }

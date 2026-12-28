@@ -36,6 +36,25 @@ struct Args {
     /// Direct dictation: auto, local Chinese/English on Mac, or disabled.
     #[arg(long, value_parser = ["auto", "zh-CN", "zh-TW", "en-US", "off"])]
     speech_language: Option<String>,
+    /// With direct GLM-5.3-Flash and local Mac dictation, allow one request per
+    /// utterance while you speak. The configured API receives a screenshot and
+    /// a short, non-sensitive partial transcript without audio. The service may
+    /// forward this upstream and use extra tokens. A draft cannot trigger input.
+    #[arg(long)]
+    speech_prefetch: bool,
+    /// Allow one small, explicit reading scroll during local speech on Mac.
+    /// Only on direct GLM-5.3-Flash. A later correction cannot undo the scroll.
+    #[arg(long)]
+    early_scroll: bool,
+    /// With direct GLM-5.3-Flash and local Mac dictation, allow low-risk
+    /// navigation, opening common apps or safe clicks before speech ends.
+    /// A later correction cannot undo an action.
+    #[arg(long)]
+    early_navigation: bool,
+    /// On Mac, allow direct GLM-5.3-Flash to receive an earlier frame from
+    /// this session only when explicitly asked about a past screen.
+    #[arg(long)]
+    visual_recall: bool,
     /// Only allow visual guidance, no desktop actions or workspace tools.
     #[arg(long)]
     teaching: bool,
@@ -147,6 +166,18 @@ fn settings(args: &Args) -> anyhow::Result<(GatewaySettings, Option<PathBuf>)> {
     if args.no_barge_in {
         s.barge_in = false;
     }
+    if args.speech_prefetch {
+        s.speech_prefetch = true;
+    }
+    if args.early_scroll {
+        s.early_scroll = true;
+    }
+    if args.early_navigation {
+        s.early_navigation = true;
+    }
+    if args.visual_recall {
+        s.visual_recall = true;
+    }
     if args.teaching {
         s.teaching = true;
     }
@@ -181,9 +212,16 @@ fn main() -> anyhow::Result<()> {
         log.init();
         Events::default()
     };
-    let result = token
-        .map_err(anyhow::Error::msg)
-        .and_then(|token| tokio::runtime::Runtime::new()?.block_on(start(args, &events, token)));
+    let result = token.map_err(anyhow::Error::msg).and_then(|token| {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let result = runtime.block_on(start(args, &events, token));
+        // The listener has finished its session grace period. A discarded
+        // blocking HTTP request must not hold the desktop helper alive for
+        // the provider timeout after the user ends a session. This is the
+        // process boundary only, never a deadline on an active task.
+        runtime.shutdown_timeout(std::time::Duration::from_millis(250));
+        result
+    });
     events.end(result.as_ref().err().map(|e| format!("{e:#}")));
     result
 }
@@ -222,5 +260,76 @@ async fn start(args: Args, events: &Events, token: Option<String>) -> anyhow::Re
     tokio::select! {
         r = serve_with_token(listener, cfg, stop, token) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_settings(path: &std::path::Path, flags: &[&str]) -> GatewaySettings {
+        let args = Args::try_parse_from(
+            ["gateway", "--config", path.to_str().unwrap()]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .unwrap();
+        settings(&args).unwrap().0
+    }
+
+    #[test]
+    fn navigation_and_recall_flags_enable_only_the_requested_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.toml");
+        let load = |flags: &[&str]| {
+            let s = load_settings(&path, flags);
+            assert!(!s.early_scroll && !s.speech_prefetch);
+            (s.early_navigation, s.visual_recall)
+        };
+        std::fs::write(
+            &path,
+            "[gateway]\nearly_navigation=false\nvisual_recall=false\n",
+        )
+        .unwrap();
+        assert_eq!(load(&[]), (false, false));
+        assert_eq!(load(&["--early-navigation"]), (true, false));
+        assert_eq!(load(&["--visual-recall"]), (false, true));
+        assert_eq!(
+            load(&["--early-navigation", "--visual-recall"]),
+            (true, true)
+        );
+        std::fs::write(&path, "[gateway]\nearly_navigation=true\n").unwrap();
+        assert_eq!(load(&["--visual-recall"]), (true, true));
+        std::fs::write(&path, "[gateway]\nvisual_recall=true\n").unwrap();
+        assert_eq!(load(&["--early-navigation"]), (true, true));
+    }
+
+    #[test]
+    fn speech_prefetch_never_grants_early_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gateway.toml");
+        let load = |extra: &[&str]| {
+            let cfg = load_settings(&path, extra);
+            assert!(!cfg.early_navigation && !cfg.visual_recall);
+            (cfg.early_scroll, cfg.speech_prefetch)
+        };
+        std::fs::write(&path, "[gateway]\n").unwrap();
+        assert_eq!(load(&[]), (false, false));
+        assert_eq!(load(&["--speech-prefetch"]), (false, true));
+        assert_eq!(load(&["--early-scroll"]), (true, false));
+        std::fs::write(&path, "[gateway]\nearly_scroll=true\n").unwrap();
+        assert_eq!(load(&["--speech-prefetch"]), (true, true));
+    }
+
+    #[test]
+    fn speech_prefetch_flag_opts_in_without_overriding_a_file_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let load = |flags: &[&str]| load_settings(&path, flags).speech_prefetch;
+        std::fs::write(&path, "[gateway]\nspeech_prefetch = false\n").unwrap();
+        assert!(!load(&[]));
+        assert!(load(&["--speech-prefetch"]));
+        std::fs::write(&path, "[gateway]\nspeech_prefetch = true\n").unwrap();
+        assert!(load(&[]));
     }
 }

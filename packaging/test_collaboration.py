@@ -348,6 +348,7 @@ api_model = "smoke-vision"
         ]
         with launch(args.client, directory, env, *client_flags) as client:
             client.expect("mic", available=False, on=False)
+            client.expect("speaker", available=False, on=False)
             session = client.expect("connected")["session_id"]
             gateway.expect("session_started", session_id=session)
             approved = exercise(client, model, args.check_budget)
@@ -367,6 +368,7 @@ api_model = "smoke-vision"
                     "--screen", "synthetic", "--dry-run", "--overlay", "off",
                     "--no-speaker", "--no-kill-switch") as client:
             client.expect("mic", available=False, on=False)
+            client.expect("speaker", available=False, on=False)
             session = client.expect("connected")["session_id"]
             gateway.expect("session_started", session_id=session)
             client.expect("token_usage", tokens=0, budget_tokens=10)

@@ -33,11 +33,11 @@ run(MyAgent, port=9000)
 | `on_start` | 收到 `session_start` 之后 |
 | `on_frame(frame)` | 每来一帧视频（`self.latest_frame` 已经更新） |
 | `on_audio(audio)` | 每 20 ms 一包麦克风音频（16 kHz 单声道 s16le） |
-| `on_speech_start` / `on_speech_end` | 网关 VAD 判断用户开口 / 说完 |
+| `on_speech_start(ts_us)` / `on_speech_end(ts_us)` | 网关 VAD 判断用户开口 / 说完。中断可能丢弃未完的语音段，不能假设两者总是成对到达 |
 | `on_text(text)` | 用户打字输入 |
 | `on_action_result(r)` | 动作结果：`done` / `failed` / `cancelled` / `blocked` / `stale` |
 | `on_interrupt(reason)` | 收到 `barge_in`、`user_stop`、`new_user_text`、`physical_takeover`、`mode_change` 或 `budget` 等中断。此时这一轮已取消，`budget` 还会清空 `latest_frame` |
-| `on_resume_budget()` | 收到网关的 `resume_budget`，用户已追加额度。基类只发 `turn_done()`，自定义服务要自行保存和恢复任务 |
+| `on_resume_budget()` | 用户确认恢复预算暂停前的任务。基类只发 `turn_done()`，自定义服务要自行保存进度、等新画面再判断。半程确认可能不增加额度 |
 
 | 输出 | 说明 |
 |---|---|
@@ -51,6 +51,10 @@ run(MyAgent, port=9000)
 | `turn_done()` | 这一轮说完、做完，每一轮都要调用。同样会自动带上 `after_interrupt` |
 
 用 `start_turn()` 启动的旧轮次及其子任务在被打断或替换后，即使迟到的推理仍返回结果，也不能再通过 `send()` 或 `speak()` 发出普通消息和语音。已完成请求的 `token_usage` 仍可上报。
+
+新网关在 `session_start` 声明 `audio_out_epoch`。请在对应的输入回调或其子任务内调用 `Session.speak()`。SDK 以请求开始时的 `audio_epoch` 发送 `kind = 5`，旧网关使用 `kind = 3`。中断或正常换轮后，旧任务再调用 `speak()` 会抛出 `asyncio.CancelledError`，应丢弃余下音频。自行编码时请遵循[语音轮次](../docs/realtime-model-protocol.md#语音轮次)。
+
+麦克风与播报独立控制。`voice_replies`、`audio_route` 和 `audio_route_ack` 只在客户端与网关之间传递。外部服务不能据此判断用户是否听到了回答。说话时关麦或输入断开，协商路由的网关会发 `interrupt`（`user_stop`），旧式关麦可能收到 `muted`。在 `on_interrupt` 中清理未完转写，不要等待 `on_speech_end`。
 
 ## 例子
 
@@ -102,18 +106,25 @@ kotodama --screen native --mic --overlay on --dry-run
 
 **提前移动会发送实际的动作请求**，改口不会撤销已执行的移动。最终转写仍为同一移动指令时，即便没收到成功回执也不重发。只需要提示时保持教学模式，省略 `--early-move`。
 
+[Mac 提前动作](../docs/realtime-model-protocol.md#mac-提前动作)和[画面回顾](../docs/realtime-model-protocol.md#画面回顾与隐私)属于内置直连后端。Python 桥接的 `--early-move` 只允许提前移动指针，不能请求 `launch_app`。直连的 `visual_recall` 不控制 WebSocket 视频流、Guide 历史图或 `--memory`。
+
 #### 教学和会话控制
 
 可在客户端终端逐行输入下列命令。网关的模式和速度命令要用文字发送，忙碌时切换可能中断当前轮。上面示例即使退出教学模式仍是 `--dry-run`，要实际操作需另用 `--live` 启动客户端，并遵守网关审批。
 
 | 命令 | 作用 |
 |---|---|
+| `/mic off`、`/mic on` | 关闭或恢复已有音频输入。协商路由后，在未说话时关麦会保留任务和播报。旧网关可能同时停手 |
+| `/speaker off`、`/speaker on` | 关闭或恢复已有播放器，不影响麦克风或桌面任务。重新开启不补播旧回答。以 `--no-speaker` 启动时无法中途开启 |
+| `/stop` | 客户端直接请求停手，取消当前轮并保持连接。两路声音都关闭时仍可使用 |
 | `/teach`、`/act` | 开启或退出教学模式，默认关闭。教学时只标注或解释，禁用桌面动作和工作区工具。也可单独问“教我怎么导出”，这类中英文提示只按关键词识别本轮，要求全程只读时请显式开启教学模式 |
 | `/clear` | 只清除浮层标注，保留对话和任务 |
 | `/new`、`/reset` | 单独发送时清空本连接的对话上下文并请求清除标注。带目标时，如 `/new 打开日历`，直接另起任务。两种用法都不会删除 `--memory` 目录 |
 | `/resume` | 恢复同一连接中有恢复点的暂停任务。没有恢复点时会提示。普通追问如“刚才那个呢”只引用近期对话，不能恢复执行进度 |
-| `/continue-budget` | 网关因额度用完而暂停时，在客户端终端明确追加额度。有被暂停的工作时，桥接层等新画面再继续 |
+| `/continue-budget` | 确认恢复网关的预算暂停，只对已用尽的项目追加额度。有被暂停的工作时，桥接层等新画面再继续 |
 | `/speed fast`、`/speed balanced`、`/speed thorough` | 设置当前会话的模型推理偏好，对应网关启动参数 `--model-speed`。客户端的 `--action-speed` 单独控制鼠标键盘节奏 |
+
+表中的麦克风、播报和停手命令由客户端解析，不会进入 `on_text`。自然语言控制由各后端识别。例如直连把“停一下”识别为暂停，本示例的 `spoken_stop` 会将这句完整语音视为停手。桥接的 `/resume` 只恢复自身保留的任务，不读取 App 的 `TaskNote`。步数由 `--max-steps` 控制，不采用[直连长任务的滚动审查](../docs/realtime-model-protocol.md#直连长任务的滚动审查)。
 
 例如先发 `/teach`，再问“请指出图例位置”。等回答后发 `/act`，再说“帮我把它挪到右边”。桥接层默认只在识别到追问时带上近期对话，最多 4 轮，每轮请求和回答各取前 240 个字符。旧内容只帮助理解“它”指什么，不能代替当前画面或用户批准。详见[追问、插话与恢复](../docs/memory.md#追问插话与恢复)。
 

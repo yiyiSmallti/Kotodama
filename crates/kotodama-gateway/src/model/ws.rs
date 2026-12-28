@@ -17,6 +17,9 @@ pub async fn spawn(url: &str, start: ModelInput, end: BackendEnd) -> anyhow::Res
     // No Nagle, with or without TLS: frames are small and latency matters more than throughput.
     let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true).await?;
     let (mut sink, mut stream) = ws.split();
+    // Advertise the extension only on this link, never to the desktop.
+    let mut start = serde_json::to_value(start)?;
+    start["audio_out_epoch"] = true.into();
     sink.send(Message::Text(serde_json::to_string(&start)?.into()))
         .await?;
 
@@ -34,12 +37,17 @@ pub async fn spawn(url: &str, start: ModelInput, end: BackendEnd) -> anyhow::Res
                 tokio::select! {
                     biased;
                     m = input.recv() => match m {
+                        Some(ModelIn::WsBoundary { control, audio_epoch }) => {
+                            let mut message = serde_json::to_value(control)?;
+                            message["audio_epoch"] = audio_epoch.into();
+                            sink.send(Message::Text(serde_json::to_string(&message)?.into())).await?;
+                        }
                         Some(ModelIn::Control(c)) => {
                             let end = matches!(c, ModelInput::SessionEnd);
                             sink.send(Message::Text(serde_json::to_string(&c)?.into())).await?;
                             if end { break; }
                         }
-                        Some(ModelIn::ContinueDecision(_) | ModelIn::DirectText { .. } | ModelIn::DirectResumeBudget { .. } | ModelIn::DirectReview(_)) => continue,
+                        Some(ModelIn::DirectDiscardLeadIn | ModelIn::ContinueDecision(_) | ModelIn::DirectText { .. } | ModelIn::DirectResumeBudget { .. } | ModelIn::DirectReview(_)) => continue,
                         Some(ModelIn::Audio(a)) => sink.send(Message::Binary(MediaPacket::AudioIn(a).encode().into())).await?,
                         Some(ModelIn::Crop(f)) => sink.send(Message::Binary(MediaPacket::Crop(f).encode().into())).await?,
                         None => break,
@@ -69,6 +77,7 @@ pub async fn spawn(url: &str, start: ModelInput, end: BackendEnd) -> anyhow::Res
 
     // Reader.
     tokio::spawn(async move {
+        let mut tagged = false;
         let mut reason = None;
         while let Some(msg) = stream.next().await {
             match msg {
@@ -85,8 +94,28 @@ pub async fn spawn(url: &str, start: ModelInput, end: BackendEnd) -> anyhow::Res
                     ),
                 },
                 Ok(Message::Binary(b)) => match MediaPacket::decode(&b) {
-                    Ok(MediaPacket::AudioOut(a)) => {
-                        if events.send(ModelEvent::Audio(a)).await.is_err() {
+                    Ok(MediaPacket::TaggedAudioOut { audio_epoch, chunk }) => {
+                        tagged = true;
+                        if events
+                            .send(ModelEvent::Audio {
+                                audio_epoch: Some(audio_epoch),
+                                chunk,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(MediaPacket::AudioOut(chunk)) if !tagged => {
+                        if events
+                            .send(ModelEvent::Audio {
+                                audio_epoch: None,
+                                chunk,
+                            })
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }

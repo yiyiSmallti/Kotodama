@@ -1,6 +1,9 @@
 //! Keep the two files the user read until a save or an explicit reload.
 
 mod pages;
+mod shortcuts;
+
+use shortcuts::Bindings;
 
 use std::path::Path;
 
@@ -13,7 +16,15 @@ use nsh_core::desktop::Shortcut;
 use nsh_core::element::desktop;
 use nsh_core::prelude::*;
 
-use crate::session::{Safety, Ui};
+use crate::screens::Screens;
+#[cfg(test)]
+use crate::session::Safety;
+use crate::session::{Editor, Start, Ui};
+
+pub(crate) use pages::start_options;
+
+pub(crate) const MAGPIE_BASE: &str = "http://127.0.0.1:3425/v1";
+pub(crate) const MAGPIE_MODEL: &str = "glm/glm-5.3-flash";
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Page {
@@ -56,6 +67,7 @@ enum Warning {
 #[derive(Clone, Default, PartialEq)]
 struct Draft {
     hotkey: String,
+    voice_hotkey: String,
     show_input: bool,
     overlay: Overlay,
     border: f32,
@@ -66,6 +78,10 @@ struct Draft {
     api_base: String,
     api_model: String,
     speech_language: String,
+    speech_prefetch: bool,
+    early_scroll: bool,
+    early_navigation: bool,
+    visual_recall: bool,
     instructions: String,
     action_speed: ActionSpeed,
     model_speed: ModelSpeed,
@@ -75,6 +91,7 @@ struct Draft {
     budget_tokens: String,
     budget_checkpoints: bool,
     screen: Screen,
+    monitor: Option<usize>,
     mic: bool,
     speaker: bool,
     barge_in: bool,
@@ -102,11 +119,16 @@ impl Files {
         let old = self.draft();
         let shared = next.shared_edits(&old)?;
         let app = next.app_edits(&old);
-        if !shared.is_empty() {
+        let follow_primary = next.monitor.is_none() && old.monitor.is_some();
+        if !shared.is_empty() || follow_primary {
             if !app.is_empty() {
                 self.app.check()?;
             }
-            self.shared.save(&shared)?;
+            if follow_primary {
+                self.shared.save_following_primary(&shared)?;
+            } else {
+                self.shared.save(&shared)?;
+            }
         }
         if !app.is_empty() {
             self.app.save(&app)?;
@@ -121,6 +143,7 @@ impl Files {
         let connection = Connection::from_model(&g.model);
         Draft {
             hotkey: p.hotkey.clone(),
+            voice_hotkey: p.voice_hotkey.clone(),
             show_input: p.show_input,
             overlay: c.overlay,
             border: c.look.border,
@@ -135,6 +158,10 @@ impl Files {
             api_base: g.api_base.clone(),
             api_model: g.api_model.clone(),
             speech_language: g.speech_language.clone(),
+            speech_prefetch: g.speech_prefetch,
+            early_scroll: g.early_scroll,
+            early_navigation: g.early_navigation,
+            visual_recall: g.visual_recall,
             instructions: c.instructions.clone().unwrap_or_default(),
             action_speed: c.action_speed,
             model_speed: g.model_speed,
@@ -143,6 +170,7 @@ impl Files {
             budget_tokens: g.budget_tokens.to_string(),
             budget_checkpoints: g.budget_checkpoints,
             screen: c.screen,
+            monitor: c.monitor,
             mic: c.mic,
             speaker: c.speaker,
             barge_in: g.barge_in,
@@ -192,6 +220,59 @@ impl Draft {
         remote_model_with_base(self.model(), &self.api_base)
     }
 
+    fn offers_speech_prefetch(&self) -> bool {
+        // Match the direct provider's final model name, including routed names.
+        // Only on-device dictation produces partial transcripts.
+        self.connection == Connection::Direct
+            && crate::session::is_flash(&self.api_model)
+            && self.speech_language != "off"
+            && !(self.speech_language == "auto"
+                && std::env::var("KOTODAMA_TRANSCRIPTION_MODEL").is_ok_and(|v| !v.is_empty()))
+    }
+
+    fn offers_visual_recall(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.connection == Connection::Direct
+            && crate::session::is_flash(&self.api_model)
+    }
+
+    fn offers_early_scroll(&self) -> bool {
+        cfg!(target_os = "macos") && self.offers_speech_prefetch()
+    }
+
+    fn magpie_model(&mut self) {
+        self.connection = Connection::Direct;
+        self.api_base = MAGPIE_BASE.into();
+        self.api_model = MAGPIE_MODEL.into();
+        if cfg!(target_os = "macos") && self.speech_language != "off" {
+            self.speech_language = "zh-CN".into();
+        }
+    }
+
+    // This is a separate, explicit draft action. Selecting just the model
+    // must not opt into any devices or change the user's control mode.
+    fn magpie_rehearsal(&mut self) {
+        self.magpie_model();
+        self.speech_language = "zh-CN".into();
+        self.screen = Screen::Native;
+        self.overlay = Overlay::Auto;
+        self.mic = true;
+        self.speaker = true;
+        self.barge_in = true;
+        self.live = false;
+        self.speech_prefetch = false;
+        self.early_scroll = false;
+        self.early_navigation = false;
+        self.visual_recall = false;
+    }
+
+    fn magpie_keyboard(&mut self) {
+        self.magpie_rehearsal();
+        self.mic = false;
+        self.speaker = false;
+        self.speech_language = "off".into();
+    }
+
     fn minutes(&self) -> Result<i64, Error> {
         allowance(&self.budget_minutes, u64::from(MAX_BUDGET_MINUTES))
             .ok_or(Error::Settings("请输入 0 到 1440 之间的整数分钟"))
@@ -239,6 +320,12 @@ impl Draft {
         if self.screen != old.screen {
             edits.push(("client.screen", screen.into()));
         }
+        if self.monitor != old.monitor
+            && let Some(index) = self.monitor
+        {
+            let index = i64::try_from(index).map_err(|_| Error::Settings("显示器编号无效"))?;
+            edits.push(("client.monitor", index.into()));
+        }
         if self.mouse != old.mouse {
             edits.push(("client.mouse", mouse.into()));
         }
@@ -264,6 +351,28 @@ impl Draft {
                     self.speech_language.as_str().into(),
                 ));
             }
+        }
+        // Switching away before Save must not activate a hidden opt-in or lose an opt-out.
+        if self.speech_prefetch != old.speech_prefetch
+            && (!self.speech_prefetch || self.offers_speech_prefetch())
+        {
+            edits.push(("gateway.speech_prefetch", self.speech_prefetch.into()));
+        }
+        if self.early_scroll != old.early_scroll
+            && (!self.early_scroll || self.offers_early_scroll())
+        {
+            edits.push(("gateway.early_scroll", self.early_scroll.into()));
+        }
+        if self.early_navigation != old.early_navigation
+            && (!self.early_navigation || self.offers_early_scroll())
+        {
+            edits.push(("gateway.early_navigation", self.early_navigation.into()));
+        }
+        // Recall also applies to a typed question with dictation disabled.
+        if self.visual_recall != old.visual_recall
+            && (!self.visual_recall || self.offers_visual_recall())
+        {
+            edits.push(("gateway.visual_recall", self.visual_recall.into()));
         }
         if self.instructions != old.instructions {
             edits.push(("client.instructions", self.instructions.as_str().into()));
@@ -321,6 +430,9 @@ impl Draft {
         if self.hotkey != old.hotkey {
             edits.push(("hotkey", self.hotkey.clone().into()));
         }
+        if self.voice_hotkey != old.voice_hotkey {
+            edits.push(("voice_hotkey", self.voice_hotkey.clone().into()));
+        }
         if self.show_input != old.show_input {
             edits.push(("show_input", self.show_input.into()));
         }
@@ -351,11 +463,16 @@ impl Draft {
         }
         keep!(
             hotkey,
+            voice_hotkey,
             show_input,
             overlay,
             border,
             glide,
             reduce_motion,
+            speech_prefetch,
+            early_scroll,
+            early_navigation,
+            visual_recall,
             instructions,
             action_speed,
             model_speed,
@@ -364,6 +481,7 @@ impl Draft {
             budget_tokens,
             budget_checkpoints,
             screen,
+            monitor,
             mic,
             speaker,
             barge_in,
@@ -407,6 +525,7 @@ pub struct Form {
     owner: Owner,
     page: Signal<Page>,
     files: Stored<Option<Files>>,
+    audio_file: Signal<bool>,
     saved: Signal<Draft>,
     draft: Signal<Draft>,
     broken: Signal<Option<(bool, String)>>,
@@ -414,13 +533,17 @@ pub struct Form {
     warning: Signal<Option<Warning>>,
     busy: Signal<bool>,
     login: Signal<Option<bool>>,
-    active: Stored<String>,
+    active: Signal<Bindings>,
+    voice_error: Signal<Option<String>>,
+    pub composing: Signal<bool>,
+    pub review_here: Signal<bool>,
     key_error: Signal<Option<String>>,
     model_address: FieldTarget,
     model_name: FieldTarget,
     minutes_input: FieldTarget,
     tokens_input: FieldTarget,
     overlay_choice: FieldTarget,
+    monitor_choice: Signal<Option<(usize, nsh_core::desktop::DisplayId)>>,
 }
 
 impl Form {
@@ -429,6 +552,7 @@ impl Form {
             owner: Owner::current(),
             page: signal(Page::General),
             files: stored(None),
+            audio_file: signal(false),
             saved: signal(Draft::default()),
             draft: signal(Draft::default()),
             broken: signal(None),
@@ -436,22 +560,34 @@ impl Form {
             warning: signal(None),
             busy: signal(false),
             login: signal(None),
-            active: stored(String::new()),
+            active: signal(Bindings::default()),
+            voice_error: signal(None),
+            composing: signal(false),
+            review_here: signal(false),
             key_error: signal(None),
             model_address: FieldTarget::new(),
             model_name: FieldTarget::new(),
             minutes_input: FieldTarget::new(),
             tokens_input: FieldTarget::new(),
             overlay_choice: FieldTarget::new(),
+            monitor_choice: signal(None),
         }
     }
 
-    fn audio_file(self) -> bool {
-        self.files.with(|files| {
-            files
-                .as_ref()
-                .is_some_and(|x| x.shared.client().audio_file.is_some())
-        })
+    fn monitor_issue(self, screens: &Screens) -> Option<&'static str> {
+        let index = self.draft.with(|s| s.monitor)?;
+        match screens.target(Some(index)) {
+            None => Some("所选显示器已断开或无法识别。请重新选择，或跟随主屏幕。"),
+            Some(target)
+                if self
+                    .monitor_choice
+                    .get()
+                    .is_some_and(|(i, id)| i == index && target.id != id) =>
+            {
+                Some("显示器顺序已变，保存前请重新选择。")
+            }
+            Some(_) => None,
+        }
     }
 
     fn dirty(self) -> bool {
@@ -460,14 +596,24 @@ impl Form {
                 // Avoid copying a long instruction into TOML on every keystroke.
                 d.instructions != s.instructions
                     || d.connection != s.connection
+                    || d.monitor != s.monitor
                     || !d.app_edits(s).is_empty()
                     || !d.shared_edits(s).is_ok_and(|edits| edits.is_empty())
             })
         })
     }
 
+    pub fn standby_ready(self) -> bool {
+        !self.busy.get()
+            && !self.dirty()
+            && self.broken.get().is_none()
+            && self.warning.get().is_none()
+            && !self.composing.get()
+    }
+
     /// Takes effect at once, and stays if the file can be written.
     pub fn show_in_capture(self, ui: Ui, on: bool) {
+        ui.forget_standby();
         ui.visible.set(on);
         let saved = AppSettings::load(&ui.config.get())
             .and_then(|mut app| app.save(&[("show_in_capture", on.into())]));
@@ -487,24 +633,40 @@ impl Form {
         let files = match Files::load(&ui.config.get()) {
             Ok(files) => files,
             Err(e) => {
+                ui.forget_standby();
+                ui.confirm.set(None);
                 self.broken.set(Some(e));
                 return;
             }
         };
         let mut next = files.draft();
+        self.audio_file
+            .set(files.shared.client().audio_file.is_some());
         let saved = next.clone();
         next.merge(&self.saved.get(), self.draft.get());
-        let key = saved.hotkey.clone();
+        if next.monitor == saved.monitor {
+            self.monitor_choice.set(None);
+        }
+        let keys = saved.bindings();
         self.broken.set(None);
         self.message.set(None);
         self.warning.set(None);
         self.saved.set(saved);
         self.draft.set(next);
-        ui.visible.set(files.app.preferences().show_in_capture);
+        let visible = files.app.preferences().show_in_capture;
+        if ui.visible.get() != visible {
+            ui.forget_standby();
+            ui.visible.set(visible);
+        }
         ui.prefs.replace(files.app.preferences().clone());
-        ui.safety.set(Safety::from_file(&files.shared));
-        ui.confirm.set(None);
-        if reload && ui.controls.get().running {
+        ui.sync_settings(&files.shared);
+        let shared_changed = self.files.with(|previous| {
+            previous.as_ref().is_none_or(|old| {
+                old.shared.client() != files.shared.client()
+                    || old.shared.gateway() != files.shared.gateway()
+            })
+        });
+        if reload && shared_changed && ui.controls.get().running {
             ui.restart_needed.set(true);
         }
         self.files.replace(Some(files));
@@ -512,8 +674,8 @@ impl Form {
             ui.blocked.set(false);
             ui.error.set(None);
         }
-        if !self.busy.get() && (reload || !same_key(&self.active.get(), &key)) {
-            self.register(ui, key);
+        if !self.busy.get() && (reload || self.active.get() != keys) {
+            self.register(ui, keys.typing, keys.voice);
         }
     }
 
@@ -554,52 +716,12 @@ impl Form {
         });
     }
 
-    // Register under the app owner so closing this window never releases the key.
-    pub fn register(self, ui: Ui, key: String) {
-        self.busy.set(true);
-        self.owner.run(|| {
-            spawn(async move {
-                let ok = self.try_key(ui, &key).await;
-                self.finish_key(ui, key, ok);
-                self.busy.set(false);
-            })
-        });
-    }
-
-    async fn try_key(self, ui: Ui, key: &str) -> bool {
-        self.key_error.set(None);
-        let old = self.active.get();
-        if key.is_empty()
-            || same_key(&old, key)
-            || desktop::register_global_shortcut(key, move || crate::quick_shortcut(ui)).await
-        {
-            return true;
-        }
-        ui.shortcut_failed.set(old.is_empty());
-        self.key_error.set(Some(if old.is_empty() {
-            "快捷键不可用，请换一个组合。".into()
-        } else {
-            "快捷键不可用，原快捷键仍然有效。".into()
-        }));
-        false
-    }
-
-    fn finish_key(self, ui: Ui, key: String, ok: bool) {
-        self.active.with(|active| {
-            if let Some(release) = finish_binding(active, key, ok) {
-                desktop::unregister_global_shortcut(&release);
-            }
-        });
-        if ok {
-            ui.shortcut_failed.set(false);
-        }
-    }
-
     fn can_save(self) -> bool {
         self.dirty()
             && self.broken.get().is_none()
             && !self.busy.get()
             && self.warning.get().is_none()
+            && !self.composing.get()
     }
 
     fn draft_for_save(self) -> Option<Draft> {
@@ -624,29 +746,67 @@ impl Form {
     }
 
     fn save(self, ui: Ui) {
+        self.save_and_open(ui, false);
+    }
+
+    fn save_and_open(self, ui: Ui, open: bool) {
         let Some(d) = self.draft_for_save() else {
             return;
         };
+        if self.saved.with(|s| s.bindings() != d.bindings())
+            && d.bindings().voice_issue(ui.prefs.mic_key.get()).is_some()
+        {
+            // Reject a known collision before asking the OS for either key.
+            self.page.set(Page::General);
+            return;
+        }
+        let check_monitor = cfg!(target_os = "macos")
+            && d.screen == Screen::Native
+            && d.monitor.is_some()
+            && self
+                .saved
+                .with(|s| d.screen != s.screen || d.monitor != s.monitor);
+        if check_monitor && self.monitor_issue(&Screens::current()).is_some() {
+            self.page.set(Page::Devices);
+            return;
+        }
         self.message.set(None);
         self.busy.set(true);
         self.owner.run(|| {
             spawn(async move {
                 let before = self.saved.get();
-                let change_key = d.hotkey != before.hotkey;
-                let registered = !change_key || self.try_key(ui, &d.hotkey).await;
+                let old = before.bindings();
+                let requested = d.bindings();
+                let change_key = requested != old;
+                let (candidate, registered) = if change_key {
+                    self.acquire(ui, requested, Some(&old)).await
+                } else {
+                    (self.active.get(), true)
+                };
                 let mut ok = false;
-                if registered {
+                if registered && self.draft.with(|current| *current != d) {
+                    // Registration is asynchronous. Never persist an old
+                    // device/voice opt-in while the user is changing it.
+                    self.message
+                        .set(Some("设置已变化，本次未保存，请核对后再保存。".into()));
+                } else if registered
+                    && check_monitor
+                    && self.monitor_issue(&Screens::current()).is_some()
+                {
+                    self.page.set(Page::Devices);
+                } else if registered {
                     let (result, saved) = self.files.with(|files| {
                         let files = files.as_mut().unwrap();
                         let result = files.save(&d);
-                        ui.safety.set(Safety::from_file(&files.shared));
+                        ui.sync_settings(&files.shared);
                         ui.prefs.replace(files.app.preferences().clone());
                         (result, files.draft())
                     });
                     // Each file is atomic. If the second failed, keep its edits pending.
-                    if saved
-                        .shared_edits(&before)
-                        .is_ok_and(|edits| !edits.is_empty())
+                    if saved.monitor != before.monitor
+                        || saved
+                            .shared_edits(&before)
+                            .is_ok_and(|edits| !edits.is_empty())
                     {
                         ui.confirm.set(None);
                         ui.restart_needed.set(ui.controls.get().running);
@@ -655,6 +815,7 @@ impl Form {
                     if ok && self.draft.with(|current| *current == d) {
                         // Refresh inactive provider fields and normalize e.g. "005" to "5".
                         self.draft.set(saved.clone());
+                        self.monitor_choice.set(None);
                     }
                     self.saved.set(saved);
                     self.message.set(result.err().map(|e| describe(&e)));
@@ -662,11 +823,37 @@ impl Form {
                     self.page.set(Page::General);
                 }
                 if change_key {
-                    self.finish_key(ui, d.hotkey, ok);
+                    self.finish_keys(ui, candidate, ok);
                 }
                 self.busy.set(false);
+                if open && ok {
+                    self.open_session(ui);
+                }
             })
         });
+    }
+
+    fn open_session(self, ui: Ui) {
+        if !self.standby_ready() || ui.ending.get() || ui.controls.get().running {
+            return;
+        }
+        if ui.confirm.get().is_some() {
+            crate::quick(ui);
+            return;
+        }
+        let request = if ui.safety.get().voice_entry() == crate::session::VoiceEntry::Speak {
+            Start::Speak(Editor::Quick)
+        } else {
+            Start::Session(Editor::Quick)
+        };
+        ui.start_from_settings(request);
+    }
+
+    fn cancel_review(self, ui: Ui) {
+        if self.review_here.get() {
+            self.review_here.set(false);
+            ui.confirm.set(None);
+        }
     }
 }
 
@@ -690,7 +877,9 @@ pub fn show(ui: Ui, page: Page) {
     let f = ui.settings;
     f.page.set(page);
     f.warning.set(None);
-    f.load(ui, false);
+    if !f.review_here.get() {
+        f.load(ui, false);
+    }
     desktop::open_window(
         desktop::window()
             .id("settings")
@@ -698,7 +887,11 @@ pub fn show(ui: Ui, page: Page) {
             .default_size(size(px(680.), px(560.)))
             .attributes(crate::frame((640., 480.)))
             .attributes(move || crate::capture(ui.visible.get()))
-            .on_open_change(move |_| f.warning.set(None))
+            .on_open_change(move |_| {
+                f.cancel_review(ui);
+                f.warning.set(None);
+                f.composing.set(false);
+            })
             .content(move || pages::window(ui)),
     );
 }
@@ -815,6 +1008,73 @@ mod tests {
         merged.model_speed = ModelSpeed::Balanced;
         saved.save(&merged).unwrap();
         assert!(Files::load(&path).unwrap().draft() == merged);
+    }
+
+    #[test]
+    fn speech_prefetch_round_trips_only_the_edited_key_across_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let original = "[gateway]\nmodel = 'direct'\napi_model = 'glm/GLM-5.3-Flash'\nspeech_language = 'zh-CN' # keep\n[other]\ncustom = 42\n";
+        fs::write(&path, original).unwrap();
+        let mut files = Files::load(&path).unwrap();
+        let old = files.draft();
+        assert!(!old.speech_prefetch);
+        let mut edited = old.clone();
+        edited.speech_prefetch = true;
+        let external = original.replace("custom = 42", "custom = 43");
+        fs::write(&path, &external).unwrap();
+        assert!(matches!(files.save(&edited), Err(Error::Conflict)));
+
+        let mut reloaded = Files::load(&path).unwrap();
+        let mut merged = reloaded.draft();
+        merged.merge(&old, edited);
+        assert!(merged.speech_prefetch);
+        reloaded.save(&merged).unwrap();
+        let enabled = external.replace("[other]", "speech_prefetch = true\n[other]");
+        assert_eq!(fs::read_to_string(&path).unwrap(), enabled);
+        let mut saved = Files::load(&path).unwrap();
+        assert!(saved.draft().speech_prefetch);
+        merged.speech_prefetch = false;
+        merged.connection = Connection::Mock;
+        saved.save(&merged).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("speech_prefetch = false")
+        );
+        assert!(Files::load(&path).unwrap().draft() == merged);
+    }
+
+    #[test]
+    fn speech_prefetch_does_not_save_a_hidden_opt_in() {
+        let old = Draft {
+            connection: Connection::Direct,
+            api_model: "GLM-5.3-Flash".into(),
+            speech_language: "en-US".into(),
+            ..Default::default()
+        };
+        assert!(old.offers_speech_prefetch());
+        for (connection, model, language) in [
+            (Connection::Direct, "not-glm-5.3-flash", "en-US"),
+            (Connection::Direct, "glm/glm-5.3-flash", "off"),
+            (Connection::Mock, "glm/glm-5.3-flash", "zh-CN"),
+        ] {
+            let edited = Draft {
+                connection,
+                api_model: model.into(),
+                speech_language: language.into(),
+                speech_prefetch: true,
+                ..old.clone()
+            };
+            assert!(!edited.offers_speech_prefetch());
+            assert!(
+                edited
+                    .shared_edits(&old)
+                    .unwrap()
+                    .iter()
+                    .all(|(key, _)| *key != "gateway.speech_prefetch")
+            );
+        }
     }
 
     #[test]
@@ -1025,5 +1285,246 @@ mod tests {
         assert!(!same_key("Ctrl+Alt+K", "Ctrl+Alt+P"));
         assert!(!same_key("Ctrl+Alt+K", "Ctrl+not-a-key"));
         assert!(!same_key("Ctrl+Alt+K", ""));
+    }
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_fixed_monitor_and_follow_primary_round_trip_in_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        for original in [
+            "[client]\r\n  monitor = 0 # chosen\r\nfps = 5\r\n",
+            "'client' . 'monitor' = 0\nclient.fps = 5\n# chosen",
+            "client = { monitor = 0, fps = 5 } # chosen",
+            "client = { fps = 5, monitor = 0 } # chosen",
+            "client = { mic = false, 'monitor' = 0, fps = 5 } # chosen",
+        ] {
+            fs::write(&path, original).unwrap();
+            let mut files = Files::load(&path).unwrap();
+            let mut draft = files.draft();
+            assert_eq!(draft.monitor, Some(0));
+            draft.monitor = Some(2);
+            draft.screen = Screen::Native;
+            files.save(&draft).unwrap();
+            let mut files = Files::load(&path).unwrap();
+            assert_eq!(files.shared.client().monitor, Some(2));
+            draft.monitor = None;
+            draft.mic = true;
+            files.save(&draft).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("monitor"), "{text}");
+            assert!(
+                text.contains("fps = 5") && text.contains("# chosen"),
+                "{text}"
+            );
+            if original.contains("\r\n") {
+                assert!(text.contains("  # chosen\r\nfps = 5\r\n"));
+            }
+            let read = Files::load(&path).unwrap().draft();
+            assert_eq!(read.monitor, None);
+            assert!(read.screen == Screen::Native && read.mic);
+        }
+    }
+
+    #[test]
+    fn removing_only_the_selected_screen_checks_conflicts_and_keeps_pending_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        fs::write(&path, "[client]\nmonitor=1").unwrap();
+        let mut files = Files::load(&path).unwrap();
+        let before = files.draft();
+        let mut draft = before.clone();
+        draft.monitor = None;
+        fs::write(&path, "[client]\nmonitor=1\n# new").unwrap();
+        assert!(matches!(files.save(&draft), Err(Error::Conflict)));
+        let mut current = Files::load(&path).unwrap();
+        let mut merged = current.draft();
+        merged.merge(&before, draft);
+        current.save(&merged).unwrap();
+        assert_eq!(current.draft().monitor, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[client]\n# new");
+    }
+
+    #[test]
+    fn magpie_is_a_safe_draft_even_from_live_with_previously_enabled_optimizations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let original = "[client]\nlive=true\nmonitor=2\nspeaker=false\n[gateway]\nbarge_in=false\nspeech_language='off'\nspeech_prefetch=true\nearly_scroll=true\nearly_navigation=true\nvisual_recall=true\n";
+        fs::write(&path, original).unwrap();
+        let mut files = Files::load(&path).unwrap();
+        let mut d = files.draft();
+        let prefs = files.app.preferences().clone();
+        d.magpie_rehearsal();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!dir.path().join("app.toml").exists());
+        assert!(d.connection == Connection::Direct && d.screen == Screen::Native);
+        assert_eq!(d.monitor, Some(2));
+        assert!(d.overlay == Overlay::Auto && d.mic && d.speaker && d.barge_in);
+        assert!(!d.live && !d.speech_prefetch && !d.early_scroll);
+        assert!(!d.early_navigation && !d.visual_recall);
+        assert_eq!(d.speech_language, "zh-CN");
+        assert_eq!(d.api_model, "glm/glm-5.3-flash");
+        assert_eq!(d.api_base, "http://127.0.0.1:3425/v1");
+        assert!(d.app_edits(&files.draft()).is_empty());
+        files.save(&d).unwrap();
+        let read = Files::load(&path).unwrap();
+        assert!(read.draft() == d);
+        assert_eq!(read.app.preferences(), &prefs);
+        assert!(!dir.path().join("app.toml").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn navigation_and_recall_round_trip_independently_and_never_opt_in_while_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let source = "[client]\nscreen='native'\nmic=true\nlive=true\n[gateway]\nmodel='direct'\napi_model='glm/GLM-5.3-Flash'\nspeech_language='zh-CN' # keep\n";
+        fs::write(&path, source).unwrap();
+        let mut original = Files::load(&path).unwrap();
+        let old = original.draft();
+        let safety = Safety::from_file(&original.shared);
+        assert!(!old.visual_recall && !old.early_navigation);
+        let mut edited = old.clone();
+        edited.early_navigation = true;
+        let edits = edited.shared_edits(&old).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, "gateway.early_navigation");
+        edited.visual_recall = true;
+        fs::write(&path, format!("{source}budget_minutes=7\n")).unwrap();
+        assert!(matches!(original.save(&edited), Err(Error::Conflict)));
+        let mut reloaded = Files::load(&path).unwrap();
+        let mut merged = reloaded.draft();
+        merged.merge(&old, edited.clone());
+        assert_eq!(merged.budget_minutes, "7");
+        reloaded.save(&merged).unwrap();
+        let mut saved = Files::load(&path).unwrap();
+        let active = Safety::from_file(&saved.shared);
+        assert!(active.early_navigation && active.visual_recall && active != safety);
+        assert!(!active.early_scroll && !active.speech_prefetch);
+        assert!(saved.draft() == merged);
+        assert!(fs::read_to_string(&path).unwrap().contains("# keep"));
+
+        let mut keyboard = edited.clone();
+        keyboard.speech_language = "off".into();
+        let edits = keyboard.shared_edits(&old).unwrap();
+        assert!(edits.iter().any(|(k, _)| *k == "gateway.visual_recall"));
+        assert!(edits.iter().all(|(k, _)| *k != "gateway.early_navigation"));
+        for (connection, model) in [
+            (Connection::Mock, MAGPIE_MODEL),
+            (Connection::Direct, "other"),
+        ] {
+            let mut hidden = edited.clone();
+            hidden.connection = connection;
+            hidden.api_model = model.into();
+            assert!(
+                hidden
+                    .shared_edits(&old)
+                    .unwrap()
+                    .iter()
+                    .all(|(k, _)| !matches!(
+                        *k,
+                        "gateway.early_navigation" | "gateway.visual_recall"
+                    ))
+            );
+        }
+        merged.magpie_keyboard();
+        assert!(
+            !merged.mic
+                && !merged.speaker
+                && !merged.live
+                && !merged.early_navigation
+                && !merged.visual_recall
+        );
+        assert_eq!(merged.speech_language, "off");
+        saved.save(&merged).unwrap();
+        assert!(Files::load(&path).unwrap().draft() == merged);
+        assert!(!dir.path().join("app.toml").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn early_scroll_is_independent_and_safety_changes_invalidate_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let direct = "[client]\nmic=true\nlive=true\n[gateway]\nmodel='direct'\napi_model='route/GLM-5.3-Flash'\nspeech_language='zh-CN'\n# keep\n";
+        fs::write(&path, direct).unwrap();
+        let mut files = Files::load(&path).unwrap();
+        let before = files.draft();
+        let safety = Safety::from_file(&files.shared);
+        assert!(!before.early_scroll && !before.speech_prefetch);
+        assert!(before.offers_early_scroll());
+        let mut d = before.clone();
+        d.early_scroll = true;
+        let edits = d.shared_edits(&before).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, "gateway.early_scroll");
+        fs::write(&path, format!("{direct}budget_minutes=11\n")).unwrap();
+        assert!(matches!(files.save(&d), Err(Error::Conflict)));
+        let mut current = Files::load(&path).unwrap();
+        let mut merged = current.draft();
+        merged.merge(&before, d.clone());
+        current.save(&merged).unwrap();
+        let mut saved = Files::load(&path).unwrap();
+        assert!(saved.draft().early_scroll && !saved.draft().speech_prefetch);
+        let enabled = Safety::from_file(&saved.shared);
+        assert!(safety != enabled);
+        assert!(enabled.early_scroll_notice().is_some());
+        assert!(fs::read_to_string(&path).unwrap().contains("# keep"));
+        for (connection, model, language) in [
+            (Connection::Mock, "glm-5.3-flash", "zh-CN"),
+            (Connection::Direct, "glm-5.3-flash", "off"),
+            (Connection::Direct, "not-glm-5.3-flash", "zh-CN"),
+        ] {
+            let mut hidden = d.clone();
+            hidden.connection = connection;
+            hidden.api_model = model.into();
+            hidden.speech_language = language.into();
+            assert!(!hidden.offers_early_scroll());
+            assert!(
+                hidden
+                    .shared_edits(&before)
+                    .unwrap()
+                    .iter()
+                    .all(|(k, _)| *k != "gateway.early_scroll")
+            );
+        }
+        merged.early_scroll = false;
+        merged.speech_prefetch = true;
+        saved.save(&merged).unwrap();
+        assert!(!saved.draft().early_scroll && saved.draft().speech_prefetch);
+        assert!(
+            Safety::from_file(&saved.shared)
+                .early_scroll_notice()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn global_voice_is_saved_separately_without_overwriting_the_keyboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let app = dir.path().join("app.toml");
+        fs::write(&app, "hotkey='Ctrl+K' # unchanged\nmic_hotkey='mod+d'\n").unwrap();
+        let mut files = Files::load(&path).unwrap();
+        let old = files.draft();
+        assert!(old.voice_hotkey.is_empty());
+        let mut d = old.clone();
+        d.voice_hotkey = "Ctrl+Option+M".into();
+        assert_eq!(d.app_edits(&old).len(), 1);
+        files.save(&d).unwrap();
+        assert_eq!(
+            Files::load(&path).unwrap().draft().voice_hotkey,
+            d.voice_hotkey
+        );
+        let text = fs::read_to_string(&app).unwrap();
+        assert!(text.contains("hotkey='Ctrl+K' # unchanged\nmic_hotkey='mod+d'\n"));
+        assert!(!path.exists());
+        files.save(&old).unwrap();
+        assert!(Files::load(&path).unwrap().draft().voice_hotkey.is_empty());
     }
 }

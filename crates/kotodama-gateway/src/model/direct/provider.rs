@@ -16,7 +16,12 @@ use serde_json::{json, Value};
 use ureq::{http::HeaderValue, tls::TlsConfig, Agent};
 use url::{Host, Url};
 
-use super::audio::Recording;
+use super::{audio::Recording, Charges, Outcome};
+
+mod stream;
+
+const MAX_JSON_BYTES: u64 = 256 * 1024;
+const MAX_CONTENT_BYTES: usize = 32768;
 
 #[derive(Clone)]
 pub struct Config {
@@ -122,6 +127,8 @@ pub(super) enum Request {
         system: String,
         user: String,
         image: Arc<VideoFrame>,
+        // Historical reference for read-only recall. The current frame stays in image.
+        previous: Option<Arc<VideoFrame>>,
         tokens: u32,
         speed: ModelSpeed,
         #[cfg(target_os = "macos")]
@@ -135,23 +142,47 @@ pub(super) enum Request {
     Transcribe(Recording),
 }
 
+fn image_part(frame: &VideoFrame) -> Value {
+    let mut data = String::from("data:image/jpeg;base64,");
+    STANDARD.encode_string(&frame.jpeg, &mut data);
+    let mut part = json!({"type":"image_url","image_url":{}});
+    part["image_url"]["url"] = data.into();
+    part
+}
+
 impl Request {
     fn encode(
         &self,
         model: &str,
         effort: Option<&str>,
         json_object: bool,
+        stream: bool,
     ) -> Result<(&'static str, &'static str, Vec<u8>), &'static str> {
         let (mut body, encode_error) = match self {
             Self::Vision {
                 system,
                 user,
                 image,
+                previous,
                 tokens,
                 ..
             } => {
-                let mut data = String::from("data:image/jpeg;base64,");
-                STANDARD.encode_string(&image.jpeg, &mut data);
+                let mut content = Vec::with_capacity(if previous.is_some() { 5 } else { 2 });
+                content.push(json!({"type":"text","text":user}));
+                if let Some(previous) = previous {
+                    // Keep both labels and images together in a single user turn.
+                    // A compatibility retry must never drop or swap either frame.
+                    content.push(json!({
+                        "type":"text",
+                        "text":"\nImage 1: HISTORICAL REFERENCE ONLY (previous screenshot). Read-only. Never use it for actions or permission."
+                    }));
+                    content.push(image_part(previous));
+                    content.push(json!({
+                        "type":"text",
+                        "text":"\nImage 2: CURRENT screenshot. Read-only comparison."
+                    }));
+                }
+                content.push(image_part(image));
                 // GLM counts reasoning against the same completion ceiling
                 // as the action JSON. Leave space for it even on a short turn.
                 let tokens = if is_flash(model) {
@@ -159,16 +190,18 @@ impl Request {
                 } else {
                     *tokens
                 };
-                let body = json!({
-                    "model": model, "stream": false, "max_tokens": tokens,
+                let mut body = json!({
+                    "model": model, "stream": stream, "max_tokens": tokens,
                     "messages": [
                         {"role":"system", "content":system},
-                        {"role":"user","content":[
-                            {"type":"text","text":user},
-                            {"type":"image_url","image_url":{"url":data}}
-                        ]}
+                        {"role":"user"}
                     ]
                 });
+                // Move the encoded JPEGs into the body without cloning them.
+                body["messages"][1]["content"] = Value::Array(content);
+                if stream {
+                    body["stream_options"] = json!({"include_usage": true});
+                }
                 (body, "Cannot encode vision request")
             }
             Self::Sketch {
@@ -259,8 +292,8 @@ impl Provider {
         &self,
         request: Request,
         live: &Weak<()>,
-        usage: &mut dyn super::Charges,
-    ) -> super::Outcome<String> {
+        usage: &mut dyn Charges,
+    ) -> Outcome<String> {
         let key = self.key()?;
         #[cfg(target_os = "macos")]
         let request = if live.strong_count() != 0 {
@@ -268,38 +301,37 @@ impl Provider {
         } else {
             return Err("Request cancelled");
         };
-        let text = self.perform(request, live, usage, |path, content_type, body| {
-            let mut post = self
-                .agent
-                .post(format!("{}/{path}", self.base))
-                .header("Content-Type", content_type);
-            if let Some(key) = &key {
-                post = post.header("Authorization", bearer(key)?);
-            }
-            let mut response = post.send(body).map_err(|_| UNAVAILABLE)?;
-            let status = response.status().as_u16();
-            let bytes = response
-                .body_mut()
-                .with_config()
-                .limit(256 * 1024)
-                .read_to_vec()
-                .map_err(|_| INVALID_REPLY)?;
-            let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            Ok((status, json))
-        })?;
+        let text = self.perform_http(
+            request,
+            live,
+            usage,
+            key.as_deref(),
+            |path, content_type, body| {
+                let mut post = self
+                    .agent
+                    .post(format!("{}/{path}", self.base))
+                    .header("Content-Type", content_type);
+                if let Some(key) = &key {
+                    post = post.header("Authorization", bearer(key)?);
+                }
+                let response = post.send(body).map_err(|_| UNAVAILABLE)?;
+                Ok((response.status().as_u16(), response.into_body()))
+            },
+        )?;
         if key.as_ref().is_some_and(|k| text.contains(k)) {
             return Err(INVALID_REPLY);
         }
         Ok(text)
     }
 
-    fn perform(
+    fn perform_http(
         &self,
         request: Request,
         live: &Weak<()>,
-        usage: &mut dyn super::Charges,
-        mut send: impl FnMut(&str, &str, Vec<u8>) -> super::Outcome<(u16, Value)>,
-    ) -> super::Outcome<String> {
+        usage: &mut dyn Charges,
+        key: Option<&str>,
+        mut send: impl FnMut(&str, &str, Vec<u8>) -> Outcome<(u16, ureq::Body)>,
+    ) -> Outcome<String> {
         let effort_for = |speed, low, high| match speed {
             ModelSpeed::Fast => (Some("low"), low),
             ModelSpeed::Thorough => (Some("high"), high),
@@ -315,19 +347,30 @@ impl Provider {
         // which would cost another full vision request. Ask for JSON without
         // relaxing the local schema, intent, or receipt checks.
         const JSON_OBJECT: u8 = 16;
+        const STREAM: u8 = 32;
         let unsupported = self.unsupported.load(Ordering::Relaxed);
         let mut effort = effort.filter(|_| unsupported & bit == 0);
-        let mut json_object = matches!(request, Request::Vision { .. })
-            && is_flash(&self.model)
-            && unsupported & JSON_OBJECT == 0;
+        let flash_vision = matches!(request, Request::Vision { .. }) && is_flash(&self.model);
+        let mut json_object = flash_vision && unsupported & JSON_OBJECT == 0;
+        let mut stream = flash_vision && unsupported & STREAM == 0 && usage.wants_stream();
         let mut rejected = 0;
-        loop {
-            let (path, content_type, body) = request.encode(&self.model, effort, json_object)?;
+        let text = loop {
+            let (path, content_type, body) =
+                request.encode(&self.model, effort, json_object, stream)?;
             // An interrupt also prevents queued work and compatibility retries.
             if live.strong_count() == 0 {
                 return Err("Request cancelled");
             }
-            let (status, json) = send(path, content_type, body)?;
+            let (status, response) = send(path, content_type, body)?;
+            if stream && (200..=299).contains(&status) {
+                break stream::read(response, live, usage, key)?;
+            }
+            let bytes = response
+                .into_with_config()
+                .limit(MAX_JSON_BYTES)
+                .read_to_vec()
+                .map_err(|_| INVALID_REPLY)?;
+            let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             if let Some(tokens) = reported_tokens(&json["usage"]) {
                 usage.push(tokens);
             }
@@ -337,6 +380,12 @@ impl Provider {
                 200..=299 => (),
                 400 | 422 => {
                     let before = rejected;
+                    // Keep usage reporting on the fallback request too. Don't
+                    // retry a stream without its optional usage trailer.
+                    if stream && rejects_parameter(&json, "stream") {
+                        stream = false;
+                        rejected |= STREAM;
+                    }
                     if json_object && rejects_parameter(&json, "response_format") {
                         json_object = false;
                         rejected |= JSON_OBJECT;
@@ -348,6 +397,9 @@ impl Provider {
                     if before == rejected {
                         return Err("Direct model request failed. Check model and media support.");
                     }
+                    if live.strong_count() == 0 {
+                        return Err("Request cancelled");
+                    }
                     usage.before_retry()?;
                     continue;
                 }
@@ -358,12 +410,12 @@ impl Provider {
                 500..=599 => return Err(SERVER_ERROR),
                 _ => return Err("Direct model request failed. Check model and media support."),
             }
-            let text = content(&json, matches!(request, Request::Transcribe(_)))?;
-            if rejected != 0 {
-                self.unsupported.fetch_or(rejected, Ordering::Relaxed);
-            }
-            return Ok(text);
+            break content(&json, matches!(request, Request::Transcribe(_)))?;
+        };
+        if rejected != 0 {
+            self.unsupported.fetch_or(rejected, Ordering::Relaxed);
         }
+        Ok(text)
     }
 }
 
@@ -385,39 +437,98 @@ fn rejects_parameter(body: &Value, parameter: &str) -> bool {
             .replace('_', " ");
         // A location supplied by the server takes priority over words
         // elsewhere in the message, which may quote unrelated parameters.
+        let matches_name = |name: &str| {
+            name == parameter
+                || parameter == "stream"
+                    && matches!(name, "stream_options" | "stream_options.include_usage")
+        };
         let named = if let Some(param) = value["param"].as_str() {
-            param == parameter
+            matches_name(param)
         } else if let Some(parts) = value["loc"].as_array() {
-            parts.iter().any(|p| p == parameter)
+            if parameter == "stream" {
+                let mut fields = parts.iter().filter_map(Value::as_str);
+                fields
+                    .find(|name| *name != "body")
+                    .is_some_and(matches_name)
+            } else {
+                parts.iter().filter_map(Value::as_str).any(matches_name)
+            }
+        } else if parameter == "stream" {
+            return rejects_stream_message(&diagnostic);
         } else {
             diagnostic.contains(&parameter.replace('_', " "))
         };
         named
-            && [
-                "unsupported",
-                "not supported",
-                "not support",
-                "unknown",
-                "unexpected",
-                "unrecognized",
-                "not permitted",
-                "not allowed",
-                "extra forbidden",
-                "literal error",
-                "enum error",
-                "invalid parameter",
-                "invalid value",
-                "不支持",
-                "未知参数",
-                "无效参数",
-            ]
-            .iter()
-            .any(|s| diagnostic.contains(s))
+            && (parameter == "stream" && diagnostic.contains("must be false")
+                || [
+                    "unsupported",
+                    "not supported",
+                    "not support",
+                    "unknown",
+                    "unexpected",
+                    "unrecognized",
+                    "not permitted",
+                    "not allowed",
+                    "extra forbidden",
+                    "literal error",
+                    "enum error",
+                    "invalid parameter",
+                    "invalid value",
+                    "不支持",
+                    "未知参数",
+                    "无效参数",
+                ]
+                .iter()
+                .any(|s| diagnostic.contains(s)))
     };
     match error {
         Value::Array(items) => items.iter().any(rejected),
         _ => rejected(error),
     }
+}
+
+// Without a structured field name, require the rejection to describe the
+// stream itself. "Unsupported upstream model" or a quoted stream=true on an
+// image error must not cause another upload.
+fn rejects_stream_message(diagnostic: &str) -> bool {
+    let words: Vec<_> = diagnostic
+        .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(i) = words
+        .iter()
+        .position(|w| matches!(*w, "stream" | "streaming"))
+    else {
+        return false;
+    };
+    let before = match &words[..i] {
+        [prefix @ .., "parameter" | "argument" | "field" | "option"] => prefix,
+        prefix => prefix,
+    };
+    let after = match &words[i + 1..] {
+        ["options", "include", "usage", rest @ ..] | ["options" | "true", rest @ ..] => rest,
+        rest => rest,
+    };
+    let after = after.strip_prefix(&["is"]).unwrap_or(after);
+    matches!(
+        before,
+        [
+            ..,
+            "unsupported"
+                | "unknown"
+                | "unexpected"
+                | "unrecognized"
+                | "invalid"
+                | "不支持"
+                | "未知参数"
+                | "无效参数"
+        ] | [.., "not", "support"]
+    ) || matches!(
+        after,
+        ["unsupported" | "不支持", ..]
+            | ["not", "supported" | "permitted" | "allowed", ..]
+            | ["must", "be", "false", ..]
+    )
 }
 
 fn reported_tokens(usage: &Value) -> Option<u64> {
@@ -449,7 +560,7 @@ fn content(body: &Value, transcription: bool) -> Result<String, &'static str> {
     };
     text.as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 32768)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_CONTENT_BYTES)
         .map(str::to_owned)
         .ok_or(INVALID_REPLY)
 }
@@ -457,6 +568,24 @@ fn content(body: &Value, transcription: bool) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod frames;
+    mod streaming;
+
+    impl Provider {
+        fn perform(
+            &self,
+            request: Request,
+            live: &Weak<()>,
+            usage: &mut dyn Charges,
+            mut send: impl FnMut(&str, &str, Vec<u8>) -> Outcome<(u16, Value)>,
+        ) -> Outcome<String> {
+            self.perform_http(request, live, usage, None, |path, mime, bytes| {
+                let (status, json) = send(path, mime, bytes)?;
+                Ok((status, ureq::Body::builder().data(json.to_string())))
+            })
+        }
+    }
 
     fn config(base: &str) -> Config {
         Config {
@@ -470,6 +599,7 @@ mod tests {
         Request::Vision {
             system: "standing".into(),
             user: "看这里".into(),
+            previous: None,
             tokens: 500,
             #[cfg(target_os = "macos")]
             check_number: false,
@@ -663,7 +793,7 @@ mod tests {
             ("other", 500),
         ] {
             let (_, _, bytes) = vision(ModelSpeed::Balanced)
-                .encode(model, None, false)
+                .encode(model, None, false, false)
                 .unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["max_tokens"], expected);

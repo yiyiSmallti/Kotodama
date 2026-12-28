@@ -75,7 +75,7 @@ impl Drop for Dictation {
     }
 }
 
-fn helper() -> Outcome<PathBuf> {
+pub(super) fn helper() -> Outcome<PathBuf> {
     if !cfg!(target_os = "macos") {
         return Err(UNSUPPORTED);
     }

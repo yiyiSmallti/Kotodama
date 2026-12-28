@@ -1,18 +1,42 @@
 //! Embedded, one-action-at-a-time vision loop. HTTP jobs never own the event
 //! channel. Only the session can turn a current response into a desktop action.
 
+mod anticipation;
+mod aside;
+pub(crate) fn progress_request(text: &str) -> bool {
+    aside::progress(text)
+}
 mod audio;
+mod continuation;
+mod conversation;
+pub(crate) use anticipation::complete_phrase;
 mod checks;
 mod context;
 mod dialogue;
 mod dictation;
+mod during_speech;
+mod early;
+pub(crate) mod early_nav;
+mod recall;
+pub(crate) use during_speech::{NAV_ID, SCROLL_ID};
+pub(crate) use early::SpokenScroll;
+mod navigation;
+mod paging;
+mod perception;
 mod preview;
 mod provider;
 #[cfg(target_os = "macos")]
 mod readback;
+mod scene;
+mod sequence;
 mod sketch;
 #[cfg(test)]
 mod sketch_flow_tests;
+mod steering;
+mod streaming;
+mod tracking;
+mod vision;
+pub(crate) mod voice;
 
 use std::{
     sync::{Arc, Weak},
@@ -51,9 +75,15 @@ pub(crate) fn guidance_requested(text: &str) -> bool {
         .split([' ', '\t', '\n', '\r', '+'])
         .next()
         .unwrap_or_default();
-    command.eq_ignore_ascii_case("/guide")
+    side_question(text)
+        || command.eq_ignore_ascii_case("/guide")
         || text.to_ascii_lowercase().contains("walk me through")
         || context::guidance(text)
+        || anticipation::explanatory(text)
+}
+
+pub(crate) fn side_question(text: &str) -> bool {
+    recall::requested(text) || aside::question(text).is_some()
 }
 
 /// A short continuation of a tutorial asks for the next explanation.
@@ -102,6 +132,12 @@ type Service = Arc<dyn Fn(Request, &Weak<()>, &mut dyn Charges) -> Outcome<Strin
 // before sending another image, using the same clearance as a fresh decision.
 // Only the session owns the gateway event stream.
 trait Charges {
+    // Only a current, explicitly spoken Flash question may request SSE.
+    // Ordinary calls and clients that only collect charges stay on JSON.
+    fn wants_stream(&self) -> bool {
+        false
+    }
+    fn delta(&mut self, _text: &str) {}
     fn push(&mut self, tokens: u64);
     fn before_retry(&mut self) -> Outcome<()>;
 }
@@ -116,9 +152,19 @@ struct WorkerCharges {
     revision: u64,
     checks: tokio::sync::mpsc::Sender<RetryCheck>,
     remaining: Vec<u64>,
+    feed: Option<streaming::Feed>,
 }
 
 impl Charges for WorkerCharges {
+    fn wants_stream(&self) -> bool {
+        self.feed.is_some()
+    }
+    fn delta(&mut self, text: &str) {
+        if let Some(feed) = &mut self.feed {
+            feed.push(text);
+        }
+    }
+
     fn push(&mut self, tokens: u64) {
         self.remaining.push(tokens);
     }
@@ -157,8 +203,16 @@ pub(super) fn spawn(
     cfg: &Config,
     start: ModelInput,
     end: BackendEnd,
-    strict_frame: bool,
+    options: super::DirectOptions,
 ) -> anyhow::Result<()> {
+    let super::DirectOptions {
+        strict_frame,
+        voice_replies,
+        speech_prefetch,
+        early_scroll,
+        early_navigation,
+        visual_recall,
+    } = options;
     let provider = Provider::new(cfg)?;
     cfg.validate()?;
     let speech = Speech::configured(
@@ -168,10 +222,39 @@ pub(super) fn spawn(
     let mut session = Session::new(start, speech)?;
     session.flash = provider::is_flash(&cfg.model);
     session.strict_frame = strict_frame;
+    // Begin loading local labels while the person is still getting ready.
+    // Warm-up sees only a generated blank image, never a desktop frame.
+    #[cfg(target_os = "macos")]
+    if session.flash && strict_frame && session.dialogue.platform.eq_ignore_ascii_case("macos") {
+        preview::warm_up();
+    }
+    session.speech_prefetch = cfg!(target_os = "macos") && speech_prefetch && session.flash;
+    session.early_scroll =
+        cfg!(target_os = "macos") && session.flash && strict_frame && early_scroll;
+    session.early_navigation =
+        cfg!(target_os = "macos") && session.flash && strict_frame && early_navigation;
+    session.visual_recall =
+        cfg!(target_os = "macos") && session.flash && strict_frame && visual_recall;
+    session.voice_replies =
+        cfg!(target_os = "macos") && voice_replies && cfg.speech_language != "off";
     tokio::spawn(run(
         session,
         end,
-        Arc::new(move |request, live, usage| provider.call(request, live, usage)),
+        Arc::new(move |request, live, usage| {
+            if let Request::Vision {
+                previous: Some(ref frame),
+                ..
+            } = request
+            {
+                if !conversation::allow_history(frame) {
+                    return Ok(r#"{"text":"无法安全核对刚才的画面，没有发送历史截图。"}"#.into());
+                }
+                if live.strong_count() == 0 {
+                    return Err("Request superseded.");
+                }
+            }
+            provider.call(request, live, usage)
+        }),
     ));
     Ok(())
 }
@@ -230,10 +313,27 @@ struct Session {
     flash: bool,
     strict_frame: bool,
     correcting_reply: bool,
+    voice_replies: bool,
+    speech_prefetch: bool,
+    early_scroll: bool,
+    early_navigation: bool,
+    visual_recall: bool,
+    recall_frame: Option<Arc<VideoFrame>>,
+    // The live task never becomes an attachment to a temporary question.
+    aside: Option<Box<Dialogue>>,
+    read_scroll: during_speech::Scroll,
+    spoken: bool,
+    // Taken exactly once at the corresponding TurnDone, never on failure.
+    narration: Option<String>,
+    progress_voice: Option<String>,
     // Debounced continuation of a single locally identified checkbox list.
     // Never put deferred items in the gateway's approval or action queue.
     pending_checks: Option<checks::Pending>,
+    route: sequence::Route,
     skip_checks: bool,
+    scene: scene::Scene,
+    perception: perception::Perception,
+    continuation: continuation::Continuation,
     steps: u32,
     stale: u32,
     video: LatestSlot<VideoFrame>,
@@ -287,8 +387,23 @@ impl Session {
             flash: false,
             strict_frame: false,
             correcting_reply: false,
+            voice_replies: false,
+            speech_prefetch: false,
+            early_scroll: false,
+            early_navigation: false,
+            visual_recall: false,
+            recall_frame: None,
+            aside: None,
+            read_scroll: Default::default(),
+            spoken: false,
+            narration: None,
+            progress_voice: None,
             pending_checks: None,
+            route: Default::default(),
             skip_checks: false,
+            scene: scene::Scene::default(),
+            perception: Default::default(),
+            continuation: Default::default(),
             steps: 0,
             stale: 0,
             video: LatestSlot::default(),
@@ -311,10 +426,32 @@ impl Session {
             || Size::new(frame.width.into(), frame.height.into()) != self.size
         {
             self.latest = None;
+            self.perception.reset();
             self.pending_checks = None;
+            self.route = Default::default();
             return;
         }
-        self.latest = Some((Arc::new(frame), Instant::now()));
+        self.refresh_continuation(&frame);
+        let frame = Arc::new(frame);
+        if self.flash
+            && self.dialogue.platform.eq_ignore_ascii_case("macos")
+            // The latest frame may arrive after VAD ended but before
+            // recognition completed. Keep the same local observation
+            // generation until we classify or discard that utterance.
+            && (self.continuing
+                || self.visual_recall && !self.resumable && self.interruption != Interruption::Stopped
+                || self.speech.speaking()
+                || matches!(self.phase, Phase::Audio(_) | Phase::Transcribing))
+            && (!self.continuing || self.dialogue.can_resume())
+            && !matches!(self.phase, Phase::Paused | Phase::FinishedAtLimit)
+        {
+            if self.visual_recall {
+                self.perception.observe_with_recall(frame.clone());
+            } else {
+                self.perception.observe(frame.clone());
+            }
+        }
+        self.latest = Some((frame, Instant::now()));
     }
 
     fn take_latest(&mut self) {
@@ -377,15 +514,48 @@ impl Session {
                 {
                     return None;
                 }
+                let image = image.clone();
+                self.observe_continuation(&image);
+                if self.flash && (self.steps == 0 || self.single_click()) {
+                    self.scene.source(&image);
+                }
                 self.phase = Phase::Thinking(image.seq);
                 let mut request = self.dialogue.request(
                     image.clone(),
                     self.teaching || self.dialogue.guidance,
                     self.speed,
                 );
-                if let Request::Vision { system, .. } = &mut request {
+                if let Request::Vision {
+                    system, previous, ..
+                } = &mut request
+                {
+                    if let Some(frame) = &self.recall_frame {
+                        *previous = Some(frame.clone());
+                        dialogue::add_hint(system, recall::prompt());
+                        return Some(request);
+                    }
+                    if self.flash && self.dialogue.can_resume() {
+                        if let Some(hint) = self.perception.hint(&image) {
+                            dialogue::add_hint(system, &hint);
+                        }
+                    }
+                    if self.spoken && self.dialogue.can_resume() {
+                        dialogue::add_hint(system, "\nThe Mac will read your final text aloud locally. For a spoken answer, give a concise, natural reply in the text field in the user's language (ideally under 45 Chinese characters or 25 words, unless more detail was requested). Never recite coordinates, repeat the question or discuss voice capabilities. Keep the requested annotations, JSON format and safety rules. Do not read private data or proposed actions aloud.");
+                    }
                     if self.flash {
                         dialogue::add_hint(system, "\nEven for 'only the code or receipt', return one JSON object. Put the answer in \"text\" as a JSON string, never bare text or a number. Keep all review and verification requirements.");
+                    }
+                    if self.list_task() {
+                        dialogue::add_hint(system, "\nFor this selection task use precise intent names when applicable: select_item for one selection, next_page for paging forward, open_review for the review screen, save_draft only for explicitly requested local drafts. Never classify a submission, upload, or other commitment as navigation or a draft.");
+                    } else if self.flash
+                        && self.strict_frame
+                        && !self.teaching
+                        && self.dialogue.standalone_request()
+                    {
+                        dialogue::add_hint(system, "\nFor read-only browsing use this fixed action vocabulary. Every click that only opens or views content or moves to another part of it MUST use exactly \"intent\":\"navigate\". Every wheel step uses \"intent\":\"scroll\". Never append target names, numbers or qualifiers to these values. A short purpose in text is optional and must NEVER replace the action. If you intend to click, always include the single click object. Finish with the verified result, a question or a blocker, never an instruction to yourself. This vocabulary does not apply to changing settings or data, confirmations, commitments or other operations: give those a specific accurate intent and keep all safety checks.");
+                    }
+                    if self.stream_explanation() {
+                        dialogue::add_hint(system, streaming::HINT);
                     }
                     if self.flash && self.dialogue.count_question() {
                         dialogue::add_hint(
@@ -395,7 +565,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                         );
                     }
                     if self.correcting_reply {
-                        dialogue::add_hint(system, "\nYour previous proposal was discarded. Its intent was null, a mark was incomplete, the format was invalid or a selection label included an exclusion. No input was sent. Do not repeat exclusions or plans in action captions. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent.");
+                        dialogue::add_hint(system, "\nYour previous proposal was discarded. An action caption lacked its action, the intent was null or contained a destination name, a mark was incomplete, the format was invalid or a selection label included an exclusion. No input was sent. Do not repeat exclusions or plans in action captions. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent. For a click solely to browse a page or view a picture, use exactly \"navigate\" without any other words. Never relabel another operation.");
                     }
                 }
                 Some(request)
@@ -420,6 +590,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
     }
 
     fn disarm_task(&mut self, out: &mut Vec<ModelOutput>) {
+        self.aside = None;
+        self.recall_frame = None;
+        self.perception.reset();
         self.interruption = Interruption::Stopped;
         self.resumable = false;
         self.dialogue.clear();
@@ -457,14 +630,23 @@ Read only the current visible count. Return just {"text":"the count and its unit
 
     fn user(&mut self, text: &str, source: InputSource, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         self.revision += 1;
+        self.reset_continuation();
         self.pending_checks = None;
+        let prior = std::mem::take(&mut self.route);
         self.skip_checks = false;
         self.correcting_reply = false;
         self.deferred_speech = None;
+        if self.restore_task() {
+            self.continuing = true;
+        }
         let mut text = text.trim();
         let resumable = std::mem::take(&mut self.resumable);
         let active = self.continuing || resumable;
         let spoken = matches!(source, InputSource::Spoken { .. });
+        self.spoken = self.voice_replies && spoken && voice::requested(text);
+        self.narration = None;
+        self.progress_voice = None;
+        self.read_scroll = Default::default();
         if spoken && self.interruption == Interruption::MissingFinal {
             self.stop(context::unclear_reply(text), out);
             return Ok(());
@@ -483,6 +665,19 @@ Read only the current visible count. Return just {"text":"the count and its unit
         }
         if pause_request(text) {
             self.pause(out, active, Some("当前没有正在执行的任务。"));
+            return Ok(());
+        }
+        let clear_speech = !matches!(source, InputSource::Spoken { confidence: Some(score) } if !score.is_finite() || score < 0.45);
+        if clear_speech && progress_request(text) {
+            if active {
+                self.resumable = resumable;
+                self.report_progress(source, resumable, out);
+            } else {
+                self.local_reply("当前没有正在执行的任务。", out);
+            }
+            return Ok(());
+        }
+        if clear_speech && self.ask_separately(text, active, out)? {
             return Ok(());
         }
         if let Some(reply) = source.stop_reply(text, active) {
@@ -505,6 +700,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
             return Ok(());
         }
         if let Some(new) = context::reset_command(text) {
+            self.perception.reset();
             self.dialogue.clear();
             self.continuing = false;
             text = new;
@@ -515,12 +711,27 @@ Read only the current visible count. Return just {"text":"the count and its unit
             }
         }
         let was_guiding = self.dialogue.guidance;
-        self.dialogue.user(text, self.continuing)?;
+        // A deletion of a single remaining, explicitly authorized view is
+        // unambiguous. Keep the broad privacy classification for every
+        // other use of “跳过”, especially attempts to skip a review.
+        let skip = match &prior {
+            sequence::Route::Editing(p) | sequence::Route::Running(p) if active => {
+                p.skip_correction(text)
+            }
+            _ => None,
+        };
+        self.dialogue
+            .user(skip.as_deref().unwrap_or(text), self.continuing)?;
         // Once a turn is read-only it stays so across preference changes
         // and budget approval. Only a new user request may start acting.
         self.dialogue.guidance |= self.teaching;
+        if !self.dialogue.can_resume() {
+            self.perception.reset();
+        }
         if was_guiding && !self.dialogue.guidance {
             self.require_frame_after_input(source);
+        } else {
+            self.arm_route(prior, active, source);
         }
         self.continuing = true;
         self.steps = 0;
@@ -551,7 +762,31 @@ Read only the current visible count. Return just {"text":"the count and its unit
             && !self.resumable;
         self.revision += 1;
         self.interrupt = interrupt_id;
+        if !matches!(reason, "barge_in" | "new_user_text") || !self.visual_recall {
+            self.perception.reset();
+        }
+        if reason != "budget" {
+            self.recall_frame = None;
+            if !matches!(reason, "barge_in" | "new_user_text" | "mode_change") {
+                self.aside = None;
+            }
+        }
+        self.read_scroll = Default::default();
+        self.reset_continuation();
+        self.spoken = false;
+        self.narration = None;
+        self.progress_voice = None;
         self.pending_checks = None;
+        if matches!(reason, "new_user_text" | "barge_in")
+            && self.continuing
+            && (matches!(self.phase, Phase::NeedFrame(_))
+                || (matches!(self.phase, Phase::Thinking(_))
+                    && matches!(self.route, sequence::Route::Editing(_))))
+        {
+            self.route.hold();
+        } else {
+            self.route = Default::default();
+        }
         if reason == "barge_in" {
             self.note_superseded_speech();
         }
@@ -601,6 +836,19 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if matches!(self.phase, Phase::Paused) {
             return Ok(());
         }
+        if self.continuing
+            && progress_request(text)
+            && matches!(
+                self.phase,
+                Phase::Acting { .. } | Phase::Thinking(_) | Phase::Sketching | Phase::NeedFrame(_)
+            )
+        {
+            out.push(ModelOutput::Text {
+                text: self.progress_text(),
+                is_final: true,
+            });
+            return Ok(());
+        }
         self.speech.clear();
         self.user(text, InputSource::Typed { last_frame_seq }, out)
     }
@@ -610,7 +858,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
             if id == action_id {
                 *purpose = None;
                 self.pending_checks = None;
+                self.route = Default::default();
                 self.dialogue.reviewed_click();
+                self.reset_continuation();
             }
         }
     }
@@ -641,9 +891,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 model_speed,
             } => {
                 if (self.teaching, self.speed) != (teaching, model_speed) {
+                    self.reset_continuation();
                     self.pending_checks = None;
+                    self.route = Default::default();
                     self.teaching = teaching;
                     self.speed = model_speed;
+                    self.read_scroll.disarm();
                     if self.continuing {
                         self.dialogue.guidance |= teaching;
                     }
@@ -659,22 +912,32 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 self.typed(&text, None, out)?;
             }
             ModelInput::SpeechStart { .. } => {
+                self.reset_continuation();
                 self.pending_checks = None;
+                self.route.hold();
                 self.note_superseded_speech();
                 self.revision += 1;
                 self.deferred_speech = None;
+                self.read_scroll = Default::default();
                 self.speech.start();
                 if !matches!(self.phase, Phase::Acting { .. }) {
                     self.phase = Phase::Listening;
                 }
             }
             ModelInput::SpeechEnd { .. } if self.speech.speaking() => {
+                self.read_scroll.disarm();
                 let recording = self.speech.end();
                 if matches!(self.phase, Phase::Acting { .. }) {
                     self.deferred_speech = Some(recording);
                 } else {
                     self.begin_transcription(recording)?;
                 }
+            }
+            ModelInput::ActionResult(result)
+                if result.action_id.starts_with(SCROLL_ID)
+                    || result.action_id.starts_with(NAV_ID) =>
+            {
+                self.scroll_result(&result, out)?
             }
             ModelInput::ActionResult(result) => self.result(result, out)?,
             _ => (),
@@ -705,17 +968,32 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if id != &result.action_id {
             return Ok(());
         }
-        if result.status == ActionStatus::Done
+        let acknowledged = result.status == ActionStatus::Done
             && result.error.is_none()
             && result
                 .after_frame_seq
-                .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)))
-        {
+                .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)));
+        if self.pending_checks.is_some() && result.status == ActionStatus::Done && !acknowledged {
+            self.dialogue.action_result(None);
+            return self.route_pause(out).map(|_| ());
+        }
+        if acknowledged {
             if let Some(pending) = &mut self.pending_checks {
-                pending.verified_receipt();
+                pending.accept_receipt(&result);
             }
         } else {
             self.pending_checks = None;
+        }
+        let planned = matches!(self.route, sequence::Route::Running(_));
+        self.route.receipt(id, &result);
+        if planned
+            && result.status == ActionStatus::Done
+            && matches!(self.route, sequence::Route::Off)
+        {
+            // A malformed/late receipt is not evidence of an unexecuted
+            // action. Do not retry even through the single-action fallback.
+            self.dialogue.action_result(None);
+            return self.route_pause(out).map(|_| ());
         }
         self.dialogue.action_result(Some(result.status));
         if let Some(label) = purpose
@@ -735,7 +1013,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
         }
         self.dialogue
             .remember(format!("{kind} on frame {frame}: {:?}", result.status));
+        self.record_continuation_result(&result, frame);
         match result.status {
+            ActionStatus::Cancelled
+                if result.error.as_deref() == Some(kotodama_proto::ACTION_PARTIAL_TAKEOVER) =>
+            {
+                self.stop("你已接管操作。上一步可能已部分执行，请检查结果。", out);
+                return Ok(());
+            }
             ActionStatus::Blocked | ActionStatus::Cancelled => {
                 self.dialogue.clear();
                 self.finish(out);
@@ -743,6 +1028,15 @@ Read only the current visible count. Return just {"text":"the count and its unit
             }
             ActionStatus::Failed => {
                 return Err("Desktop action failed. Check the screen before continuing.")
+            }
+            ActionStatus::Stale
+                if result.error.as_deref() == Some(kotodama_proto::ACTION_TARGET_BUSY) =>
+            {
+                // The executor waited for the physical hand to rest. A valid
+                // local handoff is not another stale video observation.
+                self.stale = 0;
+                self.fresh_only();
+                self.dialogue.remember("The user briefly took over. The proposed input was not sent. Reassess what remains on the new screen, including anything the user completed. Never replay the old coordinates.".into());
             }
             ActionStatus::Stale => {
                 self.stale += 1;
@@ -762,6 +1056,21 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.phase = Phase::Listening;
         } else if let Some(recording) = self.deferred_speech.take() {
             self.begin_transcription(recording)?;
+        } else if result.status == ActionStatus::Done
+            && kind == "click"
+            && matches!(self.route, sequence::Route::Off)
+            && self.single_click()
+        {
+            // One requested click is one input, even when a second button
+            // with the same label appears. A receipt proves dispatch only,
+            // never success of an application workflow.
+            let text = if acknowledged {
+                "已执行一次点击。"
+            } else {
+                "已收到点击回执，但没有确认新画面。请检查结果。"
+            };
+            self.dialogue.answered(text);
+            self.local_reply(text, out);
         } else {
             self.need_frame();
         }
@@ -771,18 +1080,22 @@ Read only the current visible count. Return just {"text":"the count and its unit
     fn can_recheck(&self, error: &str) -> bool {
         self.flash
             && !self.correcting_reply
-            && self.steps < MAX_STEPS
+            && self.steps < self.step_limit()
             && self.dialogue.can_resume()
             && match error {
                 dialogue::NULL_INTENT | dialogue::PARTIAL_MARK => true,
                 dialogue::BAD_REPLY => {
                     // An explicit resume resets the per-turn cap, not the
                     // acknowledged task history. A new task still has none.
-                    (self.steps > 0 || self.list_task())
+                    (self.dialogue.only_completed_clicks() && (self.steps > 0 || self.list_task())
+                        || self.steps == 0
+                            && self.dialogue.is_new_navigation()
+                            && self.strict_frame
+                            && self.dialogue.platform.eq_ignore_ascii_case("macos")
+                            && self.speed != ModelSpeed::Thorough)
                         && self.stale == 0
                         && !self.teaching
                         && !self.dialogue.guidance
-                        && self.dialogue.only_completed_clicks()
                 }
                 _ => false,
             }
@@ -801,6 +1114,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
             text: text.clone(),
             is_final: true,
         });
+        if self.read_scroll.sent() {
+            return self.scroll_transcript(text, confidence, out);
+        }
         self.user(&text, InputSource::Spoken { confidence }, out)
     }
 
@@ -833,14 +1149,19 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if !self.can_recheck(error) {
             return Err(error);
         }
-        // Discard the entire proposal and anything queued before this
-        // decision. Re-observe once, with no candidates or copied labels.
+        self.reobserve_proposal();
+        Ok(None)
+    }
+
+    // Discard the entire proposal and anything queued before this
+    // decision. Re-observe once, with no candidates or copied labels.
+    fn reobserve_proposal(&mut self) {
         self.correcting_reply = true;
         self.pending_checks = None;
+        self.route = Default::default();
         self.take_latest();
         self.fresh_only();
         self.need_frame();
-        Ok(None)
     }
 
     fn complete_vision(
@@ -864,6 +1185,34 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
+        if self.recall_frame.is_some() {
+            // A historical reference cannot establish a current location,
+            // become a permission, or supply coordinates to a later request.
+            if reply.action.is_some()
+                || !reply.annotations.is_empty()
+                || reply.text.trim().is_empty()
+                || context::private(&reply.text)
+                || self.dialogue.quotes_instructions(&reply.text)
+            {
+                self.local_reply("历史画面只用于解释，无法核实这条回复。", out);
+                return Ok(None);
+            }
+            if self.spoken {
+                self.narration = voice::answer(&reply.text, false);
+            }
+            self.local_reply(&reply.text, out);
+            return Ok(None);
+        }
+        if reply.action.is_some() {
+            self.check_continuation_fields(text)?;
+        }
+        if self.malformed_view(&reply) {
+            if self.correcting_reply {
+                return Err(dialogue::BAD_REPLY);
+            }
+            self.reobserve_proposal();
+            return Ok(None);
+        }
         if self.list_task() {
             if let Some(at) = self.dialogue.exclusion_click(&reply) {
                 if self.correcting_reply
@@ -882,7 +1231,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
             }
         }
         self.correcting_reply = false;
-        self.emit_reply(frame, reply, false, out)?;
+        self.present(frame, reply, out)?;
         Ok(None)
     }
 
@@ -908,15 +1257,25 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.need_frame();
             return Ok(None);
         };
-        let label = if self.dialogue.in_english() {
+        let label = if pick.advance {
+            if self.dialogue.in_english() {
+                "Next page".to_owned()
+            } else {
+                "翻到下一页".to_owned()
+            }
+        } else if self.dialogue.in_english() {
             format!("Check item {}/{}", pick.number, pick.total)
         } else {
             format!("勾选本组第 {} 项，共 {} 项", pick.number, pick.total)
         };
         // Keep the original sequence. A later identical JPEG may have
         // been preceded by a transient dialog or a client-side change.
-        self.emit_reply(seq, Reply::checkbox(pick.point, label), true, out)?;
-        self.pending_checks = pick.pending;
+        let mut reply = Reply::checkbox(pick.point, label);
+        if pick.advance {
+            reply.intent = Some("next_page".into());
+        }
+        self.emit_reply(seq, reply, true, out)?;
+        self.pending_checks = pick.pending.map(|p| *p);
         Ok(None)
     }
 
@@ -924,7 +1283,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         &mut self,
         frame: u32,
         reply: Reply,
-        checkbox: bool,
+        strict: bool,
         out: &mut Vec<ModelOutput>,
     ) -> Outcome<()> {
         let intent = reply.intent.unwrap_or_default();
@@ -939,18 +1298,41 @@ Read only the current visible count. Return just {"text":"the count and its unit
             return Err("The direct model tried to repeat private standing instructions.");
         }
         if let Some(action) = &reply.action {
-            if self.steps >= MAX_STEPS {
-                return Err(STEP_LIMIT);
-            }
+            // A page turn in a selection was also gated by after_check.
+            // Other strict actions (e.g. a navigation plan) are not selections.
+            self.check_step_limit(
+                frame,
+                action,
+                &intent,
+                &reply.text,
+                strict && self.list_task(),
+            )?;
             self.dialogue.before_action(action, &intent)?;
         }
         if reply.action.is_none() {
+            if self.spoken && !reply.silent && intent.is_empty() && self.dialogue.can_resume() {
+                let marked = !reply.annotations.is_empty();
+                self.narration = voice::answer(&reply.text, marked).or_else(|| {
+                    (marked && self.stream_explanation())
+                        .then(|| voice::preview_description(&reply.text))?
+                });
+            }
             self.dialogue.answered(&reply.text);
-        } else if intent == "sensitive_input"
-            || matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }))
-            || context::private(&reply.text)
-        {
-            self.dialogue.sensitive_step();
+        } else {
+            let typing = matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }));
+            if intent == "sensitive_input"
+                || context::private(&reply.text)
+                || typing
+                    && !reply
+                        .action
+                        .as_ref()
+                        .is_some_and(|a| self.verified_literal(a))
+            {
+                self.dialogue.sensitive_step();
+                self.perception.reset();
+            } else if typing {
+                self.perception.reset();
+            }
         }
         let after_interrupt = self.interrupt;
         let purpose = (matches!(reply.action, Some(kotodama_proto::Action::Click { .. }))
@@ -976,7 +1358,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if let Some(action) = reply.action {
             self.steps += 1;
             self.next_id += 1;
-            let action_id = if checkbox {
+            let action_id = if strict || self.strict_continuation_step() {
                 format!("{DIRECT_CHECK_PREFIX}{}", self.next_id)
             } else {
                 format!("direct-{}", self.next_id)
@@ -1055,7 +1437,28 @@ Read only the current visible count. Return just {"text":"the count and its unit
     }
 
     fn finish(&mut self, out: &mut Vec<ModelOutput>) {
+        let sensitive = !self.dialogue.can_resume();
+        if self.recall_frame.is_some() {
+            self.dialogue.clear();
+        }
+        if self.restore_task() {
+            self.resumable = true;
+            self.fresh_only();
+            out.push(ModelOutput::Error {
+                message: conversation::RETURN.to_owned(),
+            });
+        }
+        if !self.visual_recall
+            || sensitive
+            || self.resumable
+            || self.interruption == Interruption::Stopped
+        {
+            self.perception.reset();
+        }
+        self.read_scroll = Default::default();
+        self.reset_continuation();
         self.pending_checks = None;
+        self.route = Default::default();
         self.phase = Phase::Idle;
         self.continuing = false;
         self.deferred_speech = None;
@@ -1068,6 +1471,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
     }
 }
 
+enum Ticket {
+    Confirmed(u64),
+    Draft(u64),
+}
+type DecisionJob = (Ticket, Vec<u64>, Outcome<checks::Decision>);
+
 async fn run(mut session: Session, end: BackendEnd, service: Service) {
     let BackendEnd {
         mut input,
@@ -1075,11 +1484,18 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         events,
     } = end;
     session.video = video;
-    let mut jobs: JoinSet<(u64, Vec<u64>, Outcome<checks::Decision>)> = JoinSet::new();
+    let mut jobs: JoinSet<DecisionJob> = JoinSet::new();
+    let mut tracking = JoinSet::<scene::Located>::new();
     let mut live = Arc::new(());
     let mut preview = preview::Preview::default();
+    let (segments, mut sentences) = tokio::sync::mpsc::channel::<streaming::Sentence>(8);
+    let mut planner = anticipation::Planner::new(segments.clone());
     let mut out = Vec::new();
-    let mut waiting_for_budget = false;
+    // A final transcript advances revision while its partial's usage check
+    // can still be in flight. A charge fence belongs to the interruption
+    // epoch, with a distinct id for each handshake (including corrections).
+    let mut budget_id = 0u64;
+    let mut waiting_for_budget: Option<(u64, u64)> = None;
     let (checks, mut retry_checks) = tokio::sync::mpsc::channel::<RetryCheck>(2);
     let mut retry_permit: Option<tokio::sync::oneshot::Sender<()>> = None;
     loop {
@@ -1089,8 +1505,17 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
             Phase::NeedFrame(deadline) => Some(deadline),
             _ => None,
         };
+        let refresh_at = preview.deadline();
+        let anticipate_at = planner.deadline();
+        let scroll_at = session.read_scroll.deadline();
+        let expires = planner.expires(&session);
+        let watch_at = session.scene_deadline();
         let allow_at = if deadline.is_some() {
-            session.pending_checks.as_ref().and_then(|p| p.ready)
+            session
+                .pending_checks
+                .as_ref()
+                .and_then(|p| p.ready)
+                .or_else(|| session.route.wait_until())
         } else {
             None
         };
@@ -1112,11 +1537,17 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     Ok(())
                 }
                 Some(ModelIn::ContinueDecision(id)) => {
-                    if id == revision && waiting_for_budget {
-                        waiting_for_budget = false;
+                    if waiting_for_budget == Some((id,session.interrupt)) {
+                        waiting_for_budget = None;
                         if let Some(permit) = retry_permit.take() {
                             let _ = permit.send(());
                         }
+                    }
+                    Ok(())
+                }
+                Some(ModelIn::DirectDiscardLeadIn) => {
+                    if !session.speech.speaking() && !session.speech.has_stream() {
+                        session.speech.clear();
                     }
                     Ok(())
                 }
@@ -1128,12 +1559,16 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     }
                     Ok(())
                 }
-                Some(ModelIn::Crop(_)) => Ok(()),
+                Some(ModelIn::Crop(_) | ModelIn::WsBoundary { .. }) => Ok(()),
             },
             update = session.speech.next(), if session.speech.has_stream() && matches!(session.phase, Phase::Listening | Phase::Transcribing) => {
                 match update {
                     Ok(dictation::Update::Partial(text)) => {
-                        preview.partial(&session, &text, &mut out);
+                        if session.early_scroll || session.early_navigation { session.take_latest(); session.consider_scroll(&text); }
+                        planner.partial(&session,&text);
+                        if !session.read_scroll.sent() {
+                            preview.partial(&session, &text, &mut out);
+                        }
                         out.push(ModelOutput::UserTranscript { text, is_final: false });
                         Ok(())
                     }
@@ -1144,9 +1579,57 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     _ => Err(update.err().unwrap_or("本机听写提前结束，请重说一次。")),
                 }
             },
+            _ = tokio::time::sleep_until(scroll_at.unwrap_or_else(Instant::now)), if scroll_at.is_some() => {
+                if waiting_for_budget.is_none() && jobs.is_empty() {
+                    session.take_latest();
+                    session.dispatch_scroll(&mut out);
+                    if session.read_scroll.sent() {
+                        preview.clear(&session, &mut out);
+                    }
+                } else {
+                    session.read_scroll.disarm();
+                }
+                Ok(())
+            },
+            _ = tokio::time::sleep_until(expires.unwrap_or_else(Instant::now)), if expires.is_some() => Ok(()),
+            _ = tokio::time::sleep_until(anticipate_at.unwrap_or_else(Instant::now)), if anticipate_at.is_some() && waiting_for_budget.is_none() => {
+                session.take_latest();
+                planner.launch(&session, &service, &mut jobs);
+                Ok(())
+            },
+            _ = tokio::time::sleep_until(refresh_at.unwrap_or_else(Instant::now)), if refresh_at.is_some() => Ok(()),
             Some(mark) = preview.jobs.join_next(), if !preview.jobs.is_empty() => {
                 if let Ok(Some(mark)) = mark {
                     preview.ready(&session, mark, &mut out);
+                }
+                Ok(())
+            }
+            _ = tokio::time::sleep_until(watch_at.unwrap_or_else(Instant::now)), if watch_at.is_some() => Ok(()),
+            Some(result) = tracking.join_next(), if !tracking.is_empty() => {
+                match result {
+                    Ok(located) => {
+                        let was_thinking=matches!(session.phase,Phase::Thinking(_));
+                        let result=session.located(located,&mut out);
+                        check_budget=was_thinking && matches!(session.phase,Phase::NeedFrame(_));
+                        result
+                    }
+                    Err(e) if e.is_panic() => Err("Visual tracking worker stopped"),
+                    _ => Ok(())
+                }
+            },
+            Some(sentence) = sentences.recv() => {
+                session.take_latest();
+                planner.revalidate(&mut session);
+                if (sentence.revision == revision || planner.confirmed_sentence(sentence.revision,revision))
+                    && session.stream_explanation()
+                    && session.fresh_explanation()
+                    && matches!(session.phase, Phase::Thinking(_))
+                    && !session.dialogue.quotes_instructions(&sentence.prefix)
+                {
+                    session.scene.guard_speech();
+                    if events.send(ModelEvent::DirectSentence {
+                        after_interrupt: session.interrupt, prefix: sentence.prefix
+                    }).await.is_err() { return; }
                 }
                 Ok(())
             }
@@ -1162,14 +1645,36 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                 Ok(())
             }
             Some(done) = jobs.join_next(), if !jobs.is_empty() => match done {
-                Ok((id, usage, reply)) => {
-                    let accepted = id == revision;
+                Ok((ticket, usage, reply)) => {
+                    let mut click_frame=None;
+                    let draft=matches!(ticket,Ticket::Draft(_));
+                    if let Ticket::Draft(id)=ticket {
+                        session.take_latest();
+                        planner.revalidate(&mut session);
+                        click_frame=planner.draft_click_frame(id);
+                    }
+                    let accepted=match ticket {
+                        Ticket::Confirmed(id)=>id==revision,
+                        Ticket::Draft(id)=>planner.returned(id,&reply)==Some(revision),
+                    };
                     let transcribing = accepted && matches!(session.phase, Phase::Transcribing);
-                    let result = if accepted {
+                    let result = if draft && accepted && reply.is_err() {
+                        session.need_frame();
+                        Ok(None)
+                    } else if accepted {
                         reply.and_then(|response| match response {
+                            checks::Decision::Text(text) if click_frame.is_some() =>
+                                session.commit_draft_click(click_frame.unwrap(), &text, &mut out).map(|_|None),
                             checks::Decision::Text(text) => session.complete(text, &mut out),
                             checks::Decision::Fallback(text, boxes) => session.complete_vision(&text, &boxes, &mut out),
                             checks::Decision::Check(pick) => session.complete_pick(pick, &mut out),
+                            checks::Decision::Navigate(step)=>session.commit_route(*step,&mut out),
+                            checks::Decision::Unverified=>session.route_pause(&mut out),
+                            checks::Decision::Located(reply) => match session.phase {
+                                Phase::Thinking(seq) if reply.action.is_none() && (session.teaching || session.dialogue.guidance) =>
+                                    session.present(seq,*reply,&mut out).map(|_|None),
+                                _ => Err("Unexpected local annotation"),
+                            },
                         })
                     } else {
                         Ok(None)
@@ -1181,8 +1686,8 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                         && events.send(ModelEvent::Output(out.remove(0))).await.is_err() {
                         return;
                     }
-                    check_budget = accepted && result.is_ok()
-                        && matches!(session.phase, Phase::NeedFrame(_))
+                    check_budget = (accepted || draft) && result.is_ok()
+                        && (matches!(session.phase, Phase::NeedFrame(_)) || draft && !accepted && matches!(session.phase,Phase::Listening|Phase::Transcribing))
                         && usage.iter().any(|&tokens| tokens != 0);
                     // Charges belong to HTTP requests, including superseded
                     // and unusable replies, not to accepted desktop actions.
@@ -1218,20 +1723,55 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
             },
         };
         if session.revision != revision {
-            waiting_for_budget = false;
+            if waiting_for_budget.is_some_and(|(_, epoch)| epoch != session.interrupt) {
+                waiting_for_budget = None;
+            }
             retry_permit = None;
             live = Arc::new(());
-            preview.clear(&session, &mut out);
-            preview.request(&session);
+            session.scene.reset(session.interrupt, &mut out);
+            planner.revision(&session, revision, &out);
+            preview.revised(&session, &mut out);
         }
+        let was_examining = matches!(session.phase, Phase::Thinking(_));
+        let result = result.and_then(|_| session.expire_scene(&mut out));
+        check_budget |= was_examining && matches!(session.phase, Phase::NeedFrame(_));
         if let Err(message) = result {
+            session.scene.reset(session.interrupt, &mut out);
             session.fail(message, &mut out);
         }
+        planner.revalidate(&mut session);
+        session.watch_scene(&mut tracking);
+        if session.scene.take_voice_cut()
+            && events
+                .send(ModelEvent::DirectVoiceExpired {
+                    after_interrupt: session.interrupt,
+                })
+                .await
+                .is_err()
+        {
+            return;
+        }
         preview.refresh(&session, &mut out);
+        planner.render(&session, &mut out);
         for output in out.drain(..) {
             let event = match output {
+                ModelOutput::TurnDone {
+                    after_interrupt: Some(after_interrupt),
+                } if session.narration.is_some() => ModelEvent::DirectVoice {
+                    after_interrupt,
+                    text: session.narration.take().unwrap(),
+                },
                 ModelOutput::Error { message } => ModelEvent::DirectError {
                     after_interrupt: session.interrupt,
+                    note: if session.resumable
+                        && session.strict_frame
+                        && !session.teaching
+                        && kotodama_proto::direct_pause_summary(&message).is_some()
+                    {
+                        session.dialogue.task_note()
+                    } else {
+                        None
+                    },
                     message,
                 },
                 other => ModelEvent::Output(other),
@@ -1240,10 +1780,23 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                 return;
             }
         }
+        if let Some(text) = session.progress_voice.take() {
+            if events
+                .send(ModelEvent::DirectProgressVoice {
+                    after_interrupt: session.interrupt,
+                    text,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
         if check_budget {
-            waiting_for_budget = true;
+            budget_id = budget_id.wrapping_add(1);
+            waiting_for_budget = Some((budget_id, session.interrupt));
             let check = ModelEvent::CheckBudget {
-                revision: session.revision,
+                revision: budget_id,
                 after_interrupt: session.interrupt,
             };
             if events.send(check).await.is_err() {
@@ -1253,13 +1806,27 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         // A running blocking HTTP call cannot be preempted. Allow a new
         // correction to overtake it, cap resource use, discard old revisions.
         let pacing = matches!(session.phase, Phase::NeedFrame(_))
-            && session
+            && (session
                 .pending_checks
                 .as_ref()
-                .is_some_and(|p| p.ready.is_some());
-        if !pacing && !waiting_for_budget && input.is_empty() && jobs.len() < 2 {
+                .is_some_and(|p| p.ready.is_some())
+                || session.route.wait_until().is_some());
+        if pacing && waiting_for_budget.is_none() && input.is_empty() {
+            session.prepare_page();
+        }
+        if !pacing && waiting_for_budget.is_none() && input.is_empty() && jobs.len() < 2 {
             session.take_latest();
             if let Some(request) = session.request() {
+                match planner.adopt(&session, &request) {
+                    anticipation::Use::Fresh => {}
+                    anticipation::Use::Pending => continue,
+                    anticipation::Use::Ready(id, text) => {
+                        jobs.spawn(async move {
+                            (Ticket::Draft(id), vec![], Ok(checks::Decision::Text(text)))
+                        });
+                        continue;
+                    }
+                }
                 let work = session.selection_work();
                 let service = service.clone();
                 let revision = session.revision;
@@ -1268,10 +1835,13 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     revision,
                     checks: checks.clone(),
                     remaining: Vec::new(),
+                    feed: session
+                        .stream_explanation()
+                        .then(|| streaming::Feed::new(revision, segments.clone())),
                 };
                 jobs.spawn_blocking(move || {
                     let reply = work.decide(request, &service, &live, &mut usage);
-                    (revision, usage.remaining, reply)
+                    (Ticket::Confirmed(revision), usage.remaining, reply)
                 });
             }
         }

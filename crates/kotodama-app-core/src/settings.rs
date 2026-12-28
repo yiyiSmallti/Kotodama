@@ -181,6 +181,51 @@ fn set(text: &mut String, key: &str, value: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+// A missing monitor follows the primary display. Zero is a real device
+// index, not a sentinel. As in set(), leave unrelated TOML byte-for-byte.
+fn remove_monitor(text: &mut String) -> Result<(), Error> {
+    let doc = ImDocument::parse(text.as_str()).map_err(|e| invalid("TOML", text, e.span()))?;
+    let bad = || Error::Settings("cannot locate client.monitor");
+    let client = doc.get("client").ok_or_else(bad)?;
+    let mut end = client
+        .get("monitor")
+        .and_then(|v| v.span())
+        .ok_or_else(bad)?
+        .end;
+    let mut start = if let Some(table) = client.as_inline_table() {
+        let key = table
+            .key("monitor")
+            .and_then(|k| k.span())
+            .ok_or_else(bad)?;
+        // Inline tables have commas between entries. Remove just one.
+        if text[end..].trim_start().starts_with(',') {
+            end += text[end..].find(',').unwrap() + 1;
+            key.start
+        } else {
+            let before = text[..key.start].trim_end();
+            before.strip_suffix(',').map_or(key.start, str::len)
+        }
+    } else {
+        // Covers both [client] and a top-level dotted client.monitor.
+        text[..end].rfind('\n').map_or(0, |i| i + 1)
+    };
+    if client.is_table() {
+        let rest = text[end..].trim_start_matches([' ', '\t']);
+        if rest.starts_with('#') {
+            // Retain a trailing comment on its own line.
+            start += text[start..].len() - text[start..].trim_start_matches([' ', '\t']).len();
+            end = text.len() - rest.len();
+        } else if let Some(rest) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+        {
+            end = text.len() - rest.len();
+        }
+    }
+    text.replace_range(start..end, "");
+    Ok(())
+}
+
 pub struct Settings {
     file: File,
     client: ClientSettings,
@@ -325,7 +370,19 @@ impl Settings {
 
     /// Keys are dotted paths such as `client.look.glide`. Explicit defaults stay in the file.
     pub fn save(&mut self, edits: &[(&str, Value)]) -> Result<(), Error> {
+        self.save_edits(edits, false)
+    }
+
+    /// Remove a fixed display index in the same atomic write as other edits.
+    pub fn save_following_primary(&mut self, edits: &[(&str, Value)]) -> Result<(), Error> {
+        self.save_edits(edits, true)
+    }
+
+    fn save_edits(&mut self, edits: &[(&str, Value)], follow_primary: bool) -> Result<(), Error> {
         let mut text = self.file.text()?.to_owned();
+        if follow_primary && self.client.monitor.is_some() {
+            remove_monitor(&mut text)?;
+        }
         for (key, value) in edits {
             if !key.starts_with("client.") && !key.starts_with("gateway.") {
                 return Err(Error::Settings("expected a client or gateway setting"));
@@ -351,6 +408,8 @@ impl Settings {
 #[serde(default)]
 pub struct Preferences {
     pub hotkey: String,
+    /// Global voice shortcut, independent of typing and off until configured.
+    pub voice_hotkey: String,
     /// Window-local voice/typing toggle. An empty binding disables it.
     pub mic_hotkey: String,
     pub launch_at_login: bool,
@@ -369,6 +428,7 @@ impl Default for Preferences {
                 "Ctrl+Alt+K"
             }
             .into(),
+            voice_hotkey: String::new(),
             mic_hotkey: "mod+d".into(),
             launch_at_login: false,
             show_input: true,
@@ -425,6 +485,7 @@ impl AppSettings {
             if !matches!(
                 *key,
                 "hotkey"
+                    | "voice_hotkey"
                     | "mic_hotkey"
                     | "launch_at_login"
                     | "show_input"

@@ -1,5 +1,6 @@
 //! The desktop app without its windows.
 
+pub mod handoff;
 pub mod local_models;
 mod session;
 pub mod settings;

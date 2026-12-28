@@ -12,6 +12,12 @@ use crate::takeover::Trip;
 pub trait Watch: Send + Sync {
     /// The microphone was switched here or on the island.
     fn listening(&self, _on: bool) {}
+    /// Device availability and effective capture state, including file input.
+    fn microphone(&self, available: bool, on: bool) {
+        self.listening(available && on);
+    }
+    /// Device availability and effective playback state, independent of capture.
+    fn speaker(&self, _available: bool, _on: bool) {}
     /// How loud the user is, 0 to 1.
     fn mic(&self, _level: f32) {}
     /// How loud the model's voice is, and whether it is still talking (it may
@@ -19,6 +25,9 @@ pub trait Watch: Send + Sync {
     fn voice(&self, _level: f32, _sounding: bool) {}
     /// The model has something to do, or nothing left.
     fn working(&self, _on: bool) {}
+    /// The hand has already let go. The executor will request a new image
+    /// after the user has finished in the same window.
+    fn yielding(&self) {}
     /// A local action finished or was refused.
     fn result(&self, _result: &ActionResult) {}
     /// The model put the pointer here,
@@ -38,7 +47,7 @@ pub trait Watch: Send + Sync {
     fn told(&self, _m: &GatewayMsg) {}
     /// The user typed something for the model.
     fn sent(&self) {}
-    /// A stop or mute arrived through the island, not the app's command pipe.
+    /// An island stop or a legacy mute was sent to the gateway.
     fn island_stop(&self, _muted: bool) {}
     /// First typed input processed after an island stop or physical takeover.
     fn text_after_stop(&self) {}

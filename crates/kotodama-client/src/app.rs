@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use kotodama_client::capture::MicReceiver;
 use kotodama_client::takeover::Trip;
 use kotodama_client::ui::review_question;
 use kotodama_client::watch::Watch;
@@ -38,6 +39,14 @@ fn only_island_interrupts_get_an_origin_marker() {
         input(br#"{"type":"listen","on":false}"#).unwrap(),
         Some(UserInput::Listen(false))
     );
+    assert_eq!(
+        input(br#"{"type":"speaker","on":false}"#).unwrap(),
+        Some(UserInput::Speaker(false))
+    );
+    assert_eq!(
+        island_input(UserInput::Speaker(true)),
+        UserInput::Speaker(true)
+    );
 }
 
 pub fn input(line: &[u8]) -> anyhow::Result<Option<UserInput>> {
@@ -58,6 +67,7 @@ pub fn input(line: &[u8]) -> anyhow::Result<Option<UserInput>> {
         Command::ContinueBudget => UserInput::ContinueBudget,
         Command::Stop => UserInput::Stop,
         Command::Listen { on } => UserInput::Listen(on),
+        Command::Speaker { on } => UserInput::Speaker(on),
         Command::Quit => UserInput::Quit,
         Command::Unknown => return Ok(None),
     }))
@@ -67,7 +77,47 @@ pub fn input(line: &[u8]) -> anyhow::Result<Option<UserInput>> {
 pub struct App {
     pub island: Arc<dyn Watch>,
     pub events: Events,
-    pub mic: bool,
+}
+
+impl App {
+    /// Bind the live source before handing it to the session. The island
+    /// and app then observe the same ordered mute and device transitions.
+    pub fn bind_mic(&self, input: &mut MicReceiver) {
+        let island = self.island.clone();
+        let events = self.events.clone();
+        input.on_status(move |available, on| {
+            report_mic(island.as_ref(), &events, available, on);
+        });
+    }
+}
+
+fn report_mic(island: &dyn Watch, events: &Events, available: bool, on: bool) {
+    let on = available && on;
+    island.microphone(available, on);
+    events.send(Event::Mic { available, on });
+}
+
+#[test]
+fn binding_reports_real_input_state_before_connecting() {
+    #[derive(Default)]
+    struct Island(std::sync::Mutex<Vec<bool>>);
+    impl Watch for Island {
+        fn listening(&self, on: bool) {
+            self.0.lock().unwrap().push(on);
+        }
+    }
+
+    let island = Arc::new(Island::default());
+    let app = App {
+        island: island.clone(),
+        events: Events::default(),
+    };
+    let (tx, mut input) = kotodama_client::capture::microphone_channel(1);
+    tx.opened();
+    app.bind_mic(&mut input);
+    tx.closed();
+    app.bind_mic(&mut input);
+    assert_eq!(*island.0.lock().unwrap(), [true, false]);
 }
 
 impl Watch for App {
@@ -146,7 +196,14 @@ impl Watch for App {
             GatewayMsg::Escalate { reason, .. } => Event::Escalated {
                 reason: reason.clone(),
             },
-            GatewayMsg::Error { message } => Event::Error {
+            GatewayMsg::Error {
+                message,
+                note: Some(note),
+            } if kotodama_proto::direct_pause_summary(message).is_some() => Event::PausedTask {
+                message: message.clone(),
+                note: note.clone(),
+            },
+            GatewayMsg::Error { message, .. } => Event::Error {
                 message: message.clone(),
             },
             _ => return,
@@ -160,18 +217,23 @@ impl Watch for App {
         });
     }
 
-    fn listening(&self, on: bool) {
-        let on = self.mic && on;
-        self.island.listening(on);
-        self.events.send(Event::Mic {
-            available: self.mic,
-            on,
-        });
+    fn microphone(&self, available: bool, on: bool) {
+        report_mic(self.island.as_ref(), &self.events, available, on);
+    }
+
+    fn speaker(&self, available: bool, on: bool) {
+        let on = available && on;
+        self.island.speaker(available, on);
+        self.events.send(Event::Speaker { available, on });
     }
 
     fn working(&self, on: bool) {
         self.island.working(on);
         self.events.send(Event::Working { on });
+    }
+
+    fn yielding(&self) {
+        self.island.yielding();
     }
 
     fn result(&self, r: &ActionResult) {

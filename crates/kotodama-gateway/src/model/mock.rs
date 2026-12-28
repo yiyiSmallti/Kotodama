@@ -478,7 +478,7 @@ async fn run(cfg: MockConfig, start: ModelInput, end: BackendEnd) {
                         // All at once: speech comes faster than it is spoken.
                         for chunk in hum(ms, next_audio) {
                             next_audio = chunk.seq + 1;
-                            if events.send(ModelEvent::Audio(chunk)).await.is_err() {
+                            if events.send(ModelEvent::Audio { audio_epoch: Some(last_interrupt), chunk }).await.is_err() {
                                 return;
                             }
                         }

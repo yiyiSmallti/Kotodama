@@ -1,12 +1,13 @@
 //! Mouse/keyboard drivers and key-combo parsing.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kotodama_proto::{ActionSpeed, MouseButton, Point};
+use kotodama_proto::{ActionSpeed, MacApp, MouseButton, Point};
 
-use crate::executor::FrameHint;
+use crate::executor::{FrameHint, Refused};
+use crate::takeover::{InputTarget, Takeover, USER_INPUT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -112,15 +113,93 @@ pub struct ActionTiming {
     pub speed: ActionSpeed,
     pub(crate) epoch: Arc<AtomicU64>,
     pub(crate) my_epoch: u64,
+    /// Set only for this job by the executor's navigation source check.
+    pub(crate) authorized_app: Option<MacApp>,
     pub(crate) strict_frame: Option<(Arc<FrameHint>, u32)>,
+    pub(crate) sharing: Option<Arc<Sharing>>,
+}
+
+/// One action's original destination, shared by the executor and the native
+/// driver. A yield is permanent for this action, even after the hand rests.
+pub(crate) struct Sharing {
+    pub(crate) target: InputTarget,
+    pub(crate) takeover: Arc<Takeover>,
+    pub(crate) source_us: u64,
+    pub(crate) clock: kotodama_media::SessionClock,
+    pub(crate) yielded: AtomicBool,
+    pub(crate) sent: AtomicBool,
+}
+
+impl Sharing {
+    pub(crate) fn busy(&self) -> bool {
+        self.takeover.disturbed(&self.target, self.clock.now_us())
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Refused> {
+        if self.yielded.load(Ordering::SeqCst)
+            || self.takeover.disturbed(&self.target, self.source_us)
+        {
+            self.yielded.store(true, Ordering::SeqCst);
+            return Err(Refused::stale(USER_INPUT));
+        }
+        Ok(())
+    }
 }
 
 impl ActionTiming {
+    pub(crate) fn yielded(&self) -> bool {
+        self.sharing
+            .as_ref()
+            .is_some_and(|s| s.yielded.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn check_user(&self) -> Result<(), Refused> {
+        self.sharing.as_ref().map_or(Ok(()), |s| s.check())
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn guarded_key(&self) -> Result<(), Refused> {
+        if let Some(s) = &self.sharing {
+            if (s.target)(crate::takeover::Interaction::Keyboard) {
+                // The guard can hear it a poll before the detector.
+                s.takeover.guarded_key(s.clock.now_us());
+                s.check()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sent_input(&self) {
+        if let Some(s) = &self.sharing {
+            s.sent.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn user(&self) -> Option<User> {
+        self.sharing
+            .as_ref()
+            .map(|s| s.takeover.user(s.clock.now_us()))
+    }
+
     /// Recheck after driver-side waits, only before a press. Never gate a release.
     #[cfg(feature = "native")]
     pub(crate) fn check_strict_frame(&self) -> Result<(), crate::executor::Refused> {
         if let Some((hint, seq)) = &self.strict_frame {
             hint.check_frame(*seq, true)?;
+        }
+        Ok(())
+    }
+
+    /// Verify the exact job before releasing a virtual hand and again at
+    /// the native dispatch boundary, after any driver-side waits.
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn check_launch(&self, app: MacApp) -> anyhow::Result<()> {
+        anyhow::ensure!(self.authorized_app == Some(app), "unauthorized app launch");
+        self.check_user()?;
+        self.check_strict_frame()?;
+        if self.cancelled() {
+            return Err(crate::executor::interrupted("cancelled before app launch"));
         }
         Ok(())
     }
@@ -145,6 +224,21 @@ impl ActionTiming {
 
 /// Low-level input operations, in physical screen pixels.
 pub trait InputDriver {
+    /// A live virtual hand can retain window identities for source images.
+    /// No native queries are installed for simulations or shared pointers.
+    fn watch_frames(&self, _hint: &FrameHint) {}
+
+    /// For a virtual pointer, resolve the intended window(s) before waiting.
+    /// Empty points mean keyboard input. Use only a local snapshot in the
+    /// returned predicate. Resolving a target must never borrow focus.
+    fn input_target(
+        &mut self,
+        _points: &[Point],
+        _user: User,
+        _frame: Option<u32>,
+    ) -> anyhow::Result<Option<InputTarget>> {
+        Ok(None)
+    }
     /// Save the job's timing for multi-event injections. This must not inject input.
     fn start_action(&mut self, _timing: ActionTiming) {}
     /// Drivers that wait or send several events check again just before sending.
@@ -153,6 +247,11 @@ pub trait InputDriver {
     /// they are quick, so whoever checks between them must not take long.
     fn checks_clicks(&self) -> bool {
         false
+    }
+    /// Only a live macOS driver can change application focus. There is no
+    /// fallback to typing a name or pressing shortcuts.
+    fn launch_app(&mut self, _app: MacApp) -> anyhow::Result<()> {
+        anyhow::bail!("launch_app requires a native macOS desktop driver")
     }
     /// Only real desktop input drivers can touch the system clipboard.
     fn native_text(&self) -> bool {
@@ -282,6 +381,10 @@ impl DryRunDriver {
 }
 
 impl InputDriver for DryRunDriver {
+    fn launch_app(&mut self, app: MacApp) -> anyhow::Result<()> {
+        self.push(format!("launch_app {}", app.name()));
+        Ok(())
+    }
     fn move_to(&mut self, p: Point) -> anyhow::Result<()> {
         self.pos = Some(p);
         self.push(format!("move {} {}", p.x, p.y));
@@ -412,6 +515,10 @@ mod native {
     }
 
     impl InputDriver for NativeDriver {
+        #[cfg(target_os = "macos")]
+        fn launch_app(&mut self, app: MacApp) -> anyhow::Result<()> {
+            crate::hand::launch_app(&self.timing, app)
+        }
         fn start_action(&mut self, timing: ActionTiming) {
             self.timing = timing;
         }
@@ -496,6 +603,30 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_app_is_unsupported_by_default_and_never_falls_back_to_input() {
+        struct Unsupported;
+        impl InputDriver for Unsupported {
+            fn move_to(&mut self, _: Point) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn button(&mut self, _: MouseButton, _: Dir) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn scroll(&mut self, _: i32, _: i32) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn key(&mut self, _: &str, _: Dir) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn text(&mut self, _: &str) -> anyhow::Result<usize> {
+                unreachable!()
+            }
+        }
+        let error = Unsupported.launch_app(MacApp::Calculator).unwrap_err();
+        assert!(error.to_string().contains("native macOS"));
+    }
 
     #[test]
     fn combos() {

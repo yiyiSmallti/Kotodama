@@ -629,7 +629,7 @@ async fn muting_ends_the_sentence_without_an_answer() {
     h.wait_for(is_vad(true)).await;
     h.user.send(UserInput::Listen(false)).await.unwrap();
     h.wait_for(is_vad(false)).await;
-    h.wait_for(is_cancel("muted")).await;
+    h.wait_for(is_cancel("audio_input_lost")).await;
     // They go on talking, to somebody else.
     h.audio(9000, 40).await;
     tokio::time::sleep(Duration::from_millis(200)).await;

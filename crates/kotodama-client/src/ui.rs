@@ -9,6 +9,22 @@ use crate::settings::Look;
 use crate::watch::Watch;
 use crate::UserInput;
 
+#[cfg(any(test, feature = "overlay"))]
+fn handoff_note(
+    status: kotodama_proto::ActionStatus,
+    reason: Option<&str>,
+) -> Option<&'static str> {
+    use crate::takeover::{PARTIAL_INPUT, USER_INPUT};
+    use kotodama_proto::ActionStatus;
+    match (status, reason) {
+        (ActionStatus::Stale, Some(USER_INPUT)) => Some("已跳过原动作，正在重新看画面。"),
+        (ActionStatus::Cancelled, Some(PARTIAL_INPUT)) => {
+            Some("已停手，刚才的操作可能只完成了一部分，请先检查。")
+        }
+        _ => None,
+    }
+}
+
 /// The question that waits for an answer. The first one that comes counts, whether it was typed
 /// or clicked.
 #[derive(Default)]
@@ -318,6 +334,17 @@ mod shown {
     }
 
     impl Watch for Ui {
+        fn yielding(&self) {
+            self.handle
+                .tell(Msg::Note("你先操作，停下来后我会重新看画面。".into()));
+        }
+
+        fn result(&self, r: &kotodama_proto::ActionResult) {
+            if let Some(note) = super::handoff_note(r.status, r.error.as_deref()) {
+                self.handle.tell(Msg::Note(note.into()));
+            }
+        }
+
         fn told(&self, m: &GatewayMsg) {
             let msg = match m {
                 GatewayMsg::CaptionStyle {
@@ -367,7 +394,7 @@ mod shown {
                 GatewayMsg::TurnDone => Msg::Done { cut: false },
                 GatewayMsg::Cancel { .. } => Msg::Done { cut: true },
                 GatewayMsg::Escalate { reason, .. } => Msg::Note(reason.clone()),
-                GatewayMsg::Error { message } => Msg::Note(
+                GatewayMsg::Error { message, .. } => Msg::Note(
                     kotodama_proto::direct_pause_summary(message)
                         .unwrap_or(message)
                         .to_owned(),
@@ -395,6 +422,12 @@ mod shown {
         }
         fn listening(&self, on: bool) {
             self.handle.tell(Msg::Listening(on));
+        }
+        fn microphone(&self, available: bool, on: bool) {
+            self.handle.tell(Msg::Mic(available));
+            if available && !on {
+                self.listening(false);
+            }
         }
         fn mic(&self, level: f32) {
             self.handle.mic(level);
@@ -491,6 +524,21 @@ mod shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_local_handoffs_get_collaboration_notes() {
+        use crate::takeover::{PARTIAL_INPUT, USER_INPUT};
+        use kotodama_proto::ActionStatus::{Cancelled, Stale};
+        assert!(handoff_note(Stale, Some(USER_INPUT))
+            .unwrap()
+            .contains("跳过"));
+        assert!(handoff_note(Cancelled, Some(PARTIAL_INPUT))
+            .unwrap()
+            .contains("检查"));
+        assert_eq!(handoff_note(Cancelled, Some(USER_INPUT)), None);
+        assert_eq!(handoff_note(Stale, Some("screen changed")), None);
+        assert_eq!(handoff_note(Cancelled, None), None);
+    }
 
     #[test]
     fn review_names_the_effect_and_keeps_the_original_action() {

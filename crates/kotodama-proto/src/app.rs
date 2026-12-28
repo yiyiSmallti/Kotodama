@@ -10,6 +10,26 @@ use crate::{Action, ActionStatus};
 
 pub const VERSION: u32 = 1;
 
+/// References to acknowledged user lines in the same client's existing history.
+/// Never contains screenshots, quoted answers, text to type or permissions.
+/// This is a local lookup aid only. It cannot authorize or replay an action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskNote {
+    pub lines: Vec<u64>,
+    pub done: u32,
+}
+
+impl TaskNote {
+    /// A short-lived local index. The UI always shows the actual user lines
+    /// and requires an explicit new submission, even for an exact match.
+    pub fn index(line: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        line.trim().hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
 /// Keep the secret out of the environment inherited by child processes.
 ///
 /// # Safety
@@ -49,6 +69,10 @@ pub enum Command {
     },
     Stop,
     Listen {
+        on: bool,
+    },
+    /// Change playback for this session without changing microphone capture.
+    Speaker {
         on: bool,
     },
     Quit,
@@ -156,8 +180,8 @@ pub enum Event {
     Stopped {
         by: StopBy,
     },
-    /// User input from the overlay, ordered with client output. Budget
-    /// muting only changes Mic and must never generate a stop.
+    /// A Stop sent by the overlay, or a mute that required a legacy Stop
+    /// (from either UI). A route change alone never interrupts the task.
     IslandStop {
         muted: bool,
     },
@@ -169,6 +193,11 @@ pub enum Event {
     },
     EscapeOnce,
     Mic {
+        available: bool,
+        on: bool,
+    },
+    /// The current output device and effective playback setting.
+    Speaker {
         available: bool,
         on: bool,
     },
@@ -193,6 +222,10 @@ pub enum Event {
         /// Non-terminal diagnostics also travel on the ordered client pipe.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         turn: bool,
+    },
+    PausedTask {
+        message: String,
+        note: TaskNote,
     },
     Error {
         message: String,
@@ -289,6 +322,7 @@ mod tests {
             r#"{"type":"tool_reply","number":1,"approved":true}"#,
             r#"{"type":"stop"}"#,
             r#"{"type":"listen","on":true}"#,
+            r#"{"type":"speaker","on":false}"#,
             r#"{"type":"quit"}"#,
         ] {
             round_trip::<Command>(line);
@@ -316,6 +350,8 @@ mod tests {
             r#"{"type":"stopped","by":"mouse"}"#,
             r#"{"type":"escape_once"}"#,
             r#"{"type":"mic","available":true,"on":false}"#,
+            r#"{"type":"speaker","available":true,"on":false}"#,
+            r#"{"type":"island_stop","muted":true}"#,
             r#"{"type":"permission","name":"screen","granted":false}"#,
             r#"{"type":"permission","name":"accessibility","granted":true}"#,
             r#"{"type":"permission","name":"microphone","granted":true}"#,
@@ -349,6 +385,7 @@ mod tests {
         );
         for bad in [
             r#"{"type":"say"}"#,
+            r#"{"type":"speaker","on":"no"}"#,
             r#"{"type":"confirm","action_id":"a","approved":"yes"}"#,
             r#"{"type":4}"#,
             "{}",

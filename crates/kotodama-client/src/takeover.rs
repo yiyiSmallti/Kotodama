@@ -7,8 +7,8 @@
 //! afterwards (`stop` with reason `physical_takeover`) so it can interrupt the
 //! model. Esc trips only if there is something to stop; else it is just a key.
 //!
-//! If the model has a pointer of its own (see [`Takeover::new`]), the user may
-//! do with the mouse whatever they like. If the two share one, the poller tells
+//! With separate pointers, sharing a window can invalidate an action without
+//! tripping the kill switch. If the two share one, the poller tells
 //! the user's hand from the model's: while the executor injects input (plus a
 //! short grace period for the events to settle) the cursor belongs where it was
 //! put, and if it leaves that path again and again, the user is pulling. At any
@@ -38,6 +38,12 @@ use crate::executor::Executor;
 use crate::input::User;
 
 pub(crate) const PHYSICAL_TAKEOVER: &str = "physical_takeover";
+
+/// Local refusal, distinct from a Stop. The gateway asks for a new decision
+/// on the first frame captured after the user has paused.
+pub(crate) use kotodama_proto::{
+    ACTION_PARTIAL_TAKEOVER as PARTIAL_INPUT, ACTION_TARGET_BUSY as USER_INPUT,
+};
 
 /// A hand that has not moved for this long rests.
 const REST_US: u64 = 250_000;
@@ -94,6 +100,48 @@ const TOLERANCE: i32 = 3;
 /// A position off the trail counts 2, one on it takes 1 back; the user is
 /// pulling at this sum. A single jump is some program moving the cursor.
 const PULL: u32 = 6;
+
+/// Only the location and quiet time matter. No key codes or text leave the
+/// detector. A tap can also identify the original window of a pointer event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interaction {
+    Pointer { at: (i32, i32), window: Option<u32> },
+    Keyboard,
+}
+
+/// A driver resolves the target once, before any glide, guard or focus loan.
+/// The test must use that snapshot, including for a window that later moves.
+pub type InputTarget = Box<dyn Fn(Interaction) -> bool + Send + Sync>;
+
+#[derive(Default)]
+struct Activity {
+    // Bounded history covers input while the model thinks, including a
+    // pointer that crosses the target and is already elsewhere at dispatch.
+    recent: VecDeque<(Interaction, u64)>,
+    lost_until: u64,
+}
+
+impl Activity {
+    fn note(&mut self, what: Interaction, until: u64) {
+        // A high-rate drag in one known window must not exhaust the
+        // history and make work in every other window look stale.
+        if let Some((prev, end)) = self.recent.back_mut() {
+            let same_window = matches!((*prev, what),
+                (Interaction::Pointer { window: Some(a), .. },
+                 Interaction::Pointer { window: Some(b), .. }) if a == b);
+            if *prev == what || same_window {
+                *prev = what;
+                *end = (*end).max(until);
+                return;
+            }
+        }
+        if self.recent.len() >= 512 {
+            let (_, old) = self.recent.pop_front().unwrap();
+            self.lost_until = self.lost_until.max(old);
+        }
+        self.recent.push_back((what, until));
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -156,6 +204,9 @@ pub struct Takeover {
     bout: AtomicU32,
     /// The user holds a button of the mouse.
     pressing: AtomicBool,
+    /// Interventions are independent of the Esc/Stop state. Never run window
+    /// queries here or on the event tap thread.
+    activity: Mutex<Activity>,
     /// What the user still holds belongs to what they said to the model.
     addressed: AtomicBool,
     /// Since when an action waits for the user's hand to rest; 0 = none does.
@@ -207,13 +258,17 @@ impl Takeover {
 
     // The gateway echoes one global Cancel per Stop, including while paused.
     // A physical trip may race a Stop sent directly by the session thread.
-    pub(crate) fn acknowledged(&self, reason: &str) {
+    // A coincident cancellation, e.g. "audio_input_lost", must not release
+    // the stop gate or consume a deferred UI follow-up.
+    pub(crate) fn acknowledged(&self, reason: &str) -> bool {
         if let Some(stops) = &self.pending_stops {
             let mut pending = stops.lock().unwrap();
             if let Some(i) = pending.iter().position(|r| *r == reason) {
                 pending.swap_remove(i);
+                return true;
             }
         }
+        false
     }
 
     pub(crate) fn awaiting_cancel(&self) -> bool {
@@ -372,6 +427,38 @@ impl Takeover {
         self.apart
     }
 
+    fn manual(&self) -> bool {
+        self.apart && !self.asking.load(SeqCst) && !self.addressed.load(SeqCst)
+    }
+
+    fn note(&self, what: Interaction, until: u64) {
+        self.activity.lock().unwrap().note(what, until);
+    }
+
+    /// A decision must be based on a capture *started* after the pause,
+    /// including for actions that waited in a queue. A newer event elsewhere
+    /// does not erase an earlier intervention here.
+    pub(crate) fn disturbed(&self, target: &InputTarget, since_us: u64) -> bool {
+        let activity = self.activity.lock().unwrap();
+        activity.lost_until > since_us
+            || activity
+                .recent
+                .iter()
+                .rev()
+                .any(|&(what, until)| until > since_us && target(what))
+    }
+
+    pub(crate) fn pointer_input(&self, at: (i32, i32), window: Option<u32>, now_us: u64) {
+        if self.manual() {
+            self.note(Interaction::Pointer { at, window }, now_us + REST_US);
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn guarded_key(&self, now_us: u64) {
+        self.note(Interaction::Keyboard, now_us + PAUSE_US);
+    }
+
     pub fn user(&self, now_us: u64) -> User {
         let within = |us| {
             let both = [&self.typed_us, &self.clicked_us];
@@ -409,7 +496,7 @@ impl Takeover {
     }
 
     /// There is something that Esc can stop.
-    fn engaged(&self, now_us: u64, busy: bool) -> bool {
+    pub(crate) fn engaged(&self, now_us: u64, busy: bool) -> bool {
         busy || self.turn.load(SeqCst)
             || self.asking.load(SeqCst)
             || now_us < self.talks_until_us.load(SeqCst)
@@ -489,6 +576,11 @@ pub struct InputSample {
 /// Source of [`InputSample`]s: the OS in production, a fake in tests.
 pub trait InputProbe {
     fn sample(&mut self) -> Option<InputSample>;
+    /// A listen-only tap can distinguish physical movement from the virtual
+    /// hand's round trip, even during injection. Other probes use polling.
+    fn pointer_events(&mut self, _model: &Takeover, _now_us: u64, _threshold: i32) -> bool {
+        false
+    }
 }
 
 /// Builds the probe on the poller thread (OS handles need not be `Send`).
@@ -515,6 +607,9 @@ pub struct Detector {
     /// key itself may be still to come.
     stopped_us: Option<u64>,
     kept_us: Option<u64>,
+    /// The native tap reports pointer activity separately, excluding our
+    /// own movements. The existing kill-switch detector still runs.
+    tagged_pointer: bool,
     /// Since when some key is down, for certain the user's or perhaps ours.
     key_since: [Option<u64>; 2],
 }
@@ -598,8 +693,14 @@ impl Detector {
                     model.word.store(on, SeqCst);
                 }
                 model.certain.store(sure, SeqCst);
+                if !now.escape && model.manual() {
+                    model.note(Interaction::Keyboard, now_us + model.pause_us());
+                }
             }
             if button {
+                if !self.tagged_pointer {
+                    model.pointer_input(s.cursor, None, now_us);
+                }
                 model.clicked_us.store(now_us, SeqCst);
                 model.word.store(false, SeqCst);
             }
@@ -641,6 +742,9 @@ impl Detector {
         }
         self.pull = 0;
         model.moved_us.store(now_us.max(1), SeqCst);
+        if !self.tagged_pointer {
+            model.pointer_input(s.cursor, None, now_us);
+        }
         if model.held(now_us) {
             // Still at it.
             model.hold(now_us + cfg.hold_ms * 1000);
@@ -683,6 +787,8 @@ pub fn spawn_poller(
             while !stop.load(SeqCst) {
                 if let Some(s) = probe.sample() {
                     let now = clock.now_us();
+                    det.tagged_pointer =
+                        state.apart() && probe.pointer_events(&state, now, cfg.move_threshold_px);
                     let trip = det.poll(s, now, &state, executor.busy(), &cfg);
                     if let (Some(trip), Some(trips)) = (trip, &trips) {
                         if trip != Trip::Once {
@@ -782,6 +888,23 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_loss_is_never_a_receipt_for_an_explicit_stop() {
+        let model = Takeover::connected(false);
+        let reasons = ["user_stop", kotodama_proto::STOP_MUTED, PHYSICAL_TAKEOVER];
+        for reason in reasons {
+            model.stopping(reason);
+        }
+        for reason in reasons {
+            assert!(!model.acknowledged("audio_input_lost"));
+            assert!(model.awaiting_cancel());
+            assert!(model.acknowledged(reason));
+            assert!(!model.acknowledged(reason));
+        }
+        assert!(!model.awaiting_cancel());
+        assert!(!model.acknowledged("audio_input_lost"));
+    }
 
     /// A poller with a clock of its own.
     struct Desk {
@@ -1142,6 +1265,79 @@ mod tests {
         assert_eq!(d.ms(1500), []);
         d.esc = true;
         assert_eq!(d.ms(20), [Trip::Escape]);
+    }
+
+    #[test]
+    fn local_intervention_survives_crossing_windows_without_a_trip() {
+        let mut d = Desk::new();
+        d.model = Takeover::new(true);
+        d.model.turn(true, d.now);
+        d.busy = true;
+        let here: InputTarget = Box::new(|i| {
+            matches!(i,
+            Interaction::Pointer { at: (x, _), .. } if x < 200)
+        });
+        let keys: InputTarget = Box::new(|i| i == Interaction::Keyboard);
+        let old = d.now;
+        assert_eq!(d.hand(100, (10, 0)), []);
+        assert!(d.model.disturbed(&here, old));
+        assert!(!d.model.disturbed(&keys, old));
+        assert_eq!(d.ms(300), []);
+        assert!(!d.model.disturbed(&here, d.now));
+        assert!(
+            d.model.disturbed(&here, old),
+            "rest cannot revive an old choice"
+        );
+        d.letter();
+        assert!(d.model.disturbed(&keys, d.now));
+        assert_eq!(d.ms(1250), []);
+        assert!(!d.model.disturbed(&keys, d.now));
+        assert!(!d.model.held(d.now) && !d.model.awaiting_cancel());
+    }
+
+    #[test]
+    fn tagged_injection_and_answering_are_not_user_interventions() {
+        let mut d = Desk::new();
+        d.model = Takeover::new(true);
+        d.det.tagged_pointer = true;
+        let all: InputTarget = Box::new(|_| true);
+        d.model.begin_inject();
+        d.model.own_keys(None);
+        d.key = true;
+        assert_eq!(d.hand(100, (50, 30)), []);
+        d.key = false;
+        d.model.end_inject(d.now);
+        d.model.own_keys(Some(d.now));
+        d.model.ask(true);
+        d.model.pointer_input((10, 20), None, d.now);
+        d.button = true;
+        assert_eq!(d.ms(50), []);
+        d.model.answered(d.now);
+        d.model.pointer_input((10, 20), None, d.now);
+        assert!(!d.model.disturbed(&all, 0));
+        d.button = false;
+        assert_eq!(d.ms(20), []);
+        d.model.pointer_input((10, 20), None, d.now);
+        assert!(d.model.disturbed(&all, d.now));
+    }
+
+    #[test]
+    fn a_long_drag_elsewhere_does_not_exhaust_the_history() {
+        let model = Takeover::new(true);
+        let other: InputTarget = Box::new(|i| {
+            matches!(
+                i,
+                Interaction::Pointer {
+                    window: Some(2),
+                    ..
+                }
+            )
+        });
+        for x in 0..3000 {
+            model.pointer_input((x, 50), Some(1), 1000 + x as u64);
+        }
+        assert!(!model.disturbed(&other, 0));
+        assert_eq!(model.activity.lock().unwrap().recent.len(), 1);
     }
 
     #[test]

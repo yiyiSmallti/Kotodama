@@ -152,6 +152,9 @@ pub struct State {
     pub mic_available: bool,
     pub mic_on: bool,
     pub speaking: bool,
+    /// Playback is reported by the client independently of capture.
+    pub speaker_available: bool,
+    pub speaker_on: bool,
     pub confirmations: Vec<Confirmation>,
     pub tools: Vec<ToolConfirmation>,
     /// Delivered drafts. With older helpers only a local write is known.
@@ -168,6 +171,7 @@ pub struct State {
     /// Acknowledged interaction steps for this connection. Not a claim that
     /// the application accepted the change or that the task is complete.
     pub input_steps: u64,
+    pub(crate) paused_note: Option<kotodama_proto::app::TaskNote>,
     pub logs: VecDeque<String>,
 }
 
@@ -211,6 +215,8 @@ impl State {
         match command {
             Command::ContinueBudget => self.budget_paused() && !self.continuing,
             Command::Listen { on: true } => !self.budget_paused() && self.can_listen(),
+            // Local playback can change even during a review or budget pause.
+            Command::Speaker { .. } => self.session_id.is_some() && self.speaker_available,
             Command::Confirm { action_id, .. } => {
                 !self.budget_paused()
                     && self.confirmations.iter().any(|q| q.action_id == *action_id)
@@ -288,6 +294,7 @@ impl State {
     }
 
     pub(crate) fn end(&mut self, error: Option<String>) {
+        self.paused_note = None;
         self.phase = if let Some(message) = &error {
             self.log(message.clone());
             Status::Failed
@@ -305,6 +312,8 @@ impl State {
         self.mic_available = false;
         self.mic_on = false;
         self.speaking = false;
+        self.speaker_available = false;
+        self.speaker_on = false;
         self.confirmations.clear();
         self.tools.clear();
         // Nobody will finish these any more.
@@ -352,7 +361,21 @@ impl State {
             && kotodama_proto::captions::parse(text).is_none()
     }
 
+    pub(crate) fn handoff_ready(&self) -> bool {
+        self.pending_text.is_empty()
+            && self.pending_stops.is_empty()
+            && self.confirmations.is_empty()
+            && self.tools.is_empty()
+            && !self.speaking
+            && self.can_retry_task()
+            && self.has_receipts()
+            && !self.stop_before_resume
+            && !self.continuing
+            && !self.resume_mic
+    }
+
     pub(crate) fn submitted(&mut self, receipt: u64, text: String) {
+        self.paused_note = None;
         self.next_receipt = receipt;
         self.pending_text.push_back((receipt, text));
     }
@@ -380,6 +403,7 @@ impl State {
     }
 
     pub(crate) fn said(&mut self, text: String) {
+        self.paused_note = None;
         // A write to the client can race a budget pause. Only a gateway
         // acknowledgement changes the mode shown by the UI.
         self.sent += 1;
@@ -418,13 +442,17 @@ impl State {
     fn expect_cancel(&mut self, reason: &'static str) {
         self.stop_before_resume = false;
         self.pending_stops.push(reason);
-        self.confirmations.clear();
-        self.tools.clear();
         self.interrupt(Turn::Stopped);
     }
 
     fn interrupt(&mut self, next: Turn) {
         self.cancel_mic_resume();
+        // Older clients can report a real muted cancellation without an
+        // IslandStop first. Only a stop, never a device toggle, ends review.
+        if next == Turn::Stopped {
+            self.confirmations.clear();
+            self.tools.clear();
+        }
         // Never let a late answer replace a preview from the interrupted turn.
         self.conversation.retain(|line| line.is_final);
         if next != Turn::Failed && self.has_retry_notice() {
@@ -457,6 +485,22 @@ impl State {
     }
 
     pub(crate) fn event(&mut self, event: Event) {
+        if let Event::PausedTask { message, note } = event {
+            // Ordered with the client copy of the pause. Nothing sent by a
+            // model as ordinary text can arm an application draft.
+            let active = self.session_id.is_some()
+                && self.direct
+                && self.pending_stops.is_empty()
+                && self.pending_text.is_empty()
+                && !self.budget_paused()
+                && self.turn != Turn::Stopped
+                && kotodama_proto::direct_pause_summary(&message).is_some();
+            self.event(Event::Error { message });
+            if active {
+                self.paused_note = Some(note);
+            }
+            return;
+        }
         if !self.pending_stops.is_empty() {
             // The user may already have submitted a new task. Everything
             // before the matching Cancel still belongs to the old one.
@@ -489,6 +533,25 @@ impl State {
 
     fn apply_event(&mut self, event: Event) {
         if matches!(
+            &event,
+            Event::Action { .. }
+                | Event::ActionResult { .. }
+                | Event::Cancelled { .. }
+                | Event::Error { .. }
+                | Event::ModelFailed { .. }
+                | Event::Confirm { .. }
+                | Event::ToolConfirm { .. }
+                | Event::UserText { .. }
+                | Event::Hearing { speaking: true }
+                | Event::Stopped { .. }
+                | Event::IslandStop { .. }
+                | Event::Connected { .. }
+                | Event::Usage { paused: true, .. }
+                | Event::Escalated { .. }
+        ) {
+            self.paused_note = None;
+        }
+        if matches!(
             event,
             Event::Error { .. } | Event::ModelFailed { .. } | Event::TurnDone
         ) {
@@ -501,7 +564,6 @@ impl State {
             event,
             Event::Connected { .. }
                 | Event::Usage { paused: true, .. }
-                | Event::Mic { .. }
                 | Event::Permission { granted: false, .. }
         ) {
             self.cancel_mic_resume();
@@ -671,9 +733,20 @@ impl State {
                 }
             }
             Event::Mic { available, on } => {
+                // A delayed mute receipt still belongs to the same pause.
+                // Revoke pending capture without invalidating ContinueBudget.
+                if available && !on {
+                    self.resume_mic = false;
+                } else {
+                    self.cancel_mic_resume();
+                }
                 self.mic_available = available;
                 self.mic_on = available && on && !self.budget_paused();
                 self.speaking &= self.mic_on;
+            }
+            Event::Speaker { available, on } => {
+                self.speaker_available = available;
+                self.speaker_on = available && on;
             }
             Event::Hearing { speaking } => {
                 self.speaking = self.mic_on && speaking && !self.budget_paused();
@@ -1163,6 +1236,59 @@ mod tests {
     }
 
     const TOOL: &str = r#"{"type":"tool_confirm","number":7,"name":"write","args":{"path":"a"},"root":"dir","timeout_s":30}"#;
+
+    #[test]
+    fn speaker_follows_the_output_device_without_requiring_a_microphone() {
+        let mut s = State::default();
+        let enable = Command::Speaker { on: true };
+        event(&mut s, r#"{"type":"speaker","available":true,"on":false}"#);
+        assert!(!s.accepts(&enable));
+        event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+        assert!(s.speaker_available && !s.speaker_on && s.accepts(&enable));
+        event(&mut s, r#"{"type":"speaker","available":true,"on":true}"#);
+        s.event(checkpoint(true));
+        assert!(s.speaker_on && !s.mic_available && !s.mic_on);
+        assert!(s.accepts(&Command::Speaker { on: false }));
+        event(&mut s, r#"{"type":"speaker","available":false,"on":true}"#);
+        assert!(!s.speaker_available && !s.speaker_on && !s.accepts(&enable));
+        event(&mut s, r#"{"type":"speaker","available":true,"on":true}"#);
+        s.end(None);
+        assert!(!s.speaker_available && !s.speaker_on);
+    }
+
+    #[test]
+    fn device_receipts_leave_both_reviews_live_until_an_actual_stop() {
+        for stop in [
+            Event::IslandStop { muted: true },
+            cancel(kotodama_proto::STOP_MUTED),
+            cancel("user_stop"),
+        ] {
+            let mut s = State::default();
+            event(&mut s, r#"{"type":"connected","session_id":"s"}"#);
+            s.said("整理文档".into());
+            s.event(question("review"));
+            event(&mut s, TOOL);
+            for on in [true, false, true] {
+                s.event(Event::Mic {
+                    available: true,
+                    on,
+                });
+                s.event(Event::Speaker {
+                    available: true,
+                    on: !on,
+                });
+                assert_eq!(s.turn, Turn::Waiting);
+                assert_eq!(s.status(), Status::WaitingForConfirmation);
+                assert_eq!(s.confirmations[0].action_id, "review");
+                assert_eq!(s.tools[0].number, 7);
+                assert_eq!(s.mic_on, on);
+                assert_eq!(s.speaker_on, !on);
+            }
+            s.event(stop);
+            assert_eq!(s.turn, Turn::Stopped);
+            assert!(s.confirmations.is_empty() && s.tools.is_empty());
+        }
+    }
 
     #[test]
     fn accepted_clear_preserves_progress_and_approvals_until_the_next_typed_task() {

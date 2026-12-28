@@ -91,6 +91,8 @@ async fn session(addr: &str) -> Ws {
         .await
         .expect("the gateway never came up");
     let hello = ClientMsg::Hello {
+        audio_routes: false,
+        voice_replies: false,
         strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {

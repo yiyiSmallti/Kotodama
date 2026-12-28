@@ -13,6 +13,7 @@ use nsh_core::element::desktop::{WindowRef, quit};
 use nsh_core::prelude::*;
 
 use crate::permissions;
+use crate::screens::Screens;
 use crate::settings::{self as editor, Form, Page};
 use crate::words::Controls;
 
@@ -46,7 +47,7 @@ impl MicKey {
         Shortcut::parse(hotkey, apple).is_ok_and(|key| Ok(key) == Shortcut::parse(binding, apple))
     }
 
-    fn conflicts(self, hotkey: &str) -> bool {
+    pub(crate) fn conflicts(self, hotkey: &str) -> bool {
         self.matches(hotkey, cfg!(target_os = "macos"))
     }
 
@@ -68,6 +69,14 @@ impl MicKey {
         if self.conflicts(&current.hotkey) || self.conflicts(&app.preferences().hotkey) {
             return Err(settings::Error::Settings(
                 "这个组合已用于快捷输入，请选择其他组合",
+            ));
+        }
+        if cfg!(target_os = "macos")
+            && (self.conflicts(&current.voice_hotkey)
+                || self.conflicts(&app.preferences().voice_hotkey))
+        {
+            return Err(settings::Error::Settings(
+                "这个组合已用于全局语音，请选择其他组合",
             ));
         }
         if app.preferences().mic_hotkey != current.mic_hotkey {
@@ -148,10 +157,14 @@ impl UiPreferences {
     }
 
     pub fn mic_conflict(self, key: MicKey) -> bool {
-        self.saved.with(|p| key.conflicts(&p.hotkey))
+        self.saved.with(|p| {
+            key.conflicts(&p.hotkey) || cfg!(target_os = "macos") && key.conflicts(&p.voice_hotkey)
+        })
     }
 
     pub fn active_mic_key(self) -> MicKey {
+        // On manual file conflicts keep the existing typing > window
+        // shortcut precedence. Global voice registration yields to both.
         self.saved.with(|p| self.mic_key.get().available(&p.hotkey))
     }
 
@@ -223,6 +236,16 @@ impl VoiceRoute {
     }
 }
 
+pub fn is_flash(name: &str) -> bool {
+    name.rsplit('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("glm-5.3-flash"))
+}
+
+pub const EARLY_SCROLL_NOTICE: &str = "仅限 Mac 直连 GLM-5.3-Flash，无需同时打开预取。听到“向下滚动一屏”等完整浏览指令时，可能在整句话说完前执行一次滚动。已执行的滚动无法撤销。仅开启提前滚动时，不会提前点击或输入。";
+pub const EARLY_NAVIGATION_NOTICE: &str = "使用本机听写时，可能在你说完前打开白名单中的常用应用、切换标签页或点击唯一匹配的安全按钮。不会提前输入、发送或提交。真实操作仍需确认。";
+pub const VISUAL_RECALL_NOTICE: &str = "仅当你明确询问刚才的画面时，才可将短时保留的关键帧发送给模型。画面可能包含已关闭窗口中的私人信息，本机服务也可能转发到云端。";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VoiceEntry {
     Speak,
@@ -256,9 +279,18 @@ pub struct Safety {
     pub live: bool,
     pub direct: bool,
     pub screen: bool,
+    pub monitor: Option<usize>,
+    pub target: Option<crate::screens::Target>,
     pub mic: bool,
     pub audio_file: bool,
+    pub keyboard_preset: bool,
     pub voice: VoiceRoute,
+    pub speech_prefetch: bool,
+    pub early_scroll: bool,
+    pub early_navigation: bool,
+    pub visual_recall: bool,
+    pub barge_in: bool,
+    pub kill_switch: bool,
     /// Include loopback origins too. A local proxy can forward a request.
     pub audio_endpoint: Option<String>,
     pub allow_all: bool,
@@ -288,22 +320,44 @@ impl Safety {
             .then(|| destination(file.model_endpoint()));
         let screen = file.client().screen == Screen::Native;
         let marks = screen && file.client().overlay != Overlay::Off;
+        let gateway = file.gateway();
+        let voice = VoiceRoute::for_model(
+            &gateway.model,
+            &gateway.speech_language,
+            env::var("KOTODAMA_TRANSCRIPTION_MODEL").is_ok_and(|v| !v.is_empty()),
+            cfg!(target_os = "macos"),
+        );
+        let flash_dictation = voice == VoiceRoute::DirectLocal && is_flash(&gateway.api_model);
         Self {
             live: file.client().live,
             direct: file.gateway().model == "direct",
             mic: file.client().mic && file.client().audio_file.is_none(),
             audio_file: file.client().audio_file.is_some(),
-            voice: VoiceRoute::for_model(
-                &file.gateway().model,
-                &file.gateway().speech_language,
-                env::var("KOTODAMA_TRANSCRIPTION_MODEL").is_ok_and(|v| !v.is_empty()),
-                cfg!(target_os = "macos"),
-            ),
+            keyboard_preset: cfg!(target_os = "macos")
+                && gateway.model == "direct"
+                && gateway.api_base == editor::MAGPIE_BASE
+                && gateway.api_model == editor::MAGPIE_MODEL
+                && gateway.speech_language == "off"
+                && !file.client().mic
+                && file.client().audio_file.is_none()
+                && !file.client().speaker,
+            voice,
+            speech_prefetch: flash_dictation && gateway.speech_prefetch,
+            early_scroll: flash_dictation && gateway.early_scroll,
+            early_navigation: flash_dictation && gateway.early_navigation,
+            visual_recall: cfg!(target_os = "macos")
+                && gateway.model == "direct"
+                && is_flash(&gateway.api_model)
+                && gateway.visual_recall,
+            barge_in: gateway.barge_in,
+            kill_switch: screen && file.client().kill_switch,
             audio_endpoint: (file.client().mic || file.client().audio_file.is_some())
                 .then(|| file.model_endpoint())
                 .filter(|uri| !matches!(*uri, "local" | "mock"))
                 .map(destination),
             screen,
+            monitor: file.client().monitor,
+            target: None,
             allow_all: file.gateway().unsafe_allow_all,
             island: cfg!(any(target_os = "macos", windows)) && marks,
             remote,
@@ -313,6 +367,19 @@ impl Safety {
                 "local" | "mock" => Some("试试“怎么开始”"),
                 _ => None,
             },
+        }
+    }
+
+    pub fn early_scroll_notice(&self) -> Option<&'static str> {
+        (self.live && self.early_scroll && (self.mic || self.audio_file))
+            .then_some(EARLY_SCROLL_NOTICE)
+    }
+
+    pub fn control_notice(&self) -> &'static str {
+        if self.kill_switch {
+            "模型能用鼠标、键盘和终端控制电脑。紧急时点「停手」或按 Esc，刚打过字时连按两次。"
+        } else {
+            "模型能用鼠标、键盘和终端控制电脑。当前无法用 Esc 紧急停手，请用「停手」。"
         }
     }
 
@@ -356,7 +423,16 @@ impl Safety {
                 self.audio_endpoint.as_deref().unwrap_or("本机服务")
             ),
         };
-        Some(format!("{source}{route}"))
+        let interrupt = if self.mic && self.direct && self.voice_entry() == VoiceEntry::Speak {
+            if self.barge_in {
+                "可以开口打断模型。"
+            } else {
+                "说话打断已关闭。"
+            }
+        } else {
+            ""
+        };
+        Some(format!("{source}{route}{interrupt}"))
     }
 
     fn retry_allowed(&self, current: &Self) -> bool {
@@ -396,6 +472,81 @@ impl Start {
     }
 }
 
+// This grant lives only as long as the app. Compare the actual parsed settings
+// too: even two models behind the same displayed origin need separate consent.
+#[derive(Clone)]
+struct Launch {
+    file: Arc<Settings>,
+    safety: Safety,
+}
+
+impl PartialEq for Launch {
+    fn eq(&self, other: &Self) -> bool {
+        self.safety == other.safety && self.same_settings(&other.file)
+    }
+}
+
+impl Launch {
+    fn same_settings(&self, file: &Settings) -> bool {
+        self.file.client() == file.client() && self.file.gateway() == file.gateway()
+    }
+
+    fn load(path: &Path) -> Result<Self, settings::Error> {
+        let file = Arc::new(Settings::load(path)?);
+        let mut safety = Safety::from_file(&file);
+        // An unplug, reorder or change to the primary display invalidates
+        // consent, including between displaying and accepting a prompt.
+        if cfg!(target_os = "macos") && safety.screen {
+            safety.target = Screens::current().target(safety.monitor);
+        }
+        Ok(Self { file, safety })
+    }
+
+    fn can_remember(&self, request: Start) -> bool {
+        let s = &self.safety;
+        let g = self.file.gateway();
+        let c = self.file.client();
+        cfg!(target_os = "macos")
+            && s.direct
+            && g.api_base == editor::MAGPIE_BASE
+            && g.api_model == editor::MAGPIE_MODEL
+            && !s.live
+            && !s.allow_all
+            && !s.audio_file
+            && s.screen
+            && s.target.is_some()
+            && c.overlay == Overlay::Auto
+            && g.record.is_none()
+            && g.policy_file.is_none()
+            && g.policy.is_none()
+            && !g.speech_prefetch
+            && !g.early_scroll
+            && !g.early_navigation
+            && !g.visual_recall
+            && match request {
+                Start::Speak(_) => {
+                    s.mic
+                        && s.voice == VoiceRoute::DirectLocal
+                        && g.speech_language == "zh-CN"
+                        && c.speaker
+                        && g.barge_in
+                }
+                Start::Session(_) | Start::Send(_) => s.keyboard_preset,
+            }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Approval {
+    Ask,
+    FromSettings,
+    Once,
+    UntilQuit,
+    // A plain keyboard hotkey is allowed to just open the editor. It must
+    // never open a new prompt, start audio or submit an existing draft.
+    KeyboardShortcut,
+}
+
 #[derive(Clone, PartialEq)]
 struct Pending {
     /// Toolbar commands share the pipe but never own an editor's draft.
@@ -424,6 +575,57 @@ fn paused_draft_notice(s: &State, text: &str) -> &'static str {
 
 fn send_overtaken_by_pause(shown: Controls, current: Controls, text: &str) -> bool {
     current.paused && shown.can_send(text, false)
+}
+
+// A text receipt acknowledges delivery, not that the planner retained
+// the task. Keep the gap before its answer protected, including dictation.
+fn awaiting_pause_result(s: &State) -> bool {
+    s.turn == kotodama_app_core::Turn::Waiting
+        && s.conversation.back().is_some_and(|line| {
+            line.is_final
+                && line.speaker == kotodama_app_core::Speaker::User
+                && kotodama_proto::pause_request(&line.text)
+        })
+}
+
+// A global key carries no decision about a charge or a pending operation.
+// A paired client can mute a paused task without sending Stop. Never assume
+// this of a legacy client, or use this shortcut to resume listening.
+fn voice_toggle(c: Controls, s: &State, safety: &Safety, pausing: bool) -> Option<bool> {
+    if !c.connected
+        || c.paused
+        || s.continuing
+        || s.budget_paused()
+        || !s.confirmations.is_empty()
+        || !s.tools.is_empty()
+        || !s.mic_available
+        || !safety.mic
+        || safety.audio_file
+    {
+        return None;
+    }
+    if pausing || task_held(s, safety) {
+        return (s.mic_on && supports_route_mute(s)).then_some(false);
+    }
+    if s.mic_on {
+        Some(false)
+    } else {
+        (safety.voice_entry() == VoiceEntry::Speak).then_some(true)
+    }
+}
+
+fn task_held(s: &State, safety: &Safety) -> bool {
+    safety.direct
+        && (awaiting_pause_result(s)
+            || s.error
+                .as_deref()
+                .and_then(kotodama_proto::direct_pause_summary)
+                .is_some())
+}
+
+fn supports_route_mute(s: &State) -> bool {
+    s.client_version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+        && s.gateway_version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
 }
 
 impl Pending {
@@ -468,6 +670,8 @@ impl Pending {
 #[derive(Clone, Copy)]
 pub struct Ui {
     pub session: Stored<Session>,
+    permission_check: fn(&Safety) -> Result<(), &'static str>,
+    launch_session: fn(&Session, Mode),
     pub config: Stored<PathBuf>,
     pub settings: Form,
     pub restart_needed: Signal<bool>,
@@ -475,8 +679,10 @@ pub struct Ui {
     relaunch: Stored<bool>,
     pub prefs: UiPreferences,
     pub safety: Signal<Safety>,
+    pub screens: Memo<Screens>,
     pub running_safety: Stored<Safety>,
     pub state: Signal<Arc<State>>,
+    pub handoff: Signal<Option<crate::words::Handoff>>,
     pub controls: Memo<Controls>,
     pub error: Signal<Option<String>>,
     pub blocked: Signal<bool>,
@@ -484,8 +690,13 @@ pub struct Ui {
     /// Screenshots and remote desktops show the windows.
     pub visible: Signal<bool>,
     pub confirm: Signal<Option<Start>>,
+    review: Stored<Option<Launch>>,
+    standby: Signal<Option<Launch>>,
+    voice_requested: Signal<bool>,
     main: Signal<String>,
     quick: Signal<String>,
+    pub main_composing: Signal<bool>,
+    pub quick_composing: Signal<bool>,
     pub popup: Stored<Option<WindowRef>>,
     /// The input box came up by itself, and leaves so.
     pub uninvited: Signal<bool>,
@@ -548,6 +759,8 @@ impl Ui {
         let starting = signal(None);
         Self {
             session: stored(session),
+            permission_check: permissions::check,
+            launch_session: Session::start,
             config,
             settings: Form::new(),
             restart_needed: signal(false),
@@ -556,8 +769,10 @@ impl Ui {
             visible: signal(prefs.get().show_in_capture),
             prefs,
             safety: signal(safety),
+            screens: computed(Screens::current),
             running_safety: stored(Safety::default()),
             state,
+            handoff: signal(None),
             controls: computed(move || {
                 let s = state.get();
                 if starting.get().is_some() {
@@ -570,8 +785,13 @@ impl Ui {
             shortcut_failed: signal(false),
             blocked: signal(false),
             confirm: signal(None),
+            review: stored(None),
+            standby: signal(None),
+            voice_requested: signal(false),
             main: signal(String::new()),
             quick: signal(String::new()),
+            main_composing: signal(false),
+            quick_composing: signal(false),
             popup: stored(None),
             uninvited: signal(false),
             pending: signal(None),
@@ -592,7 +812,12 @@ impl Ui {
             gateway: dir.path().join("no-gateway"),
         };
         let (session, _) = Session::new(programs, config.clone()).unwrap();
-        let ui = Self::from_session(config, session);
+        let mut ui = Self::from_session(config, session);
+        // A headless component must never query the real macOS privacy database.
+        ui.permission_check = |_| Ok(());
+        // Stop at the launch boundary, before resolving credentials or
+        // opening any child, device, model or capture stream.
+        ui.launch_session = |_, _| {};
         cleanup(move || drop(dir));
         ui
     }
@@ -602,6 +827,39 @@ impl Ui {
             Editor::Main => self.main,
             Editor::Quick => self.quick,
         }
+    }
+
+    pub fn quick_display(self) -> Option<nsh_core::desktop::Display> {
+        let safety = if self.controls.get().running {
+            self.running_safety.get()
+        } else {
+            let mut next = self.safety.get();
+            if self.confirm.get().is_none() {
+                next.target = None;
+            }
+            next
+        };
+        self.screens.with(|screens| screens.popup(&safety))
+    }
+
+    pub fn activity(self) -> &'static str {
+        let s = self.state.get();
+        if matches!(s.status(), Status::Idle | Status::Working)
+            && matches!(
+                s.turn,
+                kotodama_app_core::Turn::Waiting | kotodama_app_core::Turn::Replying
+            )
+        {
+            if self.pausing() {
+                return "正在暂停";
+            }
+            match self.handoff.get() {
+                Some(crate::words::Handoff::Yielded) => return "临时接管",
+                Some(crate::words::Handoff::Partial) => return "请核对操作",
+                None => {}
+            }
+        }
+        crate::words::activity(&s)
     }
 
     pub fn placeholder(self, editor: Editor) -> &'static str {
@@ -658,6 +916,8 @@ impl Ui {
             return;
         }
         self.starting.set(None);
+        self.handoff
+            .set(crate::words::current_handoff(&old, &s, self.handoff.get()));
         self.state.set(s.clone());
         // Ask the worker to stop during its reconnect backoff. This UI-side
         // check cannot replace a check at process launch if the UI stalls.
@@ -671,7 +931,8 @@ impl Ui {
             let running = self.running_safety.get();
             if running.mic
                 || running.audio_file
-                || !Safety::load(&self.config.get()).is_ok_and(|new| running.retry_allowed(&new))
+                || !Launch::load(&self.config.get())
+                    .is_ok_and(|new| running.retry_allowed(&new.safety))
             {
                 self.end();
                 self.error.set(Some(
@@ -726,6 +987,9 @@ impl Ui {
             self.pending.set(None);
         }
         if stopped {
+            if s.status() == Status::Failed {
+                self.forget_standby();
+            }
             self.ending.set(false);
             self.restart_needed.set(false);
             if self.relaunch.get() {
@@ -780,6 +1044,17 @@ impl Ui {
             && !self.ending.get()
             && self.confirm.get().is_none()
             && self.pending.with(Option::is_none)
+            && !self.pausing()
+    }
+
+    pub fn pausing(self) -> bool {
+        let waiting = self.state.with(|s| awaiting_pause_result(s));
+        self.running_safety.get().direct
+            && (waiting
+                || self.pending.with(|p| {
+                    p.as_ref()
+                        .is_some_and(|p| kotodama_proto::pause_request(&p.text))
+                }))
     }
 
     pub fn offers_pause(self) -> bool {
@@ -832,9 +1107,10 @@ impl Ui {
         let check = if permissions::missing(&safety, &s.permissions) {
             Err("请先允许会话所需的权限")
         } else {
-            permissions::check(&safety)
+            (self.permission_check)(&safety)
         };
         if let Err(message) = check {
+            self.forget_standby();
             self.error.set(Some(message.into()));
             self.blocked.set(true);
             editor::show(self, Page::Permissions);
@@ -882,7 +1158,157 @@ impl Ui {
         }
     }
 
+    pub fn composing(self) -> bool {
+        self.main_composing.get() || self.quick_composing.get() || self.settings.composing.get()
+    }
+
+    pub fn voice_shortcut(self) {
+        if self.ending.get() || self.quitting.get() || self.composing() {
+            return;
+        }
+        // Never treat a second press as confirmation or move a pending
+        // draft/confirmation to the other window.
+        if let Some(request) = self.confirm.get() {
+            return match request.editor() {
+                Editor::Main => crate::show_main(self),
+                Editor::Quick => crate::quick(self),
+            };
+        }
+        let c = self.controls.get();
+        if !c.running {
+            // Read the file afresh, route missing setup, preflight permissions
+            // and require the same explicit consent as the microphone button.
+            self.start(Start::Speak(Editor::Quick), false);
+            return;
+        }
+        let shown = self.state.get();
+        let safety = self.running_safety.get();
+        if safety.keyboard_preset {
+            self.voice_requested.set(true);
+        }
+        let intent = voice_toggle(c, &shown, &safety, self.pausing());
+        crate::quick(self);
+        if let Some(on) = intent
+            && let Some(current) = self.connected()
+            && voice_toggle(
+                Controls::new(current.status(), current.retry),
+                &current,
+                &safety,
+                self.pausing(),
+            ) == Some(on)
+        {
+            self.set_mic(on);
+        }
+    }
+
+    pub fn can_retry_start(self) -> bool {
+        !self.controls.get().running
+            && !self.ending.get()
+            && !self.quitting.get()
+            && self.confirm.get().is_none()
+            && self.pending.with(Option::is_none)
+            && !self.composing()
+            && (self.blocked.get() || self.state.get().status() == Status::Failed)
+    }
+
+    pub fn retry_start(self) {
+        if self.can_retry_start() {
+            // Don't replay text, reopen a microphone on an old voice grant,
+            // or reuse live consent. Start a fresh, empty session.
+            self.forget_standby();
+            crate::quick(self);
+            self.start(Start::Session(Editor::Quick), false);
+        }
+    }
+
+    pub fn standby_enabled(self) -> bool {
+        self.standby.with(Option::is_some)
+    }
+
+    pub fn check_standby_display(self) {
+        if self.standby.with(|grant| {
+            grant.as_ref().is_some_and(|grant| {
+                !self
+                    .screens
+                    .with(|screens| screens.session_matches(&grant.safety, false))
+            })
+        }) {
+            self.forget_standby();
+        }
+    }
+
+    pub fn forget_standby(self) {
+        self.standby.set(None);
+    }
+
+    pub fn sync_settings(self, file: &Settings) {
+        if self
+            .standby
+            .with(|r| r.as_ref().is_some_and(|r| !r.same_settings(file)))
+        {
+            self.forget_standby();
+        }
+        // Opening another entry point isn't a configuration change. Keep
+        // both the current prompt and its resolved display if still valid.
+        if self.confirm.get().is_some()
+            && self
+                .review
+                .with(|r| r.as_ref().is_some_and(|r| r.same_settings(file)))
+        {
+            return;
+        }
+        self.confirm.set(None);
+        self.settings.review_here.set(false);
+        self.review.replace(None);
+        self.safety.set(Safety::from_file(file));
+    }
+
+    pub fn can_remember(self, request: Start) -> bool {
+        self.confirm.get() == Some(request)
+            && self.settings.standby_ready()
+            && self.review.with(|review| {
+                review
+                    .as_ref()
+                    .is_some_and(|r| r.safety == self.safety.get() && r.can_remember(request))
+            })
+    }
+
+    pub fn remember_start(self, request: Start) {
+        if self.can_remember(request) && !self.composing() {
+            self.begin(request, Approval::UntilQuit);
+        }
+    }
+
+    pub fn keyboard_standby(self) {
+        let request = Start::Session(Editor::Quick);
+        if !self.controls.get().running
+            && !self.composing()
+            && self.settings.standby_ready()
+            && self
+                .standby
+                .with(|old| old.as_ref().is_some_and(|r| r.can_remember(request)))
+        {
+            self.begin(request, Approval::KeyboardShortcut);
+        }
+    }
+
     pub fn start(self, request: Start, confirmed: bool) {
+        self.begin(
+            request,
+            if confirmed {
+                Approval::Once
+            } else {
+                Approval::Ask
+            },
+        );
+    }
+
+    pub fn start_from_settings(self, request: Start) {
+        self.begin(request, Approval::FromSettings);
+    }
+
+    fn begin(self, request: Start, approval: Approval) {
+        let confirmed = matches!(approval, Approval::Once | Approval::UntilQuit);
         if self.ending.get()
             || self.starting.get().is_some()
             || self.quitting.get()
@@ -922,17 +1348,38 @@ impl Ui {
         self.error.set(None);
         self.blocked.set(false);
         if !controls.running {
-            let safety = match Safety::load(&self.config.get()) {
-                Ok(safety) => safety,
+            self.settings.review_here.set(false);
+            let launch = match Launch::load(&self.config.get()) {
+                Ok(launch) => launch,
                 Err(e) => {
+                    self.forget_standby();
                     self.confirm.set(None);
                     self.error.set(Some(format!("配置有误 · {e}")));
-                    editor::show(self, Page::Advanced);
+                    if approval != Approval::KeyboardShortcut {
+                        editor::show(self, Page::Advanced);
+                    }
                     return;
                 }
             };
-            let approved = confirmed && safety == self.safety.get();
+            let safety = &launch.safety;
+            let approved = confirmed
+                && *safety == self.safety.get()
+                && self.review.with(|r| r.as_ref() == Some(&launch));
+            let unchanged = self.standby.with(|r| r.as_ref() == Some(&launch));
+            if !unchanged {
+                self.forget_standby();
+            }
+            let remembered = !confirmed
+                && unchanged
+                && launch.can_remember(request)
+                && self.settings.standby_ready();
             self.safety.set(safety.clone());
+            if approval == Approval::KeyboardShortcut && !remembered {
+                self.error.set(Some(
+                    "设置或显示器已变化，已取消一键待命。请重新确认。".into(),
+                ));
+                return;
+            }
             if matches!(request, Start::Speak(_))
                 && let Some(page) = safety.voice_entry().page()
             {
@@ -940,25 +1387,55 @@ impl Ui {
                 editor::show(self, page);
                 return;
             }
-            if let Err(message) = permissions::check(&safety) {
+            if cfg!(target_os = "macos") && safety.screen && safety.target.is_none() {
+                self.confirm.set(None);
+                self.error
+                    .set(Some("所选显示器不可用，请重新选择屏幕。".into()));
+                editor::show(self, Page::Devices);
+                return;
+            }
+            if let Err(message) = (self.permission_check)(safety) {
+                self.forget_standby();
                 self.confirm.set(None);
                 self.error.set(Some(message.into()));
                 self.blocked.set(true);
                 editor::show(self, Page::Permissions);
                 return;
             }
-            let Some(mode) = safety.mode(approved) else {
-                self.confirm.set(Some(request));
-                if request.editor() == Editor::Quick
-                    && (self.popup.get().is_none() || self.uninvited.get())
-                {
-                    crate::quick(self);
+            let Some(mode) = safety
+                .mode(approved || remembered)
+                .filter(|_| !confirmed || approved)
+            else {
+                if confirmed {
+                    self.error
+                        .set(Some("配置或显示器已变化，请重新核对后确认。".into()));
                 }
+                // The setup window can finish a safe preset in place. All
+                // other configurations use the full editor review, including
+                // live mode, non-preset endpoints and changes during review.
+                let here = approval == Approval::FromSettings
+                    && self.popup.get().is_none()
+                    && launch.can_remember(request);
+                self.review.replace(Some(launch));
+                self.confirm.set(Some(request));
+                if here {
+                    self.settings.review_here.set(true);
+                    return;
+                }
+                self.show_start(request);
                 return;
             };
-            self.running_safety.replace(safety);
+            if !self.show_start(request) {
+                return;
+            }
+            if approved && approval == Approval::UntilQuit && launch.can_remember(request) {
+                self.standby.set(Some(launch.clone()));
+            }
+            self.review.replace(None);
+            self.running_safety.replace(launch.safety);
+            self.voice_requested.set(false);
             self.starting.set(Some(mode));
-            session.start(mode);
+            (self.launch_session)(&session, mode);
         }
         self.confirm.set(None);
         if let Some((editor, text)) = draft {
@@ -973,6 +1450,27 @@ impl Ui {
             }));
             session.send(Command::Say { text });
         }
+    }
+
+    fn show_start(self, request: Start) -> bool {
+        if request.editor() == Editor::Main {
+            return true;
+        }
+        if !matches!(request, Start::Send(_)) || self.popup.get().is_none() || self.uninvited.get()
+        {
+            crate::quick(self);
+        }
+        if self.popup.get().is_some() {
+            return true;
+        }
+        // If the platform could not open a panel, never silently start a
+        // remembered capture. Leave both drafts in their original editors.
+        self.forget_standby();
+        self.confirm.set(None);
+        self.error
+            .set(Some("无法打开快捷框，请从对话记录重新开始。".into()));
+        crate::show_main(self);
+        false
     }
 
     pub fn end(self) {
@@ -1009,21 +1507,41 @@ impl Ui {
         c.connected
             && !c.paused
             && (self.restart_needed.get()
-                || !self.has_mic()
-                || self.running_safety.get().voice_entry() != VoiceEntry::Speak)
+                || (!self.running_safety.get().keyboard_preset || self.voice_requested.get())
+                    && (!self.has_mic()
+                        || self.running_safety.get().voice_entry() != VoiceEntry::Speak))
     }
 
     /// Apply the choice the control displayed. A stale mute click must
     /// never unmute a microphone just switched off from another window.
     pub fn set_mic(self, on: bool) {
         let Some(s) = self.connected() else { return };
-        if self.has_mic()
-            && s.mic_available
-            && !s.budget_paused()
-            && s.mic_on != on
-            && (!on || self.permitted(&s))
+        if !self.has_mic() || !s.mic_available {
+            return;
+        }
+        if on {
+            if s.mic_on || s.budget_paused() || s.continuing || !self.permitted(&s) {
+                return;
+            }
+        } else if s.budget_paused() || self.pausing() || task_held(&s, &self.running_safety.get()) {
+            // A budget pause already turned capture off. An explicit mute
+            // also withdraws a pending mic resume without spending a budget.
+            if !supports_route_mute(&s) {
+                return;
+            }
+        } else if !s.mic_on && s.mic_resume_ready().is_none() {
+            return;
+        }
+        self.session.get().send(Command::Listen { on });
+    }
+
+    /// Playback is local to this connection. It never resumes or stops a turn.
+    pub fn speaker(self, on: bool) {
+        if let Some(s) = self.connected()
+            && s.speaker_available
+            && s.speaker_on != on
         {
-            self.session.get().send(Command::Listen { on });
+            self.session.get().send(Command::Speaker { on });
         }
     }
 
@@ -1436,5 +1954,468 @@ mod tests {
             pending.delivery(2, 1, Starting, "好", 0),
             Delivery::Interrupted
         );
+    }
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+    use kotodama_app_core::{Confirmation, Line, Speaker, Turn, Usage};
+    #[cfg(target_os = "macos")]
+    use nsh_core::element::{Environment, Root};
+    #[cfg(target_os = "macos")]
+    use nsh_core::{ApproxTextEngine, Core, MountItem, platform::Os};
+
+    #[test]
+    fn shortcut_can_only_mute_a_held_task_with_paired_helpers() {
+        let mut s = State::default();
+        s.session_id = Some("paused".into());
+        s.mic_available = true;
+        s.mic_on = true;
+        s.turn = Turn::Failed;
+        s.error = Some(kotodama_proto::DIRECT_TASK_PAUSED.into());
+        let safety = Safety {
+            direct: true,
+            mic: true,
+            voice: VoiceRoute::DirectLocal,
+            ..Default::default()
+        };
+        let c = Controls::new(Status::Idle, 0);
+        assert_eq!(voice_toggle(c, &s, &safety, false), None);
+        s.client_version = Some(env!("CARGO_PKG_VERSION").into());
+        assert_eq!(voice_toggle(c, &s, &safety, false), None);
+        s.gateway_version = s.client_version.clone();
+        assert_eq!(voice_toggle(c, &s, &safety, false), Some(false));
+        assert_eq!(voice_toggle(c, &s, &safety, true), Some(false));
+        s.mic_on = false;
+        assert_eq!(voice_toggle(c, &s, &safety, false), None);
+        s.mic_on = true;
+        s.usage = Some(Usage {
+            paused: true,
+            ..Default::default()
+        });
+        assert_eq!(voice_toggle(c, &s, &safety, false), None);
+    }
+
+    #[test]
+    fn global_voice_protects_a_pause_through_delivery_and_hidden_retry_controls() {
+        let mut s = State::default();
+        s.turn = Turn::Waiting;
+        s.mic_available = true;
+        s.mic_on = true;
+        let mut safety = Safety {
+            direct: true,
+            mic: true,
+            voice: VoiceRoute::DirectLocal,
+            ..Default::default()
+        };
+        let c = Controls::new(Status::Working, 0);
+        s.conversation.push_back(Line {
+            speaker: Speaker::User,
+            text: "暂停".into(),
+            is_final: false,
+        });
+        assert_eq!(voice_toggle(c, &s, &safety, false), Some(false));
+        s.conversation.back_mut().unwrap().is_final = true;
+        assert_eq!(voice_toggle(c, &s, &safety, false), None);
+        safety.direct = false;
+        assert_eq!(voice_toggle(c, &s, &safety, false), Some(false));
+        safety.direct = true;
+        s.turn = Turn::Failed;
+        s.speaking = true;
+        s.error = Some(kotodama_proto::DIRECT_TASK_PAUSED.into());
+        assert!(!s.can_retry_task());
+        assert_eq!(voice_toggle(c, &s, &safety, false), None);
+        s.error = None;
+        assert_eq!(voice_toggle(c, &s, &safety, false), Some(false));
+    }
+
+    #[test]
+    fn connected_voice_never_resumes_a_budget_or_answers_an_approval() {
+        let mut state = State::default();
+        state.session_id = Some("one".into());
+        state.mic_available = true;
+        let mut safety = Safety {
+            mic: true,
+            voice: VoiceRoute::DirectLocal,
+            ..Default::default()
+        };
+        let active = Controls::new(Status::Working, 0);
+        assert_eq!(voice_toggle(active, &state, &safety, false), Some(true));
+        assert_eq!(voice_toggle(active, &state, &safety, true), None);
+        state.mic_on = true;
+        assert_eq!(voice_toggle(active, &state, &safety, false), Some(false));
+        // A mute would cancel the task before the pause receipt arrives.
+        assert_eq!(voice_toggle(active, &state, &safety, true), None);
+        for status in [
+            Status::NotRunning,
+            Status::Starting,
+            Status::Failed,
+            Status::Paused,
+        ] {
+            assert_eq!(
+                voice_toggle(Controls::new(status, 1), &state, &safety, false),
+                None
+            );
+        }
+        state.usage = Some(Usage {
+            paused: true,
+            ..Default::default()
+        });
+        assert_eq!(voice_toggle(active, &state, &safety, false), None);
+        state.usage = None;
+        state.continuing = true;
+        assert_eq!(voice_toggle(active, &state, &safety, false), None);
+        state.continuing = false;
+        state.confirmations.push(Confirmation {
+            action_id: "q".into(),
+            action: kotodama_proto::Action::Wait { duration_ms: 1 },
+            question: String::new(),
+            reason: String::new(),
+            yes: String::new(),
+            no: String::new(),
+        });
+        for on in [true, false] {
+            state.mic_on = on;
+            assert_eq!(voice_toggle(active, &state, &safety, false), None);
+        }
+        state.confirmations.clear();
+        safety.audio_file = true;
+        assert_eq!(voice_toggle(active, &state, &safety, false), None);
+        safety.audio_file = false;
+        safety.voice = VoiceRoute::DictationOff;
+        assert_eq!(voice_toggle(active, &state, &safety, false), None);
+        safety.voice = VoiceRoute::Provider;
+        state.mic_available = false;
+        assert_eq!(voice_toggle(active, &state, &safety, false), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_key_checks_the_saved_global_voice_key_as_well_as_the_active_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let mut app = AppSettings::load(&path).unwrap();
+        let before = app.preferences().clone();
+        app.save(&[("voice_hotkey", "Shift+CommandOrControl+D".into())])
+            .unwrap();
+        assert!(MicKey::Shift.save(&path, &before).is_err());
+        let old = app.preferences().clone();
+        app.save(&[("voice_hotkey", "".into())]).unwrap();
+        assert!(MicKey::Shift.save(&path, &old).is_err());
+        assert_eq!(
+            AppSettings::load(&path).unwrap().preferences().mic_hotkey,
+            "mod+d"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[component]
+    fn Consent() -> impl IntoElement {
+        let mut ui = Ui::fixture();
+        let preset = "[client]\nmic=true\nlive=true\n[gateway]\nmodel='direct'\napi_model='glm/glm-5.3-flash'\nspeech_language='zh-CN'\n";
+        std::fs::write(ui.config.get(), preset).unwrap();
+        let request = Start::Speak(Editor::Quick);
+        ui.main.set("主草稿".into());
+        ui.quick.set("也不发".into());
+        ui.settings.composing.set(true);
+        ui.voice_shortcut();
+        assert!(ui.confirm.get().is_none() && ui.popup.get().is_none());
+        ui.settings.composing.set(false);
+        ui.confirm.set(Some(Start::Send(Editor::Main)));
+        ui.voice_shortcut();
+        assert_eq!(ui.confirm.get(), Some(Start::Send(Editor::Main)));
+        ui.confirm.set(None);
+        ui.voice_shortcut();
+        assert_eq!(ui.confirm.get(), Some(request));
+        assert!(ui.safety.get().early_scroll_notice().is_none());
+        std::fs::write(ui.config.get(), format!("{preset}early_scroll=true\n")).unwrap();
+        ui.start(request, true);
+        assert_eq!(ui.confirm.get(), Some(request));
+        assert!(ui.safety.get().early_scroll_notice().is_some());
+        assert!(ui.starting.get().is_none() && ui.pending.get().is_none());
+        assert_eq!(ui.main.get(), "主草稿");
+        assert_eq!(ui.quick.get(), "也不发");
+        ui.permission_check = |_| Err("测试权限被拒绝");
+        ui.start(request, true);
+        assert!(ui.blocked.get() && ui.confirm.get().is_none());
+        assert!(ui.starting.get().is_none() && ui.pending.get().is_none());
+        text("未启动")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn global_voice_rechecks_live_consent_and_permissions_without_a_device() {
+        let mut core = Core::new(ApproxTextEngine, size(px(420.), px(560.)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<Consent>());
+        let batch = core.commit().unwrap();
+        assert!(
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "未启动"))
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod standby_tests {
+    use super::*;
+    use nsh_core::desktop::{Display, DisplayId};
+    use nsh_core::element::{Environment, Root};
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, platform::Os,
+    };
+
+    const VOICE: &str = "[client]\nscreen='native'\nmic=true\n[gateway]\nmodel='direct'\napi_base='http://127.0.0.1:3425/v1'\napi_model='glm/glm-5.3-flash'\nspeech_language='zh-CN'\nbarge_in=true\n";
+
+    fn display(id: u64) -> Display {
+        let frame = bounds(point(px(0.), px(0.)), size(px(1440.), px(900.)));
+        Display::new(DisplayId(id), frame, frame, id == 1 || id == 2)
+    }
+
+    fn core() -> Core<ApproxTextEngine> {
+        let mut core = Core::new(ApproxTextEngine, size(px(380.), px(700.)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.set_displays([display(1)].into());
+        core
+    }
+
+    fn has(batch: &MountBatch, value: &str) -> bool {
+        batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(value)))
+    }
+
+    fn exercise(ui: Ui) {
+        let request = Start::Speak(Editor::Quick);
+        ui.main.set("主草稿".into());
+        ui.quick.set("快捷草稿".into());
+        ui.voice_shortcut();
+        assert_eq!(ui.confirm.get(), Some(request));
+        assert!(ui.can_remember(request) && !ui.standby_enabled());
+        ui.sync_settings(&Settings::load(&ui.config.get()).unwrap());
+        assert_eq!(ui.confirm.get(), Some(request));
+        // Approving once really is once, even with the exact same preset.
+        ui.start(request, true);
+        assert_eq!(ui.starting.get(), Some(Mode::DryRun));
+        assert!(!ui.standby_enabled());
+        ui.starting.set(None);
+        ui.voice_shortcut();
+        assert_eq!(ui.confirm.get(), Some(request));
+        ui.remember_start(request);
+        assert!(ui.standby_enabled());
+        assert_eq!(ui.starting.get(), Some(Mode::DryRun));
+        ui.starting.set(None);
+        ui.keyboard_standby();
+        assert!(ui.starting.get().is_none());
+        ui.start(Start::Send(Editor::Main), false);
+        assert_eq!(ui.confirm.get(), Some(Start::Send(Editor::Main)));
+        assert!(!ui.can_remember(Start::Send(Editor::Main)));
+        ui.voice_shortcut();
+        assert_eq!(ui.confirm.get(), Some(Start::Send(Editor::Main)));
+        ui.confirm.set(None);
+        // The explicit voice button in the other editor shares this grant.
+        ui.voice_entry(Editor::Main, VoiceEntry::Speak);
+        assert_eq!(ui.starting.get(), Some(Mode::DryRun));
+        assert!(ui.confirm.get().is_none());
+        ui.starting.set(None);
+        ui.voice_shortcut();
+        assert_eq!(ui.starting.get(), Some(Mode::DryRun));
+        assert_eq!(ui.main.get(), "主草稿");
+        assert_eq!(ui.quick.get(), "快捷草稿");
+        assert!(ui.pending.get().is_none());
+        assert_eq!(std::fs::read_to_string(ui.config.get()).unwrap(), VOICE);
+        assert!(!ui.config.get().with_file_name("app.toml").exists());
+        ui.starting.set(None);
+    }
+
+    #[component]
+    fn Grant() -> impl IntoElement {
+        let ui = Ui::fixture();
+        std::fs::write(ui.config.get(), VOICE).unwrap();
+        exercise(ui);
+        let request = Start::Speak(Editor::Quick);
+        view()
+            .child(
+                crate::views::press(move || ui.voice_shortcut())
+                    .accessibility_label("再次按语音键"),
+            )
+            .child(text(move || {
+                format!(
+                    "remember={} ask={} running={}",
+                    ui.standby_enabled(),
+                    ui.confirm.get() == Some(request),
+                    ui.controls.get().running
+                )
+            }))
+            .child(editor::start_options(ui, request))
+    }
+
+    #[test]
+    fn one_time_and_explicit_voice_grants_do_not_submit_drafts_or_follow_a_replaced_screen() {
+        let mut core = core();
+        core.mount_root(&Root::of::<Grant>());
+        let batch = core.commit().unwrap();
+        assert!(has(&batch, "remember=true ask=false running=false"));
+        let key = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some("再次按语音键") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        core.set_displays([display(2)].into());
+        assert!(core.component_event(key, EventKind::Press, &EventPayload::None));
+        let batch = core.commit().unwrap();
+        assert!(has(&batch, "remember=false ask=true running=false"));
+        assert!(has(&batch, "同意开麦并记住到退出"));
+    }
+
+    #[component]
+    fn Recover() -> impl IntoElement {
+        let mut ui = Ui::fixture();
+        let path = ui.config.get();
+        let keyboard = VOICE
+            .replace("mic=true", "mic=false\nspeaker=false")
+            .replace("zh-CN", "off");
+        std::fs::write(&path, &keyboard).unwrap();
+        let request = Start::Session(Editor::Main);
+        ui.quick.set("别发送".into());
+        ui.keyboard_standby();
+        assert!(ui.starting.get().is_none());
+        ui.start(request, false);
+        crate::quick_shortcut(ui);
+        assert_eq!(ui.confirm.get(), Some(request));
+        // An edit invisible in the origin label still requires a fresh review.
+        std::fs::write(&path, format!("{keyboard}budget_minutes=9\n")).unwrap();
+        ui.remember_start(request);
+        assert!(ui.starting.get().is_none() && !ui.standby_enabled());
+        assert_eq!(ui.confirm.get(), Some(request));
+        ui.remember_start(request);
+        assert!(ui.standby_enabled());
+        ui.starting.set(None);
+        ui.main_composing.set(true);
+        crate::quick_shortcut(ui);
+        assert!(ui.popup.get().is_none() && ui.starting.get().is_none());
+        ui.main_composing.set(false);
+        crate::quick_shortcut(ui);
+        assert_eq!(ui.starting.get(), Some(Mode::DryRun));
+        assert!(ui.popup.get().is_some());
+        ui.starting.set(None);
+        crate::quick_shortcut(ui);
+        assert!(ui.popup.get().is_none() && ui.starting.get().is_none());
+        ui.permission_check = |_| Err("未允许录屏");
+        crate::quick_shortcut(ui);
+        assert!(ui.blocked.get() && ui.can_retry_start());
+        assert!(!ui.standby_enabled() && ui.starting.get().is_none());
+        ui.permission_check = |_| Ok(());
+        ui.retry_start();
+        assert_eq!(ui.confirm.get(), Some(Start::Session(Editor::Quick)));
+        assert!(ui.pending.get().is_none() && ui.starting.get().is_none());
+        assert_eq!(ui.quick.get(), "别发送");
+        text("已回到确认")
+    }
+
+    #[test]
+    fn keyboard_requires_explicit_review_and_rechecks_permission_after_dismissal() {
+        let mut core = core();
+        core.mount_root(&Root::of::<Recover>());
+        assert!(has(&core.commit().unwrap(), "已回到确认"));
+    }
+
+    #[component]
+    fn Ineligible() -> impl IntoElement {
+        let ui = Ui::fixture();
+        let request = Start::Speak(Editor::Quick);
+        for config in [
+            VOICE.replace("mic=true", "mic=true\nlive=true"),
+            VOICE.replace("mic=true", "mic=true\naudio_file='private.wav'"),
+            VOICE.replace("127.0.0.1:3425", "127.0.0.1:3426"),
+            VOICE.replace("/v1", "/else/v1"),
+            VOICE.replace("glm/glm-5.3-flash", "other/glm-5.3-flash"),
+            format!("{VOICE}record='recordings'\n"),
+            format!("{VOICE}unsafe_allow_all=true\n"),
+            format!("{VOICE}speech_prefetch=true\n"),
+            format!("{VOICE}early_scroll=true\n"),
+            format!("{VOICE}early_navigation=true\n"),
+            format!("{VOICE}visual_recall=true\n"),
+        ] {
+            std::fs::write(ui.config.get(), config).unwrap();
+            assert!(
+                !Launch::load(&ui.config.get())
+                    .unwrap()
+                    .can_remember(request)
+            );
+        }
+        std::fs::write(ui.config.get(), VOICE).unwrap();
+        ui.voice_shortcut();
+        ui.remember_start(request);
+        ui.starting.set(None);
+        let changed = VOICE.replace("mic=true", "mic=true\nlive=true");
+        std::fs::write(
+            ui.config.get(),
+            format!("{changed}early_navigation=true\nvisual_recall=true\n"),
+        )
+        .unwrap();
+        ui.voice_shortcut();
+        assert_eq!(ui.confirm.get(), Some(request));
+        assert!(!ui.standby_enabled() && !ui.can_remember(request));
+        ui.remember_start(request);
+        assert!(ui.starting.get().is_none());
+        editor::start_options(ui, request)
+    }
+
+    #[test]
+    fn changed_live_or_data_sharing_options_never_reuse_a_grant() {
+        let mut core = core();
+        core.mount_root(&Root::of::<Ineligible>());
+        let batch = core.commit().unwrap();
+        assert!(has(&batch, EARLY_NAVIGATION_NOTICE));
+        assert!(has(&batch, VISUAL_RECALL_NOTICE));
+        assert!(!has(&batch, "记住到退出"));
+    }
+
+    #[component]
+    fn MissingPanel() -> impl IntoElement {
+        let ui = Ui::fixture();
+        std::fs::write(ui.config.get(), VOICE).unwrap();
+        let request = Start::Speak(Editor::Main);
+        ui.start(request, false);
+        ui.remember_start(request);
+        assert!(ui.standby_enabled() && ui.starting.get().is_some());
+        ui.starting.set(None);
+        ui.quick.set("草稿还在".into());
+        ui.voice_shortcut();
+        assert!(ui.popup.get().is_none() && !ui.standby_enabled());
+        assert!(ui.confirm.get().is_none() && ui.starting.get().is_none());
+        assert!(ui.pending.get().is_none() && ui.quick.get() == "草稿还在");
+        text(ui.error.get().unwrap())
+    }
+
+    #[test]
+    fn unavailable_popup_never_starts_remembered_audio_in_the_background() {
+        let mut core = core();
+        // NSH refuses imperative desktop windows on the terminal renderer.
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            idiom: nsh_core::platform::Idiom::Terminal,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<MissingPanel>());
+        assert!(has(&core.commit().unwrap(), "无法打开快捷框"));
     }
 }

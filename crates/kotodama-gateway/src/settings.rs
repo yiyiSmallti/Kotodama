@@ -20,6 +20,14 @@ pub struct GatewaySettings {
     pub api_model: String,
     /// Direct voice input. A named language requests local Mac recognition only.
     pub speech_language: String,
+    /// Allow one provisional screen and text request during local Mac dictation.
+    pub speech_prefetch: bool,
+    /// Opt in separately to a single reversible scroll before end of speech.
+    pub early_scroll: bool,
+    /// Allow low-risk navigation while the user is still speaking.
+    pub early_navigation: bool,
+    /// Allow direct to use prior frames when explicitly asked about a past view.
+    pub visual_recall: bool,
     pub teaching: bool,
     pub model_speed: kotodama_proto::ModelSpeed,
     pub budget_minutes: u32,
@@ -52,6 +60,10 @@ impl Default for GatewaySettings {
             api_base: "http://127.0.0.1:11434/v1".into(),
             api_model: "qwen3-vl:8b".into(),
             speech_language: "auto".into(),
+            speech_prefetch: false,
+            early_scroll: false,
+            early_navigation: false,
+            visual_recall: false,
             teaching: false,
             model_speed: Default::default(),
             budget_minutes: 0,
@@ -160,6 +172,10 @@ impl GatewaySettings {
         cfg.budget_tokens = self.budget_tokens;
         cfg.budget_checkpoints = self.budget_checkpoints;
         cfg.model_speed = self.model_speed;
+        cfg.speech_prefetch = self.speech_prefetch;
+        cfg.early_scroll = self.early_scroll;
+        cfg.early_navigation = self.early_navigation;
+        cfg.visual_recall = self.visual_recall;
         cfg.teaching = self.teaching;
         cfg.barge_in = self.barge_in;
         cfg.vad.end_ms = self.vad_end_ms;
@@ -217,7 +233,77 @@ mod tests {
     fn shipped_example_parses() {
         let text = include_str!("../../../config/kotodama.example.toml");
         let s = GatewaySettings::from_toml(text).unwrap();
+        assert!(!s.early_navigation && !s.visual_recall);
         s.session_config().unwrap();
+    }
+
+    #[test]
+    fn legacy_speech_options_do_not_enable_navigation_or_recall() {
+        let s = GatewaySettings::from_toml(
+            "[gateway]\nmodel='direct'\napi_model='glm/glm-5.3-flash'\nspeech_prefetch=true\nearly_scroll=true",
+        )
+        .unwrap();
+        let cfg = s.session_config().unwrap();
+        assert!(cfg.speech_prefetch && cfg.early_scroll);
+        assert!(!cfg.early_navigation && !cfg.visual_recall);
+        let fresh = SessionConfig::new(cfg.backend);
+        assert!(!fresh.early_navigation && !fresh.visual_recall);
+    }
+
+    #[test]
+    fn navigation_and_recall_round_trip_independently_to_the_session() {
+        let direct = "[gateway]\nmodel='direct'\napi_model='glm/glm-5.3-flash'\n";
+        for (options, navigation, recall) in [
+            ("early_navigation=true", true, false),
+            ("visual_recall=true", false, true),
+            ("early_navigation=true\nvisual_recall=true", true, true),
+        ] {
+            let s = GatewaySettings::from_toml(&format!("{direct}{options}")).unwrap();
+            let saved = GatewaySettings::from_toml(&s.to_toml()).unwrap();
+            assert_eq!(saved, s);
+            let cfg = saved.session_config().unwrap();
+            assert_eq!(cfg.early_navigation, navigation);
+            assert_eq!(cfg.visual_recall, recall);
+            assert!(!cfg.speech_prefetch && !cfg.early_scroll);
+        }
+        for key in ["early_navigation", "visual_recall"] {
+            assert!(GatewaySettings::from_toml(&format!("{direct}{key}='true'")).is_err());
+        }
+    }
+
+    #[test]
+    fn early_scroll_survives_explicit_toml_round_trip_only() {
+        let base = "[gateway]\nmodel = 'direct'\napi_model = 'glm/glm-5.3-flash'\n";
+        let cfg = |suffix: &str| GatewaySettings::from_toml(&format!("{base}{suffix}"));
+        assert!(
+            !cfg("speech_prefetch=true")
+                .unwrap()
+                .session_config()
+                .unwrap()
+                .early_scroll
+        );
+        let saved = cfg("early_scroll=true").unwrap().to_toml();
+        let live = GatewaySettings::from_toml(&saved)
+            .unwrap()
+            .session_config()
+            .unwrap();
+        assert!(live.early_scroll && !live.speech_prefetch);
+        assert!(cfg("early_scroll='true'").is_err());
+    }
+
+    #[test]
+    fn speech_prefetch_is_opt_in_and_reaches_the_session() {
+        let direct = "[gateway]\nmodel = 'direct'\napi_model = 'glm/glm-5.3-flash'\n";
+        let defaults = GatewaySettings::from_toml(direct).unwrap();
+        assert!(!defaults.speech_prefetch);
+        assert!(!defaults.session_config().unwrap().speech_prefetch);
+
+        let enabled =
+            GatewaySettings::from_toml(&format!("{direct}speech_prefetch = true")).unwrap();
+        let saved = GatewaySettings::from_toml(&enabled.to_toml()).unwrap();
+        assert!(saved.speech_prefetch);
+        assert!(saved.session_config().unwrap().speech_prefetch);
+        assert!(GatewaySettings::from_toml(&format!("{direct}speech_prefetch = 'true'")).is_err());
     }
 
     #[test]

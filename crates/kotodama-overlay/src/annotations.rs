@@ -3,7 +3,10 @@
 
 use std::collections::VecDeque;
 
-use kotodama_proto::{Annotation, AnnotationKind as Kind, Point, Size};
+use kotodama_proto::{
+    collaboration::{SPEECH_PREVIEW_ID, TRACKED_MARK_PREFIX},
+    Annotation, AnnotationKind as Kind, Point, Size,
+};
 use zeno::{Cap, Command, Fill, Join, Mask, PathBuilder, Stroke};
 
 use crate::letters::Letters;
@@ -15,6 +18,15 @@ pub(crate) use dismiss::Dismiss;
 const LIMIT: usize = 32;
 const ACCENT: [u8; 3] = [255, 157, 80];
 const INK: [u8; 3] = [15, 17, 24];
+
+// Only canonical positive revisions have a one-to-one mapping to protocol IDs.
+fn tracked_revision(id: &str) -> Option<u64> {
+    let revision = id.strip_prefix(TRACKED_MARK_PREFIX)?;
+    match revision.as_bytes() {
+        [b'1'..=b'9', ..] => revision.parse().ok(),
+        _ => None,
+    }
+}
 
 // Only canonical stroke IDs belong to the single replaceable sketch.
 fn sketch_index(mark: &Annotation) -> Option<u8> {
@@ -41,6 +53,8 @@ struct Item {
 pub(crate) struct Annotations {
     items: VecDeque<Item>,
     next_key: u64,
+    preview_dismissed: bool,
+    dismissed_tracks: VecDeque<u64>,
     dirty: bool,
 }
 
@@ -50,6 +64,33 @@ impl Annotations {
     }
 
     pub fn apply(&mut self, mark: Annotation, now: f64) {
+        let until = (mark.ttl_ms > 0).then(|| now + f64::from(mark.ttl_ms) / 1000.0);
+        if mark.id == SPEECH_PREVIEW_ID {
+            if mark.kind == Kind::Clear {
+                self.preview_dismissed = false;
+            } else if self.preview_dismissed {
+                return;
+            } else if let Some(current) = self.items.iter_mut().find(|item| item.mark == mark) {
+                // A lease renewal keeps the same close button and drawing.
+                current.until = until;
+                return;
+            }
+        } else if let Some(revision) = tracked_revision(&mark.id) {
+            if mark.kind == Kind::Clear {
+                self.dismissed_tracks.retain(|&r| r != revision);
+            } else if self.dismissed_tracks.contains(&revision) {
+                return;
+            } else if let Some(current) = self.items.iter_mut().find(|i| i.mark.id == mark.id) {
+                // Movement during a close gesture must keep the button's key.
+                current.until = until;
+                if current.mark != mark {
+                    current.mark = mark;
+                    current.note = None;
+                    self.dirty = true;
+                }
+                return;
+            }
+        }
         if sketch_index(&mark) == Some(0) {
             self.remove_sketch();
         } else if !mark.id.is_empty() {
@@ -66,7 +107,6 @@ impl Annotations {
         if self.items.len() == LIMIT {
             self.items.pop_front();
         }
-        let until = (mark.ttl_ms > 0).then(|| now + f64::from(mark.ttl_ms) / 1000.0);
         self.next_key = self.next_key.wrapping_add(1);
         self.items.push_back(Item {
             key: self.next_key,
@@ -82,6 +122,15 @@ impl Annotations {
         let Some(pos) = self.items.iter().position(|i| i.key == key) else {
             return;
         };
+        if self.items[pos].mark.id == SPEECH_PREVIEW_ID {
+            self.preview_dismissed = true;
+        } else if let Some(revision) = tracked_revision(&self.items[pos].mark.id) {
+            // Bound history even if a sender omits clears between targets.
+            if self.dismissed_tracks.len() == LIMIT {
+                self.dismissed_tracks.pop_front();
+            }
+            self.dismissed_tracks.push_back(revision);
+        }
         if sketch_index(&self.items[pos].mark).is_some() {
             self.remove_sketch();
         } else {
@@ -91,6 +140,8 @@ impl Annotations {
     }
 
     pub fn clear(&mut self) {
+        self.preview_dismissed = false;
+        self.dismissed_tracks.clear();
         self.dirty |= !self.items.is_empty();
         self.items.clear();
     }
@@ -398,6 +449,136 @@ mod tests {
     }
 
     #[test]
+    fn renewing_a_speech_hint_does_not_redraw_or_undo_a_dismissal() {
+        let mut layer = Annotations::default();
+        let mut hint = mark(Kind::Highlight, &[[10, 10], [20, 20]]);
+        hint.id = SPEECH_PREVIEW_ID.into();
+        hint.ttl_ms = 2800;
+        layer.apply(hint.clone(), 0.);
+        let key = layer.items[0].key;
+        layer.dirty = false;
+        layer.apply(hint.clone(), 2.);
+        layer.expire(3.);
+        assert!(!layer.dirty && layer.items[0].key == key);
+        layer.dismiss(key);
+        layer.apply(hint.clone(), 3.1);
+        assert!(layer.is_empty());
+        let mut clear = mark(Kind::Clear, &[]);
+        clear.id = SPEECH_PREVIEW_ID.into();
+        layer.apply(clear, 3.2);
+        layer.apply(hint, 3.3);
+        assert_eq!(layer.items.len(), 1);
+    }
+
+    #[test]
+    fn tracked_move_keeps_a_pending_close_and_stays_hidden_after_release() {
+        let mut layer = Annotations::default();
+        let mut target = mark(Kind::Point, &[[100, 100]]);
+        target.id = "kt-track:7".into();
+        target.ttl_ms = 1000;
+        layer.apply(target.clone(), 0.);
+        let mut close = Dismiss::default();
+        let hover = |close: &mut Dismiss, layer: &Annotations, p| {
+            close.update(layer, Some(p), [800, 600], 1., [300, 10, 200, 50])
+        };
+        assert!(hover(&mut close, &layer, [100, 100]));
+        let hit = close.shown.unwrap().at;
+        close.input(&mut layer, hit, true);
+
+        layer.dirty = false;
+        layer.apply(target.clone(), 0.25);
+        assert!(!layer.dirty());
+        target.points[0].x = 400;
+        layer.apply(target.clone(), 0.5);
+        layer.expire(1.25);
+        assert!(layer.dirty());
+        assert_eq!(layer.items.len(), 1);
+        assert_eq!(layer.items[0].mark, target);
+        assert!(!hover(&mut close, &layer, hit));
+        close.input(&mut layer, hit, false);
+        assert!(layer.is_empty());
+
+        layer.dirty = false;
+        layer.expire(10.);
+        for x in [400, 410, 420] {
+            target.points[0].x = x;
+            layer.apply(target.clone(), 10.);
+        }
+        assert!(layer.is_empty() && !layer.dirty());
+    }
+
+    #[test]
+    fn tracked_dismissal_and_clear_are_scoped_to_the_exact_id() {
+        let mut layer = Annotations::default();
+        let mut target = mark(Kind::Point, &[[10, 10]]);
+        target.id = "kt-track:1".into();
+        let mut hint = target.clone();
+        hint.id = SPEECH_PREVIEW_ID.into();
+        for m in [&target, &hint] {
+            layer.apply(m.clone(), 0.);
+            layer.dismiss(layer.items[0].key);
+        }
+        let mut other = target.clone();
+        other.id = "kt-track:10".into();
+        layer.apply(other.clone(), 1.);
+        assert_eq!(layer.items[0].mark, other);
+        let mut clear = mark(Kind::Clear, &[]);
+        clear.id = other.id;
+        layer.apply(clear.clone(), 2.);
+        layer.apply(target.clone(), 2.);
+        assert!(layer.is_empty());
+
+        clear.id = target.id.clone();
+        layer.apply(clear, 3.);
+        layer.apply(hint, 3.);
+        layer.apply(target.clone(), 3.);
+        assert_eq!(layer.items.len(), 1);
+        assert_eq!(layer.items[0].mark, target);
+    }
+
+    #[test]
+    fn tracked_lookalikes_keep_ordinary_replacement_and_dismissal() {
+        for id in [
+            "focus",
+            "kt-track:",
+            "kt-track:0",
+            "kt-track:01",
+            "kt-track:+1",
+            "kt-track:1x",
+            "kt-track:18446744073709551616",
+        ] {
+            let mut layer = Annotations::default();
+            let mut a = mark(Kind::Point, &[[20, 20]]);
+            a.id = id.into();
+            layer.apply(a.clone(), 0.);
+            let old = layer.items[0].key;
+            layer.apply(a.clone(), 1.);
+            assert_ne!(layer.items[0].key, old, "{id}");
+            layer.dismiss(layer.items[0].key);
+            layer.apply(a, 2.);
+            assert_eq!(layer.items.len(), 1, "{id}");
+        }
+    }
+
+    #[test]
+    fn tracked_dismissals_are_bounded_and_reset_on_stop() {
+        let mut scene = Scene::new(Look::default());
+        let mut target = mark(Kind::Point, &[[10, 10]]);
+        for revision in 1..=LIMIT * 2 {
+            target.id = format!("{TRACKED_MARK_PREFIX}{revision}");
+            scene.tell(Msg::Annotation(target.clone()));
+            scene.annotations.dismiss(scene.annotations.items[0].key);
+        }
+        assert_eq!(scene.annotations.dismissed_tracks.len(), LIMIT);
+        scene.tell(Msg::Done { cut: false });
+        scene.tell(Msg::Annotation(target.clone()));
+        assert!(scene.annotations.is_empty());
+        scene.tell(Msg::Taken);
+        scene.tell(Msg::Annotation(target));
+        assert_eq!(scene.annotations.items.len(), 1);
+    }
+
+    #[test]
     fn persistent_and_expiring_marks_replace_and_clear_by_id() {
         let mut layer = Annotations::default();
         let mut a = mark(Kind::Point, &[[4, 5]]);
@@ -438,13 +619,12 @@ mod tests {
     #[test]
     fn cancellation_and_local_stop_clear_but_turn_done_keeps_guidance() {
         let mut scene = Scene::new(Look::default());
-        for stop in [
-            Msg::Done { cut: true },
-            Msg::Taken,
-            Msg::Listening(false),
-            Msg::Quit,
-        ] {
+        for stop in [Msg::Done { cut: true }, Msg::Taken, Msg::Quit] {
+            scene.tell(Msg::Mic(true));
             scene.tell(Msg::Annotation(mark(Kind::Point, &[[42, 31]])));
+            scene.tell(Msg::Listening(false));
+            assert_eq!(scene.annotations.items.len(), 1);
+            scene.tell(Msg::Mic(false));
             scene.tell(Msg::Done { cut: false });
             assert_eq!(scene.annotations.items.len(), 1);
             scene.tell(stop);

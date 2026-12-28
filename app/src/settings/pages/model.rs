@@ -127,6 +127,33 @@ fn choices(d: Signal<Draft>, names: &[String], close: impl Fn() + Copy + 'static
         .child(scroll().max_h(px(154.)).focusable(true).child(list))
 }
 
+// Keep the opt-in editable even when another setting prevents a scroll.
+// A change to the other setting must never silently turn it on.
+fn early_limits(s: &Draft) -> Option<String> {
+    if !s.early_scroll && !s.early_navigation {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    if !s.barge_in {
+        reasons.push("「说话打断模型」已关闭");
+    }
+    if !s.instructions.trim().is_empty() {
+        reasons.push("已设置常驻指令");
+    }
+    if s.teaching {
+        reasons.push("处于教学模式");
+    }
+    if s.model_speed == ModelSpeed::Thorough {
+        reasons.push("模型速度为「深入」");
+    }
+    let action = match (s.early_scroll, s.early_navigation) {
+        (true, true) => "滚动或导航",
+        (true, false) => "滚动",
+        _ => "导航",
+    };
+    (!reasons.is_empty()).then(|| format!("{}，当前不会提前{action}。", reasons.join("、")))
+}
+
 fn speech(d: Signal<Draft>) -> View {
     let language = |title, code: &'static str| {
         choice(
@@ -152,7 +179,103 @@ fn speech(d: Signal<Draft>) -> View {
             _ => "指定语言后仅在 Mac 上听写。模型接收转写文字和画面，不接收原始音频。",
         })))
         .child(when(move || d.with(|s| s.speech_language != "off"), || {
-            hint("本机听写需 macOS 26 或更高版本和已安装的语言资源。缺少资源时可改用键入。")
+            hint("本机听写需 macOS 26 或更高版本和已安装的语言资源。在「屏幕与声音」打开扬声器和「说话打断模型」，即可在回答中插话。")
+        }))
+        .child(when(move || d.with(Draft::offers_speech_prefetch), move || {
+            toggle(
+                "说话时预取 · GLM-5.3-Flash",
+                "为缩短等待，每段话最多向配置的 API 提前发送一次请求，包含一张屏幕画面和未检测到敏感信息的简短转写，不含音频。请求可能转发给上游并额外消耗 Token。仅开预取时，等你说完才执行操作。",
+                move || d.with(|s| s.speech_prefetch),
+                move |v| d.update(|s| s.speech_prefetch = v),
+            )
+        }))
+        .child(when(move || d.with(Draft::offers_early_scroll), move || {
+            view().gap_1()
+                .child(rule())
+                .child(toggle(
+                    "提前滚动 · GLM-5.3-Flash",
+                    "使用本机听写。真实操作仍需另行确认。",
+                    move || d.with(|s| s.early_scroll),
+                    move |v| d.update(|s| s.early_scroll = v),
+                ))
+                .child(hint(crate::session::EARLY_SCROLL_NOTICE)
+                    .text_color(move || if d.with(|s| s.early_scroll) { WARN } else { MUTED }))
+                .child(rule())
+                .child(toggle(
+                    "提前导航 · GLM-5.3-Flash",
+                    crate::session::EARLY_NAVIGATION_NOTICE,
+                    move || d.with(|s| s.early_navigation),
+                    move |v| d.update(|s| s.early_navigation = v),
+                ))
+                .child(dynamic(move || d.with(early_limits).map(|reason| {
+                    hint(reason).accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+                })))
+        }))
+        .child(when(move || d.with(Draft::offers_visual_recall), move || {
+            view().gap_1()
+                .child(rule())
+                .child(toggle(
+                    "画面回顾 · GLM-5.3-Flash",
+                    crate::session::VISUAL_RECALL_NOTICE,
+                    move || d.with(|s| s.visual_recall),
+                    move |v| d.update(|s| s.visual_recall = v),
+                ))
+        }))
+}
+
+fn rehearsal(f: Form) -> View {
+    let d = f.draft;
+    let file = f.audio_file;
+    let ready = move |voice: bool| {
+        d.with(|s| {
+            let mut preset = s.clone();
+            if voice {
+                preset.magpie_rehearsal();
+            } else {
+                preset.magpie_keyboard();
+            }
+            *s == preset
+        })
+    };
+    group()
+        .child(row()
+            .child(glyph(icon::MIC, WARM))
+            .child(heading("快速演练 · 本机 Magpie 5.3 Flash")))
+        .child(hint("两种演练都使用真实屏幕和自动灵动岛，关闭真实操作、预取、提前滚动、提前导航和画面回顾。画面和文字可能经 Magpie 转发至云端。"))
+        .child(hint("键盘演练关闭麦克风和扬声器。语音演练开启两者和说话打断，音频留在 Mac，需 macOS 26 或以上和中文听写资源。"))
+        .child(when(move || file.get(), || hint("已指定音频文件。请先移除配置文件中的 client.audio_file，再重新加载。").text_color(WARN)))
+        .child(row().flex_wrap()
+            .child(control("键盘演练", move || {
+                if !file.get() {
+                    d.update(Draft::magpie_keyboard);
+                }
+            })
+            .accessibility_label("填入键盘演练设置")
+            .disabled(move || file.get() || ready(false) || f.busy.get()))
+            .child(primary("语音演练", move || {
+                if !file.get() {
+                    d.update(Draft::magpie_rehearsal);
+                }
+            })
+            .accessibility_label("一键填入演练设置")
+            .disabled(move || file.get() || ready(true) || f.busy.get())))
+        .child(hint("仅填入设置，保存前可还原。不会自动授权、开麦或录屏。"))
+        .child(when(move || !file.get() && (ready(true) || ready(false)), move || {
+            view().gap_2()
+                .child(hint("核对显示器并保存，点「开始」后按提示授权。可以只同意一次，也可为当前预设开启一键待命。"))
+                .child(when(move || ready(true), move || {
+                    view().gap_1()
+                        .child(hint(move || d.with(|s| if s.voice_hotkey.is_empty() {
+                            "全局语音键可选，留空即关闭。".to_owned()
+                        } else {
+                            format!("全局语音键 · {}", s.voice_hotkey)
+                        })))
+                        .child(voice_choices(f))
+                        .child(dynamic(move || f.voice_error.get().map(|reason| hint(reason).text_color(WARN))))
+                }))
+                .child(row().flex_wrap()
+                    .child(control("核对显示器", move || f.page.set(Page::Devices)))
+                    .child(control("查看权限", move || f.page.set(Page::Permissions))))
         }))
 }
 
@@ -196,6 +319,13 @@ fn direct(f: Form) -> View {
                 "远程请用 HTTPS，仅本机可用 HTTP。地址中不能有凭据、查询参数或片段。",
             ),
         ))
+        .child(dynamic(move || {
+            d.with(|s| {
+                matches!(s.remote(), Ok(true)).then(|| {
+                    hint(format!("画面和消息将发往 {}", destination(&s.api_base))).text_color(WARN)
+                })
+            })
+        }))
         .child(entry(
             "模型名称",
             checked_field(
@@ -216,13 +346,7 @@ fn direct(f: Form) -> View {
                 .flex_wrap()
                 .child(
                     control("Magpie · GLM-5.3-Flash", move || {
-                        d.update(|s| {
-                            s.api_base = "http://127.0.0.1:3425/v1".into();
-                            s.api_model = "glm/glm-5.3-flash".into();
-                            if cfg!(target_os = "macos") && s.speech_language != "off" {
-                                s.speech_language = "zh-CN".into();
-                            }
-                        });
+                        d.update(Draft::magpie_model);
                     })
                     .accessibility_label("使用 Magpie 的 GLM-5.3-Flash"),
                 )
@@ -321,6 +445,23 @@ fn disclosure(s: &Draft) -> Text {
 pub(super) fn page(f: Form) -> View {
     let d = f.draft;
     let mode = computed(move || d.with(|s| s.connection));
+    // Keep the preset where the user clicked it. In particular don't move an
+    // existing direct model's API fields out of view while they're edited.
+    let first = d.with_untracked(|s| {
+        s.connection == Connection::Mock
+            || s.connection == Connection::Direct
+                && s.api_base == MAGPIE_BASE
+                && s.api_model == MAGPIE_MODEL
+    });
+    let presets = move || {
+        when(
+            move || {
+                cfg!(target_os = "macos")
+                    && matches!(mode.get(), Connection::Mock | Connection::Direct)
+            },
+            move || rehearsal(f),
+        )
+    };
     let option = |title, connection| {
         choice(
             title,
@@ -333,6 +474,7 @@ pub(super) fn page(f: Form) -> View {
     };
     view()
         .gap_3()
+        .child(first.then(presets))
         .child(
             group().child(step("1", "选择模型来源")).child(
                 trough()
@@ -350,6 +492,7 @@ pub(super) fn page(f: Form) -> View {
             move || mode.get() == Connection::Direct,
             move || direct(f),
         ))
+        .child((!first).then(presets))
         .child(when(
             move || cfg!(target_os = "macos") && mode.get() == Connection::Direct,
             move || speech(d),

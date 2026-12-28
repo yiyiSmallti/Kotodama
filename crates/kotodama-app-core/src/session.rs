@@ -104,15 +104,14 @@ impl Session {
         if matches!(command, Command::ContinueBudget) {
             self.continue_budget(&state, false);
         } else if state.accepts(&command) {
-            // Stop must also defeat a continuation or a permission reply
-            // already in the worker's queue.
+            // A stop revokes the continuation itself. Muting only revokes
+            // permission to reopen the mic, even if a reply is queued.
             if (state.budget_paused() || state.resume_mic)
-                && matches!(
-                    command,
-                    Command::Stop | Command::Quit | Command::Listen { on: false }
-                )
+                && matches!(command, Command::Stop | Command::Quit)
             {
                 Arc::make_mut(&mut state).cancel_mic_resume();
+            } else if state.resume_mic && matches!(command, Command::Listen { on: false }) {
+                Arc::make_mut(&mut state).resume_mic = false;
             }
             let _ = self.requests.send(Request::Send(command));
         } else if let Command::Say { text } = command {
@@ -547,12 +546,10 @@ impl Worker {
                 s.continuing = true;
                 s.resume_mic = resume_mic;
             }),
-            // Both controls send Stop. The automatic mute at a budget
-            // boundary is only a Mic event and must leave the turn intact.
+            // Only Stop has a guaranteed Cancel echo. Device state comes
+            // from the client's Mic and Speaker receipts.
             Command::Stop => self.update(|s| s.stop_turn("user_stop")),
-            Command::Listen { on: false } => {
-                self.update(|s| s.stop_turn(kotodama_proto::STOP_MUTED))
-            }
+            Command::Listen { on: false } => self.update(|s| s.resume_mic = false),
             Command::Listen { on: true } | Command::Quit => self.update(State::cancel_mic_resume),
             _ => {}
         }
@@ -1196,25 +1193,128 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_echo_cannot_swallow_a_fast_typed_follow_up() {
-        for (stop, reason) in [
-            (Command::Stop, "user_stop"),
-            (Command::Listen { on: false }, kotodama_proto::STOP_MUTED),
-        ] {
+    async fn audio_controls_wait_for_client_receipts_without_interrupting_a_reply() {
+        let (mut worker, session) = with_receipts();
+        worker.update(|s| {
+            s.said("整理文档".into());
+            s.event(Event::Working { on: true });
+            s.event(Event::Hearing { speaking: true });
+            s.event(Event::ModelText {
+                text: "检查中".into(),
+                is_final: false,
+            });
+        });
+        let output = |on| {
+            Output::Event(Event::Speaker {
+                available: true,
+                on,
+            })
+        };
+        worker.apply(GATEWAY, output(true));
+        session.send(Command::Speaker { on: false });
+        assert!(flush(&mut worker).await.is_empty());
+        worker.apply(CLIENT, output(true));
+        session.send(Command::Speaker { on: false });
+        assert_eq!(flush(&mut worker).await, [Command::Speaker { on: false }]);
+        assert!(session.snapshot().speaker_on);
+        worker.apply(CLIENT, output(false));
+        let s = session.snapshot();
+        assert!(!s.speaker_on && s.mic_on && s.speaking);
+        assert_eq!(s.turn, crate::Turn::Replying);
+
+        for on in [false, true] {
+            session.send(Command::Listen { on });
+            assert_eq!(flush(&mut worker).await, [Command::Listen { on }]);
+            assert_ne!(session.snapshot().mic_on, on);
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::Mic {
+                    available: true,
+                    on,
+                }),
+            );
+            let s = session.snapshot();
+            assert_eq!(s.mic_on, on);
+            assert!(!s.speaking && !s.speaker_on);
+            assert_eq!(s.status(), crate::Status::Working);
+            assert_eq!(s.turn, crate::Turn::Replying);
+            assert_eq!(s.conversation.back().unwrap().text, "检查中");
+        }
+        session.send(Command::Speaker { on: true });
+        assert_eq!(flush(&mut worker).await, [Command::Speaker { on: true }]);
+        worker.apply(CLIENT, output(true));
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::ModelText {
+                text: "整理完成".into(),
+                is_final: true,
+            }),
+        );
+        worker.apply(CLIENT, Output::Event(Event::TurnDone));
+        let s = session.snapshot();
+        assert!(s.mic_on && s.speaker_on);
+        assert_eq!(s.turn, crate::Turn::Ended);
+        assert_eq!(s.conversation.len(), 2);
+        assert_eq!(s.conversation.back().unwrap().text, "整理完成");
+    }
+
+    #[tokio::test]
+    async fn mute_preserves_the_retry_point_and_stop_clears_it_without_a_mute_echo() {
+        let (mut worker, session) = with_receipts();
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Error {
+                message: kotodama_proto::DIRECT_TASK_PAUSED.into(),
+            }),
+        );
+        session.send(Command::Listen { on: false });
+        assert_eq!(flush(&mut worker).await, [Command::Listen { on: false }]);
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Mic {
+                available: true,
+                on: false,
+            }),
+        );
+        assert!(session.snapshot().can_retry_task());
+        session.send(Command::Stop);
+        assert_eq!(flush(&mut worker).await, [Command::Stop]);
+        let s = session.snapshot();
+        assert_eq!(s.turn, crate::Turn::Stopped);
+        assert!(!s.can_retry_task() && s.error.is_none());
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Cancelled {
+                reason: "user_stop".into(),
+            }),
+        );
+        worker.update(|s| s.said("新任务".into()));
+        worker.apply(CLIENT, Output::Event(Event::TurnDone));
+        assert_eq!(session.snapshot().turn, crate::Turn::Ended);
+    }
+
+    #[tokio::test]
+    async fn stopping_or_muting_cannot_swallow_a_fast_typed_follow_up() {
+        for command in [Command::Stop, Command::Listen { on: false }] {
             let (mut worker, session) = connected();
             worker.update(|s| s.said("任务一".into()));
             let next = Command::Say {
                 text: "任务二".into(),
             };
-            session.send(stop.clone());
+            session.send(command.clone());
             session.send(next.clone());
-            assert_eq!(flush(&mut worker).await, [stop, next]);
-            worker.apply(
-                CLIENT,
-                Output::Event(Event::Cancelled {
-                    reason: reason.into(),
-                }),
-            );
+            let receipt = if command == Command::Stop {
+                Event::Cancelled {
+                    reason: "user_stop".into(),
+                }
+            } else {
+                Event::Mic {
+                    available: true,
+                    on: false,
+                }
+            };
+            assert_eq!(flush(&mut worker).await, [command, next]);
+            worker.apply(CLIENT, Output::Event(receipt));
             assert_eq!(session.snapshot().turn, crate::Turn::Waiting);
             worker.apply(
                 CLIENT,
@@ -1235,7 +1335,7 @@ mod tests {
         let (mut worker, session) = connected();
         worker.update(|s| s.said("old".into()));
         session.send(Command::Stop);
-        session.send(Command::Listen { on: false });
+        session.send(Command::Stop);
         session.send(Command::Say {
             text: "next".into(),
         });
@@ -1260,7 +1360,7 @@ mod tests {
         });
         send(Event::TurnDone);
         send(Event::Cancelled {
-            reason: kotodama_proto::STOP_MUTED.into(),
+            reason: "user_stop".into(),
         });
         let s = session.snapshot();
         assert_eq!(s.turn, crate::Turn::Waiting);
@@ -1388,15 +1488,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_mute_receipt_preserves_an_explicit_checkpoint_continuation() {
+        let (mut worker, session) = connected();
+        worker.update(|s| s.said("核对清单".into()));
+        worker.apply(CLIENT, usage(true));
+        session.continue_budget(&session.snapshot(), false);
+        // The budget reading can reach the UI before capture reports off.
+        worker.apply(
+            CLIENT,
+            Output::Event(Event::Mic {
+                available: true,
+                on: false,
+            }),
+        );
+        assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+        worker.apply(CLIENT, usage(false));
+        assert_eq!(session.snapshot().turn, crate::Turn::Waiting);
+        assert!(session.snapshot().mic_resume_ready().is_none());
+    }
+
+    #[tokio::test]
+    async fn muting_only_withdraws_the_mic_part_of_a_continuation() {
+        for queued_permission in [false, true] {
+            let (mut worker, session) = connected();
+            worker.update(|s| s.said("整理清单".into()));
+            worker.apply(CLIENT, usage(true));
+            let paused = session.snapshot();
+            session.continue_budget(&paused, true);
+            let mute = Command::Listen { on: false };
+            if queued_permission {
+                assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+                worker.apply(CLIENT, usage(false));
+                assert_eq!(
+                    session.snapshot().mic_resume_ready(),
+                    Some(paused.resume_id)
+                );
+                session.finish_mic_resume(paused.resume_id, true);
+                session.send(mute.clone());
+                assert_eq!(flush(&mut worker).await, [mute]);
+            } else {
+                session.send(mute.clone());
+                assert_eq!(flush(&mut worker).await, [Command::ContinueBudget, mute]);
+                worker.apply(CLIENT, usage(false));
+            }
+            let s = session.snapshot();
+            assert_eq!(s.turn, crate::Turn::Waiting);
+            assert!(!s.budget_paused() && !s.mic_on && s.mic_resume_ready().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn stopping_a_checkpoint_disarms_queued_continuation_before_the_cancel_echo() {
-        for stop in [Command::Stop, Command::Listen { on: false }] {
+        for listen in [true, false] {
             let (mut worker, session) = connected();
             worker.update(|s| s.said("检查清单".into()));
             worker.apply(CLIENT, usage(true));
             let paused = session.snapshot();
-            session.continue_budget(&paused, true);
-            session.send(stop.clone());
-            assert_eq!(flush(&mut worker).await, [stop]);
+            session.continue_budget(&paused, listen);
+            session.send(Command::Stop);
+            assert_eq!(flush(&mut worker).await, [Command::Stop]);
             assert_eq!(session.snapshot().turn, crate::Turn::Stopped);
             session.continue_budget(&paused, false);
             assert!(flush(&mut worker).await.is_empty());
@@ -1452,12 +1602,29 @@ mod tests {
     async fn only_an_explicit_mic_continuation_can_listen_once_after_unpause() {
         for listen in [false, true] {
             let (mut worker, session) = connected();
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::Speaker {
+                    available: true,
+                    on: true,
+                }),
+            );
             worker.apply(CLIENT, usage(true));
             let paused = session.snapshot();
             session.continue_budget(&paused, listen);
             // A rejected duplicate must not change the choice made by the first request.
             session.continue_budget(&paused, !listen);
             assert_eq!(flush(&mut worker).await, [Command::ContinueBudget]);
+            session.send(Command::Speaker { on: false });
+            assert_eq!(flush(&mut worker).await, [Command::Speaker { on: false }]);
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::Speaker {
+                    available: true,
+                    on: false,
+                }),
+            );
+            assert!(session.snapshot().budget_paused());
             worker.apply(
                 CLIENT,
                 Output::Event(Event::TokenUsage {

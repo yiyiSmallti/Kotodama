@@ -201,6 +201,13 @@ impl Words {
         self.its.back().is_some_and(|s| !s.done)
     }
 
+    /// Muting discards dictation without ending an utterance or turning
+    /// the page on an answer that is already playing.
+    pub fn drop_mine(&mut self) {
+        self.hearing = false;
+        self.mine = None;
+    }
+
     /// An interruption can arrive after the next user transcript or a
     /// local stop notice. Discard only the model's pending pages.
     pub fn drop_its(&mut self) {

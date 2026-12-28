@@ -75,15 +75,96 @@ fn rule() -> View {
     view().h(px(1.)).bg(RULE)
 }
 
+/// Mount inside the same start prompt in both editors, before its action row.
+/// A normal confirmation never stores permission for a later shortcut.
+pub(crate) fn start_options(ui: Ui, request: Start) -> impl IntoElement {
+    dynamic(move || {
+        let safety = ui.safety.get();
+        let remember = ui.can_remember(request);
+        let navigation =
+            safety.live && safety.early_navigation && (safety.mic || safety.audio_file);
+        let recall = safety.screen && safety.visual_recall;
+        (remember || navigation || recall).then(|| {
+            view().gap_1()
+                .child(navigation.then(|| label(format!("已开启提前导航。{}", crate::session::EARLY_NAVIGATION_NOTICE))))
+                .child(recall.then(|| label(format!("已开启画面回顾。{}", crate::session::VISUAL_RECALL_NOTICE))))
+                .child(remember.then(|| {
+                    let (help, action) = if safety.mic {
+                        ("同意后，本次退出 App 前，点「开始说话」或按全局语音键会直接开麦并录制这块屏幕。键盘呼出不会开麦。", "同意开麦并记住到退出")
+                    } else {
+                        ("同意后，本次退出 App 前，按快捷输入键或开始键盘会话会直接录制这块屏幕，不开麦。", if matches!(request, Start::Send(_)) { "同意并发送，记住到退出" } else { "同意并记住到退出" })
+                    };
+                    view().gap_1()
+                        .child(label(help).text_size(px(12.)))
+                        .child(label("仅限本机 Magpie 演练。画面和文字可能转发到云端，可从菜单栏取消授权。").text_size(px(12.)))
+                        .child(control(action, move || ui.remember_start(request)).accessibility_label(action))
+                }))
+        })
+    })
+}
+
+fn preset_review(ui: Ui, request: Start) -> View {
+    // Only Launch::can_remember presets reach this page. A changed file or
+    // screen on confirmation returns to the full editor disclosure.
+    let safety = ui.safety.get();
+    group()
+        .child(heading(if safety.mic {
+            "开始语音演练"
+        } else {
+            "开始键盘演练"
+        }))
+        .child(label(DRY))
+        .child(
+            safety
+                .target
+                .as_ref()
+                .map(|target| label(format!("开始后会录制{}。", target.label)).text_color(WARN)),
+        )
+        .child(
+            safety
+                .audio_notice()
+                .map(|note| label(note).text_color(WARN)),
+        )
+        .child(crate::settings::start_options(ui, request))
+        .child(rule())
+        .child(
+            row()
+                .flex_wrap()
+                .justify_end()
+                .child(
+                    control("取消", move || ui.settings.cancel_review(ui))
+                        .accessibility_label("取消启动"),
+                )
+                .child(
+                    primary("仅同意这一次", move || ui.start(request, true))
+                        .accessibility_label("仅同意这一次"),
+                ),
+        )
+}
+
+#[derive(Clone, Copy)]
+struct SettingsComposition(Signal<bool>);
+
 fn field(
     title: &'static str,
     value: impl Fn() -> String + 'static,
     change: impl Fn(String) + 'static,
 ) -> nsh_base::Input {
+    let guard = use_context::<SettingsComposition>();
     input()
         .label(title)
         .value(value)
         .on_change(move |v: &str| change(v.to_owned()))
+        .on_composition_change(move |event: &Composition| {
+            if let Some(SettingsComposition(active)) = guard {
+                active.set(event.composing);
+            }
+        })
+        .on_blur(move || {
+            if let Some(SettingsComposition(active)) = guard {
+                active.set(false);
+            }
+        })
         .auto_capitalize(AutoCapitalize::None)
         .auto_correct(false)
         .h(px(34.))
@@ -123,7 +204,68 @@ fn checked_field(
         ))
 }
 
-fn general(f: Form) -> View {
+fn voice_binding(ui: Ui) -> View {
+    let f = ui.settings;
+    let d = f.draft;
+    let issue = move || d.with(|s| s.bindings().voice_issue(ui.prefs.mic_key.get()));
+    let change = move |key| {
+        f.voice_error.set(None);
+        d.update(|s| s.voice_hotkey = key);
+    };
+    view().gap_2()
+        .child(rule())
+        .child(row()
+            .child(label("全局语音"))
+            .child(view().min_w_0().flex_1().child(field(
+                "全局语音快捷键", move || d.with(|s| s.voice_hotkey.clone()), change,
+            ).placeholder("未启用").border_color(move || if issue().is_some() { WARN } else { RULE })
+                .optional_accessibility_description(move || issue().map(Into::into))))
+            .child(control("关闭", move || change(String::new()))
+                .accessibility_label("关闭全局语音快捷键")))
+        .child(voice_choices(f))
+        .child(dynamic(move || {
+            issue().map(String::from).or_else(|| f.voice_error.get())
+                .map(|reason| hint(reason).text_color(WARN)
+                    .accessibility_live_region(|| nsh_core::LiveRegion::Polite))
+        }))
+        .child(hint("按一次唤起语音，首次开麦需确认。会话中按键切麦，等待批准或额度暂停时只显示快捷框。已授权的一键待命可从菜单栏取消。"))
+        .child(when(move || ui.standby_enabled(), move || {
+            control("取消一键待命授权", move || ui.forget_standby())
+        }))
+        .child(hint(move || {
+            let local = ui.prefs.active_mic_key().label();
+            match f.voice_label() {
+                Some(key) => format!("当前全局语音 {key} · 窗口内切麦 {local}"),
+                None => format!("全局语音已关闭 · 窗口内切麦 {local}"),
+            }
+        }))
+}
+
+fn voice_choices(f: Form) -> View {
+    let mut keys = row().flex_wrap().child(hint("常用键"));
+    for (label, binding) in [
+        ("⌃⌥M", "Ctrl+Option+M"),
+        ("⌃⌥V", "Ctrl+Option+V"),
+        ("⌃⇧M", "Ctrl+Shift+M"),
+    ] {
+        keys = keys.child(
+            choice(
+                label,
+                move || f.draft.with(|s| same_key(&s.voice_hotkey, binding)),
+                move || {
+                    f.voice_error.set(None);
+                    f.draft.update(|s| s.voice_hotkey = binding.into());
+                },
+            )
+            .accessibility_label(format!("使用 {binding}"))
+            .disabled(move || f.busy.get()),
+        );
+    }
+    keys
+}
+
+fn general(ui: Ui) -> View {
+    let f = ui.settings;
     let d = f.draft;
     f.read_login();
     let overlay = |name, mode| {
@@ -145,6 +287,7 @@ fn general(f: Form) -> View {
                             move || d.get().hotkey,
                             move |key| {
                                 f.key_error.set(None);
+                                f.voice_error.set(None);
                                 d.update(|s| s.hotkey = key);
                             },
                         ))),
@@ -153,6 +296,7 @@ fn general(f: Form) -> View {
                     Some(e) => hint(e).text_color(WARN),
                     None => hint("例如 Ctrl+Alt+K。留空可关闭快捷键，保存后立即生效。"),
                 }))
+                .child(cfg!(target_os = "macos").then(|| voice_binding(ui)))
                 .child(rule())
                 .child(toggle(
                     "启动时显示输入框",
@@ -240,7 +384,52 @@ fn general(f: Form) -> View {
         )
 }
 
-fn devices(f: Form) -> View {
+fn display_picker(ui: Ui) -> View {
+    let f = ui.settings;
+    let d = f.draft;
+    let option = move |name: String, choice: Option<(usize, nsh_core::desktop::DisplayId)>| {
+        let selected = move || {
+            d.with(|s| s.monitor) == choice.map(|(i, _)| i)
+                && (choice.is_none()
+                    || ui
+                        .screens
+                        .with(|screens| f.monitor_issue(screens))
+                        .is_none())
+        };
+        press(move || {
+            f.monitor_choice.set(choice);
+            d.update(|s| s.monitor = choice.map(|(i, _)| i));
+        })
+        .accessibility_label(name.clone())
+        .selected(selected)
+        .min_h(px(34.))
+        .px(px(10.))
+        .gap_2()
+        .rounded(px(8.))
+        .bg(move || if selected() { FILL } else { BACK })
+        .hover(|s| s.bg(RULE))
+        .child(glyph(
+            icon::SCREEN,
+            move || if selected() { WARM } else { MUTED },
+        ))
+        .child(label(name).flex_1().min_w_0().text_size(px(12.)))
+        .child(hint(move || if selected() { "已选" } else { "选择" }))
+    };
+    view().gap_2()
+        .child(heading("录制的显示器"))
+        .child(option("跟随主屏幕".into(), None))
+        .child(dynamic(move || {
+            ui.screens.with(|screens| screens.options()
+                .map(|(index, target)| option(target.label, Some((index, target.id))))
+                .collect::<Vec<_>>())
+        }))
+        .child(dynamic(move || ui.screens.with(|screens| f.monitor_issue(screens))
+            .map(|reason| hint(reason).text_color(WARN))))
+        .child(hint("每次会话只录制一块屏幕，快捷框跟随它。插拔后编号可能改变，开始前请核对。切换需重启会话。断开目标屏幕或改变真实操作坐标会结束会话。"))
+}
+
+fn devices(ui: Ui) -> View {
+    let f = ui.settings;
     let d = f.draft;
     let source = |name, screen| {
         choice(
@@ -249,7 +438,6 @@ fn devices(f: Form) -> View {
             move || d.update(|s| s.screen = screen),
         )
     };
-    let audio_file = f.audio_file();
     view()
         .gap_3()
         .child(
@@ -263,7 +451,13 @@ fn devices(f: Form) -> View {
                 ))
                 .child(when(
                     move || d.get().screen == Screen::Native,
-                    || hint("默认使用主屏幕，可在配置文件中指定显示器。"),
+                    move || {
+                        if cfg!(target_os = "macos") {
+                            display_picker(ui)
+                        } else {
+                            view().child(hint("默认使用主屏幕，可在配置文件中指定显示器。"))
+                        }
+                    },
                 )),
         )
         .child(heading("声音"))
@@ -275,13 +469,21 @@ fn devices(f: Form) -> View {
                     move || d.get().mic,
                     move |v| d.update(|s| s.mic = v),
                 ))
-                .child(audio_file.then(|| {
-                    hint("配置文件已指定音频文件，优先使用文件，麦克风不会开启。").text_color(WARN)
-                }))
+                .child(when(
+                    move || f.audio_file.get(),
+                    || {
+                        hint("配置文件已指定音频文件，优先使用文件，麦克风不会开启。")
+                            .text_color(WARN)
+                    },
+                ))
                 .child(rule())
                 .child(toggle(
                     "扬声器",
-                    "播放模型的语音。",
+                    if cfg!(target_os = "macos") {
+                        "播放模型语音。直连时，Mac 会朗读语音提问的回答，键入时保持安静。"
+                    } else {
+                        "播放模型的语音。"
+                    },
                     move || d.get().speaker,
                     move |v| d.update(|s| s.speaker = v),
                 ))
@@ -326,10 +528,16 @@ fn control_page(f: Form) -> View {
                 }))
                 .child(choice("真实操作", move || d.get().live, move || {
                     if !d.get().live { f.warning.set(Some(Warning::Live)); }
-                }).disabled(permissions::wayland()))))
+                }).accessibility_label("真实操作").disabled(permissions::wayland()))))
             .child(dynamic(move || if d.get().live {
                 label("模型可以控制电脑，每次开始会话仍需确认。").text_color(WARN)
             } else { hint(DRY) }))
+            .child(when(move || (d.with(|s| s.live) || f.warning.get() == Some(Warning::Live))
+                && d.with(|s| s.early_scroll && s.offers_early_scroll()),
+                || hint(format!("已开启提前滚动。{}", crate::session::EARLY_SCROLL_NOTICE)).text_color(WARN)))
+            .child(when(move || (d.with(|s| s.live) || f.warning.get() == Some(Warning::Live))
+                && d.with(|s| s.early_navigation && s.offers_early_scroll()),
+                || hint(format!("已开启提前导航。{}", crate::session::EARLY_NAVIGATION_NOTICE)).text_color(WARN)))
             .child(warning(f, Warning::Live, "模型能点击、打字、用终端修改文件或关闭程序。窗口保护只能拦截直接操作本 App 的动作。确定开启吗？", "确认开启真实操作")))
         .child(group()
             .child(line("模型使用的鼠标", "独立指针不可用时会改用你的鼠标。", trough()
@@ -352,7 +560,6 @@ fn permission_page(ui: Ui) -> View {
     let access = signal(mac::status());
     let screen_before = access.get_untracked().screen;
     set_interval(Duration::from_secs(1), move || access.set(mac::status()));
-    let audio_file = f.audio_file();
     let mut items = view()
         .gap_3()
         .child(hint("请为 Kotodama 授权，客户端会继承这些权限。"))
@@ -377,7 +584,7 @@ fn permission_page(ui: Ui) -> View {
             Permission::Microphone,
             "麦克风",
             "Microphone",
-            "让模型听到你的声音。",
+            "用于本机听写或将音频发给配置的语音服务。",
         ),
     ] {
         let granted = move || {
@@ -388,10 +595,18 @@ fn permission_page(ui: Ui) -> View {
             }) == Some(true)
         };
         let needed = move || {
+            if ui.blocked.get() && ui.controls.get().running {
+                let active = ui.running_safety.get();
+                return match kind {
+                    Permission::Screen => active.screen,
+                    Permission::Accessibility => ui.mode() == kotodama_app_core::Mode::Live,
+                    Permission::Microphone => active.mic,
+                };
+            }
             f.draft.with(|s| match kind {
                 Permission::Screen => s.screen == Screen::Native,
                 Permission::Accessibility => s.live,
-                Permission::Microphone => s.mic && !audio_file,
+                Permission::Microphone => s.mic && !f.audio_file.get(),
             })
         };
         items = items.child(group()
@@ -525,8 +740,16 @@ fn advanced(ui: Ui) -> View {
 
 pub fn window(ui: Ui) -> View {
     let f = ui.settings;
+    provide_context(SettingsComposition(f.composing));
+    effect(move || {
+        f.page.get();
+        f.composing.set(false);
+    });
     on_key("mod+s", move |_| f.save(ui));
-    on_key("escape", move |_| f.warning.set(None));
+    on_key("escape", move |_| {
+        f.warning.set(None);
+        f.cancel_review(ui);
+    });
     desktop::current_window().on_focus_change(move |focused| {
         if focused && f.page.get() == Page::General {
             f.read_login();
@@ -554,6 +777,7 @@ pub fn window(ui: Ui) -> View {
         let selected = move || f.page.get() == page;
         nav = nav.child(
             press(move || {
+                f.cancel_review(ui);
                 f.warning.set(None);
                 f.page.set(page);
             })
@@ -602,7 +826,11 @@ pub fn window(ui: Ui) -> View {
         .child(dynamic(move || {
             let page = f.page.get();
             let broken = f.broken.get();
-            let content = if let Some((app, reason)) = broken {
+            let content = if f.review_here.get()
+                && let Some(request) = ui.confirm.get()
+            {
+                preset_review(ui, request)
+            } else if let Some((app, reason)) = broken {
                 let mut file = ui.config.get();
                 if app {
                     file.set_file_name("app.toml");
@@ -619,10 +847,10 @@ pub fn window(ui: Ui) -> View {
                     )
             } else {
                 match page {
-                    Page::General => general(f),
+                    Page::General => general(ui),
                     Page::Model => model::page(f),
                     Page::Collaboration => collaboration::page(f),
-                    Page::Devices => devices(f),
+                    Page::Devices => devices(ui),
                     Page::Control => control_page(f),
                     Page::Permissions => permission_page(ui),
                     Page::Advanced => advanced(ui),
@@ -638,10 +866,21 @@ pub fn window(ui: Ui) -> View {
             })
         }))
         .child(when(
-            move || f.dirty() || f.busy.get() || ui.restart_needed.get(),
+            move || f.dirty() || f.busy.get() || ui.restart_needed.get() || offers_start(ui),
             move || footer(ui),
         ));
     view().flex_1().flex_row().bg(BACK).child(nav).child(body)
+}
+
+fn offers_start(ui: Ui) -> bool {
+    cfg!(target_os = "macos")
+        && !ui.settings.review_here.get()
+        && matches!(
+            ui.settings.page.get(),
+            Page::Model | Page::Devices | Page::Permissions
+        )
+        && !ui.controls.get().running
+        && ui.settings.broken.get().is_none()
 }
 
 fn footer(ui: Ui) -> View {
@@ -663,12 +902,57 @@ fn footer(ui: Ui) -> View {
             move || {
                 control("还原", move || {
                     f.draft.set(f.saved.get());
+                    f.monitor_choice.set(None);
                     f.key_error.set(None);
+                    f.voice_error.set(None);
                     f.warning.set(None);
                     f.message.set(None);
                 })
                 .disabled(move || f.busy.get())
             },
         ))
-        .child(primary("保存", move || f.save(ui)).disabled(move || !f.can_save()))
+        .child(when(
+            move || f.dirty(),
+            move || primary("保存", move || f.save(ui)).disabled(move || !f.can_save()),
+        ))
+        .child(when(
+            move || offers_start(ui),
+            move || {
+                let title = computed(move || {
+                    if f.dirty() {
+                        "保存并开始"
+                    } else if ui.confirm.get().is_some() {
+                        "返回确认"
+                    } else if ui.blocked.get() {
+                        "重新检查并开始"
+                    } else if ui.safety.get().voice_entry() == crate::session::VoiceEntry::Speak {
+                        "开始说话"
+                    } else if ui.safety.with(|s| s.audio_file || s.mic) {
+                        "开始会话"
+                    } else {
+                        "开始键盘会话"
+                    }
+                });
+                dynamic(move || {
+                    let shown = title.get();
+                    primary(shown, move || {
+                        if shown != title.get() {
+                            return;
+                        }
+                        if f.dirty() {
+                            f.save_and_open(ui, true);
+                        } else {
+                            f.open_session(ui);
+                        }
+                    })
+                    .accessibility_label(shown)
+                    .disabled(move || {
+                        ui.ending.get()
+                            || f.busy.get()
+                            || f.composing.get()
+                            || f.warning.get().is_some()
+                    })
+                })
+            },
+        ))
 }

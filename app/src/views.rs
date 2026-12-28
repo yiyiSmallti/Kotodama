@@ -1,7 +1,7 @@
 use kotodama_app_core::{Command, Dock, Mode, State, ToolConfirmation};
 use kotodama_proto::ModelSpeed;
 use nsh_base::{ButtonElement, button, input};
-use nsh_core::element::{ImageSrc, desktop};
+use nsh_core::element::ImageSrc;
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
@@ -45,6 +45,9 @@ pub(crate) mod icon {
     pub const GEAR: &str = r#"<path d="M3 5h8M15 5h2M3 15h2M9 15h8"/><circle cx="13" cy="5" r="2"/><circle cx="7" cy="15" r="2"/>"#;
     pub const MIC: &str = r#"<rect x="7.5" y="2.5" width="5" height="9" rx="2.5"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5"/>"#;
     pub const MUTE: &str = r#"<path d="M7.5 7.5V9a2.5 2.5 0 0 0 4 2M12.500 8.500V5a2.500 2.500 0 0 0-4.800-.9M4.500 9.500a5.500 5.500 0 0 0 9 4.200M15.300 11a5.500 5.500 0 0 0 .2-1.500M10 15v2.500M3.500 3l13 14"/>"#;
+    pub const SPEAKER: &str =
+        r#"<path d="M2 7h3l5-4v14l-5-4H2zM13 7a4.5 4.5 0 0 1 0 6M15.5 4.5a8 8 0 0 1 0 11"/>"#;
+    pub const SPEAKER_OFF: &str = r#"<path d="M2 7h3l5-4v14l-5-4H2zM13.5 8l4 4m0-4-4 4"/>"#;
     pub const SEND: &str = r#"<path d="M10 16V4.500M5 9l5-5 5 5"/>"#;
     pub const HAND: &str =
         r#"<rect x="5.500" y="5.500" width="9" height="9" rx="1.500" fill="currentColor"/>"#;
@@ -201,7 +204,7 @@ fn status(ui: Ui) -> View {
                 if ui.ending.get() {
                     "结束中"
                 } else if ui.controls.get().connected {
-                    words::activity(&ui.state.get())
+                    ui.activity()
                 } else {
                     ui.controls.get().status
                 }
@@ -238,6 +241,30 @@ fn unsafe_note(ui: Ui) -> impl IntoElement {
     )
 }
 
+fn handoff_note(ui: Ui) -> impl IntoElement {
+    let message = computed(move || {
+        if !ui.controls.get().connected || ui.ending.get() {
+            return None;
+        }
+        words::guidance(
+            &ui.state.get(),
+            ui.pausing(),
+            ui.offers_pause(),
+            ui.offers_retry(),
+            ui.handoff.get(),
+        )
+    });
+    dynamic(move || {
+        message.get().map(|text| {
+            label(text)
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(tone(MUTED))
+                .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+        })
+    })
+}
+
 fn start_prompt(ui: Ui, editor: Editor) -> impl IntoElement {
     dynamic(move || {
         let request = ui.confirm.get()?;
@@ -247,7 +274,18 @@ fn start_prompt(ui: Ui, editor: Editor) -> impl IntoElement {
         let safety = ui.safety.get();
         Some(
             notice()
-                .child(label("开始之前").font_weight(FontWeight::SEMIBOLD))
+                .gap(px(7.))
+                .child(
+                    row()
+                        .child(label("开始之前").font_weight(FontWeight::SEMIBOLD).flex_1())
+                        .child((cfg!(target_os = "macos") && safety.screen).then(|| {
+                            control("选择显示器", move || {
+                                ui.confirm.set(None);
+                                settings::show(ui, settings::Page::Devices)
+                            })
+                            .px(px(9.))
+                        })),
+                )
                 .child(safety.remote.as_ref().map(|host| {
                     label(format!("文字和会话画面会发送到 {host}。")).text_color(tone(WARN))
                 }))
@@ -256,15 +294,30 @@ fn start_prompt(ui: Ui, editor: Editor) -> impl IntoElement {
                         .audio_notice()
                         .map(|note| label(note).text_color(tone(WARN))),
                 )
+                .child(safety.screen.then(|| {
+                    let screen = safety.target.as_ref().map_or_else(
+                        || "开始后会录制屏幕。".into(),
+                        |target| format!("开始后会录制{}。", target.label),
+                    );
+                    label(screen).text_color(tone(WARN))
+                }))
+                .child(
+                    (safety.speech_prefetch && (safety.mic || safety.audio_file)).then(|| {
+                        label("已开启预取，说完前可能发送画面和部分转写，额外消耗 Token。")
+                            .text_color(tone(WARN))
+                    }),
+                )
                 .child(
                     safety
-                        .screen
-                        .then(|| label("开始后会录制屏幕。").text_color(tone(WARN))),
+                        .live
+                        .then(|| label(safety.control_notice()).text_color(tone(WARN))),
                 )
-                .child(safety.live.then(|| {
-                    label("配置要求真实操作。模型能通过鼠标、键盘和终端控制电脑。")
-                        .text_color(tone(WARN))
-                }))
+                .child(
+                    safety.early_scroll_notice().map(|note| {
+                        label(format!("已开启提前滚动。{note}")).text_color(tone(WARN))
+                    }),
+                )
+                .child(settings::start_options(ui, request))
                 .child(
                     row()
                         .justify_end()
@@ -341,11 +394,65 @@ impl PauseKey {
     }
 }
 
+// A checkpoint becomes a visible, editable draft. It cannot click, type,
+// continue a budget or start the next connection by itself.
+fn keep_task(ui: Ui, editor: Editor) -> impl IntoElement {
+    let draft = ui.draft(editor);
+    when(
+        move || ui.offers_retry() && kotodama_app_core::handoff::capture(&ui.state.get()).is_some(),
+        move || {
+            row()
+                .gap(px(8.))
+                .px(px(6.))
+                .child(
+                    label(move || {
+                        if draft.with(String::is_empty) {
+                            "下次用新画面继续，需核对并发送草稿"
+                        } else {
+                            "先处理未发送的草稿"
+                        }
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .number_of_lines(2)
+                    .text_size(px(12.))
+                    .text_color(tone(MUTED)),
+                )
+                .child(
+                    control("保留进度并结束", move || {
+                        if !ui.can_command() || ui.composing() || !draft.with(String::is_empty) {
+                            return;
+                        }
+                        let shown = ui.state.get();
+                        let now = ui.session.get().snapshot();
+                        let Some(note) = kotodama_app_core::handoff::capture(&now) else {
+                            return;
+                        };
+                        if shown.session_id != now.session_id
+                            || shown.sent != now.sent
+                            || kotodama_app_core::handoff::capture(&shown).as_ref() != Some(&note)
+                        {
+                            return;
+                        }
+                        draft.set(note.into_request());
+                        ui.end();
+                    })
+                    .disabled(move || {
+                        !ui.can_command() || !draft.with(String::is_empty) || ui.composing()
+                    }),
+                )
+        },
+    )
+}
+
 fn field(ui: Ui, editor: Editor, composing: Signal<bool>) -> (nsh_base::Input, Memo<PauseKey>) {
     let draft = ui.draft(editor);
     let muted = tone(MUTED);
     let field = element_ref();
     let focused = signal(false);
+    cleanup(move || {
+        composing.try_set(false);
+    });
     let enter = computed(move || {
         if !can_resume(ui) {
             return PauseKey::Disabled;
@@ -391,7 +498,10 @@ fn field(ui: Ui, editor: Editor, composing: Signal<bool>) -> (nsh_base::Input, M
         .element_ref(&field)
         .label("消息")
         .on_focus(move || focused.set(true))
-        .on_blur(move || focused.set(false))
+        .on_blur(move || {
+            focused.set(false);
+            composing.set(false);
+        })
         .placeholder(move || ui.placeholder(editor))
         .placeholder_color(move || color(muted))
         .multiline(true)
@@ -405,7 +515,12 @@ fn field(ui: Ui, editor: Editor, composing: Signal<bool>) -> (nsh_base::Input, M
                 ui.confirm.set(None);
             }
         })
-        .on_composition_change(move |e: &Composition| composing.set(e.composing))
+        .on_composition_change(move |e: &Composition| {
+            composing.set(e.composing);
+            if e.composing && ui.confirm.get() == Some(Start::Send(editor)) {
+                ui.confirm.set(None);
+            }
+        })
         // Only the focused editor submits. Don't bind Return on the window:
         // Shift+Return, composition and the focused approval button own it.
         .submit_behavior(SubmitBehavior::Submit)
@@ -441,6 +556,7 @@ fn composer(ui: Ui, composing: Signal<bool>) -> impl IntoElement {
                 row()
                     .gap_1()
                     .child(when(move || ui.has_mic(), move || mic(ui)))
+                    .child(speaker(ui))
                     .child(when(
                         move || !ui.controls.get().running && ui.confirm.get().is_none(),
                         move || voice_entry(ui, editor),
@@ -514,7 +630,14 @@ fn voice_entry(ui: Ui, editor: Editor) -> impl IntoElement {
     let entry = computed(move || ui.safety.get().voice_entry());
     dynamic(move || {
         let action = entry.get();
-        let title = action.label();
+        let title = if cfg!(target_os = "macos")
+            && action == VoiceEntry::Model
+            && ui.safety.get().voice == VoiceRoute::Mock
+        {
+            "配置语音"
+        } else {
+            action.label()
+        };
         press(move || ui.voice_entry(editor, action))
             .accessibility_label(title)
             .disabled(move || ui.ending.get() || ui.confirm.get().is_some())
@@ -591,7 +714,7 @@ fn mic(ui: Ui) -> impl IntoElement {
         let (name, path, color) = if paused {
             (resume_voice, icon::MIC, tone(WARM))
         } else if on {
-            ("关闭麦克风并打断本轮", icon::MIC, tone(WARM))
+            ("关闭麦克风", icon::MIC, tone(WARM))
         } else {
             ("打开麦克风", icon::MUTE, tone(MUTED))
         };
@@ -609,6 +732,32 @@ fn mic(ui: Ui) -> impl IntoElement {
         } else {
             tone(PAPER)
         })
+    })
+}
+
+fn speaker(ui: Ui) -> impl IntoElement {
+    let playback = computed(move || {
+        let s = ui.state.get();
+        (ui.controls.get().connected && s.speaker_available).then_some(s.speaker_on)
+    });
+    dynamic(move || {
+        let on = playback.get()?;
+        let (name, path, color) = if on {
+            ("关闭扬声器", icon::SPEAKER, tone(WARM))
+        } else {
+            ("打开扬声器", icon::SPEAKER_OFF, tone(MUTED))
+        };
+        // Send the displayed choice and let the client's receipt update both windows.
+        Some(
+            icon_button(name, path, color, move || ui.speaker(!on))
+                .selected(on)
+                .disabled(move || ui.ending.get())
+                .bg(if on {
+                    tone(WARM).opacity(0.16)
+                } else {
+                    tone(PAPER)
+                }),
+        )
     })
 }
 
@@ -647,6 +796,20 @@ fn usage(ui: Ui) -> impl IntoElement {
                             .text_color(tone(MUTED))
                     }))
                     .child(view().flex_1())
+                    .child(when(
+                        move || ui.controls.get().connected && ui.state.get().speaker_available,
+                        move || {
+                            label(move || {
+                                if ui.state.get().speaker_on {
+                                    "扬声器已开"
+                                } else {
+                                    "扬声器已关"
+                                }
+                            })
+                            .text_size(px(11.))
+                            .text_color(tone(MUTED))
+                        },
+                    ))
                     .child(when(
                         move || {
                             ui.controls.get().connected && !ui.controls.get().paused && ui.has_mic()
@@ -720,7 +883,7 @@ fn options(ui: Ui) -> View {
             .disabled(move || !ui.can_command()),
         );
     }
-    let mut keys = row().flex_wrap().gap_1().child(label("切换语音和键入"));
+    let mut keys = row().flex_wrap().gap_1().child(label("麦克风快捷键"));
     for key in [MicKey::Standard, MicKey::Shift, MicKey::Off] {
         keys = keys.child(
             option_button(
@@ -743,7 +906,7 @@ fn options(ui: Ui) -> View {
                 .into_iter()
                 .find(|&key| ui.prefs.mic_conflict(key))
                 .map(|key| {
-                    label(format!("{} 已用于快捷输入，请选其他组合。", key.label()))
+                    label(format!("{} 已用于全局快捷键，请选其他组合。", key.label()))
                         .text_size(px(12.))
                         .text_color(tone(WARN))
                 })
@@ -897,8 +1060,8 @@ pub fn error(ui: Ui) -> Option<String> {
 
 // A size-to-content popup grows downwards from its anchor. Use the work
 // area's bottom, including on displays whose origin isn't (0, 0).
-fn quick_height(dock: Dock) -> Length {
-    let Some(screen) = desktop::displays().into_iter().find(|s| s.primary) else {
+fn quick_height(dock: Dock, screen: Option<nsh_core::desktop::Display>) -> Length {
+    let Some(screen) = screen else {
         return auto();
     };
     let visible = screen.visible_bounds;
@@ -907,7 +1070,7 @@ fn quick_height(dock: Dock) -> Length {
 }
 
 fn quick_panel(
-    dock: impl Fn() -> Dock + 'static,
+    anchor: impl Fn() -> (Dock, Option<nsh_core::desktop::Display>) + 'static,
     line: View,
     details: impl IntoElement,
     review: impl Fn() + 'static,
@@ -923,7 +1086,10 @@ fn quick_panel(
         .border_1()
         .border_color(WHITE.opacity(0.14))
         .overflow_hidden()
-        .max_h(move || quick_height(dock()))
+        .max_h(move || {
+            let (dock, screen) = anchor();
+            quick_height(dock, screen)
+        })
         .child(line.flex_none())
         .child(
             scroll()
@@ -990,6 +1156,19 @@ fn welcome(ui: Ui) -> impl IntoElement {
                 .px(px(24.0))
                 .rounded_full()
                 .mt(px(14.0))
+            },
+        ))
+        .child(when(
+            move || {
+                cfg!(target_os = "macos")
+                    && !ui.controls.get().running
+                    && ui.safety.get().voice == VoiceRoute::Mock
+                    && ui.confirm.get().is_none()
+            },
+            move || {
+                control("用 Magpie 5.3 Flash 试试语音", move || {
+                    settings::show(ui, settings::Page::Model)
+                })
             },
         ))
 }
@@ -1301,10 +1480,11 @@ fn record_body(
 
 pub fn main(ui: Ui) -> impl IntoElement {
     let page = signal(Page::Talk);
-    let composing = signal(false);
+    let composing = ui.main_composing;
     let controls = view()
         .gap(px(10.0))
         .child(unsafe_note(ui))
+        .child(handoff_note(ui))
         .child(when(
             move || ui.needs_voice_setup(),
             move || setup_running(ui),
@@ -1323,7 +1503,13 @@ pub fn main(ui: Ui) -> impl IntoElement {
         ))
         .child(when(
             move || ui.shortcut_failed.get(),
-            || label("快捷键不可用，可以在设置里换一个").text_color(MUTED),
+            move || {
+                row()
+                    .child(label("有快捷键不可用").text_color(MUTED))
+                    .child(control("检查快捷键", move || {
+                        settings::show(ui, settings::Page::General)
+                    }))
+            },
         ))
         .child(dynamic(move || {
             error(ui).map(|message| {
@@ -1344,7 +1530,8 @@ pub fn main(ui: Ui) -> impl IntoElement {
                         control("查看日志", move || page.set(Page::Logs))
                     })
             })
-        }));
+        }))
+        .child(keep_task(ui, Editor::Main));
     let reviewing = move || {
         let s = ui.state.get();
         !s.tools.is_empty()
@@ -1394,7 +1581,7 @@ mod tests {
     use super::*;
     use kotodama_app_core::{TokenUsage, Usage};
     use nsh_core::desktop::{Display, DisplayId};
-    use nsh_core::element::Root;
+    use nsh_core::element::{Root, desktop};
     use nsh_core::{ApproxTextEngine, Core, MountBatch, MountItem};
 
     fn tool() -> ToolConfirmation {
@@ -1405,6 +1592,58 @@ mod tests {
             root: "workspace".into(),
             timeout_s: 30,
         }
+    }
+
+    #[component]
+    fn ReviewingComposer() -> impl IntoElement {
+        let ui = Ui::fixture();
+        ui.running_safety.replace(crate::session::Safety {
+            mic: true,
+            voice: VoiceRoute::DirectLocal,
+            ..Default::default()
+        });
+        let mut s = State::default();
+        s.session_id = Some("review".into());
+        s.turn = kotodama_app_core::Turn::Replying;
+        s.mic_available = true;
+        s.mic_on = true;
+        s.speaker_available = true;
+        s.tools.push(tool());
+        ui.state.set(s.into());
+        composer(ui, ui.main_composing)
+    }
+
+    #[test]
+    fn local_mic_key_stays_bound_while_reviewing_with_playback_off() {
+        use nsh_core::{EventKind, EventPayload, PayloadValue, ROOT_ID};
+        let mut core = Core::new(ApproxTextEngine, size(px(420.), px(120.)));
+        core.mount_root(&Root::of::<ReviewingComposer>());
+        let initial = core.commit().unwrap();
+        let key = initial
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Keymap(keys) => keys.bindings().iter().find(|key| {
+                    key.in_text && matches!(key.keystroke.to_string().as_str(), "cmd+d" | "ctrl+d")
+                }),
+                _ => None,
+            })
+            .expect("the local mic shortcut should work while typing a correction");
+        assert!(!key.repeat);
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(key.id.into())),
+        ));
+        // The mute shortcut returns focus to the editor. The test session
+        // has no client process and cannot open a real device.
+        assert!(core.commit().unwrap().items.iter().any(|item| matches!(
+            item,
+            MountItem::Command {
+                command: nsh_core::Command::Focus,
+                ..
+            }
+        )));
     }
 
     fn vertical(core: &Core<ApproxTextEngine>, batch: &MountBatch, name: &str) -> (f32, f32) {
@@ -1476,7 +1715,12 @@ mod tests {
     #[component]
     fn Quick() -> impl IntoElement {
         quick_panel(
-            || Dock::Right,
+            || {
+                (
+                    Dock::Right,
+                    desktop::displays().into_iter().find(|s| s.primary),
+                )
+            },
             view().h(px(126.)).label("line"),
             view().h(px(680.)).label("details"),
             || {},

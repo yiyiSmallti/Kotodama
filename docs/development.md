@@ -85,7 +85,32 @@ KOTODAMA_DESKTOP=1 cargo test -p kotodama-client --features native,overlay --tes
 WAV 和重采样、mock 模型；端到端测试会在本机起真实的网关、mock 模型和客户端，覆盖动作链路、
 确认流程、语音打断和录制；外部模型协议用一个假模型服务做了测试；训练导出也有测试。
 
+### 会话控制与暂停草稿
+
+App 用 `--json` 驱动客户端时，每行发送一个完整对象。下表以关闭为例，开启时把 `on` 改为 `true`。用回传事件更新界面，保留未获确认的草稿。终端斜杠命令由客户端解析，不能直接当成 App 的 `say` 内容。
+
+| 终端 | App → 客户端 | 核对结果 |
+|---|---|---|
+| `/mic off`、`/mic on` | `{"type":"listen","on":false}` | `mic` 事件报告 `available` 和实际的 `on`。协商路由后，在没有未完语音时关麦应保留任务和播报 |
+| `/speaker off`、`/speaker on` | `{"type":"speaker","on":false}` | `speaker` 事件报告同样两项。关播报清空播放队列，保留收音、动作和待确认项，重新打开不补播 |
+| `/stop` | `{"type":"stop"}` | 即使两路声音都关闭，也要取消在途和排队的工作 |
+
+开关只控制本会话已有的输入或播放器。未协商路由时，关麦仍会停手。浮层停手或兼容旧网关而触发的关麦停手会发 `island_stop`，单纯设备变化不发。详见[麦克风与播报](realtime-model-protocol.md#麦克风与播报)。
+
+同版本 App、客户端和网关使用带 `receipt` 的 `submit`，收到匹配的 `text_accepted` 后再确认发送。测试[直连任务控制](realtime-model-protocol.md#直连任务控制)时，分别核对键入查进度不丢回执、临时提问后原任务等待继续、停手后不能恢复。
+
+在正式操作模式检查 [TaskNote](realtime-model-protocol.md#暂停任务摘要-tasknote)。只有收到 `paused_task` 且能核对原话、修正和回执时才可保留进度。缺少摘要、尚有审批或动作未结、已有未发送草稿时不能覆盖输入框。“保留进度并结束”应只生成可编辑草稿并结束旧连接，不自动重连、发送、续额或复用批准。
+
 ### 协作功能的隔离测试
+
+从仓库根目录运行以下定向测试。Rust 单元测试覆盖控制口令、动作格式、暂停摘要、临时提问、提前动作、回顾筛选和长任务审查。最后一条使用本机回环、合成音频和演练执行器检查两路开关与停手。
+
+```bash
+cargo test --locked -p kotodama-proto --lib
+cargo test --locked -p kotodama-app-core --lib handoff::
+cargo test --locked -p kotodama-gateway --lib -- cooperation:: aside:: during_speech:: early_nav:: recall:: perception:: continuation:: audio_routes::
+cargo test --locked -p kotodama-client --test live_controls
+```
 
 以下命令从仓库根目录执行。先在 Python 虚拟环境中安装 `model_server` 的开发依赖。测试只使用回环服务、合成音视频和演练客户端，不截取当前桌面，也不操作实际应用。
 
@@ -108,19 +133,56 @@ KOTODAMA_OVERLAY_PREVIEW=/tmp/kotodama-overlay.jpg cargo test --locked -p kotoda
 
 ### 测试 Mac 本机听写
 
-Mac 命令行包和 App 均附带 `kotodama-speech`。从源码调试时，先构建网关，再将听写助手放在网关旁。以下测试需要 macOS 26 及以上、已安装的简体中文听写资源、Tingting 语音和 Python 开发依赖。测试只使用合成音频和临时的本机 Chat Completions 测试服务，不开麦、不播放声音、不下载语言包。
+Mac 命令行包和 App 均附带 `kotodama-speech`。请使用同一构建的网关和语音助手，放在同一目录。以下两项语音测试需要 macOS 26 及以上、已安装的简体中文听写资源、Tingting 语音和上文的 Python 开发依赖。测试使用合成音视频和回环接口，不截屏、不开麦、不播放声音，也不下载语言包。
 
 ```bash
 cargo build --locked -p kotodama-gateway
 packaging/build-speech.sh target/debug/kotodama-speech
 codesign --force --sign - target/debug/kotodama-speech
 target/debug/kotodama-speech --check zh-CN
-python packaging/test_mac_speech.py --gateway target/debug/kotodama-gateway --require-language
-# 同进程换一张合成图，延迟首帧，验证说完前高亮正确按钮且结束后清除
-python packaging/test_mac_speech.py --gateway target/debug/kotodama-gateway --require-preview
+python -B packaging/test_mac_speech.py --gateway target/debug/kotodama-gateway --require-preview
+python -B packaging/test_mac_stream.py --gateway target/debug/kotodama-gateway --require-language
+python -B packaging/test_mac_navigation.py --gateway target/debug/kotodama-gateway
 ```
 
-脚本会检查句中临时字幕、完整转写、只请求一次模型、本机识别停手以及没有向模型上传音频。运行正式包验收时，可将 `--gateway` 指向 `Kotodama.app/Contents/Helpers/kotodama-gateway`。
+- `test_mac_speech.py` 用 `--require-language` 检查临时字幕、最终转写、非静音的朗读数据和本机停手。换成 `--require-preview` 还会换图并延迟首帧和答复，检查高亮续期、清除和朗读中插话。每个问题只请求一次，停手后不再输出音频或追加请求。
+- `test_mac_stream.py` 模拟 GLM-5.3-Flash 的 SSE 回复，先发完整首句，等收到非静音音频后再发后文。检查最终文字、用量、打断后迟到的数据、输出重连后没有旧语音，以及服务明确拒绝流式参数时回退到普通 JSON。
+- `test_mac_navigation.py` 需要已安装的简体中文听写和 Tingting 语音。它用合成页面和合成语音验证打开计算器、切换标签、点击详情和滚动在说完前各发出一次。检查后续问题使用新页面、否定句不下发动作、弹窗消失后按顺序发送两帧、测试验证码留在本机。默认只连接模拟服务。加 `--live` 会将检查通过的合成图文交给本机 Magpie 的 GLM-5.3-Flash，可能由上游计费。两种模式都不操作真实桌面。
+
+两项都检查请求不含音频，不执行桌面动作。脚本使用自定义断句设置，未启用说话时预取。测 App 包时，把 `--gateway` 指向 `Kotodama.app/Contents/Helpers/kotodama-gateway`。
+
+联调 [Mac 提前动作](realtime-model-protocol.md#mac-提前动作)时，分别测试 `speech_prefetch`、`early_scroll` 和 `early_navigation`。预取只发模型请求。两个提前动作开关同时打开时，交换最终转写和动作回执的到达顺序，核对首步只发一次。改口、画面过期、需审批或回执不明时，检查没有重复操作。
+
+验证[画面回顾](realtime-model-protocol.md#画面回顾与隐私)时，用合成弹窗和可检查请求体的测试接口。未启用 `visual_recall`、未明确询问过去画面、历史图不可核验或本机 OCR 检出敏感内容时，请求中都不应有历史图。允许回顾时检查图片顺序为历史图、当前图，回复不得触发动作或标注。不要用真实私人画面做测试。
+
+### 通用浏览长任务
+
+在 Mac 上使用安装了 Pillow、websockets 的开发环境。以下示例在模拟文档里逐站浏览并读出最终凭证，检查动作、回执和实际使用的画面，不接管桌面。每次运行会输出独立目录，`--audit` 可离线复核。
+
+```sh
+python -B packaging/test_mac_journey.py --gateway target/debug/kotodama-gateway --steps 193 --seed 42
+python -B packaging/test_mac_journey.py --audit /path/to/kt-journey-RUN
+```
+
+脚本只发一个初始任务，不发送“继续”。`--steps 132` 覆盖第 64、128 步后的续跑。上例要求实际下发第 193 步，覆盖[滚动审查](realtime-model-protocol.md#直连长任务的滚动审查)。`--steps` 指定模拟点击次数，不能用来推断真实任务的完成率或总步数上限。混合输入、画面循环、进展不足和审批中断由 `continuation::` 单元测试另行覆盖。
+
+成功后，`result.json` 的 `task_ms` 从指令发出算到收到结束事件，排除启动和离线复核。`dispatch_ms` 统计每一步有效模型答复交给网关到模拟客户端收到动作的间隔，包含本机回环传输。用 `--live` 时，`upstream_total_ms` 统计等待模型服务的时间，`non_model_ms` 包括回执、生成模拟画面、等待新帧和网关处理。异常提议保留给网关自行判断，测试程序不会代它重试或修改坐标。只有最后一条有效提议和实际单击、页面目标及成功回执全部匹配才计入步数。
+
+带 `--gateway` 默认走回环模拟服务，省略它只测试脚本自身。仅在允许真实模型费用时加 `--live` 和 `--gateway`。这会把合成图文交给 `127.0.0.1:3425` 上的 `glm/glm-5.3-flash`，可能转发至上游。
+
+### 检查 Mac 音频设备
+
+单元测试覆盖设备重连、录音权限丢失、静音边界和播放回声。协商 `audio_routes` 后，断开输入应丢弃未完的语音段。每个输出断开事件应对应一条 `audio_route_ack`，重连后下一轮仍能出声。
+
+`packaging/test_mac_audio_routes.py` 只依赖 Python 标准库。`--self-test` 使用模拟数据，可跨平台运行。以下命令均不开麦。
+
+```bash
+python3 -B packaging/test_mac_audio_routes.py --self-test
+python3 -B packaging/test_mac_audio_routes.py
+python3 -B packaging/test_mac_audio_routes.py --watch
+```
+
+无参数时只读 CoreAudio 设备数量和默认采样率。用 `--watch` 时可手动切换蓝牙耳机或插拔 USB 设备，对照 `notified` 和 `changed` 查看系统通知与实际变化。**仅 `--check-input` 会打开真实麦克风**，可能触发权限提示或蓝牙模式切换。它报告帧数、均方根电平和 `null_capture`，不保存录音。系统路由正常仍需在客户端另测重连、外放回声和插话。
 
 ## 窗口 App 打包
 

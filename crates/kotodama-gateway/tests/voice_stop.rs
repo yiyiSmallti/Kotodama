@@ -581,6 +581,22 @@ async fn mute_aborts_without_committing_and_reopening_accepts_quiet_speech() {
     mic(&mut client, 6..8, 0).await;
     assert_eq!(next(&mut client, "vad").await["speaking"], false);
     next(&mut model, "speech_end").await;
+    for packet in [
+        audio,
+        MediaPacket::TaggedAudioOut {
+            audio_epoch: 0,
+            chunk: chunk(1, 8000),
+        },
+        MediaPacket::TaggedAudioOut {
+            audio_epoch: 3,
+            chunk: chunk(2, 8000),
+        },
+    ] {
+        model
+            .send(Message::Binary(packet.encode().into()))
+            .await
+            .unwrap();
+    }
     transcript(&mut model, "new request", true).await;
     assert_eq!(
         next(&mut client, "user_transcript").await["text"],

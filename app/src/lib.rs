@@ -3,6 +3,7 @@
 #[cfg(target_os = "macos")]
 mod macos;
 mod permissions;
+mod screens;
 mod session;
 mod settings;
 mod views;
@@ -105,14 +106,15 @@ fn below_island(screen: &Display, dock: Dock) -> Point<Points> {
 fn follow_island(ui: Ui) {
     let window = desktop::current_window();
     let dock = computed(move || ui.state.get().dock);
+    let display = computed(move || ui.quick_display());
     effect(move || {
         let position = dock.get();
-        if let Some(screen) = desktop::displays().iter().find(|s| s.primary) {
-            let at = below_island(screen, position);
+        if let Some(screen) = display.get() {
+            let at = below_island(&screen, position);
             window.set_bounds(WindowFrame {
                 x: Some(at.x),
                 y: Some(at.y),
-                width: Some(quick_width(screen)),
+                width: Some(quick_width(&screen)),
                 ..Default::default()
             });
         }
@@ -121,10 +123,15 @@ fn follow_island(ui: Ui) {
 
 /// The input box, ready to type in.
 fn quick(ui: Ui) {
-    ui.uninvited.set(false);
-    if ui.confirm.get().is_some_and(|c| c.editor() == Editor::Main) {
-        ui.confirm.set(None);
+    if ui.settings.review_here.get() && ui.confirm.get().is_some() {
+        settings::show(ui, settings::Page::Model);
+        return;
     }
+    if ui.confirm.get().is_some_and(|c| c.editor() == Editor::Main) {
+        show_main(ui);
+        return;
+    }
+    ui.uninvited.set(false);
     match ui.popup.get() {
         Some(window) => window.focus(),
         None => open_quick(ui, true),
@@ -134,10 +141,20 @@ fn quick(ui: Ui) {
 // NSH 0.11 on macOS subscribes to Carbon's kEventHotKeyPressed only.
 // Raw key repeats have a separate event. Keep two quick presses distinct.
 fn quick_shortcut(ui: Ui) {
-    if cfg!(target_os = "macos") && !ui.uninvited.get() && ui.popup.with(|w| w.is_some()) {
+    if cfg!(target_os = "macos") && ui.composing() {
+        return;
+    }
+    if ui.confirm.get().is_some() {
+        quick(ui);
+    } else if cfg!(target_os = "macos") && !ui.uninvited.get() && ui.popup.with(|w| w.is_some()) {
         ui.close_quick();
     } else {
+        let invite = !ui.uninvited.get();
         quick(ui);
+        // Never start on login, reopen, an automatic reminder or dismissal.
+        if cfg!(target_os = "macos") && invite && ui.popup.get().is_some() {
+            ui.keyboard_standby();
+        }
     }
 }
 
@@ -244,12 +261,12 @@ fn open_quick(ui: Ui, activate: bool) {
             follow_island(ui);
             views::quick(ui)
         });
-    if let Some(screen) = desktop::displays().iter().find(|s| s.primary) {
+    if let Some(screen) = ui.quick_display() {
         popup = popup
             .display(screen.id)
-            .default_size(size(quick_width(screen), px(50.)))
+            .default_size(size(quick_width(&screen), px(50.)))
             .default_position(WindowPosition::At(below_island(
-                screen,
+                &screen,
                 ui.state.get().dock,
             )));
     }
@@ -272,6 +289,13 @@ struct TrayState {
     confirming: bool,
     resume: bool,
     resume_voice: &'static str,
+    pause: bool,
+    retry_task: bool,
+    can_command: bool,
+    retry_start: bool,
+    standby: bool,
+    typing_key: Option<String>,
+    voice_key: Option<String>,
 }
 
 fn menu(ui: Ui) {
@@ -280,7 +304,7 @@ fn menu(ui: Ui) {
         TrayState {
             controls: ui.controls.get(),
             mode: ui.mode_label(),
-            activity: words::activity(&s),
+            activity: ui.activity(),
             review: s.status() == Status::WaitingForConfirmation,
             mic: ui.has_mic(),
             on: s.mic_on,
@@ -292,6 +316,13 @@ fn menu(ui: Ui) {
             confirming: ui.confirm.get().is_some(),
             resume: views::can_resume(ui),
             resume_voice: words::resume_label(&s, true),
+            pause: ui.offers_pause(),
+            retry_task: ui.offers_retry(),
+            can_command: ui.can_command(),
+            retry_start: ui.can_retry_start(),
+            standby: ui.standby_enabled(),
+            typing_key: ui.settings.typing_label(),
+            voice_key: ui.settings.voice_label(),
         }
     });
     let icon = ImageSrc::svg_markup(
@@ -313,6 +344,13 @@ fn menu(ui: Ui) {
             review,
             resume_voice,
             speaking,
+            pause,
+            retry_task,
+            can_command,
+            retry_start,
+            standby,
+            typing_key,
+            voice_key,
         } = items.get();
         let status = if ending {
             "结束中"
@@ -343,24 +381,50 @@ fn menu(ui: Ui) {
             .disabled(!c.connected || !mic || ending)
             .on_select(move || ui.set_mic(!on))
         };
+        let keyboard = match (review, typing_key) {
+            (true, _) => "查看待确认操作…".to_owned(),
+            (false, Some(key)) => format!("快捷对话…  {key}"),
+            (false, None) => "快捷对话…".to_owned(),
+        };
         entries.extend([
             MenuItem::separator(),
-            MenuItem::new(c.session)
-                .disabled(ending || confirming)
-                .on_select(move || {
-                    if c.running {
-                        ui.end()
-                    } else {
-                        ui.start(session::Start::Session(Editor::Quick), false)
-                    }
-                }),
-            MenuItem::new(if review {
-                "查看待确认操作…"
+            MenuItem::new(if retry_start {
+                "重新开始，保留草稿"
             } else {
-                "快捷对话…"
+                c.session
             })
-            .on_select(move || quick(ui)),
-            MenuItem::new("停手")
+            .disabled(ending || confirming)
+            .on_select(move || {
+                if retry_start {
+                    ui.retry_start()
+                } else if c.running {
+                    ui.end()
+                } else {
+                    ui.start(session::Start::Session(Editor::Quick), false)
+                }
+            }),
+            MenuItem::new(keyboard).on_select(move || quick(ui)),
+        ]);
+        if let Some(key) = voice_key {
+            entries.push(MenuItem::new(format!("全局语音  {key}")).disabled(true));
+        }
+        if standby {
+            entries.push(MenuItem::new("取消一键待命授权").on_select(move || ui.forget_standby()));
+        }
+        if pause || retry_task {
+            let (label, task) = if pause {
+                ("暂停任务，暂时接管", session::QuickCommand::PauseTask)
+            } else {
+                ("继续执行已暂停的任务", session::QuickCommand::RetryTask)
+            };
+            entries.push(
+                MenuItem::new(label)
+                    .disabled(!can_command)
+                    .on_select(move || ui.command(task)),
+            );
+        }
+        entries.extend([
+            MenuItem::new("停手 · 取消本轮")
                 .disabled(!c.connected || ending)
                 .on_select(move || ui.stop()),
             voice,
@@ -412,7 +476,24 @@ pub fn App() -> impl IntoElement {
     });
     menu(ui);
     let prefs = ui.prefs.get();
-    ui.settings.register(ui, prefs.hotkey);
+    ui.settings.register(ui, prefs.hotkey, prefs.voice_hotkey);
+    if cfg!(target_os = "macos") {
+        effect(move || {
+            ui.check_standby_display();
+            let controls = ui.controls.get();
+            if controls.running
+                && !ui.ending.get()
+                && !ui.screens.with(|screens| {
+                    screens.session_matches(&ui.running_safety.get(), controls.connected)
+                })
+            {
+                ui.end();
+                ui.error.set(Some(
+                    "录制的显示器已断开或操作坐标已变化。正在结束会话，请重新核对屏幕。".into(),
+                ));
+            }
+        });
+    }
     ask(ui);
     if prefs.show_input {
         spawn(async move { quick(ui) });

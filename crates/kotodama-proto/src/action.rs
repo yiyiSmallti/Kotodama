@@ -24,6 +24,45 @@ pub enum ScrollDirection {
     Right,
 }
 
+/// The only applications a direct, named macOS navigation request may open.
+/// Display names are never used to resolve a bundle on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacApp {
+    TextEdit,
+    Calculator,
+    Freeform,
+    Preview,
+    Notes,
+    Safari,
+    Finder,
+}
+
+impl MacApp {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TextEdit => "TextEdit",
+            Self::Calculator => "Calculator",
+            Self::Freeform => "Freeform",
+            Self::Preview => "Preview",
+            Self::Notes => "Notes",
+            Self::Safari => "Safari",
+            Self::Finder => "Finder",
+        }
+    }
+}
+
+// Limit strict field validation to this variant. Other actions remain
+// forward-compatible with their existing optional fields.
+fn launch_app<'de, D: serde::Deserializer<'de>>(de: D) -> Result<MacApp, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Launch {
+        app: MacApp,
+    }
+    Ok(Launch::deserialize(de)?.app)
+}
+
 /// A point in stream-frame pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
@@ -96,6 +135,11 @@ pub enum Action {
         combo: String,
         duration_ms: u64,
     },
+    /// Open or activate a built-in macOS app, without documents or arguments.
+    #[serde(deserialize_with = "launch_app")]
+    LaunchApp {
+        app: MacApp,
+    },
     Wait {
         duration_ms: u64,
     },
@@ -114,6 +158,7 @@ impl Action {
             Action::TypeText { .. } => "type_text",
             Action::Key { .. } => "key",
             Action::HoldKey { .. } => "hold_key",
+            Action::LaunchApp { .. } => "launch_app",
             Action::Wait { .. } => "wait",
         }
     }
@@ -205,6 +250,53 @@ mod tests {
             let b: Action = serde_json::from_str(&s).unwrap();
             assert_eq!(a, b, "{s}");
         }
+    }
+
+    #[test]
+    fn launch_app_roundtrips_only_named_apps_without_coordinates() {
+        for (app, wire, name) in [
+            (MacApp::TextEdit, "text_edit", "TextEdit"),
+            (MacApp::Calculator, "calculator", "Calculator"),
+            (MacApp::Freeform, "freeform", "Freeform"),
+            (MacApp::Preview, "preview", "Preview"),
+            (MacApp::Notes, "notes", "Notes"),
+            (MacApp::Safari, "safari", "Safari"),
+            (MacApp::Finder, "finder", "Finder"),
+        ] {
+            let action = Action::LaunchApp { app };
+            let json = serde_json::json!({"type":"launch_app", "app":wire});
+            assert_eq!(app.name(), name);
+            assert_eq!(action.kind(), "launch_app");
+            assert!(action.points().is_empty());
+            assert_eq!(action.map_points(|_| unreachable!()), action);
+            assert_eq!(serde_json::to_value(&action).unwrap(), json);
+            assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
+        }
+    }
+
+    #[test]
+    fn launch_app_rejects_unlisted_apps_and_extra_fields() {
+        for value in [
+            "terminal",
+            "/System/Applications/TextEdit.app",
+            "../Notes.app",
+            "safari --args",
+            "https://example.org",
+        ] {
+            let json = serde_json::json!({"type":"launch_app", "app":value});
+            assert!(serde_json::from_value::<Action>(json).is_err());
+        }
+        for field in ["args", "path", "file", "url", "command", "at"] {
+            let json = serde_json::json!({"type":"launch_app", "app":"safari", (field):"extra"});
+            assert!(serde_json::from_value::<Action>(json).is_err(), "{field}");
+        }
+        assert!(serde_json::from_str::<Action>(
+            r#"{"type":"launch_app","app":"notes","app":"finder"}"#
+        )
+        .is_err());
+        assert!(
+            serde_json::from_str::<Action>(r#"{"type":"wait","duration_ms":1,"extra":0}"#).is_ok()
+        );
     }
 
     #[test]
