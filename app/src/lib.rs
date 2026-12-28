@@ -48,6 +48,11 @@ fn frame(least: (f32, f32)) -> WindowAttributes {
     a
 }
 
+fn show_record(ui: Ui, page: words::Page) {
+    ui.visit(page);
+    show_main(ui);
+}
+
 fn show_main(ui: Ui) {
     let [w, h] = ui.prefs.get().window_size.unwrap_or([480, 680]);
     // open_window focuses an existing window with this id, even if minimized.
@@ -71,7 +76,7 @@ fn quick_width(screen: &Display) -> Points {
     screen.visible_bounds.size.width.min(px(WIDTH))
 }
 
-fn below_island(screen: &Display, dock: Dock) -> Point<Points> {
+fn below_island(screen: &Display, dock: Dock, height: Option<u32>) -> Point<Points> {
     // Match the overlay's 12-point edge inset, but leave the system Dock
     // or taskbar visible. The center anchor is relative to the full screen.
     let width = quick_width(screen);
@@ -93,24 +98,28 @@ fn below_island(screen: &Display, dock: Dock) -> Point<Points> {
         .fold(screen.visible_bounds.origin.y, |y, notch| {
             y.max(notch.origin.y + notch.size.height)
         });
-    // As in overlay: 6 points below the menu, a 24-point bead and an 8-point gap.
+    // The client measures captions and questions with the overlay's fonts.
+    // Legacy clients report the dock only. Keep the editor reachable even
+    // when a very tall approval is shown on a small display.
     let margin = if top > screen.bounds.origin.y {
         6.0
     } else {
         5.0
     };
-    point(x, top + px(margin + 24.0 + 8.0))
+    let clearance = height.unwrap_or(24).max(24) as f32;
+    let limit = (visible.origin.y + visible.size.height - px(162.)).max(top);
+    point(x, (top + px(margin + clearance + 8.)).min(limit))
 }
 
 /// Move the existing popup in place, keeping focus, draft, and automatic height.
 fn follow_island(ui: Ui) {
     let window = desktop::current_window();
-    let dock = computed(move || ui.state.get().dock);
+    let dock = computed(move || ui.state.with(|s| (s.dock, s.island_height)));
     let display = computed(move || ui.quick_display());
     effect(move || {
-        let position = dock.get();
+        let (position, height) = dock.get();
         if let Some(screen) = display.get() {
-            let at = below_island(&screen, position);
+            let at = below_island(&screen, position, height);
             window.set_bounds(WindowFrame {
                 x: Some(at.x),
                 y: Some(at.y),
@@ -268,6 +277,7 @@ fn open_quick(ui: Ui, activate: bool) {
             .default_position(WindowPosition::At(below_island(
                 &screen,
                 ui.state.get().dock,
+                ui.state.get().island_height,
             )));
     }
     ui.popup.replace(open_window(popup));
@@ -277,10 +287,15 @@ fn open_quick(ui: Ui, activate: bool) {
 struct TrayState {
     controls: words::Controls,
     mode: &'static str,
+    capture: Option<&'static str>,
+    setup: String,
     activity: &'static str,
     review: bool,
     mic: bool,
     on: bool,
+    playback: Option<bool>,
+    switch_voice: bool,
+    blocked: bool,
     speaking: bool,
     ending: bool,
     unsafe_all: bool,
@@ -288,6 +303,7 @@ struct TrayState {
     entry: session::VoiceEntry,
     confirming: bool,
     resume: bool,
+    resume_silent: &'static str,
     resume_voice: &'static str,
     pause: bool,
     retry_task: bool,
@@ -301,13 +317,35 @@ struct TrayState {
 fn menu(ui: Ui) {
     let items = computed(move || {
         let s = ui.state.get();
+        let setup = ui.active_setup();
+        let capture = if !ui.controls.get().connected {
+            None
+        } else if s.budget_paused() {
+            Some("已暂停")
+        } else {
+            match (setup.screen, ui.has_mic() && s.mic_on) {
+                (true, true) => Some("录屏 · 收音"),
+                (true, false) => Some("录屏"),
+                (false, true) => Some("收音"),
+                _ => None,
+            }
+        };
         TrayState {
             controls: ui.controls.get(),
             mode: ui.mode_label(),
+            capture,
+            setup: if setup.model.is_empty() {
+                "请检查配置".into()
+            } else {
+                format!("{} · {}", setup.model, setup.source())
+            },
             activity: ui.activity(),
             review: s.status() == Status::WaitingForConfirmation,
             mic: ui.has_mic(),
             on: s.mic_on,
+            playback: (ui.controls.get().connected && s.speaker_available).then_some(s.speaker_on),
+            switch_voice: ui.can_switch_to_voice(),
+            blocked: ui.blocked.get(),
             speaking: s.speaking,
             ending: ui.ending.get(),
             unsafe_all: ui.unsafe_all(),
@@ -315,6 +353,7 @@ fn menu(ui: Ui) {
             entry: ui.safety.get().voice_entry(),
             confirming: ui.confirm.get().is_some(),
             resume: views::can_resume(ui),
+            resume_silent: words::resume_label(&s, false),
             resume_voice: words::resume_label(&s, true),
             pause: ui.offers_pause(),
             retry_task: ui.offers_retry(),
@@ -332,8 +371,13 @@ fn menu(ui: Ui) {
         let TrayState {
             controls: c,
             mode,
+            capture,
+            setup,
             mic,
             on,
+            playback,
+            switch_voice,
+            blocked,
             ending,
             unsafe_all,
             visible,
@@ -342,6 +386,7 @@ fn menu(ui: Ui) {
             resume,
             activity,
             review,
+            resume_silent,
             resume_voice,
             speaking,
             pause,
@@ -360,17 +405,29 @@ fn menu(ui: Ui) {
             c.status
         };
         let mut entries = vec![MenuItem::new(format!("{status} · {mode}")).disabled(true)];
+        entries.push(MenuItem::new(setup).disabled(true));
         if unsafe_all {
             entries.push(MenuItem::new(words::UNSAFE).disabled(true));
         }
-        let voice = if !c.running {
+        let voice = if switch_voice {
+            MenuItem::new("切换到语音…").on_select(move || ui.switch_to_voice())
+        } else if !c.running {
             MenuItem::new(entry.label())
                 .disabled(ending || confirming)
                 .on_select(move || ui.voice_entry(Editor::Quick, entry))
+        } else if !mic {
+            MenuItem::new("声音设置…")
+                .on_select(move || settings::show(ui, settings::Page::Devices))
         } else if c.paused {
             MenuItem::new(resume_voice)
                 .disabled(!resume || !mic)
-                .on_select(move || ui.resume_listening())
+                .on_select(move || {
+                    if views::can_resume(ui)
+                        && words::resume_label(&ui.state.get(), true) == resume_voice
+                    {
+                        ui.resume_listening();
+                    }
+                })
         } else {
             MenuItem::new(if speaking && mic {
                 "麦克风 · 正在收音"
@@ -411,11 +468,31 @@ fn menu(ui: Ui) {
         if standby {
             entries.push(MenuItem::new("取消一键待命授权").on_select(move || ui.forget_standby()));
         }
+        if c.paused {
+            entries.push(
+                MenuItem::new(resume_silent)
+                    .disabled(!resume)
+                    .on_select(move || {
+                        if views::can_resume(ui)
+                            && words::resume_label(&ui.state.get(), false) == resume_silent
+                        {
+                            ui.continue_budget();
+                        }
+                    }),
+            );
+        }
         if pause || retry_task {
             let (label, task) = if pause {
                 ("暂停任务，暂时接管", session::QuickCommand::PauseTask)
             } else {
-                ("继续执行已暂停的任务", session::QuickCommand::RetryTask)
+                (
+                    if blocked {
+                        "重新检查并继续"
+                    } else {
+                        "继续执行已暂停的任务"
+                    },
+                    session::QuickCommand::RetryTask,
+                )
             };
             entries.push(
                 MenuItem::new(label)
@@ -428,8 +505,26 @@ fn menu(ui: Ui) {
                 .disabled(!c.connected || ending)
                 .on_select(move || ui.stop()),
             voice,
+        ]);
+        if let Some(playing) = playback {
+            entries.push(
+                MenuItem::new("扬声器")
+                    .checked(playing)
+                    .disabled(ending)
+                    .on_select(move || ui.speaker(!playing)),
+            );
+        }
+        if c.connected {
+            entries.push(
+                MenuItem::new("清除标注")
+                    .disabled(!can_command)
+                    .on_select(move || ui.command(session::QuickCommand::Clear)),
+            );
+        }
+        entries.extend([
             MenuItem::separator(),
-            MenuItem::new("对话记录…").on_select(move || show_main(ui)),
+            MenuItem::new("对话记录…").on_select(move || show_record(ui, words::Page::Talk)),
+            MenuItem::new("动作记录…").on_select(move || show_record(ui, words::Page::Actions)),
             MenuItem::new("设置…").on_select(move || settings::show(ui, settings::Page::General)),
             // In the menu, because whoever needs it cannot see the settings.
             MenuItem::new("在截图和远程桌面中显示窗口")
@@ -438,7 +533,22 @@ fn menu(ui: Ui) {
             MenuItem::separator(),
             MenuItem::new("退出").on_select(move || ui.quit()),
         ]);
-        desktop::set_tray(tray().icon(icon.clone()).tooltip("Kotodama").menu(entries));
+        // A closed popup should not hide active capture. Only device state
+        // belongs in the menu bar, never a draft, transcript or target name.
+        let tooltip = capture.map_or_else(
+            || "Kotodama".to_owned(),
+            |name| format!("Kotodama · {name}"),
+        );
+        let title = capture
+            .filter(|_| cfg!(target_os = "macos"))
+            .map(nsh_core::desktop::TrayTitleRun::new);
+        desktop::set_tray(
+            tray()
+                .icon(icon.clone())
+                .tooltip(tooltip)
+                .title(title)
+                .menu(entries),
+        );
     });
 }
 
@@ -515,6 +625,110 @@ mod tests {
     use kotodama_app_core::settings::Preferences;
     use nsh_core::desktop::DisplayId;
 
+    #[component]
+    fn RecordingMenu() -> impl IntoElement {
+        let ui = Ui::fixture();
+        ui.running_safety.replace(session::Safety {
+            screen: true,
+            mic: true,
+            ..Default::default()
+        });
+        let mut state = awaiting_review();
+        state.mic_available = true;
+        state.mic_on = true;
+        ui.state.set(state.into());
+        menu(ui);
+        text("录屏")
+    }
+
+    #[component]
+    fn PausedMenu() -> impl IntoElement {
+        let ui = Ui::fixture();
+        ui.running_safety.replace(session::Safety {
+            screen: true,
+            model: "Magpie 5.3 Flash".into(),
+            ..Default::default()
+        });
+        let mut s = State::default();
+        s.session_id = Some("local".into());
+        s.usage = Some(kotodama_app_core::Usage {
+            elapsed_s: 60,
+            budget_s: 60,
+            actions: 2,
+            paused: true,
+        });
+        s.speaker_available = true;
+        s.speaker_on = true;
+        ui.state.set(s.into());
+        ui.draft(Editor::Quick).set("私密文字".into());
+        menu(ui);
+        text("菜单")
+    }
+
+    #[test]
+    fn keyboard_budget_has_a_silent_menu_action_and_playback_is_independent() {
+        use nsh_core::desktop::{DesktopCommand, MenuItem as NativeItem};
+        use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root};
+        let mut core = Core::new(ApproxTextEngine, size(px(400.), px(400.)));
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<PausedMenu>());
+        let initial = core.commit().unwrap();
+        let tray = initial
+            .items
+            .iter()
+            .find_map(|item| {
+                if let MountItem::Command {
+                    command: nsh_core::Command::Desktop(cmd),
+                    ..
+                } = item
+                    && let DesktopCommand::SetTray(Some(tray)) = cmd.as_ref()
+                {
+                    return Some(tray);
+                }
+                None
+            })
+            .expect("the application should provide a menu");
+        let items: Vec<_> = tray
+            .menu
+            .iter()
+            .filter_map(|item| match item {
+                NativeItem::Action(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        let get = |label: &str| {
+            *items
+                .iter()
+                .find(|item| item.label == label)
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        assert!(get("追加额度并继续").enabled);
+        assert!(get("扬声器").enabled);
+        assert_eq!(get("扬声器").checked, Some(true));
+        assert!(!get("清除标注").enabled);
+        assert!(get("动作记录…").enabled);
+        assert!(
+            items
+                .iter()
+                .all(|item| !item.label.contains("打开麦克风") && !item.label.contains("私密"))
+        );
+        assert!(!tray.tooltip.contains("录屏") && !tray.tooltip.contains("收音"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(tray.title.first().unwrap().text, "已暂停");
+        }
+        core.mount_root(&Root::of::<RecordingMenu>());
+        let recording = core.commit().unwrap();
+        assert!(recording.items.iter().any(|item| {
+            matches!(item, MountItem::Command {command: nsh_core::Command::Desktop(cmd),..}
+                if matches!(cmd.as_ref(), DesktopCommand::SetTray(Some(t))
+                    if t.tooltip.contains("录屏 · 收音") && (!cfg!(target_os="macos")
+                    || t.title.first().is_some_and(|run| run.text == "录屏 · 收音"))))
+        }));
+    }
+
     #[cfg(target_os = "macos")]
     #[component]
     fn QuickShortcutProbe() -> impl IntoElement {
@@ -574,19 +788,31 @@ mod tests {
             true,
         );
         assert_eq!(
-            below_island(&screen, Dock::Center),
+            below_island(&screen, Dock::Center, None),
             point(px(530.), px(62.))
         );
         screen
             .cutouts
             .push(bounds(point(px(670.), px(0.)), size(px(100.), px(32.))));
         assert_eq!(
-            below_island(&screen, Dock::Center),
+            below_island(&screen, Dock::Center, None),
             point(px(530.), px(70.))
         );
-        assert_eq!(below_island(&screen, Dock::Left), point(px(72.), px(70.)));
         assert_eq!(
-            below_island(&screen, Dock::Right),
+            below_island(&screen, Dock::Left, None),
+            point(px(72.), px(70.))
+        );
+        for dock in [Dock::Left, Dock::Center, Dock::Right] {
+            let original = below_island(&screen, dock, None);
+            for (height, y) in [(24, 70.), (46, 92.), (48, 94.), (88, 134.), (2000, 738.)] {
+                let at = below_island(&screen, dock, Some(height));
+                assert_eq!(at.x, original.x);
+                assert_eq!(at.y, px(y));
+            }
+        }
+
+        assert_eq!(
+            below_island(&screen, Dock::Right, None),
             point(px(1048.), px(70.))
         );
     }
@@ -600,17 +826,17 @@ mod tests {
             true,
         );
         assert_eq!(
-            below_island(&screen, Dock::Left),
+            below_island(&screen, Dock::Left, None),
             point(px(-988.), px(117.))
         );
         assert_eq!(
-            below_island(&screen, Dock::Right),
+            below_island(&screen, Dock::Right, None),
             point(px(-392.), px(117.))
         );
         for (width, expected) in [(390., -995.), (320., -1000.)] {
             screen.visible_bounds.size.width = px(width);
             for dock in [Dock::Left, Dock::Right, Dock::Center] {
-                assert_eq!(below_island(&screen, dock).x, px(expected));
+                assert_eq!(below_island(&screen, dock, None).x, px(expected));
                 assert!(quick_width(&screen) <= px(width));
             }
         }

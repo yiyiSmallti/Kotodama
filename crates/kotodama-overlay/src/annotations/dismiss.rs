@@ -8,11 +8,19 @@ type Pixel = [i32; 2];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Button {
     key: u64,
+    layout: u64,
     pub at: Pixel,
     size: i32,
 }
 
 impl Button {
+    fn current(self, layer: &Annotations, held: bool) -> bool {
+        layer
+            .items
+            .iter()
+            .any(|i| i.key == self.key && (held || i.layout == self.layout))
+    }
+
     fn contains(self, p: Pixel) -> bool {
         (0..2).all(|i| (self.at[i]..self.at[i] + self.size).contains(&p[i]))
     }
@@ -108,7 +116,11 @@ pub(crate) struct Dismiss {
 impl Dismiss {
     /// Only a down and up on the same visible button remove anything.
     pub fn input(&mut self, layer: &mut Annotations, p: Pixel, down: bool) {
-        let hit = self.shown.filter(|b| b.contains(p));
+        // A move may already be queued before the next hover/layout pass.
+        // Only a press started on the current layout may finish at the old spot.
+        let hit = self
+            .shown
+            .filter(|b| b.contains(p) && b.current(layer, !down && self.armed));
         let armed = std::mem::replace(&mut self.armed, down && hit.is_some());
         if armed && !down {
             if let Some(button) = hit {
@@ -142,10 +154,9 @@ impl Dismiss {
                 clear(*p, 1) && (0..2).all(|i| edge[i] >= size && (0..edge[i]).contains(&p[i]))
             })
             .and_then(|p| {
-                if let Some(b) = self
-                    .shown
-                    .filter(|b| clear(b.at, b.size) && layer.items.iter().any(|i| i.key == b.key))
-                {
+                if let Some(b) = self.shown.filter(|b| {
+                    clear(b.at, b.size) && b.current(layer, self.armed && b.contains(p))
+                }) {
                     let center = b.at.map(|x| x + b.size / 2);
                     if b.contains(p) || near(p, self.from, center, 12.0 * scale) {
                         return Some(b);
@@ -166,6 +177,7 @@ impl Dismiss {
                             });
                             let button = Button {
                                 key: item.key,
+                                layout: item.layout,
                                 at,
                                 size,
                             };
@@ -291,6 +303,66 @@ mod tests {
         assert!(layer.dirty());
         assert_eq!(layer.items.len(), 1);
         assert_eq!(layer.items[0].mark, ordinary);
+    }
+
+    #[test]
+    fn an_unpressed_close_button_follows_the_mark_not_its_old_corridor() {
+        let mut layer = Annotations::default();
+        let mut a = mark(Kind::Point, &[[100, 100]]);
+        a.id = "kt-track:7".into();
+        layer.apply(a.clone(), 0.);
+        let mut d = Dismiss::default();
+        let hover =
+            |d: &mut Dismiss, layer: &Annotations, p| d.update(layer, Some(p), SCREEN, 2., ISLE);
+        assert!(hover(&mut d, &layer, [100, 100]));
+        let old = d.shown.unwrap();
+        a.points[0].x = 400;
+        layer.apply(a.clone(), 0.1);
+        assert!(hover(&mut d, &layer, [100, 100]));
+        assert!(d.shown.is_none());
+        assert!(hover(&mut d, &layer, [400, 100]));
+        let moved = d.shown.unwrap();
+        assert_eq!(moved.at[0], old.at[0] + 300);
+        // A small move still under the cursor must re-anchor the button.
+        a.points[0].x += 10;
+        layer.apply(a.clone(), 0.2);
+        assert!(hover(&mut d, &layer, [400, 100]));
+        let hit = center(d.shown.unwrap());
+        assert_eq!(hit[0], center(moved)[0] + 10);
+        // Input can arrive between receiving the move and redrawing the layer.
+        a.points[0].x = 600;
+        layer.apply(a, 0.3);
+        d.input(&mut layer, hit, true);
+        d.input(&mut layer, hit, false);
+        assert!(!layer.is_empty());
+        assert!(hover(&mut d, &layer, hit));
+        assert!(d.shown.is_none());
+    }
+
+    #[test]
+    fn a_renewal_preserves_the_hover_path_but_a_move_cancels_an_unstarted_close() {
+        let mut layer = Annotations::default();
+        let mut a = mark(Kind::Point, &[[120, 200]]);
+        a.id = "kt-track:8".into();
+        layer.apply(a.clone(), 0.);
+        let mut d = Dismiss::default();
+        d.update(&layer, Some([120, 200]), SCREEN, 1., ISLE);
+        let hit = center(d.shown.unwrap());
+        a.ttl_ms = 500;
+        layer.apply(a.clone(), 0.1);
+        assert!(!d.update(&layer, Some(hit), SCREEN, 1., ISLE));
+        a.points[0].y += 100;
+        layer.apply(a, 0.2);
+        assert!(d.update(&layer, Some(hit), SCREEN, 1., ISLE));
+        assert!(d.shown.is_none());
+        d.input(&mut layer, hit, true);
+        d.input(&mut layer, hit, false);
+        assert!(!layer.is_empty());
+        assert!(d.update(&layer, Some([120, 300]), SCREEN, 1., ISLE));
+        let next = center(d.shown.unwrap());
+        d.input(&mut layer, next, true);
+        d.input(&mut layer, next, false);
+        assert!(layer.is_empty());
     }
 
     #[test]

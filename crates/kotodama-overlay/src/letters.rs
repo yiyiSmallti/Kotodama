@@ -33,9 +33,10 @@ const ABOVE: f32 = 3.0;
 /// Around the buttons of a question, between its text and them, and between the two.
 const EDGE: f32 = 4.0;
 const GAP: f32 = 12.0;
-const APART: f32 = 4.0;
-/// A button's height, the room beside its label, and the label's size.
-const BUTTON: f32 = 22.0;
+const APART: f32 = 6.0;
+/// Keep even a one-glyph choice easy to hit without invisible padding.
+const BUTTON: f32 = 24.0;
+const MIN_BUTTON_WIDTH: f32 = 44.0;
 const BESIDE: f32 = 10.0;
 const LABEL: f32 = 12.0;
 
@@ -204,14 +205,15 @@ impl Letters {
                 }
             }
             Body::Question { text, no, yes } => {
-                let (b_no, w_no, h_b) = self.set(no, LABEL, LINE, 600, 200.0);
-                let (b_yes, w_yes, _) = self.set(yes, LABEL, LINE, 600, 200.0);
-                let (w_no, w_yes) = (w_no + 2.0 * BESIDE, w_yes + 2.0 * BESIDE);
+                let (b_no, text_no, h_b) = self.set(no, LABEL, LINE, 600, 200.0);
+                let (b_yes, text_yes, _) = self.set(yes, LABEL, LINE, 600, 200.0);
+                let [w_no, w_yes] =
+                    [text_no, text_yes].map(|w| (w + 2.0 * BESIDE).max(MIN_BUTTON_WIDTH));
                 let taken = SIDE + GAP + w_no + APART + w_yes + EDGE;
                 let room = (widest - taken).clamp(60.0, WIDEST);
                 let (b, w, h) = self.set(text, SIZE, LINE, 500, room);
-                let inner = h.max(BUTTON);
-                let y = EDGE + (inner - BUTTON) / 2.0;
+                let height = (h + 2.0 * EDGE).max(BUTTON + 6.0);
+                let y = (height - BUTTON) / 2.0;
                 let no = Rect {
                     x: SIDE + w + GAP,
                     y,
@@ -224,27 +226,32 @@ impl Letters {
                     w: w_yes,
                     h: BUTTON,
                 };
-                let label = |r: Rect| [(r.x + BESIDE) * s, (r.y + (BUTTON - h_b) / 2.0) * s];
+                let label = |r: Rect, width: f32| {
+                    [
+                        (r.x + (r.w - width) / 2.0) * s,
+                        (r.y + (BUTTON - h_b) / 2.0) * s,
+                    ]
+                };
                 self.lines = vec![
                     Line {
                         text: b,
                         color: TEXT,
-                        at: [SIDE * s, (EDGE + (inner - h) / 2.0) * s],
+                        at: [SIDE * s, (height - h) / 2.0 * s],
                     },
                     Line {
                         text: b_no,
                         color: TEXT,
-                        at: label(no),
+                        at: label(no, text_no),
                     },
                     Line {
                         text: b_yes,
                         color: ON_YES,
-                        at: label(yes),
+                        at: label(yes, text_yes),
                     },
                 ];
                 Page {
                     w: yes.x + yes.w + EDGE,
-                    h: inner + 2.0 * EDGE,
+                    h: height,
                     no,
                     yes,
                 }
@@ -281,12 +288,9 @@ impl Letters {
 /// A button: a bar with round ends.
 fn pill(b: &mut Bitmap, r: Rect, s: f32, color: [u8; 3], alpha: f32) {
     let (x, y, w, h) = (r.x * s, r.y * s, r.w * s, r.h * s);
-    let radius = h / 2.0;
     for py in y.floor() as u32..((y + h).ceil() as u32).min(b.h) {
         for px in x.floor() as u32..((x + w).ceil() as u32).min(b.w) {
-            let (cx, cy) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
-            let dx = cx - cx.clamp(radius, (w - radius).max(radius));
-            let d = dx.hypot(cy - radius) - radius;
+            let d = r.pill_distance([(px as f32 + 0.5) / s, (py as f32 + 0.5) / s]) * s;
             b.lay(px, py, color, alpha * (0.5 - d).clamp(0.0, 1.0));
         }
     }

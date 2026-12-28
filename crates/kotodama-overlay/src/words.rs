@@ -21,6 +21,8 @@ pub enum Source {
     User,
     Model,
     Notice,
+    /// Only the overlay can offer to resume capture after a local mute.
+    MicHint,
 }
 
 /// Width of a character, measured in Chinese ones.

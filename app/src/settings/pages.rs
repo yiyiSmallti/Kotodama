@@ -13,6 +13,7 @@ use crate::words::{DRY, UNSAFE};
 
 mod collaboration;
 mod model;
+mod picture;
 #[cfg(test)]
 mod tests;
 
@@ -51,24 +52,30 @@ fn line(title: &'static str, help: &'static str, right: impl IntoElement) -> Vie
         .child(right)
 }
 
+fn setting_switch(
+    title: &'static str,
+    checked: impl Fn() -> bool + 'static,
+    set: impl Fn(bool) + 'static,
+) -> nsh_base::SwitchElement {
+    switch()
+        .accessibility_label(title)
+        .checked(checked)
+        .on_change(move |yes: &bool| set(*yes))
+        .track_class(
+            "w-9 h-5 p-0.5 rounded-full bg-neutral-300 dark:bg-neutral-600 checked:bg-[#df8038]",
+        )
+        .thumb_class("w-4 h-4 rounded-full bg-white shadow-sm checked:translate-x-4")
+        .rounded_full()
+        .focus_visible(|s| s.outline(px(2.)).outline_color(WARM))
+}
+
 fn toggle(
     title: &'static str,
     help: &'static str,
     checked: impl Fn() -> bool + 'static,
     set: impl Fn(bool) + 'static,
 ) -> View {
-    line(
-        title,
-        help,
-        switch()
-            .accessibility_label(title)
-            .checked(checked)
-            .on_change(move |yes: &bool| set(*yes))
-            .track_class("w-9 h-5 p-0.5 rounded-full bg-neutral-300 dark:bg-neutral-600 checked:bg-[#df8038]")
-            .thumb_class("w-4 h-4 rounded-full bg-white shadow-sm checked:translate-x-4")
-            .rounded_full()
-            .focus_visible(|s| s.outline(px(2.)).outline_color(WARM)),
-    )
+    line(title, help, setting_switch(title, checked, set))
 }
 
 fn rule() -> View {
@@ -212,13 +219,14 @@ fn voice_binding(ui: Ui) -> View {
         f.voice_error.set(None);
         d.update(|s| s.voice_hotkey = key);
     };
-    view().gap_2()
+    view().gap_2().element_ref(&f.voice_key.block)
         .child(rule())
         .child(row()
             .child(label("全局语音"))
             .child(view().min_w_0().flex_1().child(field(
                 "全局语音快捷键", move || d.with(|s| s.voice_hotkey.clone()), change,
-            ).placeholder("未启用").border_color(move || if issue().is_some() { WARN } else { RULE })
+            ).element_ref(&f.voice_key.control)
+                .placeholder("未启用").border_color(move || if issue().is_some() { WARN } else { RULE })
                 .optional_accessibility_description(move || issue().map(Into::into))))
             .child(control("关闭", move || change(String::new()))
                 .accessibility_label("关闭全局语音快捷键")))
@@ -267,6 +275,7 @@ fn voice_choices(f: Form) -> View {
 fn general(ui: Ui) -> View {
     let f = ui.settings;
     let d = f.draft;
+    let issue = move || d.with(|s| s.bindings().typing_issue());
     f.read_login();
     let overlay = |name, mode| {
         choice(
@@ -281,20 +290,40 @@ fn general(ui: Ui) -> View {
             group()
                 .child(
                     row()
+                        .element_ref(&f.typing_key.block)
                         .child(label("快捷输入"))
-                        .child(view().flex_1().child(field(
-                            "快捷键",
-                            move || d.get().hotkey,
-                            move |key| {
-                                f.key_error.set(None);
-                                f.voice_error.set(None);
-                                d.update(|s| s.hotkey = key);
-                            },
-                        ))),
+                        .child(
+                            view().flex_1().child(
+                                field(
+                                    "快捷键",
+                                    move || d.get().hotkey,
+                                    move |key| {
+                                        f.key_error.set(None);
+                                        f.voice_error.set(None);
+                                        d.update(|s| s.hotkey = key);
+                                    },
+                                )
+                                .element_ref(&f.typing_key.control)
+                                .border_color(move || if issue().is_some() { WARN } else { RULE })
+                                .optional_accessibility_description(move || {
+                                    issue().map(Into::into)
+                                }),
+                            ),
+                        ),
                 )
-                .child(dynamic(move || match f.key_error.get() {
-                    Some(e) => hint(e).text_color(WARN),
-                    None => hint("例如 Ctrl+Alt+K。留空可关闭快捷键，保存后立即生效。"),
+                .child(dynamic(move || {
+                    match issue().map(String::from).or_else(|| f.key_error.get()) {
+                        Some(e) => {
+                            let state = f.typing_label().map_or_else(
+                                || "快捷输入未启用。".to_owned(),
+                                |key| format!("当前快捷输入 {key}。"),
+                            );
+                            hint(format!("{e}{state}"))
+                                .text_color(WARN)
+                                .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+                        }
+                        None => hint("例如 Ctrl+Alt+K。留空可关闭快捷键，保存后立即生效。"),
+                    }
                 }))
                 .child(cfg!(target_os = "macos").then(|| voice_binding(ui)))
                 .child(rule())
@@ -437,18 +466,60 @@ fn devices(ui: Ui) -> View {
             move || d.get().screen == screen,
             move || d.update(|s| s.screen = screen),
         )
+        .accessibility_label(name)
     };
     view()
         .gap_3()
         .child(
             group()
-                .child(line(
-                    "画面来源",
-                    "测试画面不会录制你的桌面。",
-                    trough()
-                        .child(source("测试画面", Screen::Synthetic))
-                        .child(source("真实屏幕", Screen::Native)),
-                ))
+                .child(
+                    view()
+                        .element_ref(&f.screen_choice.block)
+                        .gap_1()
+                        .child(
+                            row()
+                                .child(
+                                    view()
+                                        .gap_1()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(label("画面来源"))
+                                        .child(hint(move || {
+                                            d.with(|s| match s.screen {
+                                                Screen::Synthetic => "测试画面不会录制你的桌面。",
+                                                Screen::Native => "会话开始后将录制所选屏幕。",
+                                            })
+                                        })),
+                                )
+                                .child(
+                                    trough().child(source("测试画面", Screen::Synthetic)).child(
+                                        source("真实屏幕", Screen::Native)
+                                            .element_ref(&f.screen_choice.control),
+                                    ),
+                                ),
+                        )
+                        .child(when(
+                            move || d.with(Draft::needs_real_screen),
+                            move || {
+                                row()
+                                    .child(
+                                        hint("真实操作需要真实屏幕。请切换画面来源或改为演练。")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(WARN)
+                                            .accessibility_live_region(|| {
+                                                nsh_core::LiveRegion::Polite
+                                            }),
+                                    )
+                                    .child(
+                                        control("改为演练", move || {
+                                            d.update(|s| s.live = false)
+                                        })
+                                        .accessibility_label("改为演练"),
+                                    )
+                            },
+                        )),
+                )
                 .child(when(
                     move || d.get().screen == Screen::Native,
                     move || {
@@ -505,8 +576,11 @@ fn warning(f: Form, ask: Warning, message: &'static str, yes: &'static str) -> i
                 row()
                     .child(control("取消", move || f.warning.set(None)))
                     .child(primary(yes, move || {
+                        if f.warning.get() != Some(ask) {
+                            return;
+                        }
                         f.draft.update(|s| match ask {
-                            Warning::Live => s.live = true,
+                            Warning::Live => s.live = s.screen == Screen::Native,
                             Warning::KillSwitch => s.kill_switch = false,
                         });
                         f.warning.set(None);
@@ -518,6 +592,11 @@ fn warning(f: Form, ask: Warning, message: &'static str, yes: &'static str) -> i
 
 fn control_page(f: Form) -> View {
     let d = f.draft;
+    let select_screen = move || {
+        f.warning.set(None);
+        f.page.set(Page::Devices);
+        f.focus(f.screen_choice);
+    };
     view().gap_3()
         .child(permissions::wayland().then(|| label(permissions::WAYLAND).text_color(WARN)))
         .child(group()
@@ -527,16 +606,24 @@ fn control_page(f: Form) -> View {
                     d.update(|s| s.live = false);
                 }))
                 .child(choice("真实操作", move || d.get().live, move || {
-                    if !d.get().live { f.warning.set(Some(Warning::Live)); }
+                    if d.with(|s| s.screen != Screen::Native) {
+                        select_screen();
+                    } else if !d.with(|s| s.live) {
+                        f.warning.set(Some(Warning::Live));
+                    }
                 }).accessibility_label("真实操作").disabled(permissions::wayland()))))
+            .child(when(move || d.with(|s| s.screen != Screen::Native), move || {
+                row().child(hint("真实操作需要真实屏幕。").flex_1().text_color(WARN))
+                    .child(control("选择真实屏幕", select_screen).accessibility_label("选择真实屏幕"))
+            }))
             .child(dynamic(move || if d.get().live {
                 label("模型可以控制电脑，每次开始会话仍需确认。").text_color(WARN)
             } else { hint(DRY) }))
             .child(when(move || (d.with(|s| s.live) || f.warning.get() == Some(Warning::Live))
-                && d.with(|s| s.early_scroll && s.offers_early_scroll()),
+                && d.with(|s| s.early_scroll && s.offers_early_scroll() && !s.has_instructions()),
                 || hint(format!("已开启提前滚动。{}", crate::session::EARLY_SCROLL_NOTICE)).text_color(WARN)))
             .child(when(move || (d.with(|s| s.live) || f.warning.get() == Some(Warning::Live))
-                && d.with(|s| s.early_navigation && s.offers_early_scroll()),
+                && d.with(|s| s.early_navigation && s.offers_early_scroll() && !s.has_instructions()),
                 || hint(format!("已开启提前导航。{}", crate::session::EARLY_NAVIGATION_NOTICE)).text_color(WARN)))
             .child(warning(f, Warning::Live, "模型能点击、打字、用终端修改文件或关闭程序。窗口保护只能拦截直接操作本 App 的动作。确定开启吗？", "确认开启真实操作")))
         .child(group()
@@ -551,6 +638,76 @@ fn control_page(f: Form) -> View {
 }
 
 #[cfg(target_os = "macos")]
+fn permission_guidance(blocked: bool, retry: bool) -> Option<&'static str> {
+    blocked.then_some(if retry {
+        "授权后回到任务，点『重新检查并继续』。若客户端仍缺少权限，请保留进度并重新开始。"
+    } else {
+        "请先允许本次会话需要的项目，再重新开始会话。"
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn relaunch_control(ui: Ui, message: impl Fn() -> &'static str + Copy + 'static) -> View {
+    use crate::session::Editor;
+    let f = ui.settings;
+    let confirm = signal(false);
+    let blocked = move || {
+        f.has_draft_edits()
+            || f.busy.get()
+            || ui.composing()
+            || ui.ending.get()
+            || ui.confirm.get().is_some()
+    };
+    let has_drafts = move || {
+        [Editor::Main, Editor::Quick]
+            .iter()
+            .any(|&editor| ui.draft(editor).with(|s| !s.is_empty()))
+    };
+    view().child(dynamic(move || {
+        if confirm.get() {
+            row()
+                .gap(px(6.))
+                .child(
+                    hint("重启将关闭会话，清空记录和未发送的草稿。")
+                        .text_color(WARN)
+                        .min_w_0()
+                        .flex_1(),
+                )
+                .child(
+                    control("确认重启 App", move || {
+                        if !blocked() {
+                            ui.relaunch();
+                        }
+                    })
+                    .accessibility_label("确认重启 App")
+                    .disabled(blocked),
+                )
+                .child(control("取消", move || confirm.set(false)).accessibility_label("取消重启"))
+        } else {
+            row().child(hint(message).min_w_0().flex_1()).child(
+                control("重启 App", move || {
+                    if blocked() {
+                        return;
+                    }
+                    if ui.controls.get().running
+                        || has_drafts()
+                        || ui
+                            .state
+                            .with(|s| !s.actions.is_empty() || !s.conversation.is_empty())
+                    {
+                        confirm.set(true);
+                    } else {
+                        ui.relaunch();
+                    }
+                })
+                .accessibility_label("重启 App")
+                .disabled(blocked),
+            )
+        }
+    }))
+}
+
+#[cfg(target_os = "macos")]
 fn permission_page(ui: Ui) -> View {
     use kotodama_app_core::Permission;
     use permissions::mac;
@@ -562,11 +719,25 @@ fn permission_page(ui: Ui) -> View {
     set_interval(Duration::from_secs(1), move || access.set(mac::status()));
     let mut items = view()
         .gap_3()
-        .child(hint("请为 Kotodama 授权，客户端会继承这些权限。"))
-        .child(when(
-            move || ui.blocked.get(),
-            || hint("请先允许本次会话需要的项目，再重新开始会话。").text_color(WARN),
-        ));
+        .child(
+            row()
+                .child(
+                    hint("请为 Kotodama 授权，客户端会继承这些权限。")
+                        .min_w_0()
+                        .flex_1(),
+                )
+                .child(when(
+                    move || ui.blocked.get() && ui.controls.get().running,
+                    move || {
+                        control("返回任务", move || crate::show_main(ui))
+                            .accessibility_label("返回任务")
+                    },
+                )),
+        )
+        .child(dynamic(move || {
+            permission_guidance(ui.blocked.get(), ui.offers_retry())
+                .map(|message| hint(message).text_color(WARN))
+        }));
     for (kind, name, pane, help) in [
         (
             Permission::Screen,
@@ -633,24 +804,13 @@ fn permission_page(ui: Ui) -> View {
                 }).accessibility_label(format!("打开{name}设置"))))
             .child(hint(help)));
     }
-    items.child(
-        row()
-            .child(
-                label(move || {
-                    if screen_before == Some(false) && access.get().screen == Some(true) {
-                        "屏幕录制已允许，请重启 App 使权限生效。"
-                    } else {
-                        "更改屏幕录制权限后，可能需要重启 App。"
-                    }
-                })
-                .text_color(MUTED)
-                .flex_1(),
-            )
-            .child(
-                control("重启 App", move || ui.relaunch())
-                    .disabled(move || f.dirty() || f.busy.get()),
-            ),
-    )
+    items.child(relaunch_control(ui, move || {
+        if screen_before == Some(false) && access.get().screen == Some(true) {
+            "屏幕录制已允许，请重启 App 使权限生效。"
+        } else {
+            "更改屏幕录制权限后，可能需要重启 App。"
+        }
+    }))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -687,6 +847,7 @@ fn advanced(ui: Ui) -> View {
     let path = ui.config.get();
     view()
         .gap_3()
+        .child(picture::controls(f.draft))
         .child(
             group()
                 .child(heading("配置文件"))
@@ -699,10 +860,11 @@ fn advanced(ui: Ui) -> View {
                         .child(control("在文件夹中显示", move || {
                             open(f, ui.config.get(), true)
                         }))
-                        .child(control("重新加载", move || f.load(ui, true))),
+                        .child(control("重新加载", move || f.load(ui, true))
+                            .accessibility_label("重新加载配置文件")),
                 )
                 .child(hint(
-                    "帧率、回声抑制等参数可在文件中调整。快捷键和启动选项保存在同目录的 app.toml。",
+                    "自定义帧率、画质和局部截图参数可在配置文件中调整。快捷键和启动选项保存在同目录的 app.toml。",
                 )),
         )
         .child(
@@ -723,7 +885,10 @@ fn advanced(ui: Ui) -> View {
                 })),
         )
         .child(
-            group().child(heading("会话日志")).child(
+            group().child(row()
+                .child(heading("会话日志").flex_1())
+                .child(control("查看日志", move || crate::show_record(ui, crate::words::Page::Logs))))
+            .child(
                 label(move || {
                     let s = ui.state.get();
                     if s.logs.is_empty() {
@@ -738,6 +903,60 @@ fn advanced(ui: Ui) -> View {
         )
 }
 
+fn preset_conflict(f: Form, voice: bool) -> View {
+    let apply = if voice {
+        "填入语音演练"
+    } else {
+        "填入键盘演练"
+    };
+    group()
+        .child(heading("有未保存的设置"))
+        .child(label(if voice {
+            "语音演练会改用本机 Magpie、真实屏幕和自动灵动岛，开启麦克风、扬声器、中文听写和说话打断。"
+        } else {
+            "键盘演练会改用本机 Magpie、真实屏幕和自动灵动岛，关闭麦克风、扬声器和听写，开启说话打断。"
+        }))
+        .child(hint("将替换草稿中对应的设置，并关闭真实操作、预取、提前滚动、提前导航和画面回顾。其他修改保留。填入后不会自动保存或启动。"))
+        .child(row().flex_wrap().justify_end()
+            .child(control("保留当前草稿", move || f.pending_preset.set(None))
+                .accessibility_label("保留当前草稿"))
+            .child(primary(apply, move || f.accept_preset(voice))
+                .accessibility_label(apply).disabled(move || f.busy.get())))
+}
+
+// Keep this above the footer, visible even when the dictation control is
+// scrolled to the bottom of the model page. Never affect a running session.
+fn text_only_mic(f: Form) -> impl IntoElement {
+    let warn = move || !f.audio_file.get() && f.draft.with(|s| s.mic && s.text_only());
+    when(
+        move || {
+            warn()
+                && f.pending_preset.get().is_none()
+                && !f.review_here.get()
+                && f.broken.get().is_none()
+        },
+        move || {
+            row()
+                .child(
+                    hint("当前仅支持文字，下次会话仍会开麦。")
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(WARN)
+                        .accessibility_live_region(|| nsh_core::LiveRegion::Polite),
+                )
+                .child(
+                    control("关闭麦克风", move || {
+                        if warn() && !f.busy.get() {
+                            f.draft.update(|s| s.mic = false);
+                        }
+                    })
+                    .accessibility_label("关闭麦克风")
+                    .disabled(move || f.busy.get()),
+                )
+        },
+    )
+}
+
 pub fn window(ui: Ui) -> View {
     let f = ui.settings;
     provide_context(SettingsComposition(f.composing));
@@ -748,6 +967,7 @@ pub fn window(ui: Ui) -> View {
     on_key("mod+s", move |_| f.save(ui));
     on_key("escape", move |_| {
         f.warning.set(None);
+        f.pending_preset.set(None);
         f.cancel_review(ui);
     });
     desktop::current_window().on_focus_change(move |focused| {
@@ -779,6 +999,7 @@ pub fn window(ui: Ui) -> View {
             press(move || {
                 f.cancel_review(ui);
                 f.warning.set(None);
+                f.pending_preset.set(None);
                 f.page.set(page);
             })
             .accessibility_label(title)
@@ -845,6 +1066,8 @@ pub fn window(ui: Ui) -> View {
                             }))
                             .child(control("重新加载", move || f.load(ui, true))),
                     )
+            } else if let Some(voice) = f.pending_preset.get() {
+                preset_conflict(f, voice)
             } else {
                 match page {
                     Page::General => general(ui),
@@ -858,6 +1081,7 @@ pub fn window(ui: Ui) -> View {
             };
             scroll().flex_1().min_h_0().focusable(true).child(content)
         }))
+        .child(text_only_mic(f))
         .child(dynamic(move || {
             f.message.get().map(|m| {
                 row()
@@ -866,7 +1090,13 @@ pub fn window(ui: Ui) -> View {
             })
         }))
         .child(when(
-            move || f.dirty() || f.busy.get() || ui.restart_needed.get() || offers_start(ui),
+            move || {
+                f.pending_preset.get().is_none()
+                    && (f.has_draft_edits()
+                        || f.busy.get()
+                        || ui.restart_needed.get()
+                        || offers_start(ui))
+            },
             move || footer(ui),
         ));
     view().flex_1().flex_row().bg(BACK).child(nav).child(body)
@@ -890,24 +1120,32 @@ fn footer(ui: Ui) -> View {
         .child(when(
             move || ui.restart_needed.get(),
             move || {
-                row().child(hint("重启会话后生效")).child(
-                    control("重启会话", move || ui.restart())
-                        .disabled(move || ui.ending.get() || f.dirty() || f.busy.get()),
-                )
+                crate::views::restart_control(ui, move || f.dirty() || f.busy.get())
+                    .min_w(px(213.))
+                    .max_w(px(350.))
             },
         ))
         .child(view().flex_1())
         .child(when(
-            move || f.dirty(),
+            move || f.has_draft_edits() && !f.review_here.get(),
             move || {
-                control("还原", move || {
-                    f.draft.set(f.saved.get());
-                    f.monitor_choice.set(None);
-                    f.key_error.set(None);
-                    f.voice_error.set(None);
-                    f.warning.set(None);
-                    f.message.set(None);
-                })
+                control(
+                    move || {
+                        if f.dirty() {
+                            "还原"
+                        } else {
+                            "还原未保存的模型草稿"
+                        }
+                    },
+                    move || {
+                        f.draft.set(f.saved.get());
+                        f.monitor_choice.set(None);
+                        f.key_error.set(None);
+                        f.voice_error.set(None);
+                        f.warning.set(None);
+                        f.message.set(None);
+                    },
+                )
                 .disabled(move || f.busy.get())
             },
         ))

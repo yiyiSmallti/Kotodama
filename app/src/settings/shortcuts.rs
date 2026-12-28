@@ -16,6 +16,24 @@ enum Role {
     Voice,
 }
 
+// Global shortcuts are exclusive on macOS. Compare parsed keys so aliases
+// cannot steal window commands, while e.g. Ctrl+Option+F remains available.
+fn reserved(key: &Shortcut) -> Option<&'static str> {
+    let apple = cfg!(target_os = "macos");
+    if (key.meta, key.ctrl, key.alt) != (apple, !apple, false) {
+        return None;
+    }
+    match (key.shift, key.key) {
+        (false, Key::Char('f')) => Some("与「查找」快捷键冲突，请换一个组合。"),
+        (false, Key::Char('s')) => Some("与「保存」快捷键冲突，请换一个组合。"),
+        (false, Key::Char('q' | 'w')) => Some("与退出或关闭窗口快捷键冲突，请换一个组合。"),
+        (false, Key::Char('a' | 'c' | 'v' | 'x' | 'y' | 'z')) | (true, Key::Char('z')) => {
+            Some("与文本编辑快捷键冲突，请换一个组合。")
+        }
+        _ => None,
+    }
+}
+
 impl Bindings {
     pub(super) fn new(typing: String, voice: String) -> Self {
         Self {
@@ -40,11 +58,25 @@ impl Bindings {
         }
     }
 
+    pub(super) fn typing_issue(&self) -> Option<&'static str> {
+        if self.typing.is_empty() {
+            return None;
+        }
+        match Shortcut::parse(&self.typing, cfg!(target_os = "macos")) {
+            Ok(key) => reserved(&key),
+            Err(_) => Some("无法识别快捷输入组合，请用 + 连接修饰键和按键。"),
+        }
+    }
+
+    pub(super) fn overlap(&self) -> bool {
+        !self.voice.is_empty() && same_key(&self.typing, &self.voice)
+    }
+
     pub(super) fn voice_issue(&self, local: MicKey) -> Option<&'static str> {
         if self.voice.is_empty() {
             return None;
         }
-        if same_key(&self.typing, &self.voice) {
+        if self.overlap() {
             return Some("与快捷输入冲突，请换一个语音组合。");
         }
         if local.conflicts(&self.voice) {
@@ -53,6 +85,9 @@ impl Bindings {
         let Ok(key) = Shortcut::parse(&self.voice, true) else {
             return Some("无法识别这个组合，请用 + 连接修饰键和按键。");
         };
+        if let Some(reason) = reserved(&key) {
+            return Some(reason);
+        }
         // Never intercept ordinary typing, Return, Escape, the input-source
         // switch or the editor's common shortcuts as a global microphone key.
         let command = key.meta || key.ctrl;
@@ -112,8 +147,8 @@ impl Form {
             spawn(async move {
                 // Cold start and explicit reload are independent: a bad
                 // voice entry never prevents typing, and vice versa.
-                let (next, _) = self.acquire(ui, requested, None).await;
-                self.finish_keys(ui, next, true);
+                let (next, _) = self.acquire(ui, &requested, None).await;
+                self.finish_keys(ui, &requested, next, true);
                 self.busy.set(false);
             })
         });
@@ -137,14 +172,19 @@ impl Form {
     pub(super) async fn acquire(
         self,
         ui: Ui,
-        mut next: Bindings,
+        requested: &Bindings,
         before: Option<&Bindings>,
     ) -> (Bindings, bool) {
+        let mut next = requested.clone();
         let old = self.active.get();
         let mut ok = true;
         let issue = next.voice_issue(ui.prefs.mic_key.get());
         if before.is_some_and(|saved| saved.typing == next.typing) {
             next.typing.clone_from(&old.typing);
+        } else if let Some(reason) = next.typing_issue() {
+            self.key_error.set(Some(reason.into()));
+            next.typing.clone_from(&old.typing);
+            ok = false;
         } else {
             self.key_error.set(None);
             if !self.register_key(ui, &next.typing).await {
@@ -157,12 +197,14 @@ impl Form {
                 ok = false;
             }
         }
-        if let Some(reason) = issue.or_else(|| next.voice_issue(ui.prefs.mic_key.get())) {
+        // A disabled legacy binding must not block fixing the other key.
+        // Always check for collisions with a fallback typing registration.
+        if before.is_some_and(|saved| saved.voice == next.voice) && !next.overlap() {
+            next.voice.clone_from(&old.voice);
+        } else if let Some(reason) = issue.or_else(|| next.voice_issue(ui.prefs.mic_key.get())) {
             self.voice_error.set(Some(reason.into()));
             next.voice.clear();
             ok = false;
-        } else if before.is_some_and(|saved| saved.voice == next.voice) {
-            next.voice.clone_from(&old.voice);
         } else {
             self.voice_error.set(None);
             if !self.register_key(ui, &next.voice).await {
@@ -181,7 +223,7 @@ impl Form {
         (next, ok)
     }
 
-    pub(super) fn finish_keys(self, ui: Ui, next: Bindings, ok: bool) {
+    pub(super) fn finish_keys(self, ui: Ui, requested: &Bindings, next: Bindings, ok: bool) {
         let mut active = self.active.get();
         for key in active.finish(next, ok) {
             desktop::unregister_global_shortcut(&key);
@@ -190,9 +232,11 @@ impl Form {
             if self.active.get() != active {
                 ui.forget_standby();
             }
+            // Editing a field clears its inline error. Only the actual
+            // registrations tell us whether a legacy conflict is resolved.
             ui.shortcut_failed.set(
-                (self.key_error.get().is_some() && active.typing.is_empty())
-                    || (self.voice_error.get().is_some() && active.voice.is_empty()),
+                !same_key(&requested.typing, &active.typing)
+                    || !same_key(&requested.voice, &active.voice),
             );
         }
         self.active.set(active);
@@ -205,6 +249,47 @@ mod tests {
 
     fn pair(typing: &str, voice: &str) -> Bindings {
         Bindings::new(typing.into(), voice.into())
+    }
+
+    #[test]
+    fn both_global_roles_respect_window_shortcuts_and_their_aliases() {
+        for (key, command) in [
+            ("mod+f", "查找"),
+            ("CommandOrControl+F", "查找"),
+            ("META+f", "查找"),
+            ("CMD+S", "保存"),
+            ("super+s", "保存"),
+            ("command+w", "关闭"),
+            ("mod+q", "退出"),
+            ("cmd+c", "编辑"),
+            ("shift+cmd+z", "编辑"),
+        ] {
+            assert!(
+                pair(key, "").typing_issue().unwrap().contains(command),
+                "{key}"
+            );
+            assert!(
+                pair("", key)
+                    .voice_issue(MicKey::Standard)
+                    .unwrap()
+                    .contains(command),
+                "{key}"
+            );
+        }
+        for key in [
+            "",
+            "ctrl+option+f",
+            "Ctrl+F",
+            "cmd+shift+f",
+            "option+ctrl+s",
+            "cmd+ctrl+f",
+        ] {
+            assert!(pair(key, "").typing_issue().is_none(), "{key}");
+            assert!(
+                pair("", key).voice_issue(MicKey::Standard).is_none(),
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -275,7 +360,7 @@ mod tests {
 mod events {
     use super::*;
     use crate::session::Editor;
-    use nsh_core::desktop::DesktopCommand;
+    use nsh_core::desktop::{DesktopCommand, Display, DisplayId};
     use nsh_core::element::{Environment, Root};
     use nsh_core::platform::Os;
     use nsh_core::{
@@ -286,7 +371,7 @@ mod events {
     #[component]
     fn Host() -> impl IntoElement {
         let ui = Ui::fixture();
-        std::fs::write(ui.config.get(), "[client]\nmic=true\nlive=true\n[gateway]\nmodel='direct'\napi_model='glm/glm-5.3-flash'\nspeech_language='zh-CN'\nearly_scroll=true\n").unwrap();
+        std::fs::write(ui.config.get(), "[client]\nscreen='native'\nmic=true\nlive=true\n[gateway]\nmodel='direct'\napi_model='glm/glm-5.3-flash'\nspeech_language='zh-CN'\nearly_scroll=true\n").unwrap();
         ui.draft(Editor::Main).set("主草稿".into());
         ui.draft(Editor::Quick).set("快捷草稿".into());
         ui.settings
@@ -372,13 +457,136 @@ mod events {
             .unwrap_or_else(|| panic!("missing {name}"))
     }
 
-    #[test]
-    fn rejected_voice_registration_keeps_the_keyboard_active() {
+    fn core() -> Core<ApproxTextEngine> {
         let mut core = Core::new(ApproxTextEngine, size(px(520.), px(840.)));
         core.set_environment(Environment {
             os: Os::MacOs,
             ..Default::default()
         });
+        let frame = bounds(point(px(0.), px(0.)), size(px(1440.), px(900.)));
+        core.set_displays([Display::new(DisplayId(1), frame, frame, true)].into());
+        core
+    }
+
+    #[component]
+    fn LegacyShortcuts() -> impl IntoElement {
+        const LEGACY: &str = "hotkey='mod+f'\nvoice_hotkey='CMD+S' # old\n";
+        let ui = Ui::fixture();
+        let f = ui.settings;
+        let path = ui.config.get().with_file_name("app.toml");
+        std::fs::write(&path, LEGACY).unwrap();
+        f.load(ui, false);
+        view()
+            .child(
+                crate::views::press(move || {
+                    // Editing the typing field also clears an old collision message.
+                    f.voice_error.set(None);
+                    f.draft.update(|d| d.hotkey = "Ctrl+Option+K".into());
+                    f.save(ui);
+                })
+                .accessibility_label("修正快捷输入"),
+            )
+            .child(
+                crate::views::press(move || {
+                    f.draft
+                        .update(|d| d.voice_hotkey = "Control+Option+M".into());
+                    f.save(ui);
+                })
+                .accessibility_label("修正语音"),
+            )
+            .child(
+                crate::views::press(move || {
+                    std::fs::write(ui.config.get().with_file_name("app.toml"), LEGACY).unwrap();
+                    f.load(ui, true);
+                })
+                .accessibility_label("重新载入冲突组合"),
+            )
+            .child(text(move || {
+                assert!(!ui.controls.get().running && ui.confirm.get().is_none());
+                assert!(!ui.config.get().exists());
+                if f.busy.get() {
+                    return "等待注册".to_owned();
+                }
+                let app = std::fs::read_to_string(&path).unwrap();
+                assert!(app.contains("# old"));
+                let keys = f.active.get();
+                let saved = f.saved.with(Draft::bindings);
+                assert_eq!(keys.role("cmd+f"), None);
+                assert_eq!(keys.role("mod+s"), None);
+                if saved.typing == "mod+f" {
+                    assert_eq!(app, LEGACY);
+                    assert!(f.key_error.get().unwrap().contains("查找"));
+                    assert!(f.voice_error.get().unwrap().contains("保存"));
+                    assert!(keys.voice.is_empty());
+                } else {
+                    assert_eq!(keys.typing, saved.typing);
+                }
+                if keys.voice.is_empty() {
+                    assert!(app.contains("voice_hotkey='CMD+S'"));
+                } else {
+                    assert_eq!(keys.voice, saved.voice);
+                }
+                format!(
+                    "active={}/{} failed={}",
+                    keys.typing,
+                    keys.voice,
+                    ui.shortcut_failed.get()
+                )
+            }))
+    }
+
+    #[test]
+    fn legacy_conflicts_are_not_registered_or_rewritten_and_can_be_fixed_individually() {
+        let mut core = core();
+        core.mount_root(&Root::of::<LegacyShortcuts>());
+        let initial = core.commit().unwrap();
+        assert!(registration(&initial).is_none());
+        let blocked = pump(&mut core, |b| {
+            assert!(registration(b).is_none());
+            has(b, "active=/ failed=true")
+        });
+        assert!(!has(&blocked, "failed=false"));
+        for (name, expected, result) in [
+            (
+                "修正快捷输入",
+                "Ctrl+Option+K",
+                "active=Ctrl+Option+K/ failed=true",
+            ),
+            (
+                "修正语音",
+                "Ctrl+Option+M",
+                "active=Ctrl+Option+K/Control+Option+M failed=false",
+            ),
+        ] {
+            assert!(core.component_event(
+                node(&initial, name),
+                EventKind::Press,
+                &EventPayload::None
+            ));
+            let (id, key) = registration(&pump(&mut core, |b| registration(b).is_some())).unwrap();
+            assert_eq!(key, Shortcut::parse(expected, true).unwrap());
+            event(&mut core, id, Some(true));
+            pump(&mut core, |b| {
+                assert!(registration(b).is_none());
+                has(b, result)
+            });
+        }
+        // On an explicit external reload, keep only the working typing
+        // fallback. An unadvertised previous voice key must not stay armed.
+        assert!(core.component_event(
+            node(&initial, "重新载入冲突组合"),
+            EventKind::Press,
+            &EventPayload::None
+        ));
+        pump(&mut core, |b| {
+            assert!(registration(b).is_none());
+            has(b, "active=Ctrl+Option+K/ failed=true")
+        });
+    }
+
+    #[test]
+    fn rejected_voice_registration_keeps_the_keyboard_active() {
+        let mut core = core();
         core.mount_root(&Root::of::<Host>());
         let initial = core.commit().unwrap();
         let inspect = node(&initial, "检查状态");
@@ -402,11 +610,7 @@ mod events {
     // a model, a native window or any helper executable.
     #[test]
     fn native_registration_dispatches_two_independent_keys_and_respects_ime_and_consent() {
-        let mut core = Core::new(ApproxTextEngine, size(px(520.), px(840.)));
-        core.set_environment(Environment {
-            os: Os::MacOs,
-            ..Default::default()
-        });
+        let mut core = core();
         core.mount_root(&Root::of::<Host>());
         let initial = core.commit().unwrap();
         let input = node(&initial, "消息");

@@ -90,6 +90,10 @@ struct Draft {
     budget_minutes: String,
     budget_tokens: String,
     budget_checkpoints: bool,
+    max_edge: u32,
+    jpeg_quality: u8,
+    fps: f32,
+    idle_fps: f32,
     screen: Screen,
     monitor: Option<usize>,
     mic: bool,
@@ -116,6 +120,11 @@ impl Files {
     }
 
     fn save(&mut self, next: &Draft) -> Result<(), Error> {
+        if next.needs_real_screen() {
+            return Err(Error::Settings(
+                "真实操作需要真实屏幕，请切换画面来源或改为演练",
+            ));
+        }
         let old = self.draft();
         let shared = next.shared_edits(&old)?;
         let app = next.app_edits(&old);
@@ -169,6 +178,10 @@ impl Files {
             budget_minutes: g.budget_minutes.to_string(),
             budget_tokens: g.budget_tokens.to_string(),
             budget_checkpoints: g.budget_checkpoints,
+            max_edge: c.max_edge,
+            jpeg_quality: c.jpeg_quality,
+            fps: c.fps,
+            idle_fps: c.idle_fps,
             screen: c.screen,
             monitor: c.monitor,
             mic: c.mic,
@@ -204,6 +217,19 @@ fn allowance(input: &str, max: u64) -> Option<i64> {
 }
 
 impl Draft {
+    fn needs_real_screen(&self) -> bool {
+        self.live && self.screen != Screen::Native
+    }
+
+    fn text_only(&self) -> bool {
+        matches!(self.connection, Connection::Mock | Connection::Local)
+            || self.connection == Connection::Direct && self.speech_language == "off"
+    }
+
+    fn has_instructions(&self) -> bool {
+        !self.instructions.trim().is_empty()
+    }
+
     fn model(&self) -> &str {
         match self.connection {
             Connection::Mock => "mock",
@@ -273,6 +299,16 @@ impl Draft {
         self.speech_language = "off".into();
     }
 
+    fn with_preset(&self, voice: bool) -> Self {
+        let mut preset = self.clone();
+        if voice {
+            preset.magpie_rehearsal();
+        } else {
+            preset.magpie_keyboard();
+        }
+        preset
+    }
+
     fn minutes(&self) -> Result<i64, Error> {
         allowance(&self.budget_minutes, u64::from(MAX_BUDGET_MINUTES))
             .ok_or(Error::Settings("请输入 0 到 1440 之间的整数分钟"))
@@ -284,7 +320,9 @@ impl Draft {
     }
 
     fn invalid(&self) -> Option<Page> {
-        if self.remote().is_err()
+        if self.needs_real_screen() {
+            Some(Page::Devices)
+        } else if self.remote().is_err()
             || self.connection == Connection::Direct && !valid_api_model(&self.api_model)
         {
             Some(Page::Model)
@@ -331,6 +369,18 @@ impl Draft {
         }
         if self.border != old.border {
             edits.push(("client.look.border", f64::from(self.border).into()));
+        }
+        if self.max_edge != old.max_edge {
+            edits.push(("client.max_edge", i64::from(self.max_edge).into()));
+        }
+        if self.jpeg_quality != old.jpeg_quality {
+            edits.push(("client.jpeg_quality", i64::from(self.jpeg_quality).into()));
+        }
+        if self.fps != old.fps {
+            edits.push(("client.fps", f64::from(self.fps).into()));
+        }
+        if self.idle_fps != old.idle_fps {
+            edits.push(("client.idle_fps", f64::from(self.idle_fps).into()));
         }
         if self.connection != old.connection || self.model() != old.model() {
             self.remote()?;
@@ -439,6 +489,41 @@ impl Draft {
         edits
     }
 
+    // Keep provider input in memory even when it isn't eligible for shared_edits.
+    // An external switch must not make a hidden draft the active destination.
+    fn merge_model_inputs(&mut self, old: &Self, edited: &Self) {
+        let mut direct = false;
+        macro_rules! keep_direct {
+            ($($field:ident),*) => {
+                $(if old.$field != edited.$field {
+                    self.$field.clone_from(&edited.$field);
+                    direct = true;
+                })*
+            };
+        }
+        keep_direct!(
+            api_base,
+            api_model,
+            speech_language,
+            speech_prefetch,
+            early_scroll,
+            early_navigation,
+            visual_recall
+        );
+        let websocket = old.websocket != edited.websocket;
+        if old.connection != edited.connection
+            || direct && [self.connection, edited.connection].contains(&Connection::Direct)
+            || websocket && [self.connection, edited.connection].contains(&Connection::WebSocket)
+        {
+            self.connection = edited.connection;
+        }
+        if websocket
+            || edited.connection == Connection::WebSocket && old.connection != edited.connection
+        {
+            self.websocket.clone_from(&edited.websocket);
+        }
+    }
+
     // Reload brings in external changes without silently discarding pending edits.
     fn merge(&mut self, old: &Self, edited: Self) {
         macro_rules! keep {
@@ -446,20 +531,14 @@ impl Draft {
                 $(if old.$field != edited.$field { self.$field = edited.$field; })*
             };
         }
-        if old.connection != edited.connection
-            || old.model() != edited.model()
-            || edited.connection == Connection::Direct
-                && (old.api_base != edited.api_base
-                    || old.api_model != edited.api_model
-                    || old.speech_language != edited.speech_language)
-        {
-            self.connection = edited.connection;
-            if edited.connection == Connection::WebSocket {
-                self.websocket = edited.websocket;
-            }
+        self.merge_model_inputs(old, &edited);
+        // Each preset is a single choice, including the half that may have
+        // matched the file when the user made that choice.
+        if (old.fps, old.idle_fps) != (edited.fps, edited.idle_fps) {
+            (self.fps, self.idle_fps) = (edited.fps, edited.idle_fps);
         }
-        if edited.connection == Connection::Direct {
-            keep!(api_base, api_model, speech_language);
+        if (old.max_edge, old.jpeg_quality) != (edited.max_edge, edited.jpeg_quality) {
+            (self.max_edge, self.jpeg_quality) = (edited.max_edge, edited.jpeg_quality);
         }
         keep!(
             hotkey,
@@ -469,10 +548,6 @@ impl Draft {
             border,
             glide,
             reduce_motion,
-            speech_prefetch,
-            early_scroll,
-            early_navigation,
-            visual_recall,
             instructions,
             action_speed,
             model_speed,
@@ -506,18 +581,6 @@ impl FieldTarget {
             block: element_ref(),
         }
     }
-
-    fn focus(self) {
-        // The page may still be mounting when save came from another tab.
-        after_answer(move || {
-            self.control.focus();
-            self.block.reveal(
-                RevealOptions::default()
-                    .vertical(ScrollAlignment::Nearest)
-                    .animated(false),
-            );
-        });
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -526,11 +589,13 @@ pub struct Form {
     page: Signal<Page>,
     files: Stored<Option<Files>>,
     audio_file: Signal<bool>,
+    allow_all: Signal<bool>,
     saved: Signal<Draft>,
     draft: Signal<Draft>,
     broken: Signal<Option<(bool, String)>>,
     message: Signal<Option<String>>,
     warning: Signal<Option<Warning>>,
+    pending_preset: Signal<Option<bool>>,
     busy: Signal<bool>,
     login: Signal<Option<bool>>,
     active: Signal<Bindings>,
@@ -538,11 +603,15 @@ pub struct Form {
     pub composing: Signal<bool>,
     pub review_here: Signal<bool>,
     key_error: Signal<Option<String>>,
+    typing_key: FieldTarget,
+    voice_key: FieldTarget,
     model_address: FieldTarget,
     model_name: FieldTarget,
     minutes_input: FieldTarget,
     tokens_input: FieldTarget,
     overlay_choice: FieldTarget,
+    screen_choice: FieldTarget,
+    preset_heading: ElementRef,
     monitor_choice: Signal<Option<(usize, nsh_core::desktop::DisplayId)>>,
 }
 
@@ -553,11 +622,13 @@ impl Form {
             page: signal(Page::General),
             files: stored(None),
             audio_file: signal(false),
+            allow_all: signal(false),
             saved: signal(Draft::default()),
             draft: signal(Draft::default()),
             broken: signal(None),
             message: signal(None),
             warning: signal(None),
+            pending_preset: signal(None),
             busy: signal(false),
             login: signal(None),
             active: signal(Bindings::default()),
@@ -565,13 +636,32 @@ impl Form {
             composing: signal(false),
             review_here: signal(false),
             key_error: signal(None),
+            typing_key: FieldTarget::new(),
+            voice_key: FieldTarget::new(),
             model_address: FieldTarget::new(),
             model_name: FieldTarget::new(),
             minutes_input: FieldTarget::new(),
             tokens_input: FieldTarget::new(),
             overlay_choice: FieldTarget::new(),
+            screen_choice: FieldTarget::new(),
+            preset_heading: element_ref(),
             monitor_choice: signal(None),
         }
+    }
+
+    fn focus(self, target: FieldTarget) {
+        // Switching pages can dispose the originating button before the
+        // destination mounts. Keep the deferred focus with the form.
+        self.owner.run(|| {
+            after_answer(move || {
+                target.control.focus();
+                target.block.reveal(
+                    RevealOptions::default()
+                        .vertical(ScrollAlignment::Nearest)
+                        .animated(false),
+                );
+            });
+        });
     }
 
     fn monitor_issue(self, screens: &Screens) -> Option<&'static str> {
@@ -603,12 +693,47 @@ impl Form {
         })
     }
 
-    pub fn standby_ready(self) -> bool {
+    // Unlike dirty(), include incomplete, inactive provider fields here.
+    // A preview must not reload over an edit that is not eligible for saving.
+    fn has_draft_edits(self) -> bool {
+        self.draft.with(|d| self.saved.with(|saved| d != saved))
+    }
+
+    fn request_preset(self, voice: bool) {
+        if self.audio_file.get() || self.broken.get().is_some() || self.composing.get() {
+            return;
+        }
+        let preset = self.draft.with(|d| d.with_preset(voice));
+        if self.draft.with(|d| *d != preset) {
+            if self.has_draft_edits() {
+                self.pending_preset.set(Some(voice));
+            } else {
+                self.draft.set(preset);
+            }
+        }
+    }
+
+    fn accept_preset(self, voice: bool) {
+        if self.pending_preset.get() != Some(voice) || self.busy.get() {
+            return;
+        }
+        self.pending_preset.set(None);
+        if self.ready() && !self.audio_file.get() {
+            // Only replace the fields owned by the preset, on the current draft.
+            self.draft.update(|d| *d = d.with_preset(voice));
+        }
+    }
+
+    fn ready(self) -> bool {
         !self.busy.get()
-            && !self.dirty()
             && self.broken.get().is_none()
             && self.warning.get().is_none()
+            && self.pending_preset.get().is_none()
             && !self.composing.get()
+    }
+
+    pub fn standby_ready(self) -> bool {
+        self.ready() && !self.dirty()
     }
 
     /// Takes effect at once, and stays if the file can be written.
@@ -627,7 +752,8 @@ impl Form {
     }
 
     fn load(self, ui: Ui, reload: bool) {
-        if self.busy.get() && self.files.with(|f| f.is_some()) || !reload && self.dirty() {
+        if self.busy.get() && self.files.with(|f| f.is_some()) || !reload && self.has_draft_edits()
+        {
             return;
         }
         let files = match Files::load(&ui.config.get()) {
@@ -642,15 +768,23 @@ impl Form {
         let mut next = files.draft();
         self.audio_file
             .set(files.shared.client().audio_file.is_some());
+        self.allow_all.set(files.shared.gateway().unsafe_allow_all);
         let saved = next.clone();
-        next.merge(&self.saved.get(), self.draft.get());
+        let previous = self.saved.get();
+        next.merge(&previous, self.draft.get());
+        let source_conflict =
+            previous.connection != saved.connection && next.connection != saved.connection;
         if next.monitor == saved.monitor {
             self.monitor_choice.set(None);
         }
         let keys = saved.bindings();
         self.broken.set(None);
-        self.message.set(None);
+        self.message
+            .set(source_conflict.then(|| {
+                "文件已切换模型来源。草稿保留了原选择，请在「模型」核对后再保存。".into()
+            }));
         self.warning.set(None);
+        self.pending_preset.set(None);
         self.saved.set(saved);
         self.draft.set(next);
         let visible = files.app.preferences().show_in_capture;
@@ -717,11 +851,7 @@ impl Form {
     }
 
     fn can_save(self) -> bool {
-        self.dirty()
-            && self.broken.get().is_none()
-            && !self.busy.get()
-            && self.warning.get().is_none()
-            && !self.composing.get()
+        self.ready() && self.dirty()
     }
 
     fn draft_for_save(self) -> Option<Draft> {
@@ -739,9 +869,10 @@ impl Form {
             Page::Collaboration if d.minutes().is_err() => self.minutes_input,
             Page::Collaboration => self.tokens_input,
             Page::General => self.overlay_choice,
+            Page::Devices => self.screen_choice,
             _ => return None,
         };
-        target.focus();
+        self.focus(target);
         None
     }
 
@@ -753,11 +884,21 @@ impl Form {
         let Some(d) = self.draft_for_save() else {
             return;
         };
-        if self.saved.with(|s| s.bindings() != d.bindings())
-            && d.bindings().voice_issue(ui.prefs.mic_key.get()).is_some()
-        {
-            // Reject a known collision before asking the OS for either key.
+        // Reject new conflicts before registering either key. Leave disabled
+        // legacy entries untouched when saving an unrelated preference.
+        let old = self.saved.with(Draft::bindings);
+        let requested = d.bindings();
+        if requested.typing != old.typing && requested.typing_issue().is_some() {
             self.page.set(Page::General);
+            self.focus(self.typing_key);
+            return;
+        }
+        if requested != old
+            && (requested.voice != old.voice || requested.overlap())
+            && requested.voice_issue(ui.prefs.mic_key.get()).is_some()
+        {
+            self.page.set(Page::General);
+            self.focus(self.voice_key);
             return;
         }
         let check_monitor = cfg!(target_os = "macos")
@@ -775,11 +916,9 @@ impl Form {
         self.owner.run(|| {
             spawn(async move {
                 let before = self.saved.get();
-                let old = before.bindings();
-                let requested = d.bindings();
                 let change_key = requested != old;
                 let (candidate, registered) = if change_key {
-                    self.acquire(ui, requested, Some(&old)).await
+                    self.acquire(ui, &requested, Some(&old)).await
                 } else {
                     (self.active.get(), true)
                 };
@@ -813,8 +952,11 @@ impl Form {
                     }
                     ok = result.is_ok();
                     if ok && self.draft.with(|current| *current == d) {
-                        // Refresh inactive provider fields and normalize e.g. "005" to "5".
-                        self.draft.set(saved.clone());
+                        // Normalize saved values (e.g. "005" to "5") without
+                        // discarding edits to another provider or writing them.
+                        let mut next = saved.clone();
+                        next.merge_model_inputs(&before, &d);
+                        self.draft.set(next);
                         self.monitor_choice.set(None);
                     }
                     self.saved.set(saved);
@@ -823,7 +965,7 @@ impl Form {
                     self.page.set(Page::General);
                 }
                 if change_key {
-                    self.finish_keys(ui, candidate, ok);
+                    self.finish_keys(ui, &requested, candidate, ok);
                 }
                 self.busy.set(false);
                 if open && ok {
@@ -839,6 +981,11 @@ impl Form {
         }
         if ui.confirm.get().is_some() {
             crate::quick(ui);
+            return;
+        }
+        if self.draft.with(Draft::needs_real_screen) {
+            self.page.set(Page::Devices);
+            self.focus(self.screen_choice);
             return;
         }
         let request = if ui.safety.get().voice_entry() == crate::session::VoiceEntry::Speak {
@@ -873,13 +1020,52 @@ fn same_key(a: &str, b: &str) -> bool {
     a == b || parse(a).is_some_and(|k| Some(k) == parse(b))
 }
 
+/// Welcome-page shortcut. Only stage the choice; normal Save and launch
+/// confirmation remain separate actions in the editor.
+pub(crate) fn preview_preset(ui: Ui, voice: bool) {
+    if !cfg!(target_os = "macos") {
+        show(ui, Page::Model);
+        return;
+    }
+    if ui.confirm.get().is_some() {
+        crate::quick(ui);
+        return;
+    }
+    let f = ui.settings;
+    if f.composing.get() || f.warning.get().is_some() || f.review_here.get() {
+        open_window(ui);
+        return;
+    }
+    f.page.set(Page::Model);
+    f.pending_preset.set(None);
+    f.load(ui, false);
+    f.request_preset(voice);
+    open_window(ui);
+    // An existing settings window can be scrolled well below the presets.
+    if !f.audio_file.get() && f.broken.get().is_none() && f.pending_preset.get().is_none() {
+        after_answer(move || {
+            f.preset_heading.reveal(
+                RevealOptions::default()
+                    .vertical(ScrollAlignment::Nearest)
+                    .animated(false),
+            );
+        });
+    }
+}
+
 pub fn show(ui: Ui, page: Page) {
     let f = ui.settings;
     f.page.set(page);
     f.warning.set(None);
+    f.pending_preset.set(None);
     if !f.review_here.get() {
         f.load(ui, false);
     }
+    open_window(ui);
+}
+
+fn open_window(ui: Ui) {
+    let f = ui.settings;
     desktop::open_window(
         desktop::window()
             .id("settings")
@@ -890,6 +1076,7 @@ pub fn show(ui: Ui, page: Page) {
             .on_open_change(move |_| {
                 f.cancel_review(ui);
                 f.warning.set(None);
+                f.pending_preset.set(None);
                 f.composing.set(false);
             })
             .content(move || pages::window(ui)),
@@ -914,6 +1101,7 @@ mod tests {
         let mut next = old.clone();
         next.show_input = false;
         next.glide = false;
+        next.screen = Screen::Native;
         next.live = true;
         files.save(&next).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -928,6 +1116,29 @@ mod tests {
         assert!(saved.app.preferences().show_in_capture);
         assert!(saved.draft() == next);
         assert!(Safety::from_file(&saved.shared).live);
+    }
+
+    #[test]
+    fn live_test_pattern_is_rejected_before_writing_either_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let mut files = Files::load(&path).unwrap();
+        let mut draft = files.draft();
+        draft.live = true;
+        draft.show_input = !draft.show_input;
+        assert!(draft.invalid() == Some(Page::Devices));
+        assert!(matches!(files.save(&draft), Err(Error::Settings(_))));
+        assert!(!path.exists() && !path.with_file_name("app.toml").exists());
+        draft.screen = Screen::Native;
+        assert!(draft.invalid().is_none());
+        files.save(&draft).unwrap();
+        let original = fs::read(&path).unwrap();
+        draft.screen = Screen::Synthetic;
+        assert!(files.save(&draft).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        draft.live = false;
+        files.save(&draft).unwrap();
+        assert!(Files::load(&path).unwrap().draft() == draft);
     }
 
     #[test]
@@ -1117,6 +1328,53 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             text.replace("budget_checkpoints = true", "budget_checkpoints = false")
         );
+    }
+
+    #[test]
+    fn a_reloaded_source_cannot_promote_private_inputs_into_the_next_save() {
+        for external in ["direct", "wss://example.test/external"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("kotodama.toml");
+            let old = Files::load(&path).unwrap().draft();
+            let mut edited = old.clone();
+            edited.api_base = "https://example.test/private".into();
+            edited.api_model = "private-model".into();
+            edited.speech_language = "en-US".into();
+            edited.speech_prefetch = true;
+            edited.early_scroll = true;
+            edited.early_navigation = true;
+            edited.visual_recall = true;
+            edited.websocket = "wss://example.test/private".into();
+            fs::write(
+                &path,
+                format!("[gateway]\nmodel='{external}'\nbudget_minutes=7\n"),
+            )
+            .unwrap();
+            let mut files = Files::load(&path).unwrap();
+            let mut merged = files.draft();
+            merged.merge(&old, edited.clone());
+            assert!(merged.connection == Connection::Mock);
+            assert_eq!(merged.api_model, edited.api_model);
+            assert_eq!(merged.api_base, edited.api_base);
+            assert_eq!(merged.speech_language, edited.speech_language);
+            assert_eq!(merged.websocket, edited.websocket);
+            assert!(
+                merged.speech_prefetch
+                    && merged.early_scroll
+                    && merged.early_navigation
+                    && merged.visual_recall
+            );
+            assert_eq!(merged.budget_minutes, "7");
+            merged.fps = 4.;
+            files.save(&merged).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("private") && !text.contains("en-US"));
+            assert!(
+                !text.contains("speech_prefetch")
+                    && !text.contains("early_")
+                    && !text.contains("visual_recall")
+            );
+        }
     }
 
     #[test]
@@ -1354,7 +1612,7 @@ mod entry_tests {
     fn magpie_is_a_safe_draft_even_from_live_with_previously_enabled_optimizations() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kotodama.toml");
-        let original = "[client]\nlive=true\nmonitor=2\nspeaker=false\n[gateway]\nbarge_in=false\nspeech_language='off'\nspeech_prefetch=true\nearly_scroll=true\nearly_navigation=true\nvisual_recall=true\n";
+        let original = "[client]\nscreen='native'\nlive=true\nmonitor=2\nspeaker=false\n[gateway]\nbarge_in=false\nspeech_language='off'\nspeech_prefetch=true\nearly_scroll=true\nearly_navigation=true\nvisual_recall=true\n";
         fs::write(&path, original).unwrap();
         let mut files = Files::load(&path).unwrap();
         let mut d = files.draft();
@@ -1451,7 +1709,7 @@ mod entry_tests {
     fn early_scroll_is_independent_and_safety_changes_invalidate_consent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kotodama.toml");
-        let direct = "[client]\nmic=true\nlive=true\n[gateway]\nmodel='direct'\napi_model='route/GLM-5.3-Flash'\nspeech_language='zh-CN'\n# keep\n";
+        let direct = "[client]\nscreen='native'\nmic=true\nlive=true\n[gateway]\nmodel='direct'\napi_model='route/GLM-5.3-Flash'\nspeech_language='zh-CN'\n# keep\n";
         fs::write(&path, direct).unwrap();
         let mut files = Files::load(&path).unwrap();
         let before = files.draft();

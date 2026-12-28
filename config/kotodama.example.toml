@@ -13,7 +13,7 @@
 gateway = "ws://127.0.0.1:7878"  # 客户端连接的网关。窗口 App 会改用本机临时端口
 screen = "native"          # "native" = 真实屏幕，"synthetic" = 测试画面
 # monitor = 0              # 默认使用主屏幕
-live = false               # false = 演练，仍可发送画面和声音。true = 真实操作
+live = false               # false = 演练，仍可发送画面和声音。true = 真实操作，仅限真实屏幕
 mouse = "virtual"          # "virtual" = 独立指针，"real" = 使用你的鼠标
 action_speed = "balanced"  # 鼠标和键盘节奏："deliberate" 慢速、"balanced" 均衡、"fast" 快速
 overlay = "auto"           # 灵动岛和屏幕标注："auto"（可用时显示）、"on"、"off"

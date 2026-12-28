@@ -29,7 +29,7 @@ pub fn handoff(entry: &ActionEntry) -> Option<Handoff> {
 }
 
 pub fn current_handoff(old: &State, now: &State, previous: Option<Handoff>) -> Option<Handoff> {
-    let last = now.actions.back()?;
+    let last = now.actions.iter().skip(now.closed_actions()).next_back()?;
     let kind = handoff(last)?;
     if old.session_id != now.session_id || old.retry != now.retry {
         return None;
@@ -290,13 +290,16 @@ pub struct Row {
     pub mine: bool,
     pub caption: String,
     pub text: String,
+    pub copyable: bool,
 }
 
-fn caption(line: &Line) -> &'static str {
+fn caption(line: &Line, closed: bool) -> &'static str {
     match (line.speaker, line.is_final) {
         (Speaker::User, true) => "你",
+        (Speaker::User, false) if closed => "你 · 转写中断",
         (Speaker::User, false) => "你 · 转写中",
         (Speaker::Model, true) => "模型",
+        (Speaker::Model, false) if closed => "模型 · 回复中断",
         (Speaker::Model, false) => "模型 · 回复中",
     }
 }
@@ -305,7 +308,14 @@ fn caption(line: &Line) -> &'static str {
 /// correction would look like the model had already responded to it.
 pub fn recent(s: &State) -> Vec<Row> {
     let mut rows = Vec::with_capacity(2);
-    for line in s.conversation.iter().rev() {
+    // Don't pair a fresh connection's reply with an old request. After
+    // disconnect the last exchange remains visible, marked as interrupted.
+    let start = if s.session_id.is_some() || s.status() == Status::Starting {
+        s.closed_lines()
+    } else {
+        0
+    };
+    for (i, line) in s.conversation.iter().enumerate().skip(start).rev() {
         let mine = line.speaker == Speaker::User;
         if !mine && !rows.is_empty() {
             continue;
@@ -320,7 +330,8 @@ pub fn recent(s: &State) -> Vec<Row> {
             rows.push(Row {
                 index: usize::from(!mine),
                 mine,
-                caption: caption(line).into(),
+                caption: caption(line, i < s.closed_lines()).into(),
+                copyable: false,
                 text: if clipped {
                     format!("{text}…")
                 } else {
@@ -339,35 +350,44 @@ pub fn recent(s: &State) -> Vec<Row> {
 impl Page {
     pub fn rows(self, s: &State, note: Option<String>) -> Vec<Row> {
         let mut rows = Vec::new();
-        let mut add = |mine, caption, text| {
+        let mut add = |mine, caption, text, copyable| {
             rows.push(Row {
                 index: rows.len(),
                 mine,
                 caption,
                 text,
+                copyable,
             })
         };
         match self {
             Self::Talk => {
-                for line in &s.conversation {
+                for (i, line) in s.conversation.iter().enumerate() {
                     add(
                         line.speaker == Speaker::User,
-                        caption(line).into(),
+                        caption(line, i < s.closed_lines()).into(),
                         line.text.clone(),
+                        line.is_final
+                            && line.speaker == Speaker::Model
+                            && !line.text.trim().is_empty(),
                     );
                 }
             }
             Self::Actions => {
-                for a in &s.actions {
-                    add(false, outcome(a), action(&a.action));
+                for (i, a) in s.actions.iter().enumerate() {
+                    add(
+                        false,
+                        action_caption(a, i < s.closed_actions()),
+                        action(&a.action),
+                        false,
+                    );
                 }
             }
             Self::Logs => {
                 for line in &s.logs {
-                    add(false, String::new(), line.clone());
+                    add(false, String::new(), line.clone(), false);
                 }
                 if let Some(message) = note {
-                    add(false, "应用".into(), message);
+                    add(false, "应用".into(), message, false);
                 }
             }
         }
@@ -462,6 +482,13 @@ pub fn action(action: &Action) -> String {
     }
 }
 
+fn action_caption(entry: &ActionEntry, closed: bool) -> String {
+    if closed && entry.status.is_none() {
+        return "连接已结束 · 结果未知，请核对画面后再操作".into();
+    }
+    outcome(entry)
+}
+
 pub fn outcome(entry: &ActionEntry) -> String {
     match handoff(entry) {
         Some(Handoff::Yielded) => return "临时接管 · 已让出目标，跳过这一步".into(),
@@ -470,7 +497,10 @@ pub fn outcome(entry: &ActionEntry) -> String {
     }
     let result = match entry.status {
         None => "等待结果",
-        Some(ActionStatus::Done) => "完成",
+        Some(ActionStatus::Done) => match entry.mode {
+            Mode::DryRun => "已演练，未实际操作",
+            Mode::Live => "已执行",
+        },
         Some(ActionStatus::Failed) => "失败",
         Some(ActionStatus::Cancelled) => "已取消",
         Some(ActionStatus::Blocked) => "已拦截",
@@ -494,6 +524,64 @@ pub fn details(tool: &ToolConfirmation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_history_distinguishes_missing_results_from_live_previews() {
+        for (speaker, live, interrupted, complete) in [
+            (Speaker::User, "你 · 转写中", "你 · 转写中断", "你"),
+            (Speaker::Model, "模型 · 回复中", "模型 · 回复中断", "模型"),
+        ] {
+            let mut line = Line {
+                speaker,
+                text: "片段".into(),
+                is_final: false,
+            };
+            assert_eq!(caption(&line, false), live);
+            assert_eq!(caption(&line, true), interrupted);
+            line.is_final = true;
+            assert_eq!(caption(&line, true), complete);
+        }
+        let mut entry = ActionEntry {
+            action_id: "test".into(),
+            action: Action::Wait { duration_ms: 1 },
+            mode: Mode::Live,
+            status: None,
+            error: None,
+        };
+        assert_eq!(action_caption(&entry, false), "等待结果");
+        assert!(action_caption(&entry, true).contains("结果未知"));
+        entry.status = Some(ActionStatus::Done);
+        assert_eq!(action_caption(&entry, true), "已执行");
+    }
+
+    #[test]
+    fn mixed_action_history_and_outcome_use_each_actions_original_mode() {
+        let mut s = State::default();
+        for mode in [Mode::Live, Mode::DryRun] {
+            s.actions.push_back(ActionEntry {
+                action_id: "same-id".into(),
+                action: Action::Key {
+                    combo: "tab".into(),
+                    repeat: 1,
+                },
+                mode,
+                status: Some(ActionStatus::Done),
+                error: None,
+            });
+        }
+        let captions = ["已执行", "已演练，未实际操作"];
+        for current in [Mode::DryRun, Mode::Live] {
+            s.mode = current;
+            let rows = Page::Actions.rows(&s, None);
+            assert_eq!(rows.len(), 2);
+            for (i, expected) in captions.into_iter().enumerate() {
+                let entry = &s.actions[i];
+                assert_eq!(outcome(entry), expected);
+                assert_eq!(action_caption(entry, true), expected);
+                assert_eq!(rows[i].caption, expected);
+            }
+        }
+    }
 
     #[test]
     fn recent_shows_partial_then_final_and_never_pairs_a_correction_with_an_old_answer() {
@@ -692,6 +780,7 @@ mod tests {
         state.actions.push_back(ActionEntry {
             action_id: "launch".into(),
             action: launch,
+            mode: Mode::DryRun,
             status: Some(ActionStatus::Done),
             error: None,
         });
@@ -705,6 +794,7 @@ mod tests {
     fn action_and_its_outcome_are_words() {
         let entry = ActionEntry {
             action_id: "3".into(),
+            mode: Mode::Live,
             action: Action::Click {
                 at: Some(Point::new(34, 56)),
                 button: MouseButton::Right,
@@ -747,6 +837,7 @@ mod handoff_tests {
         let mut a = ActionEntry {
             action_id: "first".into(),
             action: Action::Wait { duration_ms: 1 },
+            mode: Mode::Live,
             status: Some(ActionStatus::Stale),
             error: Some("user input at action target; recheck fresh frame".into()),
         };

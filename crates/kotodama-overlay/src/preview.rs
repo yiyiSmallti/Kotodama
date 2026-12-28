@@ -17,7 +17,7 @@ const SCALE: f32 = 2.0;
 fn render_stop_sequence() {
     const WIDTH: u32 = 1080;
     const ROW: u32 = 136;
-    let mut scene = Scene::new(Look::default());
+    let mut scene = Scene::with_density(Look::default(), SCALE);
     let mut world = World {
         size: [WIDTH as f32 / SCALE, ROW as f32 / SCALE],
         top: 14.0,
@@ -83,7 +83,7 @@ fn render_stop_sequence() {
         assert!(shot.clickable);
         assert_eq!(i.stop.is_some(), matches!(row, 0..=2 | 4));
         letters.paint(&mut words, None);
-        let at = scene.page_at(&world).map(|v| (v * SCALE).round() as i32);
+        let at = scene.page_pixels(&world);
         paint::isle(
             &mut sheet,
             SCALE,
@@ -130,10 +130,13 @@ fn render_stop_sequence() {
 
 #[test]
 fn render_fixture() {
-    let mut scene = Scene::new(Look {
-        calm: true,
-        ..Look::default()
-    });
+    let mut scene = Scene::with_density(
+        Look {
+            calm: true,
+            ..Look::default()
+        },
+        SCALE,
+    );
     scene.tell(Msg::Mic(true));
     // Leave this enabled across the three frames. Only the spoken caption
     // should change colour, never the notes, approval or pause notice.
@@ -258,7 +261,7 @@ fn render_fixture() {
             composite(&sheet, at);
         }
         assert!(letters.paint(&mut words, None));
-        let at = scene.page_at(&world).map(|v| (v * SCALE).round() as i32);
+        let at = scene.page_pixels(&world);
         paint::isle(
             &mut sheet,
             SCALE,
