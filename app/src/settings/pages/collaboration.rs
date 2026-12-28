@@ -33,6 +33,22 @@ fn instructions(d: Signal<Draft>) -> View {
         .child(hint(
             "每次会话都会把这些指令发给模型。回车换行，留空关闭。请勿填写密码或密钥。",
         ))
+        .child(when(
+            move || {
+                d.with(|s| {
+                    s.has_instructions()
+                        && s.offers_visual_recall()
+                        && (s.visual_recall
+                            || s.offers_early_scroll()
+                                && (s.speech_prefetch || s.early_scroll || s.early_navigation))
+                })
+            },
+            || {
+                hint("常驻指令会暂停画面回顾、预取、提前滚动和提前导航。清空并保存可解除这一限制。")
+                    .text_color(WARN)
+                    .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+            },
+        ))
 }
 
 fn pace(d: Signal<Draft>) -> View {

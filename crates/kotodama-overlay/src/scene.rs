@@ -25,6 +25,7 @@ const LINE: [u8; 3] = [196, 206, 220];
 const THIN: f32 = 0.3;
 /// Size of the island when it has nothing to say.
 pub const BEAD: [f32; 2] = [48.0, 24.0];
+const ISLE_RADIUS: f32 = 13.0;
 /// Room left of the words for the orb.
 const SIDE: f32 = 23.0;
 /// A separate control, independent of the current caption and microphone.
@@ -138,6 +139,14 @@ pub struct Rect {
     pub h: f32,
 }
 impl Rect {
+    /// The native input pad is rectangular. Exclude its transparent corners.
+    fn contains_island(&self, [x, y]: [f32; 2]) -> bool {
+        let r = ISLE_RADIUS.min(self.h / 2.0).min(self.w / 2.0);
+        let dx = (x - self.x - self.w / 2.0).abs() - (self.w / 2.0 - r);
+        let dy = (y - self.y - self.h / 2.0).abs() - (self.h / 2.0 - r);
+        dx.max(0.0).hypot(dy.max(0.0)) <= r
+    }
+
     /// Signed distance to a horizontal pill. Shared by rasterization and
     /// hit testing so the transparent corners cannot trigger a stop.
     pub(crate) fn pill_distance(&self, [x, y]: [f32; 2]) -> f32 {
@@ -354,6 +363,7 @@ struct Now {
 
 pub struct Scene {
     look: Look,
+    density: f32,
     pub(crate) annotations: Annotations,
     dock: Dock,
     gesture: Option<Gesture>,
@@ -414,8 +424,13 @@ fn between(k: f32) -> [u8; 3] {
 
 impl Scene {
     pub fn new(look: Look) -> Self {
+        Self::with_density(look, 1.0)
+    }
+
+    pub(crate) fn with_density(look: Look, density: f32) -> Self {
         Self {
             look,
+            density,
             annotations: Annotations::default(),
             dock: Dock::Center,
             gesture: None,
@@ -509,7 +524,9 @@ impl Scene {
             // A late speech start would discard the model's pending captions.
             Msg::Hearing(on) => {
                 if self.listening && self.hearing != on {
-                    if !on {
+                    if on {
+                        self.annotations.reset_dismissals();
+                    } else {
                         self.told = Some(now);
                     }
                     self.hearing = on;
@@ -528,7 +545,10 @@ impl Scene {
                 self.hushed = false;
                 self.words.its(&text, done);
             }
-            Msg::Sent => self.told = Some(now),
+            Msg::Sent => {
+                self.annotations.reset_dismissals();
+                self.told = Some(now);
+            }
             Msg::Working(on) => {
                 // The worker drains a cancelled queue asynchronously. A late
                 // idle notification must not start another between-actions timer.
@@ -663,22 +683,31 @@ impl Scene {
         [i.x + aside, i.y + (i.h - self.page.h) / 2.0]
     }
 
+    /// The text bitmap is composited at a whole device pixel, even when the
+    /// island is centred on a half point. Hit testing must use the same origin.
+    pub(crate) fn page_pixels(&self, world: &World) -> [i32; 2] {
+        self.page_at(world)
+            .map(|v| (v * self.density).round() as i32)
+    }
+
     /// The button under `p`: `Some(true)` for yes.
     pub fn button(&self, p: [f32; 2], world: &World) -> Option<bool> {
         if self.questions.is_empty()
+            || self.now - self.asked < SETTLE
             || !self.open
             || !matches!(self.body, Body::Question { .. })
             || self.bead.words < 0.5
+            || !self.isle(world).contains_island(p)
         {
             return None;
         }
-        let at = self.page_at(world);
-        let p = [p[0] - at[0], p[1] - at[1]];
-        // The buttons are small; right beside them counts, too.
-        if self.page.yes.near(p, [3.0, 6.0]) {
-            Some(true)
-        } else {
-            self.page.no.near(p, [3.0, 6.0]).then_some(false)
+        let at = self.page_pixels(world);
+        let p = [0, 1].map(|i| (p[i] * self.density - at[i] as f32) / self.density);
+        let hit = |r: Rect| r.w > 0.0 && r.h > 0.0 && r.pill_distance(p) <= 0.0;
+        match (hit(self.page.no), hit(self.page.yes)) {
+            (true, false) => Some(false),
+            (false, true) => Some(true),
+            _ => None,
         }
     }
 
@@ -690,13 +719,10 @@ impl Scene {
     /// Snapshot the action under the pointer. An approval must already be
     /// settled at mouse-down, and still be the same question on release.
     fn target(&self, p: [f32; 2], world: &World) -> Option<Reply> {
-        if self.budget_paused || !self.isle(world).near(p, [0.0; 2]) {
+        if self.budget_paused || !self.isle(world).contains_island(p) {
             return None;
         }
         if let Some(q) = self.questions.front() {
-            if self.now - self.asked < SETTLE {
-                return None;
-            }
             return Some(Reply::Answer {
                 id: q.id.clone(),
                 yes: self.button(p, world)?,
@@ -712,17 +738,34 @@ impl Scene {
             }
             return (!self.hushed && r.pill_distance(p) <= 0.0).then_some(Reply::Stop);
         }
-        // Do not turn a press during expansion into a microphone toggle.
+        // Only a deliberate local mute can offer a tap to resume. In particular
+        // a final caption can still occupy the entire former Stop target.
         if self.working || self.now - self.worked < BETWEEN {
             return None;
         }
-        Some(Reply::Listen(!self.listening))
+        if self.open {
+            return match self.source {
+                Source::User if self.listening => Some(Reply::Listen(false)),
+                Source::MicHint
+                    if self.has_mic
+                        && !self.listening
+                        && self.now < self.mic_hint_until
+                        && self.bead.words >= 0.5 =>
+                {
+                    Some(Reply::Listen(true))
+                }
+                _ => None,
+            };
+        }
+        // Cancellation can erase the words instantly while the island is
+        // still wide. Wait for the orb to return to its idle position too.
+        (self.bead.words == 0.0 && self.bead.aside == 0.0).then_some(Reply::Listen(!self.listening))
     }
 
     pub(crate) fn begin(&mut self, p: [f32; 2], world: &World) {
         self.cancel_gesture();
         let isle = self.isle(world);
-        if isle.near(p, [0.0; 2]) {
+        if isle.contains_island(p) {
             self.gesture = Some(Gesture::new(p, isle, self.target(p, world)));
         }
     }
@@ -755,6 +798,11 @@ impl Scene {
 
     pub(crate) fn cancel_gesture(&mut self) {
         self.gesture = None;
+    }
+
+    pub(crate) fn dismiss_annotations(&mut self) {
+        self.cancel_gesture();
+        self.annotations.dismiss_all();
     }
 
     // A press belongs to one turn. An intervening question or turn boundary
@@ -957,18 +1005,17 @@ impl Scene {
             ),
             (None, Some((text, source)), _) => (Some(Body::Caption(text.to_string())), source),
             (None, None, Some(status)) => (Some(Body::Caption(status.into())), Source::Notice),
-            (None, None, None) if !n.voice => {
-                let hint = self.words.reminder(now).or_else(|| {
-                    (now < self.mic_hint_until).then(|| {
-                        if self.has_mic {
-                            "没在听，点一下继续".into()
-                        } else {
-                            "没接麦克风".into()
-                        }
-                    })
-                });
-                (hint.map(Body::Caption), Source::Notice)
-            }
+            (None, None, None) if !n.voice => match self.words.reminder(now) {
+                Some(text) => (Some(Body::Caption(text)), Source::Notice),
+                None if now < self.mic_hint_until && self.has_mic => (
+                    Some(Body::Caption("没在听，点一下继续".into())),
+                    Source::MicHint,
+                ),
+                None if now < self.mic_hint_until => {
+                    (Some(Body::Caption("没接麦克风".into())), Source::Notice)
+                }
+                None => (None, Source::Notice),
+            },
             _ => (None, Source::Notice),
         };
         self.open = body.is_some();
@@ -1171,7 +1218,7 @@ impl Scene {
             y: world.top,
             w: d.w,
             h: d.h,
-            radius: 13.0,
+            radius: ISLE_RADIUS,
             shown,
             words: d.words,
             stop: self.stop_button,
@@ -1179,7 +1226,7 @@ impl Scene {
                 rect,
                 listening: self.listening,
             }),
-            caption: if open && self.source != Source::Notice {
+            caption: if open && matches!(self.source, Source::User | Source::Model) {
                 self.caption_style
             } else {
                 CaptionColors::default()
@@ -1193,6 +1240,9 @@ impl Scene {
         (isle, [d.w.max(to[0]), d.h.max(to[1])])
     }
 }
+
+#[cfg(test)]
+mod hit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1652,6 +1702,27 @@ mod tests {
     }
 
     #[test]
+    fn island_clear_disarms_a_held_approval_without_answering_it() {
+        use kotodama_proto::{AnnotationKind, Point};
+
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Annotation(Annotation {
+            kind: AnnotationKind::Point,
+            points: vec![Point::new(400, 100)],
+            ..Default::default()
+        }));
+        p.ask("review");
+        p.run(1.0);
+        let yes = p.find(true);
+        p.s.begin(yes, &p.w);
+        p.s.dismiss_annotations();
+        assert!(p.s.annotations.is_empty());
+        assert_eq!(p.s.release(yes, &p.w), None);
+        assert_eq!(p.s.questions.front().unwrap().id, "review");
+        assert!(p.s.listening());
+    }
+
+    #[test]
     fn only_a_fresh_click_on_the_same_settled_button_can_approve() {
         let mut p = Play::new(Look::default());
         p.ask("a");
@@ -2041,6 +2112,41 @@ mod tests {
     }
 
     #[test]
+    fn approval_gaps_corners_and_incomplete_clicks_never_answer() {
+        for dock in [Dock::Left, Dock::Center, Dock::Right] {
+            let mut p = Play::new(Look::default());
+            p.s.dock = dock;
+            p.ask("check");
+            p.run(1.0);
+            let [x, y] = p.s.page_at(&p.w);
+            let page = p.s.page;
+            let mid = p.find(true)[1];
+            let gap = [x + (page.no.x + page.no.w + page.yes.x) / 2., mid];
+            let mut misses = vec![gap];
+            for r in [page.no, page.yes] {
+                for u in [1., r.w - 1.] {
+                    for v in [1., r.h - 1.] {
+                        misses.push([x + r.x + u, y + r.y + v]);
+                    }
+                }
+                misses.push([x + r.x + r.w / 2., y + r.y - 1.]);
+            }
+            for miss in misses {
+                assert_eq!(p.s.button(miss, &p.w), None, "{dock:?} at {miss:?}");
+                p.s.begin(miss, &p.w);
+                assert_eq!(p.s.release(miss, &p.w), None);
+            }
+            let inside = [x + page.yes.x + 1., mid];
+            for (down, up) in [(gap, inside), (inside, gap)] {
+                p.s.begin(down, &p.w);
+                assert_eq!(p.s.release(up, &p.w), None);
+            }
+            assert_eq!(p.s.questions.front().unwrap().id, "check");
+            assert!(p.s.listening());
+        }
+    }
+
+    #[test]
     fn a_question_is_answered_by_its_own_buttons_only() {
         let mut p = Play::new(Look::default());
         p.ask("a1");
@@ -2078,6 +2184,116 @@ mod tests {
         p.run(1.0);
         p.s.tell(Msg::Done { cut: true });
         assert_eq!(p.run(1.0).isle.w, BEAD[0]);
+    }
+
+    #[test]
+    fn the_old_stop_location_cannot_open_the_mic_over_a_final_caption() {
+        for calm in [false, true] {
+            let mut p = Play::new(Look {
+                calm,
+                ..Look::default()
+            });
+            p.s.dock = Dock::Right;
+            p.s.tell(Msg::Listening(false));
+            let say = |done| Msg::Words {
+                mine: false,
+                text: "正在演示怎么创建一份新的文档".into(),
+                done,
+            };
+            p.s.tell(say(false));
+            let stop = center(p.run(0.8).isle.stop.unwrap());
+            p.s.tell(say(true));
+            p.s.tell(Msg::Done { cut: false });
+            for _ in 0..60 {
+                let i = p.run(0.01).isle;
+                assert!(i.stop.is_none() && i.words > 0.);
+                assert!(p.s.isle(&p.w).near(stop, [0.; 2]));
+                p.s.begin(stop, &p.w);
+                assert_eq!(p.s.release(stop, &p.w), None);
+                assert!(!p.s.listening());
+            }
+            // No residual text or spring motion can turn a miss into a click.
+            for _ in 0..180 {
+                if p.run(0.01).isle.words == 0. {
+                    break;
+                }
+                assert_eq!(p.s.target(stop, &p.w), None);
+            }
+            p.run(1.);
+            assert_eq!(p.click(center(p.s.isle(&p.w))), Some(Reply::Listen(true)));
+        }
+    }
+
+    #[test]
+    fn a_cancelled_caption_cannot_leave_a_wide_unmute_target() {
+        let mut p = Play::new(Look::default());
+        p.s.dock = Dock::Right;
+        p.s.tell(Msg::Listening(false));
+        p.s.tell(Msg::Words {
+            mine: false,
+            text: "这里是一条会被中途取消的字幕".into(),
+            done: false,
+        });
+        let stop = center(p.run(1.).isle.stop.unwrap());
+        p.s.tell(Msg::Done { cut: true });
+        let closing = p.run(0.02).isle;
+        assert!(closing.words == 0. && closing.w > BEAD[0]);
+        assert!(p.s.isle(&p.w).near(stop, [0.; 2]));
+        p.s.begin(stop, &p.w);
+        p.run(1.);
+        assert_eq!(p.s.release(stop, &p.w), None);
+        assert!(!p.s.listening());
+        assert_eq!(p.click(stop), Some(Reply::Listen(true)));
+    }
+
+    #[test]
+    fn passive_captions_can_be_dragged_without_changing_capture() {
+        for listening in [false, true] {
+            let mut p = Play::new(Look::default());
+            p.s.tell(Msg::Listening(listening));
+            p.s.tell(Msg::Words {
+                mine: false,
+                text: "这是演示字幕".into(),
+                done: true,
+            });
+            p.run(0.8);
+            let mid = center(p.s.isle(&p.w));
+            assert_eq!(p.click(mid), None);
+            p.s.begin(mid, &p.w);
+            assert_eq!(
+                p.s.release([35., mid[1]], &p.w),
+                Some(Reply::Dock(Dock::Left))
+            );
+            assert_eq!(p.s.listening(), listening);
+        }
+    }
+
+    #[test]
+    fn only_the_local_resume_prompt_can_offer_to_unmute() {
+        for msg in [
+            Msg::Words {
+                mine: false,
+                text: "没在听，点一下继续".into(),
+                done: true,
+            },
+            Msg::Note("没在听，点一下继续".into()),
+            Msg::BudgetNotice {
+                tokens: true,
+                percent: 40,
+            },
+            Msg::Taken,
+        ] {
+            let mut p = Play::new(Look::default());
+            p.run(1.);
+            let mid = center(p.s.isle(&p.w));
+            assert_eq!(p.click(mid), Some(Reply::Listen(false)));
+            p.run(0.4);
+            assert_eq!(p.s.target(mid, &p.w), Some(Reply::Listen(true)));
+            p.s.tell(msg);
+            assert!(p.run(0.4).isle.words > 0.);
+            assert_eq!(p.click(mid), None, "{:?}", p.s.body());
+            assert!(!p.s.listening());
+        }
     }
 
     #[test]
@@ -2206,8 +2422,11 @@ mod tests {
         p.run(0.1);
         assert_eq!(*p.s.body(), caption("好的"));
         p.s.tell(Msg::Note("提示".into()));
-        assert_eq!(p.click(mid), Some(Reply::Listen(true)));
+        assert_eq!(p.click(mid), None, "the answer has replaced the mute hint");
+        assert!(!p.s.listening());
+        p.s.tell(Msg::Listening(true));
         p.run(0.1);
+        assert!(p.s.listening());
         assert_eq!(*p.s.body(), caption("提示"));
     }
 

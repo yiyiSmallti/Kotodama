@@ -606,6 +606,31 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
+/// A synthetic frame has neither a reliable input origin nor a takeover
+/// monitor. Reject mismatches after applying CLI overrides, before opening IO.
+fn check_input_source(args: &ClientSettings) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.live || args.screen == Screen::Native,
+        "real input requires a real screen (--screen native); use --dry-run with synthetic frames"
+    );
+    Ok(())
+}
+
+#[test]
+fn live_input_requires_native_capture_but_rehearsals_do_not() {
+    let mut config = ClientSettings::default();
+    for screen in [Screen::Native, Screen::Synthetic] {
+        config.screen = screen;
+        for live in [false, true] {
+            config.live = live;
+            assert_eq!(
+                check_input_source(&config).is_ok(),
+                !live || screen == Screen::Native
+            );
+        }
+    }
+}
+
 fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()> {
     let (args, config_path) = settings(&cli)?;
     if cli.print_config {
@@ -616,6 +641,7 @@ fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()
         }
         return Ok(());
     }
+    check_input_source(&args)?;
     match &config_path {
         Some(p) => tracing::info!("config: {}", p.display()),
         None => tracing::debug!("no config file; using defaults and flags"),
@@ -755,7 +781,8 @@ fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()
                 position: position.into(),
             })
         };
-        if let Err(e) = stage.run_with_dock(act, reposition) {
+        let resize = |points| events.send(Event::IslandHeight { points });
+        if let Err(e) = stage.run_with_layout(act, reposition, resize) {
             tracing::warn!("{e:#}; the session goes on in the terminal");
         }
     }

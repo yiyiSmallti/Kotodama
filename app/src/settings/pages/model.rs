@@ -137,9 +137,6 @@ fn early_limits(s: &Draft) -> Option<String> {
     if !s.barge_in {
         reasons.push("「说话打断模型」已关闭");
     }
-    if !s.instructions.trim().is_empty() {
-        reasons.push("已设置常驻指令");
-    }
     if s.teaching {
         reasons.push("处于教学模式");
     }
@@ -154,7 +151,42 @@ fn early_limits(s: &Draft) -> Option<String> {
     (!reasons.is_empty()).then(|| format!("{}，当前不会提前{action}。", reasons.join("、")))
 }
 
-fn speech(d: Signal<Draft>) -> View {
+fn limited_toggle(
+    title: &'static str,
+    help: &'static str,
+    checked: impl Fn() -> bool + Copy + 'static,
+    set: impl Fn(bool) + 'static,
+    limited: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    // A checked switch is the stored preference. Let the user revoke it
+    // even while blocked, but never accept a late opt-in from the old UI.
+    let preference = setting_switch(title, checked, move |yes| {
+        if !yes || !limited() {
+            set(yes);
+        }
+    })
+    .disabled(move || limited() && !checked())
+    .opacity(move || if limited() { 0.55_f32 } else { 1. })
+    .accessibility_hint(move || {
+        limited().then(|| SharedString::from("暂不可用，已选的偏好可取消"))
+    });
+    line(
+        title,
+        help,
+        view()
+            .gap_1()
+            .items_center()
+            .child(when(limited, || hint("暂不可用").text_color(WARN)))
+            .child(preference),
+    )
+}
+
+fn speech(f: Form) -> View {
+    let d = f.draft;
+    let limited = move || d.with(Draft::has_instructions);
+    // The gateway requires strict frame checks for recall and early
+    // manipulation. A speculative read-only request has separate gates.
+    let unchecked = move || limited() || f.allow_all.get();
     let language = |title, code: &'static str| {
         choice(
             title,
@@ -174,38 +206,53 @@ fn speech(d: Signal<Draft>) -> View {
             .child(language("英语", "en-US"))
             .child(language("关闭", "off")))
         .child(hint(move || d.with(|s| match s.speech_language.as_str() {
-            "off" => "直连会话只接受键入指令。麦克风可在「屏幕与声音」中关闭。",
+            "off" => "直连会话只接受键入指令。",
             "auto" => "自动使用 Mac 系统语言。若已配置 KOTODAMA_TRANSCRIPTION_MODEL，将优先把音频发到直连接口。",
             _ => "指定语言后仅在 Mac 上听写。模型接收转写文字和画面，不接收原始音频。",
         })))
         .child(when(move || d.with(|s| s.speech_language != "off"), || {
             hint("本机听写需 macOS 26 或更高版本和已安装的语言资源。在「屏幕与声音」打开扬声器和「说话打断模型」，即可在回答中插话。")
         }))
+        .child(when(move || limited() && d.with(Draft::offers_visual_recall), move || {
+            row()
+                .child(hint("已设置常驻指令，画面回顾、预取、提前滚动和提前导航暂不可用。已选偏好会保留。")
+                    .flex_1().min_w_0().text_color(WARN)
+                    .accessibility_live_region(|| nsh_core::LiveRegion::Polite))
+                .child(control("修改常驻指令", move || f.page.set(Page::Collaboration))
+                    .accessibility_label("修改常驻指令"))
+        }))
+        .child(when(move || f.allow_all.get() && d.with(Draft::offers_visual_recall), || {
+            hint("当前配置放行所有操作，无法启用画面回顾、提前滚动和提前导航。请在配置文件中关闭 unsafe_allow_all 后重新加载。")
+                .text_color(WARN)
+        }))
         .child(when(move || d.with(Draft::offers_speech_prefetch), move || {
-            toggle(
+            limited_toggle(
                 "说话时预取 · GLM-5.3-Flash",
                 "为缩短等待，每段话最多向配置的 API 提前发送一次请求，包含一张屏幕画面和未检测到敏感信息的简短转写，不含音频。请求可能转发给上游并额外消耗 Token。仅开预取时，等你说完才执行操作。",
                 move || d.with(|s| s.speech_prefetch),
                 move |v| d.update(|s| s.speech_prefetch = v),
+                limited,
             )
         }))
         .child(when(move || d.with(Draft::offers_early_scroll), move || {
             view().gap_1()
                 .child(rule())
-                .child(toggle(
+                .child(limited_toggle(
                     "提前滚动 · GLM-5.3-Flash",
                     "使用本机听写。真实操作仍需另行确认。",
                     move || d.with(|s| s.early_scroll),
                     move |v| d.update(|s| s.early_scroll = v),
+                    unchecked,
                 ))
                 .child(hint(crate::session::EARLY_SCROLL_NOTICE)
                     .text_color(move || if d.with(|s| s.early_scroll) { WARN } else { MUTED }))
                 .child(rule())
-                .child(toggle(
+                .child(limited_toggle(
                     "提前导航 · GLM-5.3-Flash",
                     crate::session::EARLY_NAVIGATION_NOTICE,
                     move || d.with(|s| s.early_navigation),
                     move |v| d.update(|s| s.early_navigation = v),
+                    unchecked,
                 ))
                 .child(dynamic(move || d.with(early_limits).map(|reason| {
                     hint(reason).accessibility_live_region(|| nsh_core::LiveRegion::Polite)
@@ -214,11 +261,12 @@ fn speech(d: Signal<Draft>) -> View {
         .child(when(move || d.with(Draft::offers_visual_recall), move || {
             view().gap_1()
                 .child(rule())
-                .child(toggle(
+                .child(limited_toggle(
                     "画面回顾 · GLM-5.3-Flash",
                     crate::session::VISUAL_RECALL_NOTICE,
                     move || d.with(|s| s.visual_recall),
                     move |v| d.update(|s| s.visual_recall = v),
+                    unchecked,
                 ))
         }))
 }
@@ -226,44 +274,45 @@ fn speech(d: Signal<Draft>) -> View {
 fn rehearsal(f: Form) -> View {
     let d = f.draft;
     let file = f.audio_file;
-    let ready = move |voice: bool| {
-        d.with(|s| {
-            let mut preset = s.clone();
-            if voice {
-                preset.magpie_rehearsal();
-            } else {
-                preset.magpie_keyboard();
-            }
-            *s == preset
-        })
-    };
+    let details = signal(false);
+    let ready =
+        computed(move || d.with(|s| (!file.get() && *s == s.with_preset(s.mic)).then_some(s.mic)));
     group()
-        .child(row()
-            .child(glyph(icon::MIC, WARM))
-            .child(heading("快速演练 · 本机 Magpie 5.3 Flash")))
-        .child(hint("两种演练都使用真实屏幕和自动灵动岛，关闭真实操作、预取、提前滚动、提前导航和画面回顾。画面和文字可能经 Magpie 转发至云端。"))
-        .child(hint("键盘演练关闭麦克风和扬声器。语音演练开启两者和说话打断，音频留在 Mac，需 macOS 26 或以上和中文听写资源。"))
-        .child(when(move || file.get(), || hint("已指定音频文件。请先移除配置文件中的 client.audio_file，再重新加载。").text_color(WARN)))
-        .child(row().flex_wrap()
-            .child(control("键盘演练", move || {
-                if !file.get() {
-                    d.update(Draft::magpie_keyboard);
-                }
-            })
-            .accessibility_label("填入键盘演练设置")
-            .disabled(move || file.get() || ready(false) || f.busy.get()))
-            .child(primary("语音演练", move || {
-                if !file.get() {
-                    d.update(Draft::magpie_rehearsal);
-                }
-            })
-            .accessibility_label("一键填入演练设置")
-            .disabled(move || file.get() || ready(true) || f.busy.get())))
-        .child(hint("仅填入设置，保存前可还原。不会自动授权、开麦或录屏。"))
-        .child(when(move || !file.get() && (ready(true) || ready(false)), move || {
+        .px(px(12.)).py(px(8.)).gap_1()
+        .child(row().element_ref(&f.preset_heading)
+            .child(heading("快速演练 · Magpie").flex_1().min_w_0())
+            .child(control("键盘演练", move || f.request_preset(false))
+                .px_2()
+                .accessibility_label("填入键盘演练设置")
+                .selected(move || ready.get() == Some(false))
+                .disabled(move || file.get() || ready.get() == Some(false) || f.busy.get()))
+            .child(primary("语音演练", move || f.request_preset(true))
+                .px_2()
+                .accessibility_label("一键填入演练设置")
+                .selected(move || ready.get() == Some(true))
+                .disabled(move || file.get() || ready.get() == Some(true) || f.busy.get()))
+            .child(press(move || details.update(|open| *open = !*open))
+                .accessibility_label("演练详情")
+                .expanded(move || Some(details.get()))
+                .min_h(px(30.)).px_1().rounded(px(7.)).hover(|s| s.bg(FILL))
+                .child(label(move || if details.get() { "收起 ▴" } else { "详情 ▾" }))))
+        .child(hint(move || {
+            let devices = match ready.get() {
+                Some(true) if f.dirty() => "核对显示器并保存。将录屏开麦。",
+                Some(false) if f.dirty() => "核对显示器并保存。会话只录屏。",
+                Some(true) => "语音演练会录屏并开启麦克风。",
+                Some(false) => "键盘演练会录屏，不开麦。",
+                None => "仅填草稿，开始后才录屏或开麦。",
+            };
+            format!("{devices}画面和文字可能经 Magpie 转发至云端。")
+        }))
+        .child(when(move || details.get(), move || {
             view().gap_2()
-                .child(hint("核对显示器并保存，点「开始」后按提示授权。可以只同意一次，也可为当前预设开启一键待命。"))
-                .child(when(move || ready(true), move || {
+                .child(rule())
+                .child(hint("两种演练都使用本机 Magpie 5.3 Flash、真实屏幕、自动灵动岛和说话打断，关闭真实操作、预取、提前滚动、提前导航和画面回顾。"))
+                .child(hint("键盘演练关闭麦克风、扬声器和听写。语音演练开启三者，音频留在 Mac，需 macOS 26 或以上和中文听写资源。"))
+                .child(hint("仅填入设置，保存前可还原。不会自动授权、开麦或录屏。开始时可按提示授权一次或开启一键待命。"))
+                .child(when(move || ready.get() == Some(true), move || {
                     view().gap_1()
                         .child(hint(move || d.with(|s| if s.voice_hotkey.is_empty() {
                             "全局语音键可选，留空即关闭。".to_owned()
@@ -273,9 +322,6 @@ fn rehearsal(f: Form) -> View {
                         .child(voice_choices(f))
                         .child(dynamic(move || f.voice_error.get().map(|reason| hint(reason).text_color(WARN))))
                 }))
-                .child(row().flex_wrap()
-                    .child(control("核对显示器", move || f.page.set(Page::Devices)))
-                    .child(control("查看权限", move || f.page.set(Page::Permissions))))
         }))
 }
 
@@ -292,6 +338,8 @@ fn direct(f: Form) -> View {
             .child(input.flex_1().min_w_0())
     };
     group()
+        .py(px(8.))
+        .gap_2()
         .child(
             row()
                 .flex_wrap()
@@ -304,6 +352,20 @@ fn direct(f: Form) -> View {
                     });
                 })),
         )
+        .child(entry(
+            "模型名称",
+            checked_field(
+                f.model_name,
+                field(
+                    "模型名称",
+                    move || d.with(|s| s.api_model.clone()),
+                    move |v| d.update(|s| s.api_model = v),
+                )
+                .placeholder(local_model),
+                move || d.with(|s| !valid_api_model(&s.api_model)),
+                "请填写模型名称，去掉首尾空格和换行，最多 512 字节。",
+            ),
+        ))
         .child(entry(
             "API 基址",
             checked_field(
@@ -326,20 +388,6 @@ fn direct(f: Form) -> View {
                 })
             })
         }))
-        .child(entry(
-            "模型名称",
-            checked_field(
-                f.model_name,
-                field(
-                    "模型名称",
-                    move || d.with(|s| s.api_model.clone()),
-                    move |v| d.update(|s| s.api_model = v),
-                )
-                .placeholder(local_model),
-                move || d.with(|s| !valid_api_model(&s.api_model)),
-                "请填写模型名称，去掉首尾空格和换行，最多 512 字节。",
-            ),
-        ))
         .child(dynamic(move || local.get().map(|base| discovery(d, base))))
         .child(
             row()
@@ -442,6 +490,32 @@ fn disclosure(s: &Draft) -> Text {
     }
 }
 
+fn screen_summary(f: Form) -> View {
+    row()
+        .child(glyph(icon::SCREEN, MUTED))
+        .child(
+            hint(move || {
+                f.draft.with(|s| match (s.screen, s.monitor) {
+                    (Screen::Synthetic, _) => "测试画面 · 看不到桌面".to_owned(),
+                    (Screen::Native, Some(i)) => {
+                        format!("真实屏幕 · 显示器 {}", i.saturating_add(1))
+                    }
+                    (Screen::Native, None) => "真实屏幕 · 跟随主屏幕".to_owned(),
+                })
+            })
+            .flex_1()
+            .min_w_0(),
+        )
+        .child(
+            control("核对显示器", move || f.page.set(Page::Devices))
+                .accessibility_label("核对显示器"),
+        )
+        .child(cfg!(target_os = "macos").then(|| {
+            control("查看权限", move || f.page.set(Page::Permissions))
+                .accessibility_label("查看权限")
+        }))
+}
+
 pub(super) fn page(f: Form) -> View {
     let d = f.draft;
     let mode = computed(move || d.with(|s| s.connection));
@@ -470,22 +544,23 @@ pub(super) fn page(f: Form) -> View {
         )
         .accessibility_label(title)
         .min_h(px(30.))
+        .px_1()
         .flex_1()
     };
     view()
-        .gap_3()
+        .gap_2()
+        .child(screen_summary(f))
+        .child(when(move || cfg!(target_os = "macos") && f.audio_file.get(), || {
+            hint("已指定音频文件，无法填入演练预设。请先移除配置中的 client.audio_file，再重新加载。").text_color(WARN)
+        }))
         .child(first.then(presets))
         .child(
-            group().child(step("1", "选择模型来源")).child(
+            group().py(px(7.)).gap_1().child(step("1", "选择模型来源")).child(
                 trough()
-                    .flex_col()
-                    .items_stretch()
-                    .child(row().gap(px(2.))
-                        .child(option("直连 API", Connection::Direct))
-                        .child(option("WebSocket", Connection::WebSocket)))
-                    .child(row().gap(px(2.))
-                        .child(option("模拟 mock", Connection::Mock))
-                        .child(option("本机识字", Connection::Local))),
+                    .child(option("直连 API", Connection::Direct))
+                    .child(option("WebSocket", Connection::WebSocket))
+                    .child(option("模拟 mock", Connection::Mock))
+                    .child(option("本机识字", Connection::Local)),
             ),
         )
         .child(when(
@@ -495,7 +570,7 @@ pub(super) fn page(f: Form) -> View {
         .child((!first).then(presets))
         .child(when(
             move || cfg!(target_os = "macos") && mode.get() == Connection::Direct,
-            move || speech(d),
+            move || speech(f),
         ))
         .child(when(
             move || mode.get() == Connection::WebSocket,

@@ -1,6 +1,8 @@
 //! Exercise the actual NSH controls in memory, without opening desktop windows.
 
 use super::*;
+#[cfg(target_os = "macos")]
+mod setup;
 use nsh_core::element::Root;
 use nsh_core::{
     ApproxTextEngine, Command, Core, EventKind, EventPayload, MountBatch, MountItem, NodeId,
@@ -17,6 +19,7 @@ fn Panel() -> impl IntoElement {
         s.budget_minutes = "0".into();
         s.budget_tokens = "0".into();
     });
+    f.saved.set(f.draft.get());
     view()
         .child(model::page(f))
         .child(collaboration::page(f))
@@ -118,6 +121,10 @@ fn save_shortcut(core: &mut Core<impl TextEngine>, initial: &MountBatch) -> Moun
         EventKind::KeyCommand,
         &EventPayload::Value(PayloadValue::Number(key.id.into())),
     ));
+    apply_scroll_commands(core)
+}
+
+fn apply_scroll_commands(core: &mut Core<impl TextEngine>) -> MountBatch {
     let mut batch = MountBatch::default();
     // Apply the commands a native scroll view would report back after mounting.
     for _ in 0..3 {
@@ -309,12 +316,16 @@ fn four_model_options_fit_and_local_ocr_explains_the_offline_workflow() {
     assert!(initial.items.iter().any(|item| matches!(item,
         MountItem::ViewProps { id, props } if *id == mock && props.accessibility.state.selected
     )));
+    let row_y = core.measure(mock).unwrap().page.y;
     for name in ["模拟 mock", "本机识字", "直连 API", "WebSocket"] {
         let button = field_id(&initial, name);
+        let m = core.measure(button).unwrap();
+        assert_eq!(m.page.y, row_y);
+        assert!(m.page.x.0 >= 0. && m.page.x.0 + m.frame.size.width.0 <= 432.);
         assert!(
             initial.items.iter().any(|item| matches!(item,
                 MountItem::Frame { id, frame } if *id == button
-                    && (145.0..=200.0).contains(&frame.size.width.0) && frame.size.height.0 >= 26.
+                    && (92.0..=100.0).contains(&frame.size.width.0) && frame.size.height.0 >= 30.
             )),
             "{name}"
         );
@@ -565,6 +576,7 @@ fn first_run_rehearsal_and_early_scroll_are_separate_explicit_actions() {
     let custom = change(&mut core, field_id(&initial, "常驻指令"), "private");
     assert!(shows(&custom, "已设置常驻指令"));
     assert!(!shows(&custom, "private"));
+    press(&mut core, field_id(&initial, "清空常驻指令"));
     let off = press(&mut core, field_id(&filled, "直连听写 · 关闭"));
     for node in [early, prefetch, navigation] {
         assert!(

@@ -104,6 +104,9 @@ pub struct Line {
 pub struct ActionEntry {
     pub action_id: String,
     pub action: Action,
+    /// Mode of the connection that issued this action. A retry can switch
+    /// to dry run while retaining actions from the live connection.
+    pub mode: Mode,
     pub status: Option<ActionStatus>,
     pub error: Option<String>,
 }
@@ -121,6 +124,8 @@ pub struct State {
     pub turn: Turn,
     pub mode: Mode,
     pub dock: Dock,
+    /// Last measured height in logical points, scoped to this helper.
+    pub island_height: Option<u32>,
     pub retry: usize,
     pub client_version: Option<String>,
     pub gateway_version: Option<String>,
@@ -168,16 +173,22 @@ pub struct State {
     pub(crate) stop_before_resume: bool,
     pub conversation: VecDeque<Line>,
     pub actions: VecDeque<ActionEntry>,
+    // Prefixes sealed on disconnect. A missing final or receipt in that
+    // prefix is permanent, even if the next helper reuses an action ID.
+    closed_lines: usize,
+    closed_actions: usize,
     /// Acknowledged interaction steps for this connection. Not a claim that
     /// the application accepted the change or that the task is complete.
     pub input_steps: u64,
     pub(crate) paused_note: Option<kotodama_proto::app::TaskNote>,
     pub logs: VecDeque<String>,
+    previous_logs: usize,
 }
 
-fn push<T>(history: &mut VecDeque<T>, item: T) {
+fn push<T>(history: &mut VecDeque<T>, previous: &mut usize, item: T) {
     if history.len() == HISTORY {
         history.pop_front();
+        *previous = previous.saturating_sub(1);
     }
     history.push_back(item);
 }
@@ -287,9 +298,17 @@ impl State {
             next_receipt: self.next_receipt,
             conversation: std::mem::take(&mut self.conversation),
             actions: std::mem::take(&mut self.actions),
+            closed_lines: self.closed_lines,
+            closed_actions: self.closed_actions,
+            previous_logs: self.logs.len(),
             logs: std::mem::take(&mut self.logs),
             ..Self::default()
         };
+        self.log(if retry == 0 {
+            "── 新会话 ──".into()
+        } else {
+            format!("── 第 {retry} 次重连 · 演练 ──")
+        });
         mode
     }
 
@@ -303,6 +322,10 @@ impl State {
         };
         self.error = error;
         self.session_id = None;
+        self.island_height = None;
+        if matches!(self.turn, Turn::Waiting | Turn::Replying) {
+            self.turn = Turn::Interrupted;
+        }
         self.pending_stops.clear();
         self.pending_text.clear();
         self.stop_before_resume = false;
@@ -316,14 +339,26 @@ impl State {
         self.speaker_on = false;
         self.confirmations.clear();
         self.tools.clear();
-        // Nobody will finish these any more.
-        for line in &mut self.conversation {
-            line.is_final = true;
-        }
+        self.closed_lines = self.conversation.len();
+        self.closed_actions = self.actions.len();
+    }
+
+    /// Non-final messages before this offset were interrupted, not completed.
+    pub fn closed_lines(&self) -> usize {
+        self.closed_lines
+    }
+
+    /// Actions before this offset can no longer receive results.
+    pub fn closed_actions(&self) -> usize {
+        self.closed_actions
+    }
+
+    pub(crate) fn connection_logs(&self) -> impl DoubleEndedIterator<Item = &String> {
+        self.logs.iter().skip(self.previous_logs)
     }
 
     pub(crate) fn log(&mut self, line: String) {
-        push(&mut self.logs, line);
+        push(&mut self.logs, &mut self.previous_logs, line);
     }
 
     fn has_receipts(&self) -> bool {
@@ -375,7 +410,15 @@ impl State {
     }
 
     pub(crate) fn submitted(&mut self, receipt: u64, text: String) {
-        self.paused_note = None;
+        // Keep the original stamp in place, hidden by handoff_ready until
+        // all receipts arrive. An intervening action can revoke it forever.
+        if self.paused_note.is_some()
+            && (!crate::handoff::preserves_note(&text)
+                || self.sent != self.confirmed_sent
+                || !self.has_receipts())
+        {
+            self.paused_note = None;
+        }
         self.next_receipt = receipt;
         self.pending_text.push_back((receipt, text));
     }
@@ -394,7 +437,7 @@ impl State {
         if kotodama_proto::clear_annotations_request(&text) {
             self.sent += 1;
         } else if self.pending_stops.is_empty() {
-            self.said(text);
+            self.delivered(text);
         } else {
             self.sent += 1;
             self.record_text(text);
@@ -403,7 +446,12 @@ impl State {
     }
 
     pub(crate) fn said(&mut self, text: String) {
+        // A legacy write has no receipt to bind to the paused task.
         self.paused_note = None;
+        self.delivered(text);
+    }
+
+    fn delivered(&mut self, text: String) {
         // A write to the client can race a budget pause. Only a gateway
         // acknowledgement changes the mode shown by the UI.
         self.sent += 1;
@@ -416,7 +464,7 @@ impl State {
             ) || kotodama_proto::captions::parse(cmd).is_some());
         if !kotodama_proto::clear_annotations_request(cmd) && !keep_retry {
             self.typed_since_app_stop = true;
-            self.conversation.retain(|line| line.is_final);
+            self.discard_previews(None);
             self.error = None;
             self.turn = Turn::Waiting;
         }
@@ -426,6 +474,7 @@ impl State {
     fn record_text(&mut self, text: String) {
         push(
             &mut self.conversation,
+            &mut self.closed_lines,
             Line {
                 speaker: Speaker::User,
                 text,
@@ -450,15 +499,26 @@ impl State {
         // Older clients can report a real muted cancellation without an
         // IslandStop first. Only a stop, never a device toggle, ends review.
         if next == Turn::Stopped {
+            self.paused_note = None;
             self.confirmations.clear();
             self.tools.clear();
         }
         // Never let a late answer replace a preview from the interrupted turn.
-        self.conversation.retain(|line| line.is_final);
+        self.discard_previews(None);
         if next != Turn::Failed && self.has_retry_notice() {
             self.error = None;
         }
         self.turn = next;
+    }
+
+    // At most one live preview per speaker. Never touch interrupted history.
+    fn discard_previews(&mut self, speaker: Option<Speaker>) {
+        for i in (self.closed_lines..self.conversation.len()).rev() {
+            let line = &self.conversation[i];
+            if !line.is_final && speaker.is_none_or(|who| who == line.speaker) {
+                self.conversation.remove(i);
+            }
+        }
     }
 
     fn words(&mut self, speaker: Speaker, text: String, is_final: bool) {
@@ -470,12 +530,13 @@ impl State {
         if let Some(partial) = self
             .conversation
             .iter_mut()
+            .skip(self.closed_lines)
             .rev()
             .find(|l| l.speaker == speaker && !l.is_final)
         {
             *partial = line;
         } else {
-            push(&mut self.conversation, line);
+            push(&mut self.conversation, &mut self.closed_lines, line);
         }
     }
 
@@ -536,6 +597,9 @@ impl State {
             &event,
             Event::Action { .. }
                 | Event::ActionResult { .. }
+                | Event::Working { on: true }
+                | Event::Permission { granted: false, .. }
+                | Event::Preferences { teaching: true, .. }
                 | Event::Cancelled { .. }
                 | Event::Error { .. }
                 | Event::ModelFailed { .. }
@@ -557,8 +621,7 @@ impl State {
         ) {
             // A step that was denied, aborted or superseded never becomes
             // an answer and must not be replaced by another turn's text.
-            self.conversation
-                .retain(|line| line.is_final || line.speaker != Speaker::Model);
+            self.discard_previews(Some(Speaker::Model));
         }
         if matches!(
             event,
@@ -584,6 +647,9 @@ impl State {
                     "right" => Dock::Right,
                     _ => return,
                 };
+            }
+            Event::IslandHeight { points } if (1..=4096).contains(&points) => {
+                self.island_height = Some(points);
             }
             Event::BudgetNotice { tokens, percent } => {
                 let resource = if tokens { "Token" } else { "时长" };
@@ -622,7 +688,7 @@ impl State {
                         self.missed_draft();
                     }
                     self.pending_text.clear();
-                    self.conversation.retain(|line| line.is_final);
+                    self.discard_previews(None);
                     self.confirmations.clear();
                     self.tools.clear();
                     self.mic_on = false;
@@ -704,9 +770,11 @@ impl State {
             Event::ToolSettled { number } => self.tools.retain(|t| t.number != number),
             Event::Action { action_id, action } => push(
                 &mut self.actions,
+                &mut self.closed_actions,
                 ActionEntry {
                     action_id,
                     action,
+                    mode: self.mode,
                     status: None,
                     error: None,
                 },
@@ -719,6 +787,7 @@ impl State {
                 if let Some(a) = self
                     .actions
                     .iter_mut()
+                    .skip(self.closed_actions)
                     .rev()
                     .find(|a| a.action_id == action_id)
                 {
@@ -1562,6 +1631,135 @@ mod tests {
         s.starting(Mode::DryRun, 0);
         assert!(s.conversation.is_empty());
         assert_eq!(s.sent, 1);
+    }
+
+    #[test]
+    fn action_modes_survive_dry_run_reconnects_and_reused_ids() {
+        let mut s = State::default();
+        for (retry, mode) in [(0, Mode::Live), (1, Mode::DryRun)] {
+            s.starting(Mode::Live, retry);
+            s.event(Event::Connected {
+                session_id: format!("connection-{retry}"),
+            });
+            s.event(Event::Action {
+                action_id: "same-id".into(),
+                action: Action::Key {
+                    combo: "tab".into(),
+                    repeat: 1,
+                },
+            });
+            assert_eq!(s.actions.back().unwrap().mode, mode);
+            s.event(Event::ActionResult {
+                action_id: "same-id".into(),
+                status: ActionStatus::Done,
+                error: None,
+            });
+        }
+        s.end(None);
+        assert_eq!(s.closed_actions(), 2);
+        assert_eq!(s.actions[0].mode, Mode::Live);
+        assert_eq!(s.actions[1].mode, Mode::DryRun);
+        for entry in &s.actions {
+            assert_eq!(entry.status, Some(ActionStatus::Done));
+        }
+    }
+
+    #[test]
+    fn disconnect_seals_partial_speech_replies_and_unknown_actions() {
+        let mut s = State::default();
+        s.starting(Mode::Live, 0);
+        let action = || Event::Action {
+            action_id: "shared".into(),
+            action: Action::Key {
+                combo: "tab".into(),
+                repeat: 1,
+            },
+        };
+        let result = || Event::ActionResult {
+            action_id: "shared".into(),
+            status: ActionStatus::Done,
+            error: None,
+        };
+        s.event(Event::Connected {
+            session_id: "first".into(),
+        });
+        s.event(Event::UserText {
+            text: "partial speech".into(),
+            is_final: false,
+        });
+        s.event(Event::ModelText {
+            text: "partial reply".into(),
+            is_final: false,
+        });
+        s.event(action());
+        assert_eq!((s.closed_lines(), s.closed_actions()), (0, 0));
+        s.end(Some("disconnected".into()));
+        assert_eq!(s.turn, Turn::Interrupted);
+        assert_eq!((s.closed_lines(), s.closed_actions()), (2, 1));
+        assert!(s.conversation.iter().all(|l| !l.is_final));
+        assert_eq!(s.actions[0].status, None);
+        assert!(!s.logs.iter().any(|line| line.contains("partial")));
+
+        s.starting(Mode::Live, 1);
+        s.event(Event::Connected {
+            session_id: "second".into(),
+        });
+        s.event(result());
+        assert_eq!(s.input_steps, 0);
+        s.event(action());
+        s.event(result());
+        assert_eq!(s.input_steps, 1);
+        assert_eq!(s.actions[0].status, None);
+        assert_eq!(s.actions[1].status, Some(ActionStatus::Done));
+        s.words(Speaker::Model, "new reply".into(), true);
+        s.words(Speaker::User, "new speech".into(), true);
+        s.words(Speaker::Model, "discard me".into(), false);
+        s.event(Event::TurnDone);
+        s.said("follow-up".into());
+        assert_eq!((s.closed_lines(), s.closed_actions()), (2, 1));
+        let rows: Vec<_> = s
+            .conversation
+            .iter()
+            .map(|l| (l.text.as_str(), l.is_final))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("partial speech", false),
+                ("partial reply", false),
+                ("new reply", true),
+                ("new speech", true),
+                ("follow-up", true)
+            ]
+        );
+        s.starting(Mode::Live, 0);
+        assert_eq!((s.closed_lines(), s.closed_actions()), (0, 0));
+        assert!(s.conversation.is_empty() && s.actions.is_empty());
+    }
+
+    #[test]
+    fn connection_boundaries_follow_bounded_history_eviction() {
+        let mut s = State::default();
+        s.starting(Mode::Live, 0);
+        let append = |s: &mut State, i: usize| {
+            s.words(Speaker::User, i.to_string(), true);
+            s.event(Event::Action {
+                action_id: i.to_string(),
+                action: Action::Wait { duration_ms: 1 },
+            });
+            s.log(format!("client: {i}"));
+        };
+        for i in 0..HISTORY {
+            append(&mut s, i);
+        }
+        s.starting(Mode::Live, 1);
+        assert_eq!(s.connection_logs().count(), 1);
+        for i in 1..=HISTORY + 1 {
+            append(&mut s, i);
+            let closed = HISTORY.saturating_sub(i);
+            assert_eq!((s.closed_lines(), s.closed_actions()), (closed, closed));
+            assert_eq!(s.connection_logs().count(), (i + 1).min(HISTORY));
+        }
     }
 
     #[test]

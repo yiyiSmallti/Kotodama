@@ -44,6 +44,8 @@ fn sketch_index(mark: &Annotation) -> Option<u8> {
 struct Item {
     // Protocol IDs may be absent or reused between a press and a release.
     key: u64,
+    // A tracked mark keeps its key while its close button needs a new anchor.
+    layout: u64,
     mark: Annotation,
     until: Option<f64>,
     note: Option<([i32; 2], Bitmap)>,
@@ -84,8 +86,14 @@ impl Annotations {
                 // Movement during a close gesture must keep the button's key.
                 current.until = until;
                 if current.mark != mark {
+                    if current.mark.points != mark.points
+                        || current.mark.kind != mark.kind
+                        || (mark.kind == Kind::Note && current.mark.text != mark.text)
+                    {
+                        current.layout = current.layout.wrapping_add(1);
+                        current.note = None;
+                    }
                     current.mark = mark;
-                    current.note = None;
                     self.dirty = true;
                 }
                 return;
@@ -110,6 +118,7 @@ impl Annotations {
         self.next_key = self.next_key.wrapping_add(1);
         self.items.push_back(Item {
             key: self.next_key,
+            layout: 0,
             mark,
             until,
             note: None,
@@ -139,9 +148,23 @@ impl Annotations {
         self.dirty = true;
     }
 
-    pub fn clear(&mut self) {
+    /// A secondary click is equivalent to closing every visible mark. Keep
+    /// earlier dismissals too, even when the user clicks again on an empty layer.
+    pub fn dismiss_all(&mut self) {
+        while let Some(item) = self.items.front() {
+            self.dismiss(item.key);
+        }
+    }
+
+    /// Tracking can continue after TurnDone. Only a fresh request or a
+    /// protocol reset lets the sender reuse dismissed IDs.
+    pub fn reset_dismissals(&mut self) {
         self.preview_dismissed = false;
         self.dismissed_tracks.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.reset_dismissals();
         self.dirty |= !self.items.is_empty();
         self.items.clear();
     }
@@ -534,6 +557,77 @@ mod tests {
         layer.apply(target.clone(), 3.);
         assert_eq!(layer.items.len(), 1);
         assert_eq!(layer.items[0].mark, target);
+    }
+
+    #[test]
+    fn island_clear_hides_moves_and_renewals_but_keeps_new_marks() {
+        let mut scene = Scene::new(Look::default());
+        let point = |id: &str, x| {
+            let mut m = mark(Kind::Point, &[[x, 10]]);
+            m.id = id.into();
+            Msg::Annotation(m)
+        };
+        scene.tell(point("kt-track:1", 10));
+        scene.annotations.dismiss(scene.annotations.items[0].key);
+        for id in ["kt-track:2", "kt-track:3", SPEECH_PREVIEW_ID, "focus", ""] {
+            scene.tell(point(id, 20));
+        }
+        scene.annotations.dirty = false;
+        scene.dismiss_annotations();
+        assert!(scene.annotations.is_empty() && scene.annotations.dirty());
+
+        // Neither a second click on the empty layer nor TurnDone retires a track.
+        scene.annotations.dirty = false;
+        scene.dismiss_annotations();
+        scene.tell(Msg::Done { cut: false });
+        for id in ["kt-track:1", "kt-track:2", "kt-track:3", SPEECH_PREVIEW_ID] {
+            scene.tell(point(id, 30));
+            assert!(scene.annotations.is_empty(), "{id} reappeared");
+        }
+        assert!(!scene.annotations.dirty());
+        for id in ["kt-track:20", "focus", ""] {
+            scene.tell(point(id, 40));
+        }
+        assert_eq!(scene.annotations.items.len(), 3);
+    }
+
+    #[test]
+    fn island_clear_allows_reuse_on_a_new_request_or_protocol_clear() {
+        let mut scene = Scene::new(Look::default());
+        scene.tell(Msg::Mic(true));
+        scene.tell(Msg::Hearing(true));
+        let mut target = mark(Kind::Point, &[[10, 10]]);
+        target.id = "kt-track:7".into();
+        let mut hint = target.clone();
+        hint.id = SPEECH_PREVIEW_ID.into();
+        let show = |scene: &mut Scene| {
+            scene.tell(Msg::Annotation(target.clone()));
+            scene.tell(Msg::Annotation(hint.clone()));
+        };
+        show(&mut scene);
+        scene.dismiss_annotations();
+        scene.tell(Msg::Hearing(true)); // A duplicate, not a new utterance.
+        scene.tell(Msg::Hearing(false));
+        show(&mut scene);
+        assert!(scene.annotations.is_empty());
+
+        for next in [
+            Msg::Hearing(true),
+            Msg::Sent,
+            Msg::Annotation(Annotation::default()),
+        ] {
+            scene.tell(next);
+            show(&mut scene);
+            assert_eq!(scene.annotations.items.len(), 2);
+            scene.dismiss_annotations();
+        }
+        scene.tell(Msg::Annotation(Annotation {
+            id: target.id.clone(),
+            ..Default::default()
+        }));
+        show(&mut scene);
+        assert_eq!(scene.annotations.items.len(), 1);
+        assert_eq!(scene.annotations.items[0].mark, target);
     }
 
     #[test]

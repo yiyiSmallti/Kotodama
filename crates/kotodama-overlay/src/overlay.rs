@@ -202,6 +202,38 @@ pub struct Overlay {
     hot: [i32; 2],
 }
 
+/// Reserve an expanding caption before its first frame. During a collapse,
+/// wait for the measured height to settle so a toolbar below the island
+/// doesn't move on every animation tick.
+#[derive(Default)]
+struct IslandHeight {
+    sent: Option<u32>,
+    shrinking: Option<(u32, f64)>,
+}
+
+impl IslandHeight {
+    fn update(&mut self, room: f32, now: f64) -> Option<u32> {
+        let height = room.max(BEAD[1]).ceil() as u32;
+        if self.sent == Some(height) {
+            self.shrinking = None;
+            return None;
+        }
+        if self.sent.is_some_and(|previous| height < previous) {
+            match self.shrinking {
+                Some((pending, since)) if pending == height && now - since >= 0.12 => {}
+                Some((pending, _)) if pending == height => return None,
+                _ => {
+                    self.shrinking = Some((height, now));
+                    return None;
+                }
+            }
+        }
+        self.sent = Some(height);
+        self.shrinking = None;
+        Some(height)
+    }
+}
+
 impl Overlay {
     /// Opens the windows. Has to be called, and [`Overlay::run`] too, on the main thread: macOS
     /// allows windows nowhere else.
@@ -225,7 +257,7 @@ impl Overlay {
             ],
         };
         let overlay = Self {
-            scene: Scene::new(look),
+            scene: Scene::with_density(look, density),
             letters,
             rx,
             shared,
@@ -242,8 +274,17 @@ impl Overlay {
 
     /// Runs until it hears [`Msg::Quit`] or every [`Handle`] is gone. `reply` gets what the person
     /// does to the island.
-    pub fn run(mut self, mut reply: impl FnMut(Reply)) -> Result<()> {
-        let r = self.watch(&mut reply);
+    pub fn run(self, reply: impl FnMut(Reply)) -> Result<()> {
+        self.run_with_height(reply, |_| {})
+    }
+
+    /// Also report changes to the space occupied below the menu bar, in points.
+    pub fn run_with_height(
+        mut self,
+        mut reply: impl FnMut(Reply),
+        mut height: impl FnMut(u32),
+    ) -> Result<()> {
+        let r = self.watch(&mut reply, &mut height);
         let _ = self.desk.hide(Sheet::Dismiss);
         let _ = self.desk.catch(None);
         *lock(&self.shared.way) = Way::default();
@@ -252,7 +293,8 @@ impl Overlay {
         r
     }
 
-    fn watch(&mut self, reply: &mut dyn FnMut(Reply)) -> Result<()> {
+    fn watch(&mut self, reply: &mut dyn FnMut(Reply), height: &mut dyn FnMut(u32)) -> Result<()> {
+        let mut reserved = IslandHeight::default();
         let start = Instant::now();
         let mut events = Vec::new();
         let mut over: Option<[f32; 2]> = None;
@@ -303,10 +345,7 @@ impl Overlay {
                         }
                     }
                     Event::Cancel => self.scene.cancel_gesture(),
-                    Event::Clear => {
-                        self.scene.cancel_gesture();
-                        self.scene.annotations.clear();
-                    }
+                    Event::Clear => self.scene.dismiss_annotations(),
                     Event::Over(p) => over = p,
                     Event::Lost => {
                         lost = true;
@@ -326,6 +365,9 @@ impl Overlay {
             self.scene.hover(over.is_some());
             let letters = &mut self.letters;
             let shot = self.scene.step(now, &world, &mut |b, w| letters.lay(b, w));
+            if let Some(points) = reserved.update(shot.picture.room[1], now) {
+                height(points);
+            }
             if shot.picture.tip != tip {
                 (tip, moved) = (shot.picture.tip, now);
             }
@@ -485,10 +527,7 @@ impl Overlay {
             news = true;
             (self.drawn.isle, self.drawn.isle_at) = (Some((p.isle, sheet)), now);
             let [x, y, w, h] = sheet;
-            let at = self
-                .scene
-                .page_at(world)
-                .map(|v| (v * self.density).round() as i32);
+            let at = self.scene.page_pixels(world);
             paint::isle(
                 &mut self.canvas,
                 self.density,
@@ -531,6 +570,22 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_grow_immediately_and_collapse_once_after_settling() {
+        let mut h = IslandHeight::default();
+        assert_eq!(h.update(BEAD[1], 0.), Some(BEAD[1] as u32));
+        assert_eq!(h.update(45.4, 0.1), Some(46));
+        assert_eq!(h.update(46., 0.2), None);
+        assert_eq!(h.update(48., 0.3), Some(48));
+        for (t, size) in [(0.4, 42.), (0.45, 33.), (0.50, 26.), (0.55, 26.)] {
+            assert_eq!(h.update(size, t), None);
+        }
+        assert_eq!(h.update(48., 0.59), None);
+        assert_eq!(h.update(26., 0.62), None);
+        assert_eq!(h.update(26., 0.80), Some(26));
+        assert_eq!(h.update(26., 1.), None);
+    }
 
     #[test]
     fn only_an_unchanged_stop_region_outside_all_model_clicks_can_stay() {

@@ -110,6 +110,11 @@ pub enum Event {
     Dock {
         position: String,
     },
+    /// Reserved height in logical points, independent of display scale and dock.
+    /// Only emitted on a layout change, never for each animation frame.
+    IslandHeight {
+        points: u32,
+    },
     TokenUsage {
         tokens: u64,
         budget_tokens: u64,

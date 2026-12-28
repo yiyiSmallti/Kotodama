@@ -194,6 +194,14 @@ impl Stage {
     ) -> anyhow::Result<()> {
         match self {}
     }
+    pub fn run_with_layout(
+        self,
+        _: impl FnMut(UserInput),
+        _: impl FnMut(&'static str),
+        _: impl FnMut(u32),
+    ) -> anyhow::Result<()> {
+        match self {}
+    }
 }
 
 #[cfg(feature = "overlay")]
@@ -277,11 +285,21 @@ mod shown {
         /// only when a completed drag changes its dock.
         pub fn run_with_dock(
             self,
+            act: impl FnMut(UserInput),
+            on_dock: impl FnMut(&'static str),
+        ) -> Result<()> {
+            self.run_with_layout(act, on_dock, |_| {})
+        }
+
+        /// Reports the island's layout separately from user commands.
+        pub fn run_with_layout(
+            self,
             mut act: impl FnMut(UserInput),
             mut on_dock: impl FnMut(&'static str),
+            height: impl FnMut(u32),
         ) -> Result<()> {
             self.overlay
-                .run(|r| dispatch(r, &mut act, &mut on_dock))
+                .run_with_height(|r| dispatch(r, &mut act, &mut on_dock), height)
                 .context("the overlay is gone")
         }
     }

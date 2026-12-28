@@ -44,11 +44,11 @@ macOS 的 `~/Library/Application Support/kotodama/`、Windows 的 `%APPDATA%\kot
 命令行包的示例配置启用真实屏幕和麦克风。想用键盘试用时，先把 `[client]` 下的 `mic` 改为 `false`。只想看测试画面时，再将 `screen` 改为 `"synthetic"`。
 
 把 `[gateway]` 下的 `model` 改为 `"local"`，保留真实屏幕和演练模式，就可以试“圈出保存按钮”。macOS 和 Windows 使用系统识字，Linux 需要 Tesseract 和相应语言包。使用实时模型时，可设为 `"ws://127.0.0.1:9000"`。也可以用 `"direct"` 并配置 `api_base` 和 `api_model`。演练时仍会向所选服务发送画面。核对服务和操作权限后再决定是否把 `live` 改为 `true`。
-命令行参数会覆盖配置文件，例如 `./kotodama --live`、`./kotodama-gateway --model ws://gpu:9000`。
+命令行参数会覆盖配置文件。真实操作必须使用真实屏幕，测试画面只允许演练。例如 `./kotodama --screen native --live`、`./kotodama-gateway --model ws://gpu:9000`。
 `--print-config` 打印实际生效的配置。
 
 模型有自己的指针，不动你的光标，你可以同时在别的窗口里干活。想让它停手，按 Esc；你自己正在打字、点鼠标时按两次。
-屏幕顶部中间的小岛显示它在听、在想还是在做，要你同意的动作在那里点；平时点一下它，可以关掉或打开麦克风。
+屏幕顶部中间的小岛显示它在听、在想还是在做，要你同意的动作在那里点；收起时点一下它可以切换麦克风，展开时请点麦克风按钮。
 
 ## Mac 本机听写
 

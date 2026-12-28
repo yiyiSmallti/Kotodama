@@ -178,7 +178,31 @@ fn next_step(ui: Ui) -> View {
         .gap(px(6.))
         .child(dynamic(move || preview(recent.get())))
         .child(when(
-            move || !ui.controls.get().running && ui.confirm.get().is_none(),
+            move || ui.confirm.get().is_none(),
+            move || connection(ui, Editor::Quick),
+        ))
+        .child(when(
+            move || presets(ui),
+            move || {
+                row()
+                    .flex_wrap()
+                    .child(
+                        label("Magpie 5.3 Flash")
+                            .text_color(tone(MUTED))
+                            .text_size(px(12.)),
+                    )
+                    .child(view().flex_1())
+                    .child(overview::preset_buttons(ui))
+            },
+        ))
+        .child(switch_voice(ui))
+        .child(when(
+            move || {
+                !ui.controls.get().running
+                    && ui.confirm.get().is_none()
+                    && !presets(ui)
+                    && !ui.can_switch_to_voice()
+            },
             move || {
                 row()
                     .child(
@@ -186,11 +210,7 @@ fn next_step(ui: Ui) -> View {
                             let safety = ui.safety.get();
                             match safety.voice_entry() {
                                 VoiceEntry::Model if safety.voice == VoiceRoute::Mock => {
-                                    if cfg!(target_os = "macos") {
-                                        "可打字试用，或配置 Magpie 语音"
-                                    } else {
-                                        "模拟模式，先打字试试"
-                                    }
+                                    "模拟模式，先打字试试"
                                 }
                                 VoiceEntry::Model if safety.voice == VoiceRoute::DictationOff => {
                                     "语音转写未开启"
@@ -213,7 +233,7 @@ fn next_step(ui: Ui) -> View {
             },
         ))
         .child(when(
-            move || ui.needs_voice_setup(),
+            move || ui.needs_voice_setup() && !ui.can_switch_to_voice(),
             move || setup_running(ui),
         ))
 }
@@ -287,37 +307,18 @@ fn conversation(ui: Ui) -> View {
             move || ui.controls.get().paused,
             move || session_bar(ui, editor, composing),
         ))
-        .child(dynamic(move || {
-            error(ui).map(|e| {
-                row()
-                    .child(
-                        label(e)
-                            .text_color(tone(WARN))
-                            .number_of_lines(3)
-                            .flex_1()
-                            .min_w_0(),
-                    )
-                    .child(if ui.blocked.get() {
-                        control("查看权限", move || {
-                            settings::show(ui, settings::Page::Permissions)
-                        })
-                    } else if ui.can_retry_start() {
-                        control("重新开始", move || ui.retry_start())
-                    } else if ui.offers_retry() {
-                        control("继续执行", move || ui.command(QuickCommand::RetryTask))
-                            .disabled(move || !ui.can_command())
-                    } else {
-                        control("查看记录", move || crate::show_main(ui))
-                    })
-            })
-        }))
+        .child(recovery(ui, editor))
         .child(keep_task(ui, editor))
         .child(next_step(ui))
         .child(
             row()
                 .flex_wrap()
                 .gap(px(5.))
-                .child(control("对话记录", move || crate::show_main(ui)).px(px(9.)))
+                .child(control("对话记录", move || crate::show_record(ui, Page::Talk)).px(px(8.)))
+                .child(when(
+                    move || ui.controls.get().connected && !ui.controls.get().paused,
+                    move || clear_button(ui),
+                ))
                 .child(when(
                     move || ui.controls.get().connected && !ui.controls.get().paused,
                     move || {
@@ -348,7 +349,13 @@ fn conversation(ui: Ui) -> View {
             move || expanded.get() && ui.controls.get().connected && !ui.controls.get().paused,
             move || session_bar(ui, editor, composing),
         ));
-    let anchor = computed(move || (ui.state.get().dock, ui.quick_display()));
+    let anchor = computed(move || {
+        (
+            ui.state.get().dock,
+            ui.quick_display(),
+            ui.state.get().island_height,
+        )
+    });
     let review = computed(move || {
         let s = ui.state.get();
         (

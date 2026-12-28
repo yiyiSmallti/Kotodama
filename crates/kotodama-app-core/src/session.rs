@@ -22,6 +22,26 @@ const CLIENT: &str = "client";
 const AUDIO_RESTART: &str =
     "会话涉及麦克风或音频文件，已停止自动重连。请确认音频设置后手动重新开始会话。";
 
+fn closed_stdout(state: &State, who: &str, status: Option<ExitStatus>) -> String {
+    let mut message = format!("{who} closed stdout");
+    if let Some(status) = status {
+        message.push_str(&format!(" ({status})"));
+    }
+    // The visible log spans attempts. Only attach this helper's diagnostics
+    // from the attempt that just ended, including output drained on shutdown.
+    let prefix = format!("{who}: ");
+    for line in state
+        .connection_logs()
+        .rev()
+        .filter(|line| line.starts_with(&prefix))
+        .take(3)
+    {
+        message.push('\n');
+        message.push_str(line);
+    }
+    message
+}
+
 pub struct Programs {
     pub gateway: PathBuf,
     pub client: PathBuf,
@@ -104,6 +124,19 @@ impl Session {
         if matches!(command, Command::ContinueBudget) {
             self.continue_budget(&state, false);
         } else if state.accepts(&command) {
+            // A receipt for a previous clear can arrive before the worker
+            // writes this stop or correction. Revoke the old stamp now.
+            if state.paused_note.is_some()
+                && match &command {
+                    Command::Stop | Command::Quit => true,
+                    Command::Say { text } | Command::Submit { text, .. } => {
+                        !crate::handoff::preserves_note(text)
+                    }
+                    _ => false,
+                }
+            {
+                Arc::make_mut(&mut state).paused_note = None;
+            }
             // A stop revokes the continuation itself. Muting only revokes
             // permission to reopen the mic, even if a reply is queued.
             if (state.budget_paused() || state.resume_mic)
@@ -262,9 +295,8 @@ impl Worker {
             };
             retry += 1;
             mode = self.update(|s| {
-                let mode = s.starting(requested, retry);
                 s.log(format!("{reason}. Retrying in dry run ({retry}/{RETRIES})"));
-                mode
+                s.starting(requested, retry)
             });
             // Discard commands addressed to the old session, especially approvals.
             let until = Instant::now() + Duration::from_millis(250 << (retry - 1));
@@ -327,22 +359,8 @@ impl Worker {
             tokio::join!(close, timeout(2 * STOP + Duration::from_secs(2), drain));
         if let Some(who) = result? {
             let status = if who == CLIENT { client } else { gateway };
-            let mut message = format!("{who} closed stdout");
-            if let Some(status) = status {
-                message.push_str(&format!(" ({status})"));
-            }
             let state = self.state.lock().unwrap();
-            for line in state
-                .logs
-                .iter()
-                .rev()
-                .filter(|l| l.starts_with(who))
-                .take(3)
-            {
-                message.push('\n');
-                message.push_str(line);
-            }
-            return Err(Failure::Lost(message));
+            return Err(Failure::Lost(closed_stdout(&state, who, status)));
         }
         Ok(())
     }
@@ -705,6 +723,7 @@ async fn read(
                     Ok(mut event) => {
                         match &mut event {
                             Event::Error { message }
+                            | Event::PausedTask { message, .. }
                             | Event::Cancelled { reason: message }
                             | Event::Escalated { reason: message }
                             | Event::ModelFailed { message, .. }
@@ -801,6 +820,72 @@ mod tests {
             );
         }
         (worker, session)
+    }
+
+    #[test]
+    fn eof_diagnostics_are_limited_to_the_current_helper_and_attempt() {
+        let (worker, session) = connected();
+        for retry in [0, 1, 2, 0] {
+            worker.update(|s| s.starting(Mode::Live, retry));
+            let state = session.snapshot();
+            let marker = state.logs.back().unwrap();
+            assert!(marker.contains(if retry == 0 { "新会话" } else { "重连" }));
+            assert_eq!(closed_stdout(&state, CLIENT, None), "client closed stdout");
+            worker.apply(GATEWAY, Output::Log("other helper".into()));
+            worker.update(|s| s.log("client-like message".into()));
+            assert_eq!(
+                closed_stdout(&session.snapshot(), CLIENT, None),
+                "client closed stdout"
+            );
+            for i in 1..=4 {
+                worker.apply(CLIENT, Output::Log(format!("diagnostic {i}")));
+            }
+            assert_eq!(
+                closed_stdout(&session.snapshot(), CLIENT, None),
+                "client closed stdout\nclient: diagnostic 4\nclient: diagnostic 3\nclient: diagnostic 2"
+            );
+        }
+        let state = session.snapshot();
+        assert_eq!(
+            state
+                .logs
+                .iter()
+                .filter(|l| l.contains("diagnostic 1"))
+                .count(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_stop_or_correction_wins_over_a_late_clear_receipt() {
+        for next in [
+            Command::Stop,
+            Command::Quit,
+            Command::Say {
+                text: "改为只读".into(),
+            },
+        ] {
+            let (mut worker, session) = connected();
+            worker.update(|s| *s = crate::handoff::tests::paused());
+            assert!(crate::handoff::capture(&session.snapshot()).is_some());
+            session.send(Command::Say {
+                text: "/clear".into(),
+            });
+            let commands = flush(&mut worker).await;
+            let [Command::Submit { receipt, .. }] = &commands[..] else {
+                panic!("expected tracked clear")
+            };
+            assert!(session.snapshot().paused_note.is_some());
+            assert!(crate::handoff::capture(&session.snapshot()).is_none());
+            session.send(next);
+            worker.apply(
+                CLIENT,
+                Output::Event(Event::TextAccepted { receipt: *receipt }),
+            );
+            let s = session.snapshot();
+            assert!(s.can_retry_task() && s.sent == s.confirmed_sent);
+            assert!(crate::handoff::capture(&s).is_none());
+        }
     }
 
     #[tokio::test]
@@ -1823,6 +1908,7 @@ mod tests {
         .await;
         let events = format!(
             r#"{{"type":"hello","v":1,"version":"test"}}
+{{"type":"paused_task","message":"{message}","note":{{"lines":[1],"done":1}}}}
 {{"type":"ended","error":"{message}"}}"#
         );
         read(events.as_bytes(), CLIENT, true, secrets.clone(), tx).await;
@@ -1834,6 +1920,10 @@ mod tests {
             rx.recv().await.unwrap().1,
             Output::Event(Event::Hello { .. })
         ));
+        let Output::Event(Event::PausedTask { message, .. }) = rx.recv().await.unwrap().1 else {
+            panic!("missing pause event")
+        };
+        assert_eq!(message, log);
         let Output::Event(Event::Ended { error }) = rx.recv().await.unwrap().1 else {
             panic!("missing ended event")
         };
