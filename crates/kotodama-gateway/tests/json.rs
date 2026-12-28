@@ -131,6 +131,8 @@ async fn connect(url: &str, auth: Option<&str>) -> Result<Ws, Error> {
 
 async fn hello(ws: &mut Ws) -> GatewayMsg {
     let msg = ClientMsg::Hello {
+        audio_routes: false,
+        voice_replies: false,
         strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
@@ -188,7 +190,7 @@ async fn only_an_authenticated_handshake_starts_a_session() {
 async fn a_model_failure_ends_only_its_session() {
     let g = Gateway::start("ws://127.0.0.1:0", false);
     let mut ws = connect(&g.url(), None).await.unwrap();
-    let GatewayMsg::Error { message } = hello(&mut ws).await else {
+    let GatewayMsg::Error { message, .. } = hello(&mut ws).await else {
         panic!("expected model failure")
     };
     let start = g.event();

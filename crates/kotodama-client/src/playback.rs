@@ -9,8 +9,9 @@ use std::f32::consts::PI;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use kotodama_proto::AudioChunk;
+use tokio::sync::watch;
 
-use crate::audio::Meter;
+use crate::{audio::Meter, echo};
 
 /// Seconds of sound to collect before it starts, so that a late chunk does not
 /// tear a word apart.
@@ -23,17 +24,35 @@ const RAMP: f32 = 0.004;
 struct Queue {
     /// Samples per second the card takes; `None` while there is no card.
     rate: Option<u32>,
+    generation: u64,
+    routes: watch::Sender<bool>,
     samples: VecDeque<f32>,
+    /// Reset the outlet even if playback is re-enabled before its next callback.
+    cut: bool,
+    reference: echo::Reference,
 }
 
 fn lock(q: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
     q.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl Queue {
+    fn enqueue(&mut self, generation: u64, samples: Vec<f32>) -> bool {
+        // A route change can race conversion, including a same-rate switch.
+        if self.rate.is_none() || self.generation != generation {
+            return false;
+        }
+        self.samples.extend(samples);
+        true
+    }
+}
+
 /// The end the speech goes in.
 pub struct Player {
     queue: Arc<Mutex<Queue>>,
+    generation: u64,
     stretch: Option<Stretch>,
+    rendered: echo::Filter,
 }
 
 /// The end the sound card takes it out.
@@ -53,32 +72,56 @@ pub struct Outlet {
 pub fn pair() -> (Player, Outlet) {
     let queue = Arc::new(Mutex::new(Queue {
         rate: None,
+        generation: 0,
+        routes: watch::Sender::new(false),
         samples: VecDeque::new(),
+        cut: false,
+        reference: echo::Reference::default(),
     }));
     let player = Player {
         queue: queue.clone(),
+        generation: 0,
         stretch: None,
+        rendered: echo::Filter::default(),
     };
-    let outlet = Outlet {
-        queue,
-        playing: false,
-        waited: 0.0,
-        gap: f32::MAX,
-        gain: 0.0,
-        last: 0.0,
-        meter: Meter::voice(),
-    };
-    (player, outlet)
+    (player, Outlet::new(queue))
 }
 
 impl Player {
+    /// Advances on loss and on every open, even at an unchanged sample rate.
+    /// A queued turn and its takeover deadline belong to one generation.
+    pub fn generation(&self) -> u64 {
+        lock(&self.queue).generation
+    }
+
+    /// Wakes on every close/open. A rapid switch can coalesce to `true`;
+    /// compare generations even if the final availability hasn't changed.
+    pub fn route_changes(&self) -> watch::Receiver<bool> {
+        lock(&self.queue).routes.subscribe()
+    }
+
     /// Queues speech. Returns whether anybody will hear it.
     pub fn push(&mut self, a: &AudioChunk) -> bool {
-        let Some(to) = lock(&self.queue).rate else {
-            return false;
+        self.push_on(a, self.generation())
+    }
+
+    /// Only accept speech belonging to the session's current output route.
+    pub(crate) fn push_on(&mut self, a: &AudioChunk, generation: u64) -> bool {
+        let to = {
+            let q = lock(&self.queue);
+            if q.generation != generation {
+                return false;
+            }
+            let Some(to) = q.rate else { return false };
+            to
         };
         if a.sample_rate == 0 || a.channels == 0 {
             return false;
+        }
+        if self.generation != generation {
+            // Even at an unchanged rate the sinc filter holds old speech.
+            self.stretch = None;
+            self.generation = generation;
         }
         let rates = (a.sample_rate, to);
         let stretch = match &mut self.stretch {
@@ -92,12 +135,21 @@ impl Player {
             mono.map(|f| f.iter().map(|s| *s as f32).sum::<f32>() / n),
             &mut out,
         );
-        let mut q = lock(&self.queue);
-        // Another card may have taken over in between.
-        if q.rate == Some(to) {
-            q.samples.extend(out);
+        lock(&self.queue).enqueue(generation, out)
+    }
+
+    pub(crate) fn remove_echo(&mut self, samples: &mut [i16]) {
+        // Keep correlation off the sound card thread and outside its lock.
+        if lock(&self.queue).reference.snapshot(&mut self.rendered) {
+            self.rendered.subtract(samples);
         }
-        true
+    }
+
+    // Keep the short echo tail on a normal barge-in. A new recording
+    // after a mute or a budget pause starts on a new timeline.
+    pub(crate) fn reset_echo(&mut self) {
+        lock(&self.queue).reference.clear();
+        self.rendered = echo::Filter::default();
     }
 
     /// Forgets everything that was not played yet.
@@ -105,29 +157,72 @@ impl Player {
         self.stretch = None;
         lock(&self.queue).samples.clear();
     }
+
+    /// A user switching off playback must not hear the normal fade-out or
+    /// see a lingering voice meter. Leave already rendered echo history intact.
+    pub(crate) fn silence(&mut self) {
+        self.stretch = None;
+        let mut q = lock(&self.queue);
+        q.samples.clear();
+        q.cut = true;
+    }
 }
 
 impl Outlet {
+    fn new(queue: Arc<Mutex<Queue>>) -> Self {
+        Self {
+            queue,
+            playing: false,
+            waited: 0.0,
+            gap: f32::MAX,
+            gain: 0.0,
+            last: 0.0,
+            meter: Meter::voice(),
+        }
+    }
+
     /// There is a card now, which takes `rate` samples a second.
     pub fn open(&mut self, rate: u32) {
+        *self = Self::new(self.queue.clone());
         let mut q = lock(&self.queue);
+        q.generation = q.generation.wrapping_add(1);
         q.rate = Some(rate.max(1));
         q.samples.clear();
-        self.playing = false;
+        q.reference.clear();
+        let routes = q.routes.clone();
+        drop(q);
+        routes.send_replace(true);
     }
 
     /// The card is gone.
     pub fn close(&mut self) {
         let mut q = lock(&self.queue);
+        q.generation = q.generation.wrapping_add(1);
         q.rate = None;
         q.samples.clear();
+        q.reference.clear();
+        let routes = q.routes.clone();
+        drop(q);
+        routes.send_replace(false);
     }
 
     /// Fills `out` with the next samples. Returns how loud they are, 0 to 1,
     /// and whether the voice is still talking.
     pub fn pull(&mut self, out: &mut [f32]) -> (f32, bool) {
         let mut q = lock(&self.queue);
-        let rate = q.rate.unwrap_or(48_000) as f32;
+        if std::mem::take(&mut q.cut) {
+            self.playing = false;
+            self.waited = 0.0;
+            self.gap = f32::MAX;
+            self.gain = 0.0;
+            self.last = 0.0;
+            self.meter = Meter::voice();
+        }
+        let Some(rate) = q.rate else {
+            out.fill(0.0);
+            return (0.0, false);
+        };
+        let rate = rate as f32;
         let dt = out.len() as f32 / rate;
         if !self.playing && !q.samples.is_empty() {
             self.waited += dt;
@@ -149,6 +244,7 @@ impl Outlet {
             }
             *v = self.last;
         }
+        q.reference.render(out, rate as u32);
         if self.playing || !q.samples.is_empty() {
             self.gap = 0.0;
         } else {
@@ -217,162 +313,116 @@ pub use speaker::Speaker;
 #[cfg(feature = "speaker")]
 mod speaker {
     use super::*;
+    use crate::audio::device::{Endpoint, Guard, Route, Signal, OPEN_TIMEOUT};
     use crate::watch::Watch;
-    use anyhow::Context;
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    enum Note {
-        /// The card went away, or the system wants another one.
-        Lost(cpal::Error),
-        End,
-    }
+    use cpal::traits::{DeviceTrait, HostTrait};
+    use cpal::{Error, ErrorKind, FromSample, SizedSample};
 
     /// The default loudspeaker via cpal, and whichever takes its place. Keep
     /// the value alive to keep it playing.
     pub struct Speaker {
-        notes: mpsc::Sender<Note>,
-    }
-
-    impl Drop for Speaker {
-        fn drop(&mut self) {
-            let _ = self.notes.send(Note::End);
-        }
+        _guard: Guard,
     }
 
     impl Speaker {
         /// `watch` hears how loud the voice is.
         pub fn start(watch: Arc<dyn Watch>) -> anyhow::Result<(Self, Player)> {
             let (player, outlet) = pair();
-            let (tx, rx) = mpsc::channel();
-            let (ready_tx, ready_rx) = mpsc::channel();
-            let notes = tx.clone();
-            // A stream has to stay on the thread that made it.
-            std::thread::Builder::new()
-                .name("speaker".into())
-                .spawn(move || keep_playing(outlet, watch, notes, rx, ready_tx))?;
-            ready_rx
-                .recv()
-                .map_err(|_| anyhow::anyhow!("speaker thread died"))??;
-            Ok((Self { notes: tx }, player))
+            let output = Output {
+                outlet: Arc::new(Mutex::new(outlet)),
+                watch,
+            };
+            Ok((
+                Self {
+                    _guard: Guard::start(output)?,
+                },
+                player,
+            ))
         }
     }
 
-    fn keep_playing(
-        outlet: Outlet,
+    struct Output {
+        outlet: Arc<Mutex<Outlet>>,
         watch: Arc<dyn Watch>,
-        notes: mpsc::Sender<Note>,
-        rx: mpsc::Receiver<Note>,
-        ready: mpsc::Sender<anyhow::Result<()>>,
-    ) {
-        let outlet = Arc::new(Mutex::new(outlet));
-        let mut stream = match open(&outlet, &watch, &notes) {
-            Ok(s) => {
-                let _ = ready.send(Ok(()));
-                Some(s)
-            }
-            Err(e) => {
-                let _ = ready.send(Err(e));
-                return;
-            }
-        };
-        loop {
-            let note = if stream.is_some() {
-                rx.recv().ok()
-            } else {
-                match rx.recv_timeout(Duration::from_secs(1)) {
-                    Ok(n) => Some(n),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Ok(s) = open(&outlet, &watch, &notes) {
-                            tracing::info!("the model's voice is back");
-                            stream = Some(s);
-                        }
-                        continue;
-                    }
-                }
-            };
-            match note {
-                None | Some(Note::End) => return,
-                Some(Note::Lost(e)) => {
-                    if stream.take().is_some() {
-                        tracing::warn!("loudspeaker lost: {e}");
-                    }
-                    lock_outlet(&outlet).close();
-                    watch.voice(0.0, false);
-                }
-            }
-        }
     }
 
     fn lock_outlet(o: &Mutex<Outlet>) -> MutexGuard<'_, Outlet> {
         o.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn open(
-        outlet: &Arc<Mutex<Outlet>>,
-        watch: &Arc<dyn Watch>,
-        notes: &mpsc::Sender<Note>,
-    ) -> anyhow::Result<cpal::Stream> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("no loudspeaker")?;
-        let supported = device
-            .default_output_config()
-            .context("asking the loudspeaker for its format")?;
-        let format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-        let start = match format {
-            SampleFormat::F32 => stream::<f32>,
-            SampleFormat::F64 => stream::<f64>,
-            SampleFormat::I16 => stream::<i16>,
-            SampleFormat::I24 => stream::<cpal::I24>,
-            SampleFormat::I32 => stream::<i32>,
-            SampleFormat::U8 => stream::<u8>,
-            SampleFormat::U16 => stream::<u16>,
-            other => anyhow::bail!("unsupported loudspeaker sample format {other}"),
-        };
-        lock_outlet(outlet).open(config.sample_rate);
-        let s = start(
-            &device,
-            config,
-            outlet.clone(),
-            watch.clone(),
-            notes.clone(),
-        )?;
-        s.play()?;
-        Ok(s)
-    }
+    impl Endpoint for Output {
+        type Device = cpal::Device;
+        type Stream = cpal::Stream;
+        const NAME: &'static str = "loudspeaker";
+        #[cfg(target_os = "macos")]
+        const DEFAULT_PROPERTY: Option<[u8; 4]> = Some(*b"dOut");
 
-    fn stream<T: SizedSample + FromSample<f32>>(
-        device: &cpal::Device,
-        config: StreamConfig,
-        outlet: Arc<Mutex<Outlet>>,
-        watch: Arc<dyn Watch>,
-        notes: mpsc::Sender<Note>,
-    ) -> Result<cpal::Stream, cpal::Error> {
-        let channels = config.channels.max(1) as usize;
-        let mut mono = Vec::new();
-        device.build_output_stream(
-            config,
-            move |out: &mut [T], _: &_| {
-                mono.resize(out.len() / channels, 0.0);
-                let (level, sounding) = lock_outlet(&outlet).pull(&mut mono);
-                watch.voice(level, sounding);
-                for (frame, v) in out.chunks_mut(channels).zip(&mono) {
-                    frame.fill(T::from_sample(*v));
+        fn route(&self) -> Result<Route, Error> {
+            let device = cpal::default_host()
+                .default_output_device()
+                .ok_or(ErrorKind::DeviceNotAvailable)?;
+            let config = device.default_output_config()?;
+            Route::new(device, config)
+        }
+
+        fn opened(&self, rate: u32) {
+            lock_outlet(&self.outlet).open(rate);
+        }
+
+        fn closed(&self) {
+            lock_outlet(&self.outlet).close();
+            self.watch.voice(0.0, false);
+        }
+
+        fn build<T: SizedSample + FromSample<f32>>(
+            &self,
+            route: &Route,
+            signal: Arc<Signal>,
+        ) -> Result<cpal::Stream, Error> {
+            // On macOS a stream built from the default output can render
+            // queued private speech on the new default *before* CPAL calls
+            // DeviceChanged. Resolve its UID to a specific HAL device instead.
+            #[cfg(target_os = "macos")]
+            let device = {
+                let host = cpal::default_host();
+                let device = host
+                    .device_by_id(&route.device.id()?)
+                    .ok_or(ErrorKind::DeviceNotAvailable)?;
+                if device != route.device {
+                    return Err(ErrorKind::DeviceChanged.into());
                 }
-            },
-            move |e| match e.kind() {
-                ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => {
-                    let _ = notes.send(Note::Lost(e));
-                }
-                _ => tracing::debug!("loudspeaker: {e}"),
-            },
-            None,
-        )
+                device
+            };
+            #[cfg(not(target_os = "macos"))]
+            let device = &route.device;
+            let channels = route.config.channels as usize;
+            let outlet = self.outlet.clone();
+            let watch = self.watch.clone();
+            let failed = signal.clone();
+            let mut mono = Vec::new();
+            device.build_output_stream(
+                route.config,
+                move |out: &mut [T], _: &_| {
+                    let mut outlet = lock_outlet(&outlet);
+                    if !signal.callback() {
+                        out.fill(T::EQUILIBRIUM);
+                        return;
+                    }
+                    mono.resize(out.len() / channels, 0.0);
+                    let (level, sounding) = outlet.pull(&mut mono);
+                    for (frame, v) in out.chunks_mut(channels).zip(&mono) {
+                        frame.fill(T::from_sample(*v));
+                    }
+                    if !signal.active() || lock(&outlet.queue).cut {
+                        out.fill(T::EQUILIBRIUM);
+                        return;
+                    }
+                    watch.voice(level, sounding);
+                },
+                move |e| failed.failed(e),
+                Some(OPEN_TIMEOUT),
+            )
+        }
     }
 }
 
@@ -473,6 +523,81 @@ mod tests {
             (33..37).contains(&talking),
             "a gap of 350 ms ends the voice, not of {talking}0"
         );
+    }
+
+    #[test]
+    fn switching_off_cuts_the_last_sample_and_resampler_even_between_callbacks() {
+        let (mut player, mut card) = pair();
+        card.open(48_000);
+        let mut out = [0.0; 480];
+        for fast_resume in [false, true] {
+            assert!(player.push(&chunk(24_000, vec![16000; 4800])));
+            assert!(card.pull(&mut out).1);
+            assert!(out.last().unwrap().abs() > 0.1);
+            player.silence();
+            if fast_resume {
+                assert!(player.push(&chunk(24_000, vec![0; 2400])));
+            }
+            assert_eq!(card.pull(&mut out), (0.0, fast_resume));
+            assert!(out.iter().all(|v| *v == 0.0));
+        }
+    }
+
+    #[test]
+    fn route_changes_wake_the_session_even_across_same_rate_switches() {
+        let (player, mut card) = pair();
+        let mut changes = player.route_changes();
+        assert!(!*changes.borrow_and_update());
+        let initial = player.generation();
+        card.open(48_000);
+        assert!(changes.has_changed().unwrap());
+        assert!(*changes.borrow_and_update());
+        assert!(*player.route_changes().borrow());
+        let opened = player.generation();
+        assert_ne!(opened, initial);
+        card.close();
+        assert!(changes.has_changed().unwrap());
+        assert!(!*changes.borrow_and_update());
+        let lost = player.generation();
+        assert_ne!(lost, opened);
+        card.open(48_000);
+        assert_ne!(player.generation(), lost);
+        assert!(*changes.borrow_and_update());
+        let before = player.generation();
+        card.close();
+        card.open(48_000);
+        assert!(changes.has_changed().unwrap());
+        assert!(*changes.borrow_and_update());
+        assert_ne!(player.generation(), before);
+    }
+
+    #[test]
+    fn reroute_discards_queued_in_flight_and_filter_audio_even_at_the_same_rate() {
+        let (mut player, mut card) = pair();
+        card.open(48_000);
+        for rate in [48_000, 16_000, 48_000] {
+            assert!(player.push(&chunk(24_000, vec![16000; 4800])));
+            let mut output = [0.0; 480];
+            assert!(card.pull(&mut output).1);
+            assert!(rms(&output) > 0.1);
+            let mut rendered = echo::Filter::default();
+            assert!(lock(&player.queue).reference.snapshot(&mut rendered));
+            let old = player.generation;
+            card.close();
+            assert!(!player.push(&chunk(24_000, vec![16000; 4800])));
+            assert_eq!(card.pull(&mut output), (0.0, false));
+            assert!(output.iter().all(|&v| v == 0.0));
+
+            card.open(rate);
+            assert!(!player.push_on(&chunk(24_000, vec![16000; 4800]), old));
+            assert!(!lock(&player.queue).enqueue(old, vec![1.; 4096]));
+            assert!(!lock(&player.queue).reference.snapshot(&mut rendered));
+            assert_eq!(card.pull(&mut output), (0.0, false));
+            assert!(output.iter().all(|&v| v == 0.0));
+            assert!(player.push(&chunk(24_000, vec![0; 2400])));
+            assert!(lock(&player.queue).samples.iter().all(|&v| v == 0.0));
+            player.flush();
+        }
     }
 
     #[test]

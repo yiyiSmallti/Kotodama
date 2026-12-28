@@ -124,11 +124,83 @@ private func run(language: String, check: Bool) async throws {
     }
 }
 
+// Private pipe for spoken replies. No audio device, temporary file or shell.
+// Send a fixed preamble so that a mixed install cannot play error JSON as PCM.
+private final class VoicePipe {
+    private var rate: UInt32?
+    private let output = FileHandle.standardOutput
+
+    func write(_ buffer: AVAudioBuffer) -> Bool {
+        guard let pcm = buffer as? AVAudioPCMBuffer else { exit(1) }
+        if pcm.frameLength == 0 { return true }
+        let format = pcm.format
+        guard format.channelCount == 1, let hz = UInt32(exactly: format.sampleRate),
+              (8000...96000).contains(hz), hz % 10 == 0,
+              rate == nil || rate == hz else { exit(1) }
+        if rate == nil {
+            rate = hz
+            var le = hz.littleEndian
+            output.write(Data("KTV1".utf8) + Data(bytes: &le, count: 4))
+        }
+        let count = Int(pcm.frameLength)
+        if let samples = pcm.floatChannelData?[0] {
+            let words = (0..<count).map { i -> Int16 in
+                let x = samples[i]
+                return x.isFinite ? Int16(max(-1, min(1, x)) * 32767).littleEndian : 0
+            }
+            words.withUnsafeBytes { output.write(Data($0)) }
+        } else if let samples = pcm.int16ChannelData?[0] {
+            output.write(Data(bytes: samples, count: count * 2))
+        } else {
+            exit(1)
+        }
+        return false
+    }
+}
+
+@MainActor
+private func synthesize(language: String) async throws {
+    guard ["zh-CN", "zh-TW", "en-US"].contains(language),
+          let voice = AVSpeechSynthesisVoice(language: language) else { throw Failure.language }
+    let synthesizer = AVSpeechSynthesizer()
+    // Warm the selected voice while the model works. Discard every warm-up
+    // buffer. No synthesizer calls speak(), including on failure or timeout.
+    let primer = AVSpeechUtterance(string: language == "en-US" ? "Hi" : "好")
+    primer.voice = voice
+    await withCheckedContinuation { finished in
+        synthesizer.write(primer) { buffer in
+            if (buffer as? AVAudioPCMBuffer)?.frameLength == 0 { finished.resume() }
+        }
+    }
+    var data = Data()
+    while let chunk = try FileHandle.standardInput.read(upToCount: 8193 - data.count), !chunk.isEmpty {
+        data.append(chunk)
+        guard data.count <= 8192 else { throw Failure.tooLong }
+    }
+    guard let text = String(data: data, encoding: .utf8),
+          !text.isEmpty else { throw Failure.empty }
+    let utterance = AVSpeechUtterance(string: text)
+    utterance.voice = voice
+    let pipe = VoicePipe()
+    await withCheckedContinuation { finished in
+        synthesizer.write(utterance) { buffer in
+            if pipe.write(buffer) { finished.resume() }
+        }
+    }
+    withExtendedLifetime(synthesizer) {}
+}
+
 @main
 private struct SpeechHelper {
     static func main() async {
         let args = CommandLine.arguments.dropFirst()
         if args.first == "--version" { print("kotodama-speech 1"); return }
+        if args.first == "--synthesize" {
+            // Never write JSON on the PCM pipe, even on failure.
+            do { try await synthesize(language: args.dropFirst().first ?? "") }
+            catch { exit(1) }
+            return
+        }
         do {
             guard #available(macOS 26, *) else { throw Failure.unsupported }
             let check = args.first == "--check"

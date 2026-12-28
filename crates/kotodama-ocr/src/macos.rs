@@ -1,8 +1,8 @@
 //! Synchronous, on-device recognition of an already captured JPEG.
 use super::Line;
 use objc2::rc::{autoreleasepool, Allocated, Retained};
-use objc2::runtime::AnyObject;
-use objc2::{class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{class, msg_send, sel};
 use objc2_foundation::{ns_string, NSArray, NSData, NSDictionary, NSError, NSRect, NSString};
 
 #[link(name = "Vision", kind = "framework")]
@@ -19,6 +19,53 @@ pub(super) fn recognize(jpeg: &[u8], width: u32, height: u32) -> Result<Vec<Line
 
 pub(super) fn digits(jpeg: &[u8], width: u32, height: u32) -> Result<Vec<Line>, &'static str> {
     recognize_text(jpeg, width, height, Mode::Digits)
+}
+
+type StageDevices = NSDictionary<NSString, NSArray<AnyObject>>;
+
+// Prefer CPU for short UI label reads on Apple Silicon. This is a preference
+// for the exposed Vision stages only: even a CPU-only request can incur an
+// initial ANE compilation inside the system text recognizer. Keep Intel's
+// existing device selection.
+//
+// SAFETY: request is a thread-local VNRecognizeTextRequest, fully configured
+// before querying support. Both the stage keys and devices come from that
+// request. Dynamic lookup avoids importing macOS 14 symbols on older systems.
+unsafe fn prefer_label_cpu(request: &AnyObject) {
+    if !cfg!(target_arch = "aarch64") {
+        return;
+    }
+    let class = request.class();
+    if !class.responds_to(sel!(supportedComputeStageDevicesAndReturnError:))
+        || !class.responds_to(sel!(setComputeDevice:forComputeStage:))
+    {
+        // The only public device control on pre-14 Vision.
+        if class.responds_to(sel!(setUsesCPUOnly:)) {
+            let _: () = unsafe { msg_send![request, setUsesCPUOnly: true] };
+        }
+        return;
+    }
+
+    // VNRequest permits a null NSError** here. Leave unsupported stages and
+    // failed capability queries at their defaults.
+    let error = std::ptr::null_mut::<*mut NSError>();
+    let stages: Option<Retained<StageDevices>> =
+        unsafe { msg_send![request, supportedComputeStageDevicesAndReturnError: error] };
+    let (Some(stages), Some(cpu)) = (stages, AnyClass::get(c"MLCPUComputeDevice")) else {
+        return;
+    };
+    let (keys, choices) = stages.to_vecs();
+    for (stage, devices) in keys.into_iter().zip(choices) {
+        for device in devices.to_vec() {
+            let is_cpu: bool = unsafe { msg_send![&*device, isKindOfClass: cpu] };
+            if is_cpu {
+                let _: () = unsafe {
+                    msg_send![request, setComputeDevice: &*device, forComputeStage: &*stage]
+                };
+                break;
+            }
+        }
+    }
 }
 
 fn recognize_text(
@@ -63,6 +110,7 @@ fn recognize_text(
                 let _: () = msg_send![&*request, setRecognitionLevel: 1isize];
             } else {
                 let _: () = msg_send![&*request, setRecognitionLanguages: &*languages];
+                prefer_label_cpu(&request);
             }
             let requests = NSArray::from_slice(&[&*request]);
             let result: Result<(), Retained<NSError>> =
@@ -128,6 +176,55 @@ mod tests {
     use super::*;
     use image::{codecs::jpeg::JpegEncoder, GrayImage, Luma};
     use objc2_foundation::{NSPoint, NSSize};
+
+    #[test]
+    fn label_cpu_selection_respects_the_devices_advertised_by_vision() {
+        // SAFETY: Use a real request, with no image or inference. Check the
+        // assigned device rather than relying on cold-start timings or caches.
+        autoreleasepool(|_| unsafe {
+            let request: Retained<AnyObject> = msg_send![class!(VNRecognizeTextRequest), new];
+            let revisions: Retained<AnyObject> =
+                msg_send![class!(VNRecognizeTextRequest), supportedRevisions];
+            let supports_two: bool = msg_send![&*revisions, containsIndex: 2usize];
+            if supports_two {
+                let _: () = msg_send![&*request, setRevision: 2usize];
+            }
+            let revision: usize = msg_send![&*request, revision];
+            prefer_label_cpu(&request);
+            let after: usize = msg_send![&*request, revision];
+            assert_eq!(after, revision);
+
+            if !request
+                .class()
+                .responds_to(sel!(supportedComputeStageDevicesAndReturnError:))
+            {
+                let cpu_only: bool = msg_send![&*request, usesCPUOnly];
+                assert_eq!(cpu_only, cfg!(target_arch = "aarch64"));
+                return;
+            }
+            let error = std::ptr::null_mut::<*mut NSError>();
+            let stages: Option<Retained<StageDevices>> =
+                msg_send![&*request, supportedComputeStageDevicesAndReturnError: error];
+            let cpu = AnyClass::get(c"MLCPUComputeDevice").unwrap();
+            let (keys, choices) = stages.unwrap().to_vecs();
+            assert!(!keys.is_empty());
+            for (key, devices) in keys.into_iter().zip(choices) {
+                let selected: Option<Retained<AnyObject>> =
+                    msg_send![&*request, computeDeviceForComputeStage: &*key];
+                let supports_cpu = devices.to_vec().iter().any(|d| {
+                    let is_cpu: bool = msg_send![&**d, isKindOfClass: cpu];
+                    is_cpu
+                });
+                if cfg!(target_arch = "aarch64") && supports_cpu {
+                    let device = selected.expect("missing CPU assignment");
+                    let is_cpu: bool = msg_send![&*device, isKindOfClass: cpu];
+                    assert!(is_cpu);
+                } else {
+                    assert!(selected.is_none());
+                }
+            }
+        });
+    }
 
     #[test]
     fn clips_and_rounds_the_flipped_edges() {

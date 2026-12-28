@@ -7,6 +7,9 @@
 //! [`Vad::set_boost_db`] for that window so the echo is not taken for the user
 //! talking (a crude stand-in for real acoustic echo cancellation).
 
+const DEFAULT_END_MS: u32 = 400;
+const HINTED_END_MS: u32 = 200;
+
 #[derive(Clone, Debug)]
 pub struct VadConfig {
     /// Speech must exceed the noise floor by this many dB.
@@ -25,7 +28,7 @@ impl Default for VadConfig {
             margin_db: 10.0,
             min_dbfs: -45.0,
             start_ms: 60,
-            end_ms: 400,
+            end_ms: DEFAULT_END_MS,
         }
     }
 }
@@ -42,6 +45,7 @@ pub struct Vad {
     cfg: VadConfig,
     noise_db: f32,
     speaking: bool,
+    end_hint: bool,
     voiced_ms: u32,
     silent_ms: u32,
     first_voiced_ts: u64,
@@ -72,6 +76,7 @@ impl Vad {
             cfg,
             noise_db: -60.0,
             speaking: false,
+            end_hint: false,
             voiced_ms: 0,
             silent_ms: 0,
             first_voiced_ts: 0,
@@ -86,12 +91,21 @@ impl Vad {
         self.boost_db = db.max(0.0);
     }
 
+    /// A stable partial transcript suggests the current utterance is complete.
+    /// With the default 400 ms timeout, allow the next silent chunk to end the
+    /// segment after 200 ms of continuous silence. Revoking the hint preserves
+    /// elapsed silence. Resuming after a pause or closing clears the hint.
+    pub fn set_end_hint(&mut self, ready: bool) {
+        self.end_hint = ready && self.speaking && self.cfg.end_ms == DEFAULT_END_MS;
+    }
+
     pub fn is_speaking(&self) -> bool {
         self.speaking
     }
 
     /// Ends an open segment without waiting for silence. Returns whether there was one.
     pub fn close(&mut self) -> bool {
+        self.end_hint = false;
         self.voiced_ms = 0;
         self.silent_ms = 0;
         std::mem::take(&mut self.speaking)
@@ -113,6 +127,10 @@ impl Vad {
         }
 
         if voiced {
+            if self.silent_ms > 0 {
+                // A continuation after a pause needs a fresh transcript hint.
+                self.end_hint = false;
+            }
             if self.voiced_ms == 0 {
                 self.first_voiced_ts = ts_us;
             }
@@ -129,9 +147,10 @@ impl Vad {
             self.silent_ms += dur_ms;
             if !self.speaking {
                 self.voiced_ms = 0;
-            } else if self.silent_ms >= self.cfg.end_ms {
-                self.speaking = false;
-                self.voiced_ms = 0;
+            } else if self.silent_ms >= self.cfg.end_ms
+                || (self.end_hint && self.silent_ms >= HINTED_END_MS)
+            {
+                self.close();
                 return Some(VadEvent::SpeechEnd {
                     ts_us: self.last_voiced_end,
                 });
@@ -149,6 +168,127 @@ mod tests {
         (0..n)
             .map(|i| if (i / 8) % 2 == 0 { amp } else { -amp })
             .collect()
+    }
+
+    // Feed 20 ms chunks. Only the last chunk may produce a transition.
+    fn feed_ms(v: &mut Vad, span: std::ops::Range<u64>, amp: i16) -> Option<VadEvent> {
+        assert_eq!((span.end - span.start) % 20, 0);
+        let samples = tone(amp, 320);
+        let mut event = None;
+        for ms in span.step_by(20) {
+            assert_eq!(event, None, "unexpected transition before {ms} ms");
+            event = v.push(ms * 1000, 20_000, &samples);
+        }
+        event
+    }
+
+    #[test]
+    fn hint_during_speech_waits_for_silence_after_the_last_voiced_chunk() {
+        let mut v = Vad::new(VadConfig::default());
+        v.set_boost_db(12.0);
+        assert_eq!(
+            feed_ms(&mut v, 0..60, 8000),
+            Some(VadEvent::SpeechStart { ts_us: 0 })
+        );
+        v.set_end_hint(true);
+        assert_eq!(feed_ms(&mut v, 60..300, 8000), None);
+        assert_eq!(feed_ms(&mut v, 300..480, 30), None);
+        assert_eq!(
+            feed_ms(&mut v, 480..500, 30),
+            Some(VadEvent::SpeechEnd { ts_us: 300_000 })
+        );
+    }
+
+    #[test]
+    fn late_hint_counts_continuous_silence_and_expires_at_end() {
+        let mut v = Vad::new(VadConfig::default());
+        assert_eq!(
+            feed_ms(&mut v, 0..60, 8000),
+            Some(VadEvent::SpeechStart { ts_us: 0 })
+        );
+        assert_eq!(feed_ms(&mut v, 60..180, 30), None);
+        v.set_end_hint(true);
+        assert_eq!(feed_ms(&mut v, 180..240, 0), None);
+        assert!(v.is_speaking());
+        v.set_end_hint(true);
+        assert_eq!(
+            feed_ms(&mut v, 240..260, 0),
+            Some(VadEvent::SpeechEnd { ts_us: 60_000 })
+        );
+        assert!(!v.is_speaking());
+        assert_eq!(feed_ms(&mut v, 260..460, 0), None);
+        assert_eq!(
+            feed_ms(&mut v, 460..520, 8000),
+            Some(VadEvent::SpeechStart { ts_us: 460_000 })
+        );
+        assert_eq!(
+            feed_ms(&mut v, 520..920, 0),
+            Some(VadEvent::SpeechEnd { ts_us: 520_000 })
+        );
+    }
+
+    #[test]
+    fn revoking_hint_preserves_the_original_silence_deadline() {
+        let mut v = Vad::new(VadConfig::default());
+        assert!(feed_ms(&mut v, 0..60, 8000).is_some());
+        v.set_end_hint(true);
+        assert_eq!(feed_ms(&mut v, 60..240, 0), None);
+        v.set_end_hint(false);
+        assert_eq!(
+            feed_ms(&mut v, 240..460, 0),
+            Some(VadEvent::SpeechEnd { ts_us: 60_000 })
+        );
+    }
+
+    #[test]
+    fn speaking_again_after_a_short_pause_invalidates_the_hint() {
+        let mut v = Vad::new(VadConfig::default());
+        assert!(feed_ms(&mut v, 0..60, 8000).is_some());
+        v.set_end_hint(true);
+        assert_eq!(feed_ms(&mut v, 60..240, 0), None);
+        assert_eq!(feed_ms(&mut v, 240..340, 8000), None);
+        assert_eq!(
+            feed_ms(&mut v, 340..740, 0),
+            Some(VadEvent::SpeechEnd { ts_us: 340_000 })
+        );
+    }
+
+    #[test]
+    fn idle_hint_is_ignored_and_forced_close_drops_an_active_hint() {
+        let mut v = Vad::new(VadConfig::default());
+        v.set_end_hint(true);
+        assert_eq!(feed_ms(&mut v, 0..40, 8000), None);
+        assert_eq!(
+            feed_ms(&mut v, 40..60, 8000),
+            Some(VadEvent::SpeechStart { ts_us: 0 })
+        );
+        assert_eq!(feed_ms(&mut v, 60..280, 0), None);
+        v.set_end_hint(true);
+        assert!(v.close());
+        assert_eq!(
+            feed_ms(&mut v, 280..340, 8000),
+            Some(VadEvent::SpeechStart { ts_us: 280_000 })
+        );
+        assert_eq!(
+            feed_ms(&mut v, 340..740, 0),
+            Some(VadEvent::SpeechEnd { ts_us: 340_000 })
+        );
+    }
+
+    #[test]
+    fn hint_respects_shorter_and_longer_custom_timeouts() {
+        for end_ms in [120, 380, 420, 800] {
+            let mut v = Vad::new(VadConfig {
+                end_ms,
+                ..VadConfig::default()
+            });
+            assert!(feed_ms(&mut v, 0..60, 8000).is_some());
+            v.set_end_hint(true);
+            assert_eq!(
+                feed_ms(&mut v, 60..60 + u64::from(end_ms), 0),
+                Some(VadEvent::SpeechEnd { ts_us: 60_000 })
+            );
+        }
     }
 
     #[test]

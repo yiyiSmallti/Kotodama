@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use kotodama_client::audio::{CHUNK_SAMPLES, SAMPLE_RATE};
-use kotodama_client::capture::{ScreenSource, SyntheticScreen};
+use kotodama_client::capture::{microphone_channel, MicReceiver, ScreenSource, SyntheticScreen};
 use kotodama_client::input::{Dir, InputDriver};
 use kotodama_client::playback::{self, Outlet};
 use kotodama_client::takeover::{InputProbe, InputSample, ProbeFactory};
@@ -51,14 +51,17 @@ async fn control(ws: &mut Ws) -> ClientMsg {
     .expect("client control message")
 }
 
-async fn connect(listener: TcpListener, workspace: bool) -> Ws {
+async fn connect(listener: TcpListener, workspace: bool, routes: bool) -> Ws {
     let (tcp, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     tcp.set_nodelay(true).unwrap();
     let mut ws = timeout(WAIT, tokio_tungstenite::accept_async(tcp))
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(control(&mut ws).await, ClientMsg::Hello { .. }));
+    assert!(
+        matches!(control(&mut ws).await, ClientMsg::Hello { audio_routes, .. }
+        if !routes || audio_routes)
+    );
     if workspace {
         assert!(
             matches!(control(&mut ws).await, ClientMsg::WorkspaceTools { tools }
@@ -68,6 +71,7 @@ async fn connect(listener: TcpListener, workspace: bool) -> Ws {
     send(
         &mut ws,
         &GatewayMsg::Welcome {
+            audio_routes: routes,
             strict_frame: false,
             protocol: PROTOCOL_VERSION,
             session_id: "local".into(),
@@ -100,6 +104,7 @@ fn action(id: &str, action: Action) -> GatewayMsg {
 struct Display {
     marks: Mutex<Vec<Annotation>>,
     listening: Mutex<Vec<bool>>,
+    speaker: Mutex<Vec<(bool, bool)>>,
     sent: AtomicUsize,
     thinking: AtomicBool,
     island: Mutex<Vec<&'static str>>,
@@ -118,6 +123,10 @@ impl Watch for Display {
 
     fn listening(&self, on: bool) {
         self.listening.lock().unwrap().push(on);
+    }
+
+    fn speaker(&self, available: bool, on: bool) {
+        self.speaker.lock().unwrap().push((available, on));
     }
 
     fn sent(&self) {
@@ -192,6 +201,14 @@ impl InputDriver for Input {
     }
 }
 
+#[derive(Default)]
+struct AudioSetup {
+    pcm: bool,
+    live: Option<MicReceiver>,
+    no_speaker: bool,
+    negotiate: bool,
+}
+
 struct Client {
     ws: Ws,
     user: mpsc::Sender<UserInput>,
@@ -210,11 +227,33 @@ impl Client {
     }
 
     async fn with(mic: bool, root: Option<&std::path::Path>) -> Self {
-        Self::session(mic, root, None, None).await
+        Self::session(
+            AudioSetup {
+                pcm: mic,
+                ..Default::default()
+            },
+            root,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn routed(audio: AudioSetup) -> Self {
+        Self::session(
+            AudioSetup {
+                negotiate: true,
+                ..audio
+            },
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn session(
-        mic: bool,
+        sound: AudioSetup,
         root: Option<&std::path::Path>,
         delay: Option<DelayedFrame>,
         takeover_probe: Option<ProbeFactory>,
@@ -250,14 +289,15 @@ impl Client {
             }),
             Box::new(move || Ok(Box::new(Input(driver)))),
             ClientIo {
-                audio: mic.then_some(audio_rx),
-                player: Some(player),
+                audio: sound.pcm.then_some(audio_rx),
+                live_mic: sound.live,
+                player: (!sound.no_speaker).then_some(player),
                 takeover_probe,
                 watch: display.clone(),
                 ..ClientIo::new(user_rx, tx)
             },
         ));
-        let ws = connect(listener, root.is_some()).await;
+        let ws = connect(listener, root.is_some(), sound.negotiate).await;
         let mut c = Self {
             ws,
             user,
@@ -624,7 +664,7 @@ async fn muting_interrupts_the_turn_and_stop_preserves_the_mic_setting() {
         ClientMsg::Stop { reason: None, .. }
     ));
     check_audio(&mut c, 0).await;
-    assert_eq!(*c.display.listening.lock().unwrap(), [false]);
+    assert_eq!(*c.display.listening.lock().unwrap(), [true, false]);
     c.quit().await;
 }
 
@@ -694,11 +734,298 @@ async fn check_audio(c: &mut Client, expected: i16) {
     .expect("microphone packet");
 }
 
+fn input_route(on: bool) -> ClientMsg {
+    ClientMsg::AudioRoute {
+        input: Some(on),
+        output: None,
+    }
+}
+
+fn output_route(on: bool) -> ClientMsg {
+    ClientMsg::AudioRoute {
+        input: None,
+        output: Some(on),
+    }
+}
+
+async fn speech(c: &mut Client, audible: bool) {
+    let audio = MediaPacket::AudioOut(AudioChunk {
+        seq: 0,
+        ts_us: 0,
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+        samples: vec![8000; CHUNK_SAMPLES * 10],
+    });
+    c.ws.send(Message::Binary(audio.encode().into()))
+        .await
+        .unwrap();
+    // The session processes Pong only after handling the preceding PCM.
+    c.deliver(GatewayMsg::Pong { ts_us: 0 }).await;
+    let mut out = [0.0; CHUNK_SAMPLES];
+    assert_eq!(c.outlet.pull(&mut out).1, audible);
+    if audible {
+        assert!(out.last().unwrap().abs() > 0.1);
+    } else {
+        assert!(out.iter().all(|&s| s == 0.0));
+    }
+}
+
+#[tokio::test]
+async fn routed_mute_keeps_playback_review_and_actions_alive() {
+    let mut c = Client::routed(AudioSetup {
+        pcm: true,
+        ..Default::default()
+    })
+    .await;
+    c.text("task").await;
+    c.deliver(GatewayMsg::ConfirmAction {
+        action_id: "review".into(),
+        action: Action::Wait { duration_ms: 5 },
+        reason: "review".into(),
+    })
+    .await;
+    speech(&mut c, true).await;
+    c.user
+        .send(UserInput::IslandStop { muted: true })
+        .await
+        .unwrap();
+    assert_eq!(control(&mut c.ws).await, input_route(false));
+    assert!(c.display.island.lock().unwrap().is_empty());
+    assert!(c.display.thinking.load(Ordering::SeqCst));
+    assert!(c.outlet.pull(&mut [0.; CHUNK_SAMPLES]).1);
+    // Drain the old reply before proving fresh audio still reaches the outlet.
+    c.outlet.pull(&mut [0.; CHUNK_SAMPLES * 30]);
+    speech(&mut c, true).await;
+    c.user
+        .send(UserInput::Confirm {
+            action_id: "review".into(),
+            approved: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        control(&mut c.ws).await,
+        ClientMsg::ConfirmReply {
+            action_id: "review".into(),
+            approved: true,
+        }
+    );
+    c.deliver(action("confirmed", Action::Wait { duration_ms: 10 }))
+        .await;
+    assert!(
+        matches!(control(&mut c.ws).await, ClientMsg::ActionResult(r)
+        if r.action_id == "confirmed" && r.status == ActionStatus::Done)
+    );
+    c.user.send(UserInput::Listen(true)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, input_route(true));
+    check_audio(&mut c, 1234).await;
+    c.user
+        .send(UserInput::IslandStop { muted: false })
+        .await
+        .unwrap();
+    assert!(matches!(
+        control(&mut c.ws).await,
+        ClientMsg::Stop { reason: None, .. }
+    ));
+    assert_eq!(*c.display.island.lock().unwrap(), ["stopped"]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn routed_pcm_without_a_speaker_revokes_old_audio_and_sends_no_silence() {
+    let mut c = Client::routed(AudioSetup {
+        pcm: true,
+        no_speaker: true,
+        ..Default::default()
+    })
+    .await;
+    check_audio(&mut c, 1234).await;
+    c.user.send(UserInput::Listen(false)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, input_route(false));
+    c.user.send(UserInput::Listen(false)).await.unwrap();
+    // More than the channel capacity ensures the muted source is being drained.
+    timeout(WAIT, async {
+        for _ in 0..10 {
+            c.audio.send(vec![9876; CHUNK_SAMPLES]).await.unwrap();
+        }
+        for _ in 0..2 {
+            assert!(matches!(media(&mut c.ws).await, MediaPacket::Video(_)));
+        }
+    })
+    .await
+    .unwrap();
+    c.user.send(UserInput::Listen(true)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, input_route(true));
+    c.user.send(UserInput::Listen(true)).await.unwrap();
+    check_audio(&mut c, 1234).await;
+    // Drop the file producer. A stale unmute must not claim a new input.
+    c.audio = mpsc::channel(1).0;
+    assert_eq!(control(&mut c.ws).await, input_route(false));
+    c.user.send(UserInput::Listen(true)).await.unwrap();
+    c.text("continue without audio").await;
+    assert_eq!(c.display.listening.lock().unwrap().last(), Some(&false));
+    assert!(c.display.island.lock().unwrap().is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn routed_speaker_cuts_immediately_and_waits_for_a_new_reply_and_ack() {
+    let mut c = Client::routed(AudioSetup::default()).await;
+    c.text("old").await;
+    speech(&mut c, true).await;
+    c.user.send(UserInput::Speaker(false)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, output_route(false));
+    let mut out = [1.; CHUNK_SAMPLES];
+    assert_eq!(c.outlet.pull(&mut out), (0.0, false));
+    assert!(out.iter().all(|&s| s == 0.0));
+    c.user.send(UserInput::Speaker(false)).await.unwrap();
+    speech(&mut c, false).await;
+    c.user.send(UserInput::Speaker(true)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, output_route(true));
+    c.user.send(UserInput::Speaker(true)).await.unwrap();
+    c.deliver(GatewayMsg::TurnDone).await;
+    c.text("new").await;
+    speech(&mut c, false).await;
+    send(&mut c.ws, &GatewayMsg::AudioRouteAck).await;
+    speech(&mut c, true).await;
+    // Reverse the order. Ack alone must never resume an interrupted reply.
+    c.user.send(UserInput::Speaker(false)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, output_route(false));
+    send(&mut c.ws, &GatewayMsg::AudioRouteAck).await;
+    c.user.send(UserInput::Speaker(true)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, output_route(true));
+    speech(&mut c, false).await;
+    c.deliver(GatewayMsg::TurnDone).await;
+    speech(&mut c, true).await;
+    assert!(c.display.island.lock().unwrap().is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn legacy_speaker_control_is_local_and_never_stops_capture_or_work() {
+    let mut c = Client::start().await;
+    c.text("read this").await;
+    speech(&mut c, true).await;
+    for on in [false, true] {
+        c.user.send(UserInput::Speaker(on)).await.unwrap();
+        // Neither a route notice nor a Stop may precede this control.
+        c.text("/clear").await;
+        check_audio(&mut c, 1234).await;
+        speech(&mut c, false).await;
+    }
+    assert!(c.display.island.lock().unwrap().is_empty());
+    c.deliver(GatewayMsg::TurnDone).await;
+    c.text("new reply").await;
+    speech(&mut c, true).await;
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn routed_budget_resume_never_reenables_either_endpoint() {
+    let mut c = Client::routed(AudioSetup {
+        pcm: true,
+        ..Default::default()
+    })
+    .await;
+    c.deliver(usage(true)).await;
+    assert_eq!(control(&mut c.ws).await, input_route(false));
+    c.user.send(UserInput::Speaker(false)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, output_route(false));
+    send(&mut c.ws, &GatewayMsg::AudioRouteAck).await;
+    c.user.send(UserInput::Listen(true)).await.unwrap();
+    c.resume().await;
+    c.text("kept quiet").await;
+    speech(&mut c, false).await;
+    assert_eq!(*c.display.listening.lock().unwrap(), [true, false]);
+    assert!(c.display.island.lock().unwrap().is_empty());
+    c.user.send(UserInput::Listen(true)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, input_route(true));
+    check_audio(&mut c, 1234).await;
+    c.user.send(UserInput::Speaker(true)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, output_route(true));
+    c.text("now audible").await;
+    speech(&mut c, true).await;
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn routed_devices_cannot_override_manual_switches_on_reconnect() {
+    let (tx, rx) = microphone_channel(8);
+    tx.opened();
+    let mut c = Client::routed(AudioSetup {
+        live: Some(rx),
+        ..Default::default()
+    })
+    .await;
+    c.user.send(UserInput::Listen(false)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, input_route(false));
+    c.user.send(UserInput::Speaker(false)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, output_route(false));
+    send(&mut c.ws, &GatewayMsg::AudioRouteAck).await;
+    tx.closed();
+    c.outlet.close();
+    timeout(WAIT, async {
+        while c.display.speaker.lock().unwrap().last() != Some(&(false, false))
+            || c.display.listening.lock().unwrap().len() < 3
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.opened();
+    c.outlet.open(SAMPLE_RATE);
+    timeout(WAIT, async {
+        while c.display.speaker.lock().unwrap().last() != Some(&(true, false))
+            || c.display.listening.lock().unwrap().len() < 4
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tx.epoch() & 1, 1);
+    assert_eq!(
+        *c.display.listening.lock().unwrap(),
+        [true, false, false, false]
+    );
+    assert_eq!(
+        *c.display.speaker.lock().unwrap(),
+        [(true, true), (true, false), (false, false), (true, false)]
+    );
+    c.text("still silent").await;
+    speech(&mut c, false).await;
+    c.user.send(UserInput::Listen(true)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, input_route(true));
+    tx.send(tx.epoch(), vec![456; CHUNK_SAMPLES]);
+    timeout(WAIT, async {
+        loop {
+            if let MediaPacket::AudioIn(chunk) = media(&mut c.ws).await {
+                assert_eq!(chunk.samples, vec![456; CHUNK_SAMPLES]);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    c.user.send(UserInput::Speaker(true)).await.unwrap();
+    assert_eq!(control(&mut c.ws).await, output_route(true));
+    c.text("new reply").await;
+    speech(&mut c, true).await;
+    c.quit().await;
+}
+
 #[tokio::test]
 async fn a_capture_started_before_the_pause_cannot_be_the_resume_frame() {
     let (started, ready) = tokio::sync::oneshot::channel();
     let (finish, release) = std::sync::mpsc::channel();
-    let mut c = Client::session(false, None, Some(DelayedFrame { started, release }), None).await;
+    let mut c = Client::session(
+        AudioSetup::default(),
+        None,
+        Some(DelayedFrame { started, release }),
+        None,
+    )
+    .await;
     timeout(WAIT, ready).await.unwrap().unwrap();
     c.deliver(usage(true)).await;
     c.resume().await;
@@ -781,7 +1108,7 @@ async fn budget_pause_silences_audio_and_waits_for_the_gateway_to_resume_video()
     c.outlet.pull(&mut out);
     c.outlet.pull(&mut out);
     assert!(out.last().unwrap().abs() < 0.001);
-    assert_eq!(*c.display.listening.lock().unwrap(), [false]);
+    assert_eq!(*c.display.listening.lock().unwrap(), [true, false]);
     c.user.send(UserInput::Listen(true)).await.unwrap();
     c.user.send(UserInput::ContinueBudget).await.unwrap();
     assert_eq!(control(&mut c.ws).await, ClientMsg::ContinueBudget);
@@ -815,7 +1142,7 @@ async fn budget_pause_silences_audio_and_waits_for_the_gateway_to_resume_video()
     assert!(
         matches!(control(&mut c.ws).await, ClientMsg::UserText { text, .. } if text == "ready")
     );
-    assert_eq!(*c.display.listening.lock().unwrap(), [false, true]);
+    assert_eq!(*c.display.listening.lock().unwrap(), [true, false, true]);
     check_audio(&mut c, 1234).await;
     c.quit().await;
 }
@@ -839,7 +1166,7 @@ impl EscapeProbe {
     async fn start(&self) -> Client {
         let probe = self.clone();
         Client::session(
-            false,
+            AudioSetup::default(),
             None,
             None,
             Some(Box::new(move || Ok(Box::new(probe)))),
@@ -1029,13 +1356,17 @@ impl JsonApp {
                 }
             }
         });
-        let ws = connect(listener, false).await;
+        let ws = connect(listener, false, false).await;
         assert_eq!(app.event()["type"], "hello");
         let mut mic = app.event();
         while mic["type"] == "permission" {
             mic = app.event();
         }
         assert_eq!(mic, json!({"type":"mic","available":false,"on":false}));
+        assert_eq!(
+            app.event(),
+            json!({"type":"speaker","available":false,"on":false})
+        );
         assert_eq!(
             app.event(),
             json!({"type":"connected","session_id":"local"})

@@ -62,6 +62,14 @@ model = "mock"             # 默认 "mock"。也可选 "local"、"direct" 或实
 # 未设置该环境变量时，auto 在 Mac 上使用系统首选语言听写，其他平台可键入。
 # off 只关闭直连转写，要停止采集还需关闭麦克风。
 speech_language = "auto"
+# Mac 直连 GLM-5.3-Flash，可分别开启。预取可能在说完前发送画面和临时字幕。
+speech_prefetch = false
+# 明确的单次滚动指令可在说完前执行一次，已经滚动的部分无法撤销。
+early_scroll = false
+# 允许在说完前执行低风险导航、打开常用应用或安全点击。事后改口无法撤销已执行的动作。
+early_navigation = false
+# 仅在明确询问过去的画面时，允许直连模型接收本次会话的历史帧。
+visual_recall = false
 # WebSocket 连接远程模型建议使用 wss://，地址会按原文保存。
 api_base = "http://127.0.0.1:11434/v1"  # 仅直连使用，不带凭据、查询参数或片段
 api_model = "qwen3-vl:8b"  # 直连服务提供的视觉模型名称

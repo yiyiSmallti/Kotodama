@@ -21,15 +21,22 @@ fn state() -> Session {
 }
 
 fn frame(seq: u32, tick: bool) -> VideoFrame {
-    let mut raw = RawFrame::solid(320, 240, [255; 3]);
+    list_frame(seq, 3, u32::from(tick), false)
+}
+
+fn list_frame(seq: u32, rows: u32, checked: u32, overlay: bool) -> VideoFrame {
+    let height = 104 + 68 * (rows - 1);
+    let mut raw = RawFrame::solid(320, height, [255; 3]);
     let mut pixel = |x: u32, y: u32, value: u8| {
         let offset = ((y * 320 + x) * 4) as usize;
         raw.rgba[offset..offset + 3].fill(value);
     };
-    for y in [52, 120, 188] {
+    for row in 0..rows {
+        let y = 52 + row * 68;
+        let tick = checked & (1 << row) != 0;
         for v in y - 14..y + 14 {
             for u in 34..62 {
-                if tick && y == 52 || !(36..60).contains(&u) || !(y - 12..y + 12).contains(&v) {
+                if tick || !(36..60).contains(&u) || !(y - 12..y + 12).contains(&v) {
                     pixel(u, v, 45);
                 }
             }
@@ -39,22 +46,33 @@ fn frame(seq: u32, tick: bool) -> VideoFrame {
                 pixel(u, v, 40);
             }
         }
-    }
-    if tick {
-        for i in 0..=12 {
-            let y = if i <= 4 { 53 + i } else { 57 - (i - 4) * 4 / 3 };
-            for u in 41 + i..44 + i {
-                for v in y - 1..y + 2 {
-                    pixel(u, v, 255);
+        if tick {
+            for i in 0..=12 {
+                let ty = if i <= 4 {
+                    y + 1 + i
+                } else {
+                    y + 5 - (i - 4) * 4 / 3
+                };
+                for u in 41 + i..44 + i {
+                    for v in ty - 1..ty + 2 {
+                        pixel(u, v, 255);
+                    }
                 }
+            }
+        }
+    }
+    if overlay {
+        for y in 90..148 {
+            for x in 60..263 {
+                pixel(x, y, 80);
             }
         }
     }
     VideoFrame {
         seq,
         width: 320,
-        height: 240,
-        ts_us: seq.into(),
+        height: height as u16,
+        ts_us: u64::from(seq) * 1000,
         jpeg: encode_jpeg(&raw.to_rgb_scaled(raw.size()), 85),
     }
 }
@@ -64,7 +82,7 @@ fn done(id: &str, seq: Option<u32>) -> ActionResult {
         action_id: id.into(),
         status: ActionStatus::Done,
         error: None,
-        ts_us: 1,
+        ts_us: (u64::from(seq.unwrap_or_default()) * 1000).saturating_sub(1),
         after_frame_seq: seq,
     }
 }
@@ -129,6 +147,50 @@ fn acting() -> (Session, String) {
     assert_eq!(*at, Point::new(48, 52));
     assert!(s.request().is_none() && s.pending_checks.is_some());
     (s, action_id.clone())
+}
+
+#[test]
+fn reading_after_a_receipt_does_not_allow_acting_until_the_screen_progresses() {
+    for changed in [false, true] {
+        let (mut s, id) = acting();
+        s.result(done(&id, Some(2)), &mut vec![]).unwrap();
+        assert!(s.readable_list());
+        assert!(!s.list_task());
+        s.frame(frame(2, changed));
+        assert!(!s.list_task(), "new packet alone is not evidence");
+        assert!(s.request().is_some());
+        assert_eq!(s.list_task(), changed);
+    }
+}
+
+#[test]
+fn optional_page_needs_a_matching_offer_and_cannot_carry_other_work() {
+    for body in [
+        r#"{"check":[2,5],"next_page":true}"#,
+        r#"{"text":"","next_page":true,"check":[2,5]}"#,
+        r#"{"check":[2,5],"next_page":true,"text":null}"#,
+    ] {
+        let choice = PagedChoice::parse(body).unwrap();
+        assert_eq!(choice.check, vec![2, 5]);
+        assert!(choice.next_page);
+        assert!(
+            selected(body, None).is_none(),
+            "model cannot add a page offer"
+        );
+    }
+    for body in [
+        r#"{"check":[2],"next_page":true,"action":null}"#,
+        r#"{"check":[2],"next_page":true,"text":"save"}"#,
+        r#"{"check":[2],"next_page":true,"intent":"submit"}"#,
+        r#"{"check":[2],"next_page":"true"}"#,
+        r#"{"check":[2],"next_page":true,"next_page":false}"#,
+        r#"{"check":[2],"next_page":true,"text":{"text":""}}"#,
+        r#"{"check":[2],"next_page":true,"at":{"x":1,"y":1}}"#,
+    ] {
+        assert!(PagedChoice::parse(body).is_none(), "{body}");
+    }
+    let (plain, page) = selected(r#"{"check":[2,4]}"#, None).unwrap();
+    assert!(page.is_none() && plain.check == [2, 4]);
 }
 
 #[test]
@@ -341,18 +403,11 @@ fn never_reuses_old_frames_ids_receipts_or_a_changed_result() {
     assert!(s.request().is_none());
     s.frame(frame(3, false));
     let req = s.request().unwrap();
-    let service: Service = Arc::new(|request, _, _| {
-        let Request::Vision { user, system, .. } = request else {
-            panic!()
-        };
-        assert!(!user.contains("empty_boxes"));
-        assert!(!system.contains("empty_boxes"));
-        Ok("reinspect".into())
-    });
+    let service: Service = Arc::new(|_, _, _| panic!("no retry of an unverified selection"));
     assert!(matches!(
         s.selection_work()
             .decide(req, &service, &Weak::new(), &mut vec![]),
-        Ok(Decision::Text(_))
+        Ok(Decision::Unverified)
     ));
     for seq in [None, Some(0), Some(1)] {
         let (mut s, id) = acting();
@@ -449,13 +504,15 @@ fn read_only_count_correction_forgets_the_rest_of_the_selection() {
     assert!(s.pending_checks.is_none() && s.request().is_none());
 }
 
-#[test]
-fn each_local_action_counts_and_rechecks_the_step_limit() {
+#[tokio::test(start_paused = true)]
+async fn each_local_action_counts_and_rechecks_the_step_limit() {
     let (mut s, id) = acting();
     s.steps = MAX_STEPS;
     let mut out = vec![];
     s.result(done(&id, Some(2)), &mut out).unwrap();
     s.frame(frame(2, true));
+    s.prepare_page();
+    tokio::time::advance(Duration::from_millis(150)).await;
     let request = s.request().unwrap();
     let service: Service = Arc::new(|_, _, _| panic!("no extra request for a verified next item"));
     let mut usage = vec![];
@@ -511,7 +568,7 @@ async fn run_honors_pacing_during_stop_review_and_verified_continuation() {
                 }))
                 .await
                 .unwrap();
-            tokio::time::sleep(BETWEEN + Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
             assert!(link.events.try_recv().is_err());
         } else {
             let mut charges = vec![];
@@ -533,7 +590,7 @@ async fn run_honors_pacing_during_stop_review_and_verified_continuation() {
                             assert_eq!(mode, "proceed");
                             assert_ne!(id, action_id);
                             assert_eq!(at, Point::new(48, 188));
-                            assert!(before.elapsed() >= BETWEEN);
+                            assert!(before.elapsed() >= Duration::from_millis(100));
                             assert!(charges.is_empty());
                             break;
                         }
@@ -1004,4 +1061,247 @@ fn recovery_ignores_already_queued_images_and_stop_cancels_a_recheck() {
         s.frame(frame(4, true));
         assert!(s.request().is_none() && s.pending_checks.is_none());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn twelve_rows_in_one_offer_each_need_a_receipt_and_a_verified_tick() {
+    let mut s = state();
+    let initial = list_frame(1, 12, 0, false);
+    s.size = Size::new(initial.width.into(), initial.height.into());
+    s.typed("请勾选所有横版照片", None, &mut vec![]).unwrap();
+    s.frame(initial);
+    let choose: Service = Arc::new(|req, _, usage| {
+        let Request::Vision { image, user, .. } = req else {
+            panic!()
+        };
+        let fields: Value = serde_json::from_str(&user).unwrap();
+        match image.seq {
+            1 => {
+                let boxes = fields["empty_boxes"].as_array().unwrap();
+                assert_eq!(boxes.len(), 12);
+                assert_eq!(boxes[11], json!([12, 48, 800]));
+                usage.push(17);
+                Ok(json!({"check": (1..=12).collect::<Vec<_>>()} ).to_string())
+            }
+            13 => {
+                assert!(fields.get("empty_boxes").is_none());
+                usage.push(9);
+                Ok(r#"{"text":"已勾选 12 项。"}"#.into())
+            }
+            other => panic!("unexpected model call on frame {other}"),
+        }
+    });
+    let mut usage = vec![];
+    let mut out = vec![];
+    let began = Instant::now();
+    for row in 1..=12 {
+        let request = s.request().unwrap();
+        let Decision::Check(pick) = s
+            .selection_work()
+            .decide(request, &choose, &Weak::new(), &mut usage)
+            .unwrap()
+        else {
+            panic!("stopped on row {row}")
+        };
+        assert_eq!((pick.number, pick.total), (row as usize, 12));
+        assert_eq!(pick.point, Point::new(48, 52 + ((row - 1) * 68) as i32));
+        assert_eq!(pick.source.seq, row);
+        assert!(!pick.advance);
+        assert_eq!(usage, [17]);
+        out.clear();
+        s.complete_pick(pick, &mut out).unwrap();
+        let Some(ModelOutput::Action {
+            action_id,
+            frame_seq: Some(seq),
+            ..
+        }) = out.pop()
+        else {
+            panic!("row {row} missing action")
+        };
+        assert_eq!(seq, row);
+        assert_eq!(s.steps, row);
+        let old = s.pending_checks.as_ref().unwrap().expires;
+        s.result(done(&action_id, Some(row + 1)), &mut vec![])
+            .unwrap();
+        s.frame(list_frame(row + 1, 12, (1 << row) - 1, false));
+        s.prepare_page();
+        let pending = s.pending_checks.as_ref().unwrap();
+        assert_eq!(pending.expires, old);
+        assert_eq!(pending.has_more_checks(), row < 12);
+        let delay = pending.ready.unwrap().duration_since(Instant::now());
+        assert!((Duration::from_millis(100)..Duration::from_millis(220)).contains(&delay));
+        tokio::time::advance(Duration::from_millis(950)).await;
+    }
+    assert!(began.elapsed() > STEP_TIMEOUT);
+    let request = s.request().unwrap();
+    let Decision::Text(text) = s
+        .selection_work()
+        .decide(request, &choose, &Weak::new(), &mut usage)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(usage, [17, 9]);
+    out.clear();
+    s.complete(text, &mut out).unwrap();
+    assert!(matches!(
+        out.as_slice(),
+        [
+            ModelOutput::Text { is_final: true, .. },
+            ModelOutput::TurnDone { .. }
+        ]
+    ));
+    assert_eq!(s.steps, 12);
+    assert!(s.pending_checks.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receipt_without_a_stable_expected_change_never_dispatches_or_retries() {
+    for case in [
+        "unchanged",
+        "wrong row",
+        "two rows",
+        "overlay",
+        "late overlay",
+        "old time",
+        "before receipt",
+        "duplicate",
+        "expired",
+        "early",
+        "unobserved",
+    ] {
+        let (mut s, id) = acting();
+        let mut result = done(&id, Some(2));
+        if case == "old time" {
+            result.ts_us = frame(1, false).ts_us;
+        }
+        if case == "before receipt" {
+            result.ts_us = frame(2, true).ts_us;
+        }
+        s.result(result.clone(), &mut vec![]).unwrap();
+        if case == "duplicate" {
+            s.pending_checks.as_mut().unwrap().accept_receipt(&result);
+        }
+        let ticks = match case {
+            "unchanged" => 0,
+            "wrong row" => 2,
+            "two rows" => 3,
+            _ => 1,
+        };
+        s.frame(list_frame(2, 3, ticks, case == "overlay"));
+        if case != "unobserved" {
+            s.prepare_page();
+        }
+        tokio::time::advance(match case {
+            "early" => Duration::from_millis(50),
+            "expired" => STEP_TIMEOUT,
+            _ => Duration::from_millis(150),
+        })
+        .await;
+        if case == "late overlay" {
+            s.frame(list_frame(3, 3, 1, true));
+        }
+        let req = s.request().unwrap();
+        let service: Service = Arc::new(|_, _, _| panic!("an unsafe state reached the model"));
+        let decision = s
+            .selection_work()
+            .decide(req, &service, &Weak::new(), &mut vec![])
+            .unwrap();
+        assert!(matches!(decision, Decision::Unverified), "{case}");
+        let mut out = vec![];
+        s.route_pause(&mut out).unwrap();
+        assert!(
+            s.pending_checks.is_none() && s.resumable && s.steps == 1,
+            "{case}"
+        );
+        assert!(
+            !out.iter().any(|e| matches!(e, ModelOutput::Action { .. })),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_forced_frame_can_be_followed_by_a_real_tick() {
+    let (mut s, id) = acting();
+    s.result(done(&id, Some(2)), &mut vec![]).unwrap();
+    s.frame(frame(2, false));
+    s.prepare_page();
+    let pending = s.pending_checks.as_ref().unwrap();
+    let expires = pending.expires;
+    assert_eq!(pending.ready, Some(expires));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    s.frame(frame(3, true));
+    s.prepare_page();
+    let pending = s.pending_checks.as_ref().unwrap();
+    assert!(pending.ready.unwrap() < expires);
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let req = s.request().unwrap();
+    let service: Service = Arc::new(|_, _, _| panic!());
+    let Decision::Check(pick) = s
+        .selection_work()
+        .decide(req, &service, &Weak::new(), &mut vec![])
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(pick.source.seq, 3);
+    assert_eq!(pick.expires, expires);
+    assert!(pick.pending.as_ref().unwrap().expires > expires);
+    let mut out = vec![];
+    tokio::time::advance(Duration::from_secs(3)).await;
+    s.complete_pick(pick, &mut out).unwrap();
+    assert!(out.is_empty() && s.pending_checks.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unverified_last_row_cannot_reach_a_completion_or_page_proposal() {
+    let (mut s, id) = acting();
+    s.result(done(&id, Some(2)), &mut vec![]).unwrap();
+    s.frame(frame(2, true));
+    s.prepare_page();
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let service: Service = Arc::new(|_, _, _| panic!("must verify the final row first"));
+    let req = s.request().unwrap();
+    let Decision::Check(pick) = s
+        .selection_work()
+        .decide(req, &service, &Weak::new(), &mut vec![])
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut out = vec![];
+    s.complete_pick(pick, &mut out).unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.result(done(&action_id, Some(3)), &mut vec![]).unwrap();
+    s.frame(list_frame(3, 3, 0b011, false));
+    s.prepare_page();
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let req = s.request().unwrap();
+    let decision = s
+        .selection_work()
+        .decide(req, &service, &Weak::new(), &mut vec![])
+        .unwrap();
+    assert!(matches!(decision, Decision::Unverified));
+}
+
+#[test]
+fn long_choices_must_be_sorted_unique_in_bounds_and_bounded_on_the_wire() {
+    let source = Arc::new(list_frame(1, 12, 0, false));
+    for check in [
+        vec![1, 2, 3, 4, 5, 6, 11, 11],
+        vec![1, 2, 3, 4, 5, 6, 12, 11],
+        vec![1, 2, 3, 4, 5, 6, 13],
+        vec![1, 2, 3, 4, 5, 6, usize::MAX],
+    ] {
+        let screen = CheckboxList::detect(&source.jpeg, 320, source.height.into()).unwrap();
+        assert!(select(Choice { check }, screen, source.clone()).is_err());
+    }
+    assert!(selected(
+        &format!(r#"{{"check":[1{}]}}"#, " ".repeat(MAX_CHOICE_BYTES)),
+        None
+    )
+    .is_none());
 }

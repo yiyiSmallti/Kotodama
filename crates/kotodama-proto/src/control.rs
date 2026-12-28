@@ -122,6 +122,12 @@ impl CropInfo {
 /// Reason of a [`ClientMsg::Stop`] by a user who muted the microphone: what was
 /// heard of an unfinished sentence was not meant for the model.
 pub const STOP_MUTED: &str = "muted";
+/// A virtual-pointer action yielded without sending any input. Only a new
+/// observation can be used to decide what remains after the person lets go.
+pub const ACTION_TARGET_BUSY: &str = "user input at action target; recheck fresh frame";
+/// Some input may have landed already. Automatic replay would duplicate it.
+pub const ACTION_PARTIAL_TAKEOVER: &str =
+    "user took over during input; check partial action before continuing";
 
 /// Shared, user-visible prefix for a direct planning failure that retained a
 /// safe task. The desktop may offer the normal "继续执行" text shortcut.
@@ -134,64 +140,144 @@ pub fn direct_pause_summary(message: &str) -> Option<&str> {
     message.lines().next()
 }
 
-/// Only a whole-message retry asks to continue existing work. The desktop
-/// and direct planner must agree even when a pause overtakes this input.
-pub fn resume_request(text: &str) -> bool {
-    matches!(
-        text.trim()
-            .trim_end_matches(['。', '！', '!', '.'])
-            .to_ascii_lowercase()
-            .as_str(),
-        "继续" | "继续执行" | "继续任务" | "重试" | "resume" | "continue" | "retry"
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskControl {
+    Pause,
+    Resume,
+    Stop,
 }
 
-/// A whole pause command holds the current task. If a budget pause gets
-/// there first, the desktop can keep the same work for an explicit resume.
-pub fn pause_request(text: &str) -> bool {
-    matches!(
-        text.trim()
-            .trim_end_matches(['。', '！', '!', '.', '，', ','])
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "暂停"
-            | "暫停"
-            | "先暂停"
-            | "暂停一下"
-            | "暂停操作"
-            | "暂停任务"
-            | "先暂停一下"
-            | "pause"
-            | "pause task"
-            | "pause the task"
-            | "please pause"
-    )
-}
-
-/// A complete stop utterance is a local control. A substring could be the
-/// name of a button, quoted text, or part of a negated request.
-pub fn stop_request(text: &str) -> bool {
-    matches!(
-        text.trim()
-            .trim_end_matches(['。', '！', '!', '.', '，', ','])
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "停" | "停手"
-            | "停止"
-            | "停止操作"
-            | "停下"
-            | "停一下"
-            | "先停一下"
-            | "先停下"
-            | "停下来"
-            | "别动了"
-            | "停下來"
-            | "stop"
+// The desktop, gateway and final transcripts must agree on the *whole*
+// utterance. Never remove question marks, quotes, conditions or a target.
+fn task_control(text: &str) -> Option<TaskControl> {
+    use TaskControl::*;
+    let text = text.trim_start().trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '。' | '！' | '!' | '.' | '，' | ',')
+    });
+    if text.len() > 256 {
+        return None;
+    }
+    if text.is_ascii() {
+        let words = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let cmd = words
+            .strip_prefix("please ")
+            .or_else(|| words.strip_suffix(", please"))
+            .or_else(|| words.strip_suffix(" please"))
+            .unwrap_or(&words);
+        return match cmd {
+            "pause" | "pause task" | "pause the task" | "wait" | "wait a moment"
+            | "wait a second" | "hold on" | "hold on a second" | "one moment" | "just a moment"
+            | "give me a second" | "wait a bit" => Some(Pause),
+            "resume"
+            | "continue"
+            | "retry"
+            | "keep going"
+            | "go on"
+            | "resume task"
+            | "resume the task"
+            | "continue the task"
+            | "continue where you left off"
+            | "pick up where you left off"
+            | "resume what you were doing" => Some(Resume),
+            "stop"
             | "stop now"
-            | "please stop"
-    )
+            | "stop it"
+            | "stop working"
+            | "stop the task"
+            | "cancel task"
+            | "cancel the task"
+            | "cancel the current task" => Some(Stop),
+            _ => None,
+        };
+    }
+
+    // Mandarin dictation may put spaces between syllables.
+    let compact: String = text.split_whitespace().collect();
+    let cmd = compact
+        .strip_prefix("请你")
+        .or_else(|| compact.strip_prefix(['请', '請']))
+        .unwrap_or(&compact);
+    let cmd = cmd.strip_suffix('吧').unwrap_or(cmd);
+    let pause_or_stop = cmd.strip_prefix('先').unwrap_or(cmd);
+    match pause_or_stop {
+        "暂停" | "暫停" | "暂停一下" | "暫停一下" | "暂停操作" | "暂停任务" | "暂停一会"
+        | "暂停一会儿" | "停一下" | "停一停" | "停一会" | "停一会儿" | "等一下" | "等一等"
+        | "等等" | "等下" | "等会" | "等会儿" | "等一会" | "等一会儿" | "等我一下" | "等我一会"
+        | "等我一会儿" | "等等我" | "等我想想" | "稍等一会儿" | "稍等" | "稍等一下"
+        | "让我想想" | "让我想一下" | "让我想一想" => return Some(Pause),
+        _ if matches!(cmd, "先停" | "先停下" | "先停下来" | "先别动" | "先别操作") => {
+            return Some(Pause)
+        }
+        "停" | "停手" | "住手" | "停止" | "停止操作" | "停止执行" | "停止執行" | "停止任务"
+        | "停止任務" | "停下" | "停下来" | "停下來" | "别动了" | "取消任务" | "取消当前任务"
+        | "取消这个任务" | "取消操作" | "结束任务" | "结束当前任务" | "停止当前任务" | "别做了"
+        | "别再做了" | "不要做了" | "不要再做了" | "别操作了" | "不做了" | "别再操作了"
+        | "算了" | "打住" => return Some(Stop),
+        _ => (),
+    }
+
+    // A brief acknowledgement may precede a retry, but never qualifies
+    // as a retry on its own.
+    let cmd = ["好了", "好的", "好"]
+        .into_iter()
+        .find_map(|p| cmd.strip_prefix(p))
+        .map(|rest| rest.trim_start_matches(['，', ',']))
+        .unwrap_or(cmd);
+    match cmd {
+        "继续"
+        | "继续执行"
+        | "继续任务"
+        | "继续操作"
+        | "继续做"
+        | "继续做下去"
+        | "继续刚才的"
+        | "继续刚才的任务"
+        | "继续刚才的操作"
+        | "继续刚才的工作"
+        | "继续刚才的事"
+        | "继续刚才那个任务"
+        | "继续之前的任务"
+        | "继续原任务"
+        | "继续原来的任务"
+        | "继续往下做"
+        | "继续做刚才的"
+        | "继续做刚才的事"
+        | "继续做刚才的任务"
+        | "继续执行刚才的任务"
+        | "接着做"
+        | "接着来"
+        | "接着刚才的"
+        | "接着刚才的做"
+        | "接着做刚才的"
+        | "接着刚才的任务"
+        | "现在继续"
+        | "可以继续了"
+        | "恢复刚才的任务"
+        | "恢复执行"
+        | "恢复任务"
+        | "重试" => Some(Resume),
+        _ => None,
+    }
+}
+
+/// Only a whole-message retry asks to continue existing work. The gateway
+/// still decides whether a paused task can be resumed.
+pub fn resume_request(text: &str) -> bool {
+    task_control(text) == Some(TaskControl::Resume)
+}
+
+/// Hold the current task for a later explicit resume.
+pub fn pause_request(text: &str) -> bool {
+    task_control(text) == Some(TaskControl::Pause)
+}
+
+/// A complete stop command disarms the current task.
+pub fn stop_request(text: &str) -> bool {
+    task_control(text) == Some(TaskControl::Stop)
 }
 
 /// A whole command to clear the visible annotation layer. Keep the slash
@@ -282,12 +368,26 @@ pub enum ClientMsg {
     Hello {
         protocol: u32,
         stream: StreamConfig,
+        /// Offer device boundary notifications. No device identifiers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        audio_routes: bool,
+        /// Opt in to locally synthesized answers to spoken requests.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        voice_replies: bool,
         /// This client can guard a click against even a small frame change.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         strict_frame: bool,
         /// Optional standing instruction for the whole session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<String>,
+    },
+    /// Sent only after both peers opt in. A loss is also a hard audio
+    /// boundary. Recovery never plays data queued on the previous route.
+    AudioRoute {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<bool>,
     },
     /// Typed user input (for hosts without a microphone, or mixed voice/text).
     UserText {
@@ -326,6 +426,9 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GatewayMsg {
+    /// Sent once per negotiated output loss, after all previously queued
+    /// audio. A replacement speaker must not play data ahead of this fence.
+    AudioRouteAck,
     /// Accepted for processing before the budget boundary. Does not
     /// indicate that a task is complete or authorize any action.
     TextAccepted {
@@ -370,6 +473,9 @@ pub enum GatewayMsg {
     Welcome {
         session_id: String,
         protocol: u32,
+        /// This gateway understands AudioRoute. Absent for legacy peers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        audio_routes: bool,
         /// Enable precise frame observation for this session only.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         strict_frame: bool,
@@ -438,6 +544,8 @@ pub enum GatewayMsg {
     },
     Error {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<crate::app::TaskNote>,
     },
 }
 
@@ -591,7 +699,7 @@ mod tests {
     use crate::geometry::Size;
 
     #[test]
-    fn pause_only_matches_whole_control_messages() {
+    fn temporary_holds_are_exclusively_pauses() {
         for text in [
             "暂停",
             " 暫停。",
@@ -599,20 +707,110 @@ mod tests {
             "暂停任务",
             "Pause the task.",
             "PLEASE PAUSE",
+            "停一下",
+            "先停一下。",
+            "先停下",
+            "停一停",
+            "请等一下",
+            "等一等",
+            "等会儿",
+            "等我一下",
+            "先让我想想",
+            "请 先 等 一 下 ！",
+            "稍等一下",
+            "先别操作",
+            "Hold  on!",
+            "hold on, please",
+            "wait",
         ] {
-            assert!(pause_request(text));
-            assert!(!stop_request(text) && !resume_request(text));
+            assert!(pause_request(text), "{text:?}");
+            assert!(!stop_request(text) && !resume_request(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn cancellation_disarms_and_only_whole_retries_resume() {
+        for text in [
+            "停手",
+            "请先停手。",
+            "停止操作",
+            "停 止 执 行",
+            "停止任务",
+            "取消任务",
+            "取消当前任务",
+            "别做了",
+            "算了",
+            "不做了",
+            "Stop.",
+            "please stop now",
+            "Cancel the task!",
+        ] {
+            assert!(stop_request(text), "{text:?}");
+            assert!(!pause_request(text) && !resume_request(text), "{text:?}");
         }
         for text in [
-            "停一下",
-            "停手",
-            "暂停后改成蓝色",
-            "点击暂停按钮",
-            "不要暂停",
-            "暂停？",
-            "pause then save",
+            "继续",
+            "继续执行",
+            "继续刚才的",
+            "好，继续刚才的任务吧！",
+            "接着刚才的做",
+            "继续刚才的操作",
+            "可以继续了",
+            "继 续 吧。",
+            "重试",
+            "resume",
+            "Please continue.",
+            "keep going",
+            "Retry!",
+            "continue where you left off",
         ] {
-            assert!(!pause_request(text));
+            assert!(resume_request(text), "{text:?}");
+            assert!(!pause_request(text) && !stop_request(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn task_controls_reject_questions_quotes_targets_and_qualifications() {
+        for text in [
+            "",
+            "好的",
+            "不要暂停",
+            "不要停手",
+            "别取消任务",
+            "别继续刚才的",
+            "如果完成就停手",
+            "等我一下再继续",
+            "等我说继续",
+            "等会儿打开页面",
+            "暂停后改成蓝色",
+            "先停一下，换成第二个",
+            "不对，改成继续",
+            "暂停？",
+            "继续刚才的？",
+            "停止操作?",
+            "请点击暂停按钮",
+            "输入「停手」",
+            "取消任务栏固定",
+            "停止播放",
+            "继续刚才的转账",
+            "继续输入密码",
+            "继续，提交",
+            "请继续打开设置",
+            "暂停音乐",
+            "点一下继续",
+            "pause then save",
+            "hold on to the file",
+            "do not stop",
+            "resume after approval",
+            "continue?",
+            "click continue",
+            "stop the video",
+            "if ready, continue",
+        ] {
+            assert!(
+                !pause_request(text) && !stop_request(text) && !resume_request(text),
+                "{text:?}"
+            );
         }
     }
 
@@ -720,6 +918,8 @@ mod tests {
     #[test]
     fn hello_roundtrip() {
         let hello = ClientMsg::Hello {
+            audio_routes: false,
+            voice_replies: false,
             strict_frame: false,
             protocol: PROTOCOL_VERSION,
             stream: StreamConfig {
@@ -733,6 +933,20 @@ mod tests {
         };
         let s = serde_json::to_string(&hello).unwrap();
         assert!(!s.contains("strict_frame"));
+        assert!(!s.contains("audio_routes"));
+        let lost = ClientMsg::AudioRoute {
+            input: Some(false),
+            output: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&lost).unwrap(),
+            serde_json::json!({"type":"audio_route","input":false})
+        );
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(serde_json::to_value(&lost).unwrap()).unwrap(),
+            lost
+        );
+        assert!(!s.contains("voice_replies"));
         assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), hello);
         let mut current = serde_json::to_value(&hello).unwrap();
         current["strict_frame"] = serde_json::json!(true);
@@ -747,6 +961,7 @@ mod tests {
         assert!(matches!(
             serde_json::from_str::<GatewayMsg>(old),
             Ok(GatewayMsg::Welcome {
+                audio_routes: false,
                 strict_frame: false,
                 ..
             })

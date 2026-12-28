@@ -3,6 +3,17 @@
 use crate::{Point, Size};
 use serde::{Deserialize, Serialize};
 
+/// Reserved for the replaceable on-device dictation hint, never a model action.
+pub const SPEECH_PREVIEW_ID: &str = "kotodama-speech-preview";
+
+/// Reserved for direct tracking. Append a positive `u64` revision in decimal
+/// without leading zeros. Reuse this ID for moves and the final clear.
+pub const TRACKED_MARK_PREFIX: &str = "kt-track:";
+
+/// An empty cancellation with this reason discards queued narration only.
+/// It is never an acknowledgment of a user stop or an executor cancellation.
+pub const STALE_NARRATION: &str = "screen_changed_audio";
+
 /// Contrast ratio of two sRGB colours, used by the gateway and renderer.
 pub fn caption_contrast(text: [u8; 3], background: [u8; 3]) -> f64 {
     fn luminance(rgb: [u8; 3]) -> f64 {

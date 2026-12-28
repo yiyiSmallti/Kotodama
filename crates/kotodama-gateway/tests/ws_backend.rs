@@ -62,7 +62,14 @@ async fn fake_model() -> (
         while let Some(Ok(m)) = rx.next().await {
             let s = match m {
                 Message::Text(t) => match serde_json::from_str::<ModelInput>(&t).unwrap() {
-                    ModelInput::SessionStart { stream, .. } => Seen::Start(stream),
+                    ModelInput::SessionStart { stream, .. } => {
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(&t).unwrap()
+                                ["audio_out_epoch"],
+                            true
+                        );
+                        Seen::Start(stream)
+                    }
                     ModelInput::FramesDropped { count } => Seen::Dropped(count),
                     ModelInput::ActionResult(r) => Seen::Result(r),
                     ModelInput::UserText { text, .. } => Seen::Text(text),
@@ -139,6 +146,8 @@ async fn external_model_roundtrip() {
     let (mut ctx, mut crx) = ws.split();
     let geometry = StreamGeometry::new(Size::new(1000, 1000), Size::new(500, 500));
     let hello = ClientMsg::Hello {
+        audio_routes: false,
+        voice_replies: false,
         strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
@@ -436,6 +445,8 @@ async fn an_action_that_crosses_an_interrupt_does_not_run() {
     let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
     let (mut ctx, mut crx) = ws.split();
     let hello = ClientMsg::Hello {
+        audio_routes: false,
+        voice_replies: false,
         strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
@@ -527,6 +538,8 @@ async fn a_thinking_model_is_interrupted(by: By) {
         }
     });
     let hello = ClientMsg::Hello {
+        audio_routes: false,
+        voice_replies: false,
         strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
@@ -715,6 +728,8 @@ async fn echo_of_model_speech_does_not_barge_in() {
     let (ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
     let (mut ctx, mut crx) = ws.split();
     let hello = ClientMsg::Hello {
+        audio_routes: false,
+        voice_replies: false,
         strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
@@ -800,6 +815,8 @@ async fn unreachable_model_is_reported_to_client() {
     ));
     let (mut ws, _) = tokio_tungstenite::connect_async(&gw).await.unwrap();
     let hello = ClientMsg::Hello {
+        audio_routes: false,
+        voice_replies: false,
         strict_frame: false,
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
@@ -821,7 +838,7 @@ async fn unreachable_model_is_reported_to_client() {
         .unwrap();
     let Message::Text(t) = m else { panic!("{m:?}") };
     assert!(
-        matches!(serde_json::from_str::<GatewayMsg>(&t).unwrap(), GatewayMsg::Error { message } if message.contains("model backend unavailable"))
+        matches!(serde_json::from_str::<GatewayMsg>(&t).unwrap(), GatewayMsg::Error { message, .. } if message.contains("model backend unavailable"))
     );
 }
 
@@ -990,6 +1007,64 @@ async fn teach_even_an_uncooperative_model_cannot_use_the_desktop_or_tools() {
     assert!(
         matches!(next_client(&mut client).await,Ok(GatewayMsg::Action{action_id,..}) if action_id=="ordinary")
     );
+    client.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_current_voice_survives_repeated_interrupts() {
+    use serde_json::json;
+    let (url, mut seen, say, _) = fake_model().await;
+    let mut client = collaboration_client(url, 0, 0, false).await;
+    let typed = |n: u64| wire(json!({"type":"user_text","text":format!("test-{n}"),"ts_us":0}));
+    let send_audio = |number: u32, id: Option<u64>| {
+        let chunk = AudioChunk {
+            seq: number,
+            ts_us: 0,
+            sample_rate: 24_000,
+            channels: 1,
+            samples: vec![777; 480],
+        };
+        let packet = match id {
+            None => MediaPacket::AudioOut(chunk),
+            Some(audio_epoch) => MediaPacket::TaggedAudioOut { audio_epoch, chunk },
+        };
+        say.send(Message::Binary(packet.encode().into())).unwrap();
+    };
+    client.send(typed(0)).await.unwrap();
+    next_seen(&mut seen, |s| matches!(s, Seen::Text(_))).await;
+    for id in 1..=3 {
+        client.send(typed(id)).await.unwrap();
+        next_seen(&mut seen, |s| matches!(s, Seen::Interrupt(n) if *n == id)).await;
+        next_seen(&mut seen, |s| matches!(s, Seen::Text(_))).await;
+        assert!(matches!(
+            next_client(&mut client).await,
+            Ok(GatewayMsg::Cancel { .. })
+        ));
+        // All of these arrive after the new input. Reopening the legacy
+        // channel, even briefly, lets speech from the old answer through.
+        // Request 1, then pairs of interrupt and request.
+        let epoch = 2 * id + 1;
+        send_audio(1, None);
+        send_audio(2, Some(epoch - 2));
+        send_audio(3, Some(epoch + 1));
+        send_audio(4, None);
+        send_audio(5, Some(epoch));
+        assert!(matches!(next_client(&mut client).await,
+            Err(MediaPacket::AudioOut(a)) if a.seq == 5 && a.samples == vec![777; 480]));
+    }
+    say.send(wire(json!({"type":"turn_done", "after_interrupt":3})))
+        .unwrap();
+    assert!(matches!(
+        next_client(&mut client).await,
+        Ok(GatewayMsg::TurnDone)
+    ));
+    // No active job or queued playback, so this turn needs no interrupt.
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    client.send(typed(4)).await.unwrap();
+    assert!(matches!(next_seen(&mut seen, |_| true).await, Seen::Text(t) if t == "test-4"));
+    send_audio(6, Some(7));
+    send_audio(7, Some(8));
+    assert!(matches!(next_client(&mut client).await, Err(MediaPacket::AudioOut(a)) if a.seq == 7));
     client.close(None).await.unwrap();
 }
 

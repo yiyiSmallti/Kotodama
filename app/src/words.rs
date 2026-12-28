@@ -8,6 +8,92 @@ use kotodama_proto::{Action, ActionStatus, MouseButton, Point, ScrollDirection};
 pub const DRY: &str = "演练 · 不会真的操作";
 pub const UNSAFE: &str = "警告 · 已放行所有操作（unsafe_allow_all）";
 
+// Client refusal diagnostics cross the helper boundary as text. Match the
+// exact status AND reason, and never infer a stop or a resumable task from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Handoff {
+    Yielded,
+    Partial,
+}
+
+pub fn handoff(entry: &ActionEntry) -> Option<Handoff> {
+    match (entry.status, entry.error.as_deref()) {
+        (Some(ActionStatus::Stale), Some(kotodama_proto::ACTION_TARGET_BUSY)) => {
+            Some(Handoff::Yielded)
+        }
+        (Some(ActionStatus::Cancelled), Some(kotodama_proto::ACTION_PARTIAL_TAKEOVER)) => {
+            Some(Handoff::Partial)
+        }
+        _ => None,
+    }
+}
+
+pub fn current_handoff(old: &State, now: &State, previous: Option<Handoff>) -> Option<Handoff> {
+    let last = now.actions.back()?;
+    let kind = handoff(last)?;
+    if old.session_id != now.session_id || old.retry != now.retry {
+        return None;
+    }
+    if old
+        .actions
+        .back()
+        .is_none_or(|a| a.action_id != last.action_id || handoff(a) != Some(kind))
+    {
+        return Some(kind);
+    }
+    if now.sent != old.sent
+        || now.turn == Turn::Waiting && old.turn != Turn::Waiting
+        || now.turn == Turn::Ready
+        || kind == Handoff::Yielded && matches!(now.turn, Turn::Stopped | Turn::Ended)
+    {
+        return None;
+    }
+    previous
+}
+
+/// A local handoff can finish by itself. Only the gateway's retained task
+/// and allowance states have a Continue button.
+pub fn guidance(
+    s: &State,
+    pausing: bool,
+    pause: bool,
+    retry: bool,
+    handoff: Option<Handoff>,
+) -> Option<&'static str> {
+    if s.budget_paused() || !s.confirmations.is_empty() || !s.tools.is_empty() {
+        return None;
+    }
+    if handoff == Some(Handoff::Partial) {
+        return Some("接管时操作已中断，可能已有部分输入生效。请先核对画面，避免重复操作。");
+    }
+    if s.turn == Turn::Stopped {
+        return Some(if s.mic_on {
+            "已取消本轮，仍在接收音频。要继续请重新说明任务，结束会话可断开连接。"
+        } else {
+            "已取消本轮，已完成的操作不会撤销。连接仍在，可以发送新指令。"
+        });
+    }
+    if retry {
+        return Some(if s.mic_on {
+            "麦克风仍开着，可关麦后接管。核对画面后点「继续执行」，点「停手」取消续跑。"
+        } else {
+            "现在可以接管。核对画面后点「继续执行」，点「停手」取消续跑。"
+        });
+    }
+    if pausing {
+        return Some("正在请求暂停，等显示「任务已暂停」再接管。紧急时点「停手」。");
+    }
+    if s.turn == Turn::NeedsUser {
+        return Some("请接手处理这一步，完成后发消息说明结果。不要把密码或验证码发给模型。");
+    }
+    if matches!(s.turn, Turn::Waiting | Turn::Replying | Turn::Interrupted)
+        && handoff == Some(Handoff::Yielded)
+    {
+        return Some("临时接管中，模型已让出目标，稍后可能继续。要取消本轮请点「停手」。");
+    }
+    pause.then_some("点「暂停」后等提示再接管，可稍后继续。「停手」取消本轮，保留会话。")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Controls {
     pub status: &'static str,
@@ -371,11 +457,17 @@ pub fn action(action: &Action) -> String {
         Action::TypeText { text } => format!("输入「{text}」"),
         Action::Key { combo, repeat } => format!("按 {combo} {repeat} 次"),
         Action::HoldKey { combo, duration_ms } => format!("按住 {combo} {duration_ms} 毫秒"),
+        Action::LaunchApp { app } => format!("打开应用「{}」", app.name()),
         Action::Wait { duration_ms } => format!("等待 {duration_ms} 毫秒"),
     }
 }
 
 pub fn outcome(entry: &ActionEntry) -> String {
+    match handoff(entry) {
+        Some(Handoff::Yielded) => return "临时接管 · 已让出目标，跳过这一步".into(),
+        Some(Handoff::Partial) => return "接管时中断 · 操作可能部分完成，请核对画面".into(),
+        None => {}
+    }
     let result = match entry.status {
         None => "等待结果",
         Some(ActionStatus::Done) => "完成",
@@ -591,6 +683,25 @@ mod tests {
     }
 
     #[test]
+    fn launch_app_names_the_application_in_review_and_history() {
+        let launch = Action::LaunchApp {
+            app: kotodama_proto::MacApp::TextEdit,
+        };
+        assert_eq!(action(&launch), "打开应用「TextEdit」");
+        let mut state = State::default();
+        state.actions.push_back(ActionEntry {
+            action_id: "launch".into(),
+            action: launch,
+            status: Some(ActionStatus::Done),
+            error: None,
+        });
+        assert_eq!(
+            Page::Actions.rows(&state, None)[0].text,
+            "打开应用「TextEdit」"
+        );
+    }
+
+    #[test]
     fn action_and_its_outcome_are_words() {
         let entry = ActionEntry {
             action_id: "3".into(),
@@ -624,5 +735,76 @@ mod tests {
         for part in ["/工作区", &command, "另一项"] {
             assert!(text.contains(part));
         }
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn temporary_takeover_is_bound_to_the_latest_action_and_cleared_on_a_new_turn() {
+        let mut a = ActionEntry {
+            action_id: "first".into(),
+            action: Action::Wait { duration_ms: 1 },
+            status: Some(ActionStatus::Stale),
+            error: Some("user input at action target; recheck fresh frame".into()),
+        };
+        let mut old = State::default();
+        old.session_id = Some("s".into());
+        old.turn = Turn::Waiting;
+        let mut current = old.clone();
+        current.actions.push_back(a.clone());
+        let kind = current_handoff(&old, &current, None);
+        assert_eq!(kind, Some(Handoff::Yielded));
+        assert!(outcome(&a).contains("临时接管"));
+        assert!(
+            guidance(&current, false, true, false, kind)
+                .unwrap()
+                .contains("可能继续")
+        );
+        old = current.clone();
+        current.sent += 1;
+        assert_eq!(current_handoff(&old, &current, kind), None);
+        assert_eq!(current_handoff(&current, &current, None), None);
+        a.status = Some(ActionStatus::Cancelled);
+        assert_eq!(handoff(&a), None);
+        a.error =
+            Some("user took over during input; check partial action before continuing".into());
+        assert!(outcome(&a).contains("部分完成"));
+        current.actions.push_back(a.clone());
+        assert_eq!(
+            current_handoff(&old, &current, None),
+            Some(Handoff::Partial)
+        );
+        current.retry += 1;
+        assert_eq!(current_handoff(&old, &current, None), None);
+        a.error = Some("frame changed".into());
+        assert_eq!(handoff(&a), None);
+    }
+
+    #[test]
+    fn pause_request_is_not_an_acknowledgement_or_a_stop() {
+        let mut s = State::default();
+        s.session_id = Some("s".into());
+        s.turn = Turn::Replying;
+        assert!(
+            guidance(&s, true, true, false, None)
+                .unwrap()
+                .contains("正在请求暂停")
+        );
+        s.turn = Turn::Failed;
+        s.mic_on = true;
+        let resume = guidance(&s, false, false, true, None).unwrap();
+        assert!(resume.contains("继续执行") && resume.contains("「停手」取消续跑"));
+        assert!(resume.contains("可关麦后接管"));
+        s.turn = Turn::Stopped;
+        let stopped = guidance(&s, true, false, false, Some(Handoff::Yielded)).unwrap();
+        assert!(stopped.contains("已取消本轮") && !stopped.contains("继续执行"));
+        s.usage = Some(Usage {
+            paused: true,
+            ..Default::default()
+        });
+        assert!(guidance(&s, false, true, true, None).is_none());
     }
 }

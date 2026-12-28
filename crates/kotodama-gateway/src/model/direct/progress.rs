@@ -118,6 +118,20 @@ impl Progress {
 }
 
 impl Dialogue {
+    // Milestones exclude waits and pointer motion. Interrupted attempts
+    // remain separate from completed inputs, including across a pause.
+    pub(in super::super) fn tally(&self) -> (u32, u32) {
+        self.progress
+            .milestones
+            .values()
+            .fold((0u32, 0u32), |(done, unknown), entry| {
+                (
+                    done.saturating_add(entry.done),
+                    unknown.saturating_add(entry.unknown),
+                )
+            })
+    }
+
     // A general format error is eligible for a fresh observation only on
     // a run of ordinary, acknowledged clicks. Unknown outcomes, a different
     // input kind or a classified submission all break this condition.
@@ -221,5 +235,76 @@ impl Dialogue {
             (_, Some(next)) => Some((next, 1)),
             (_, None) => None,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tally_counts_completed_and_unknown_inputs_once_across_categories() {
+        let mut dialogue = Dialogue::default();
+        assert_eq!(dialogue.tally(), (0, 0));
+        for (action, intent, status) in [
+            (
+                Action::Click {
+                    at: Some(Point::new(5, 5)),
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: vec![],
+                },
+                "select_item",
+                Some(ActionStatus::Done),
+            ),
+            (
+                Action::Key {
+                    combo: "tab".into(),
+                    repeat: 1,
+                },
+                "next_field",
+                None,
+            ),
+            (
+                Action::TypeText { text: "oak".into() },
+                "fill_field",
+                Some(ActionStatus::Done),
+            ),
+            (
+                Action::Key {
+                    combo: "return".into(),
+                    repeat: 1,
+                },
+                "submit_form",
+                None,
+            ),
+            (
+                Action::Wait { duration_ms: 10 },
+                "wait",
+                Some(ActionStatus::Done),
+            ),
+            (
+                Action::MouseMove {
+                    to: Point::new(3, 4),
+                },
+                "mouse_move",
+                None,
+            ),
+            (
+                Action::Key {
+                    combo: "tab".into(),
+                    repeat: 1,
+                },
+                "next_field",
+                Some(ActionStatus::Stale),
+            ),
+        ] {
+            dialogue.before_action(&action, intent).unwrap();
+            dialogue.action_result(status);
+            dialogue.action_result(status);
+        }
+        assert_eq!(dialogue.tally(), (2, 2));
+        dialogue.clear();
+        assert_eq!(dialogue.tally(), (0, 0));
     }
 }

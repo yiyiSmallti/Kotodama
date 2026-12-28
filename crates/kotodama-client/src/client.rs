@@ -12,11 +12,13 @@
 //! ```
 
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use kotodama_media::{
     encode_jpeg, ChangeDetector, FrameScheduler, LatestSlot, RawFrame, SessionClock,
 };
@@ -32,7 +34,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::audio::{Meter, CHUNK_MS, SAMPLE_RATE};
-use crate::capture::ScreenSource;
+use crate::capture::{MicEvent, MicFrame, MicGate, MicReceiver, MicStatusHandler, ScreenSource};
 use crate::executor::{Executor, FrameHint, Rig};
 use crate::input::InputDriver;
 use crate::playback::Player;
@@ -125,8 +127,10 @@ pub enum UserInput {
         action_id: String,
         approved: bool,
     },
-    /// Whether to listen to the microphone. Muting also silences the model.
+    /// Change capture. Only legacy gateways need a Stop to discard a partial utterance.
     Listen(bool),
+    /// Change playback without interrupting capture or the task.
+    Speaker(bool),
     /// Like Stop or Listen(false), but initiated outside the host app.
     IslandStop {
         muted: bool,
@@ -168,7 +172,10 @@ pub type DriverFactory = Box<dyn FnOnce() -> anyhow::Result<Box<dyn InputDriver>
 pub struct ClientIo {
     /// Used only for the opening handshake, never part of the settings.
     pub token: Option<String>,
+    /// File or synthetic input. Live devices use `live_mic` instead.
     pub audio: Option<mpsc::Receiver<Vec<i16>>>,
+    /// A live device can revoke queued frames even while the writer is busy.
+    pub live_mic: Option<MicReceiver>,
     /// Plays the model's voice; `None`: nobody hears it.
     pub player: Option<Player>,
     pub user: mpsc::Receiver<UserInput>,
@@ -191,6 +198,7 @@ impl ClientIo {
         Self {
             token: None,
             audio: None,
+            live_mic: None,
             player: None,
             user,
             pending: Arc::default(),
@@ -266,7 +274,65 @@ fn precise_comparison_catches_a_single_missed_pixel_only_when_negotiated() {
 enum Outbound {
     Control(Message),
     During(u64, Message),
+    Audio {
+        media_epoch: u64,
+        mic_epoch: u64,
+        msg: Message,
+    },
     Resume(u64, Message),
+}
+
+// SplitSink can keep one packet in its own slot while waiting for the
+// websocket. Put the revocation check *inside* split, at the last point
+// before handing the message to the transport, with no intervening await.
+struct SessionSocket<S, F> {
+    socket: S,
+    media: MediaGate,
+    mic: MicGate,
+    refresh: F,
+}
+
+impl<S: Stream + Unpin, F: Unpin> Stream for SessionSocket<S, F> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.socket.poll_next_unpin(cx)
+    }
+}
+
+impl<S: Sink<Message> + Unpin, F: Fn() + Unpin> Sink<Outbound> for SessionSocket<S, F> {
+    type Error = S::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.socket.poll_ready_unpin(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, packet: Outbound) -> Result<(), S::Error> {
+        let msg = match packet {
+            Outbound::Control(msg) => msg,
+            Outbound::Audio {
+                media_epoch,
+                mic_epoch,
+                msg,
+            } if self.media.active() == Some(media_epoch) && self.mic.accepts(mic_epoch) => msg,
+            Outbound::During(epoch, msg) if self.media.active() == Some(epoch) => msg,
+            Outbound::Resume(epoch, msg) if self.media.active() == Some(epoch) => {
+                // Video cannot overtake the resume that requests a fresh frame.
+                (self.refresh)();
+                msg
+            }
+            _ => return Ok(()),
+        };
+        self.socket.start_send_unpin(msg)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.socket.poll_flush_unpin(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.socket.poll_close_unpin(cx)
+    }
 }
 
 /// The session can also end by dropping its future (while the capture thread
@@ -337,9 +403,14 @@ fn capture_loop(
                 refreshed_after = resume_min;
                 let sent = sched
                     .should_send(started_us, !change.is_static(), force)
-                    .then(|| hint.next_seq.fetch_add(1, Ordering::SeqCst));
+                    .then(|| hint.reserve(started_us));
                 drop(last);
                 let video = sent.map(|seq| {
+                    // The action boundary must never wait on the window
+                    // server. Only a live virtual hand installs this observer.
+                    if let Some(observe) = hint.observe_windows.get() {
+                        observe(seq);
+                    }
                     let rgb = frame.to_rgb_scaled(geometry.stream);
                     VideoFrame {
                         seq,
@@ -439,6 +510,13 @@ fn strict_capture_gap_invalidates_immediately_and_resends_identical_pixels() {
         let media = MediaGate::default();
         media.strict_frame.store(strict, Ordering::Release);
         let hint = Arc::new(FrameHint::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let seen = observed.clone();
+        let boundary = Arc::downgrade(&hint);
+        let _ = hint.observe_windows.set(Box::new(move |seq| {
+            assert!(boundary.upgrade().unwrap().finished_us.try_lock().is_ok());
+            seen.lock().unwrap().push(seq);
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let screen = Screen {
             step: 0,
@@ -467,6 +545,10 @@ fn strict_capture_gap_invalidates_immediately_and_resends_identical_pixels() {
         );
         let ((_, frame), _) = video.try_take().unwrap();
         assert_eq!(frame.seq, u32::from(strict));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            (0..=frame.seq).collect::<Vec<_>>()
+        );
         assert!(hint.check_frame(frame.seq, true).is_ok());
         assert_eq!(hint.check_frame(0, true).is_err(), strict);
         assert!(!hint.force.load(Ordering::SeqCst));
@@ -525,28 +607,166 @@ fn make_crop(
     Ok((info, jpeg))
 }
 
+// AudioOut has no turn id. Once a reply is cut, late packets from it
+// must not be played on the replacement (possibly public) speaker.
+#[derive(Clone, Copy, PartialEq)]
+enum Speech {
+    Idle,
+    Receiving,
+    Interrupted,
+}
+
 /// The model's voice, and until when it can be heard.
 struct Voice {
     player: Option<Player>,
+    routes: Option<tokio::sync::watch::Receiver<bool>>,
+    /// User preference survives device loss and replacement.
+    enabled: bool,
+    generation: u64,
+    speech: Speech,
     takeover: Arc<Takeover>,
     until_us: u64,
     warned: bool,
 }
 
 impl Voice {
-    fn say(&mut self, a: &AudioChunk, now_us: u64) {
-        if self.player.as_mut().is_some_and(|p| p.push(a)) {
-            self.until_us = self.until_us.max(now_us) + a.duration_us();
+    fn new(player: Option<Player>, takeover: Arc<Takeover>) -> Self {
+        let routes = player.as_ref().map(Player::route_changes);
+        let generation = player.as_ref().map_or(0, Player::generation);
+        Self {
+            player,
+            routes,
+            enabled: true,
+            generation,
+            speech: Speech::Idle,
+            takeover,
+            until_us: 0,
+            warned: false,
+        }
+    }
+
+    fn available(&self) -> bool {
+        self.routes.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    fn report(&self, available: bool, watch: &dyn Watch) -> bool {
+        let on = self.enabled && available;
+        watch.speaker(available, on);
+        on
+    }
+
+    fn speaker(&mut self, on: bool, welcomed: bool, watch: &dyn Watch) -> Option<bool> {
+        if self.enabled == on || self.player.is_none() || (on && !self.available()) {
+            self.report(self.available(), watch);
+            return None;
+        }
+        self.enabled = on;
+        if !on {
+            if let Some(player) = &mut self.player {
+                player.silence();
+            }
+            self.speech = Speech::Interrupted;
+            self.clear_deadline();
+            watch.voice(0.0, false);
+        } else {
+            // Loss was already fenced at switch-off. A device replacement
+            // during that interval must not cut the first new reply twice.
+            self.pending_route(welcomed);
+        }
+        Some(self.report(self.available(), watch))
+    }
+
+    fn sync_route(&mut self) {
+        let generation = self.player.as_ref().map_or(0, Player::generation);
+        if generation != self.generation {
+            // Outlet already discarded old speech. Flushing here could erase
+            // the first syllable queued on the replacement before this wake.
+            self.generation = generation;
+            if self.speech == Speech::Receiving {
+                self.speech = Speech::Interrupted;
+            }
+            self.clear_deadline();
+            self.warned = false;
+        }
+    }
+
+    async fn route_changed(&mut self) -> bool {
+        let Some(routes) = &mut self.routes else {
+            return std::future::pending().await;
+        };
+        let available = if routes.changed().await.is_ok() {
+            *routes.borrow_and_update()
+        } else {
+            self.routes = None;
+            false
+        };
+        self.sync_route();
+        available
+    }
+
+    fn pending_route(&mut self, welcomed: bool) -> Option<bool> {
+        // A typed request can arrive before Welcome. Leave the loss pending
+        // so the gateway can fence that request's audio after negotiation.
+        if !welcomed {
+            return None;
+        }
+        let routes = self.routes.as_mut()?;
+        if !routes.has_changed().unwrap_or(false) {
+            return None;
+        }
+        let available = *routes.borrow_and_update();
+        self.sync_route();
+        Some(available)
+    }
+
+    fn begin_turn(&mut self) {
+        self.speech = if self.enabled {
+            Speech::Receiving
+        } else {
+            Speech::Interrupted
+        };
+    }
+
+    fn say(&mut self, routes: &AudioRoutes, a: &AudioChunk, now_us: u64) {
+        // Only a consumed device notification advances self.generation.
+        // Before that wake, push_on rejects the replacement. Afterwards
+        // every outstanding loss must be acknowledged in wire order.
+        if !self.enabled || !routes.can_play() || self.speech == Speech::Interrupted {
+            return;
+        }
+        self.speech = Speech::Receiving;
+        if self
+            .player
+            .as_mut()
+            .is_some_and(|p| p.push_on(a, self.generation))
+        {
+            self.until_us = self.until_us.max(now_us).saturating_add(a.duration_us());
             self.takeover.talks_until(self.until_us);
         } else if !std::mem::replace(&mut self.warned, true) {
             warn!("the model is talking, but there is no loudspeaker to play it on");
         }
+        if self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.generation() != self.generation)
+        {
+            self.clear_deadline();
+        }
+    }
+
+    fn turn_ended(&mut self) {
+        // A normal completion may still have audible queued samples.
+        self.speech = Speech::Idle;
     }
 
     fn hush(&mut self) {
         if let Some(p) = &mut self.player {
             p.flush();
         }
+        self.clear_deadline();
+    }
+
+    fn clear_deadline(&mut self) {
         self.until_us = 0;
         self.takeover.talks_until(0);
     }
@@ -556,6 +776,9 @@ impl Voice {
 /// samples cannot race a mute or survive a pause in a separate sending task.
 struct Microphone {
     source: Option<mpsc::Receiver<Vec<i16>>>,
+    live: Option<MicReceiver>,
+    status: Option<MicStatusHandler>,
+    gate: MicGate,
     muted: bool,
     seq: u32,
     ts: Option<u64>,
@@ -564,9 +787,14 @@ struct Microphone {
 }
 
 impl Microphone {
-    fn new(source: Option<mpsc::Receiver<Vec<i16>>>) -> Self {
+    fn new(source: Option<mpsc::Receiver<Vec<i16>>>, mut live: Option<MicReceiver>) -> Self {
+        let gate = live.as_ref().map(|rx| rx.gate.clone()).unwrap_or_default();
+        let status = live.as_mut().and_then(|rx| rx.status.take());
         Self {
             source,
+            live,
+            status,
+            gate,
             muted: false,
             seq: 0,
             ts: None,
@@ -575,11 +803,27 @@ impl Microphone {
         }
     }
 
-    async fn recv(&mut self) -> Option<Vec<i16>> {
-        self.source.as_mut()?.recv().await
+    async fn recv(&mut self, welcomed: bool) -> Option<MicEvent> {
+        if let Some(rx) = &mut self.live {
+            // Keep both the channel and its unseen route notifications until
+            // negotiation completes. On entry rx.recv polls route before PCM
+            // and rejects frames from retired devices or a previous mute.
+            if !welcomed {
+                return std::future::pending().await;
+            }
+            return rx.recv().await;
+        }
+        let samples = self.source.as_mut()?.recv().await?;
+        Some(MicEvent::Frame(MicFrame {
+            epoch: self.gate.epoch(),
+            samples,
+        }))
     }
 
-    fn listen(&mut self, on: bool, watch: &dyn Watch) {
+    fn listen(&mut self, on: bool, watch: &dyn Watch) -> bool {
+        if !self.gate.mute(!on) {
+            return false;
+        }
         if on && self.muted {
             // Never replay a backlog captured before the user opted back in.
             if let Some(source) = &mut self.source {
@@ -589,20 +833,54 @@ impl Microphone {
             }
         }
         self.muted = !on;
-        watch.listening(on);
+        self.report(watch);
+        true
+    }
+
+    fn available(&self) -> bool {
+        self.source.is_some() || (self.live.is_some() && self.gate.available())
+    }
+
+    fn snapshot_route(&mut self) -> Option<bool> {
+        self.live
+            .as_mut()
+            .map(MicReceiver::initial_route)
+            .or_else(|| self.source.is_some().then_some(true))
+    }
+
+    fn report(&self, watch: &dyn Watch) {
+        let available = self.available();
+        let on = available && !self.muted;
+        if let Some(report) = &self.status {
+            report(available, on);
+        } else {
+            watch.microphone(available, on);
+        }
+    }
+
+    fn reset_timeline(&mut self, watch: &dyn Watch) {
+        self.ts = None;
+        self.meter = Meter::mic();
+        watch.mic(0.0);
     }
 
     fn pause(&mut self, watch: &dyn Watch) {
         if !self.muted {
             self.listen(false, watch);
         }
-        self.ts = None;
-        self.meter = Meter::mic();
-        watch.mic(0.0);
+        self.reset_timeline(watch);
     }
 
-    // Ordinary muting keeps the audio timeline running with silence. During a
-    // budget pause the caller discards samples without even making a packet.
+    fn changed_route(&mut self, voice: &mut Voice, watch: &dyn Watch) {
+        self.reset_timeline(watch);
+        if let Some(player) = &mut voice.player {
+            player.reset_echo();
+        }
+        self.report(watch);
+    }
+
+    // Only legacy gateways need the muted timeline padded with silence.
+    // Negotiated mute and budget pause discard samples before encoding.
     fn packet(&mut self, mut samples: Vec<i16>, clock: SessionClock, watch: &dyn Watch) -> Message {
         if self.muted {
             samples.fill(0);
@@ -625,8 +903,83 @@ impl Microphone {
                 .hear(&self.floats, chunk.duration_us() as f32 / 1e6),
         );
         self.ts = Some(t + chunk.duration_us().max(CHUNK_MS as u64 * 1000));
-        self.seq += 1;
+        self.seq = self.seq.wrapping_add(1);
         Message::Binary(MediaPacket::AudioIn(chunk).encode().into())
+    }
+}
+
+// A device change never requests a session-wide Stop. Send the loss before
+// recovery even if watch coalesced a close/open into a single wakeup.
+#[derive(Default)]
+struct AudioRoutes {
+    welcomed: bool,
+    negotiated: bool,
+    output_acks: usize,
+    input: Option<bool>,
+    output: Option<bool>,
+}
+
+impl AudioRoutes {
+    fn welcome(&mut self, accepted: bool) -> Option<ClientMsg> {
+        if self.welcomed {
+            return None;
+        }
+        self.welcomed = true;
+        self.negotiated = accepted && (self.input.is_some() || self.output.is_some());
+        let input = self.input.filter(|up| !up);
+        let output = self.output.filter(|up| !up);
+        if self.negotiated && (input.is_some() || output.is_some()) {
+            self.output_acks += usize::from(output.is_some());
+            Some(ClientMsg::AudioRoute { input, output })
+        } else {
+            None
+        }
+    }
+
+    fn acknowledge_output(&mut self) {
+        // Unsolicited or duplicate acknowledgements never buy future credit.
+        self.output_acks = self.output_acks.saturating_sub(1);
+    }
+
+    fn can_play(&self) -> bool {
+        self.welcomed && self.output_acks == 0 && self.output != Some(false)
+    }
+
+    // A repeated user command is idempotent. Only a device wake can mean
+    // that true -> true actually represents a replacement.
+    fn set_input(&mut self, up: bool) -> Option<ClientMsg> {
+        if self.input? == up {
+            return None;
+        }
+        self.input(up).next()
+    }
+
+    fn input(&mut self, up: bool) -> impl Iterator<Item = ClientMsg> {
+        let was_up = self.input.replace(up) == Some(true);
+        Self::edges(self.negotiated, was_up, up).map(|state| ClientMsg::AudioRoute {
+            input: Some(state),
+            output: None,
+        })
+    }
+
+    fn output(&mut self, up: bool) -> impl Iterator<Item = ClientMsg> {
+        let was_up = self.output.replace(up) == Some(true);
+        if self.negotiated && was_up {
+            self.output_acks += 1;
+        }
+        Self::edges(self.negotiated, was_up, up).map(|state| ClientMsg::AudioRoute {
+            input: None,
+            output: Some(state),
+        })
+    }
+
+    fn edges(enabled: bool, was_up: bool, up: bool) -> impl Iterator<Item = bool> {
+        [
+            (enabled && was_up).then_some(false),
+            (enabled && up).then_some(true),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -643,6 +996,7 @@ pub async fn run(
     let ClientIo {
         token,
         audio,
+        live_mic,
         player,
         mut user,
         pending,
@@ -651,6 +1005,23 @@ pub async fn run(
         takeovers,
         watch,
     } = io;
+    anyhow::ensure!(
+        audio.is_none() || live_mic.is_none(),
+        "choose one audio source"
+    );
+    let has_audio = audio.is_some() || live_mic.is_some();
+    let mut mic = Microphone::new(audio, live_mic);
+    let takeover = Arc::new(Takeover::connected(cfg.own_pointer));
+    let mut voice = Voice::new(player, takeover.clone());
+    // Snapshot before any connection await. A replacement while opening
+    // the socket must stay pending until the reader receives Welcome.
+    let mut routes = AudioRoutes {
+        input: mic.snapshot_route(),
+        output: voice.routes.as_ref().map(|rx| *rx.borrow()),
+        ..Default::default()
+    };
+    mic.report(watch.as_ref());
+    voice.report(routes.output.unwrap_or(false), watch.as_ref());
     let geometry = cfg.geometry(screen.size());
     let (from, to) = (geometry.screen, geometry.stream);
     info!(
@@ -667,17 +1038,18 @@ pub async fn run(
         request.headers_mut().insert(AUTHORIZATION, value);
     }
     // No Nagle, with or without TLS: latency matters more than throughput.
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true).await?;
-    let (mut sink, mut stream) = ws.split();
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true).await?;
 
     let hello = ClientMsg::Hello {
+        audio_routes: has_audio || voice.player.is_some(),
+        voice_replies: has_audio && voice.player.is_some(),
         strict_frame: cfg.platform.eq_ignore_ascii_case("macos"),
         protocol: PROTOCOL_VERSION,
         stream: StreamConfig {
             geometry,
             max_fps: cfg.max_fps,
             idle_fps: cfg.idle_fps,
-            audio: audio.as_ref().map(|_| AudioFormat {
+            audio: has_audio.then_some(AudioFormat {
                 sample_rate: SAMPLE_RATE,
                 channels: 1,
             }),
@@ -685,14 +1057,14 @@ pub async fn run(
         },
         instructions: cfg.instructions.clone(),
     };
-    sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
+    ws.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
 
     if let Some(workspace) = &cfg.workspace {
         let tools = ClientMsg::WorkspaceTools {
             tools: workspace.names(),
         };
-        sink.send(Message::Text(serde_json::to_string(&tools)?.into()))
+        ws.send(Message::Text(serde_json::to_string(&tools)?.into()))
             .await?;
     }
     let (tool_tx, mut tool_rx) = mpsc::unbounded_channel();
@@ -703,7 +1075,6 @@ pub async fn run(
 
     // Executor.
     let (res_tx, mut res_rx) = mpsc::unbounded_channel();
-    let takeover = Arc::new(Takeover::connected(cfg.own_pointer));
     let rig = Rig {
         geometry,
         clock,
@@ -714,12 +1085,6 @@ pub async fn run(
         keep_off: crate::keep_off::KeepOff::new(cfg.keep_off_pid.clone()),
     };
     let executor = Executor::spawn_with_speed(make_driver, rig, res_tx, cfg.action_speed)?;
-    let mut voice = Voice {
-        player,
-        takeover: takeover.clone(),
-        until_us: 0,
-        warned: false,
-    };
 
     // Kill switch: cancels locally first, tells the gateway afterwards.
     let (trip_tx, mut trip_rx) = mpsc::unbounded_channel::<Trip>();
@@ -762,7 +1127,6 @@ pub async fn run(
     // Writer: control + audio (ordered), then newest video.
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<Outbound>(512);
     let video_w = video.clone();
-    let writer_media = media.clone();
     let refresh_for_resume = {
         let hint = hint.clone();
         let thread = capture.handle.thread().clone();
@@ -773,7 +1137,13 @@ pub async fn run(
         }
     };
     let writer_hint = hint.clone();
-    let writer_refresh = refresh_for_resume.clone();
+    let (mut sink, mut stream) = SessionSocket {
+        socket: ws,
+        media: media.clone(),
+        mic: mic.gate.clone(),
+        refresh: refresh_for_resume.clone(),
+    }
+    .split();
     let writer = tokio::spawn(async move {
         loop {
             let next = tokio::select! {
@@ -786,30 +1156,19 @@ pub async fn run(
                     None => break,
                 },
             };
-            let msg = match next {
-                Outbound::Control(msg) => msg,
-                Outbound::Resume(epoch, msg) if writer_media.active() == Some(epoch) => {
-                    // The writer now owns this message. Video cannot overtake it.
-                    writer_refresh();
-                    msg
-                }
-                Outbound::During(epoch, msg) if writer_media.active() == Some(epoch) => msg,
-                Outbound::During(..) | Outbound::Resume(..) => continue,
-            };
-            let close = matches!(msg, Message::Close(_));
-            if sink.send(msg).await.is_err() || close {
+            let close = matches!(next, Outbound::Control(Message::Close(_)));
+            if sink.send(next).await.is_err() || close {
                 break;
             }
         }
     });
-
-    let mut mic = Microphone::new(audio);
 
     let send_ctl = |m: ClientMsg| {
         let ctl = ctl_tx.clone();
         let msg = Message::Text(serde_json::to_string(&m).expect("serializable").into());
         let outgoing = match m {
             ClientMsg::Stop { .. }
+            | ClientMsg::AudioRoute { .. }
             | ClientMsg::ContinueBudget
             | ClientMsg::Ping { .. }
             | ClientMsg::ActionResult(_) => Some(Outbound::Control(msg)),
@@ -833,15 +1192,15 @@ pub async fn run(
         }
     };
     let mut resume_requested = false;
-    // A user mute interrupts the current turn. Keep refusing late tool calls
-    // until they address the model again. A budget pause does not set this.
+    // Only legacy gateways require a mute to interrupt the current turn.
+    // Refuse late tool calls for that Stop until the user addresses us again.
     let mut muted_turn = false;
     let mut notify_after_local_stop = false;
     // Cancel clears the island's thinking/stop affordance. A follow-up
     // already sent over the wire belongs after the final stop receipt.
     let mut show_after_cancel = false;
     let mut ping = tokio::time::interval(Duration::from_secs(5));
-    let result: anyhow::Result<()> = loop {
+    let result: anyhow::Result<()> = 'session: loop {
         let budget_paused = media.active().is_none();
         tokio::select! {
             msg = stream.next() => {
@@ -853,6 +1212,30 @@ pub async fn run(
                             Ok(m) => m,
                             Err(e) => { warn!("bad gateway message: {e}: {t}"); continue; }
                         };
+                        if matches!(m, GatewayMsg::AudioRouteAck) {
+                            // Always consume this fence, even while paused, muted
+                            // or waiting for a completely separate Stop receipt.
+                            routes.acknowledge_output();
+                            continue;
+                        }
+                        if let GatewayMsg::Welcome { audio_routes, .. } = &m {
+                            if let Some(initial) = routes.welcome(*audio_routes) {
+                                if !send_ctl(initial).await { break Ok(()); }
+                            }
+                            if let Some(available) = voice.pending_route(routes.welcomed) {
+                                for notice in routes.output(voice.report(available, watch.as_ref())) {
+                                    if !send_ctl(notice).await { break 'session Ok(()); }
+                                }
+                            }
+                        }
+                        // A visible target moved while its location was being
+                        // spoken. Discard only the old sound, preserving the
+                        // overlay, takeover state, and any independent work.
+                        if matches!(&m, GatewayMsg::Cancel { action_ids, reason }
+                            if action_ids.is_empty() && reason == kotodama_proto::collaboration::STALE_NARRATION) {
+                            voice.hush();
+                            continue;
+                        }
                         // A budget report can overtake the end of a reply or the
                         // gateway's confirmation of an earlier preference change.
                         // Keep those visible without admitting partial output or new work.
@@ -902,6 +1285,9 @@ pub async fn run(
                                 takeover.turn(false, clock.now_us());
                                 voice.hush();
                                 mic.pause(watch.as_ref());
+                                if let Some(notice) = routes.set_input(false) {
+                                    if !send_ctl(notice).await { break Ok(()); }
+                                }
                             }
                             GatewayMsg::Usage { paused: false, .. } if budget_paused => {
                                 if !resume_requested {
@@ -914,6 +1300,7 @@ pub async fn run(
                             }
                             GatewayMsg::Annotation { annotation } if annotation.validate(geometry.stream).is_err() => continue,
                             GatewayMsg::Cancel { .. } | GatewayMsg::TurnDone => {
+                                voice.turn_ended();
                                 requests.cancel();
                                 takeover.turn(false, clock.now_us());
                                 takeover.ask(false);
@@ -930,17 +1317,21 @@ pub async fn run(
                             GatewayMsg::Action { .. }
                             | GatewayMsg::AssistantText { .. }
                             | GatewayMsg::Vad { speaking: false, .. } if !budget_paused => {
+                                if matches!(m, GatewayMsg::Vad { speaking: false, .. }) {
+                                    voice.begin_turn();
+                                }
                                 takeover.turn(true, clock.now_us());
                             }
                             GatewayMsg::Vad { speaking: true, .. } => takeover.addressed(false),
                             GatewayMsg::UserTranscript { text, is_final: true }
-                                if !budget_paused && !muted_turn && !mic.muted
+                                if !budget_paused && !muted_turn && (routes.negotiated || !mic.muted)
                                     && !takeover.awaiting_cancel() && kotodama_proto::resume_request(text) => {
                                 refresh_for_resume();
                             }
                             _ => {}
                         }
                         // Submitting can immediately report work and a result.
+                        let mut stop_acknowledged = false;
                         if matches!(m, GatewayMsg::Action { .. }) {
                             watch.told(&m);
                         }
@@ -1036,7 +1427,7 @@ pub async fn run(
                                 debug!(n = action_ids.len(), "cancel: {reason}");
                                 executor.cancel_all();
                                 if action_ids.is_empty() {
-                                    takeover.acknowledged(reason);
+                                    stop_acknowledged = takeover.acknowledged(reason);
                                 }
                                 voice.hush();
                                 // A turn can finish with a question still open. Only a cancel drops it.
@@ -1052,7 +1443,7 @@ pub async fn run(
                             // Each typed correction cuts the previous turn and immediately
                             // starts another. A mode_change only acknowledges a preference.
                             // Let the island clear the old turn before showing the new one.
-                            if action_ids.is_empty() && (show_after_cancel || reason == "new_user_text")
+                            if action_ids.is_empty() && (show_after_cancel && stop_acknowledged || reason == "new_user_text")
                                 && !budget_paused && !muted_turn && !takeover.awaiting_cancel() {
                                 show_after_cancel = false;
                                 watch.sent();
@@ -1061,8 +1452,8 @@ pub async fn run(
                         }
                         let _ = events.send(m);
                     }
-                    Message::Binary(b) if !budget_paused && !muted_turn && !takeover.awaiting_cancel() => match MediaPacket::decode(&b) {
-                        Ok(MediaPacket::AudioOut(a)) => voice.say(&a, clock.now_us()),
+                    Message::Binary(b) if routes.can_play() && !budget_paused && (routes.negotiated || !mic.muted) && !muted_turn && !takeover.awaiting_cancel() => match MediaPacket::decode(&b) {
+                        Ok(MediaPacket::AudioOut(a)) => voice.say(&routes, &a, clock.now_us()),
                         Ok(_) => {}
                         Err(e) => warn!("bad media from gateway: {e}"),
                     },
@@ -1070,17 +1461,48 @@ pub async fn run(
                     _ => {}
                 }
             }
-            samples = mic.recv(), if mic.source.is_some() => {
-                let Some(samples) = samples else {
-                    mic.source = None;
-                    watch.mic(0.0);
-                    continue;
+            available = voice.route_changed(), if routes.welcomed => {
+                for notice in routes.output(voice.report(available, watch.as_ref())) {
+                    if !send_ctl(notice).await { break 'session Ok(()); }
+                }
+            }
+            event = mic.recv(routes.welcomed), if mic.source.is_some() || mic.live.is_some() => {
+                let MicFrame { epoch: mic_epoch, mut samples } = match event {
+                    Some(MicEvent::Frame(frame)) => frame,
+                    transition if mic.live.is_some() => {
+                        let available = matches!(transition, Some(MicEvent::Route(true)));
+                        mic.changed_route(&mut voice, watch.as_ref());
+                        if transition.is_none() {
+                            mic.live = None;
+                        }
+                        for notice in routes.input(available && !mic.muted) {
+                            if !send_ctl(notice).await { break 'session Ok(()); }
+                        }
+                        continue;
+                    }
+                    _ => {
+                        // EOF is an input boundary too. Deliver it after the
+                        // final valid file packet, without stopping the task.
+                        mic.source = None;
+                        watch.mic(0.0);
+                        mic.report(watch.as_ref());
+                        if let Some(notice) = routes.set_input(false) {
+                            if !send_ctl(notice).await { break Ok(()); }
+                        }
+                        continue;
+                    }
                 };
+                if !mic.gate.accepts(mic_epoch) || (routes.negotiated && mic.muted) { continue; }
                 if let Some(epoch) = media.active() {
+                    if !mic.muted {
+                        if let Some(player) = &mut voice.player {
+                            player.remove_echo(&mut samples);
+                        }
+                    }
                     let msg = mic.packet(samples, clock, watch.as_ref());
                     // A backed-up socket must not stall local stop or pause handling.
                     if let Err(mpsc::error::TrySendError::Closed(_)) =
-                        ctl_tx.try_send(Outbound::During(epoch, msg))
+                        ctl_tx.try_send(Outbound::Audio { media_epoch: epoch, mic_epoch, msg })
                     {
                         break Ok(());
                     }
@@ -1122,6 +1544,14 @@ pub async fn run(
                         // Cosmetic controls still need delivery, but must not cancel
                         // a pending tool or rearm a stopped or muted turn.
                         if !cosmetic_control(&text) {
+                            // A replacement and a new request may be ready together.
+                            // Tell the gateway about the outlet before the next turn.
+                            if let Some(available) = voice.pending_route(routes.welcomed) {
+                                for notice in routes.output(voice.report(available, watch.as_ref())) {
+                                    if !send_ctl(notice).await { break 'session Ok(()); }
+                                }
+                            }
+                            voice.begin_turn();
                             requests.cancel();
                             muted_turn = false;
                             show_after_cancel = takeover.awaiting_cancel();
@@ -1148,21 +1578,45 @@ pub async fn run(
                         takeover.answered(clock.now_us());
                         send_ctl(ClientMsg::ConfirmReply { action_id, approved }).await;
                     }
+                    Some(UserInput::Speaker(on)) => {
+                        if let Some(up) = voice.speaker(on, routes.welcomed, watch.as_ref()) {
+                            for notice in routes.output(up) {
+                                if !send_ctl(notice).await { break 'session Ok(()); }
+                            }
+                        }
+                    }
                     Some(UserInput::Listen(true)) => {
+                        let was_muted = mic.muted;
+                        if !mic.listen(true, watch.as_ref()) {
+                            mic.report(watch.as_ref());
+                            continue;
+                        }
+                        if was_muted {
+                            if let Some(player) = &mut voice.player {
+                                player.reset_echo();
+                            }
+                            if let Some(notice) = routes.set_input(mic.snapshot_route() == Some(true)) {
+                                if !send_ctl(notice).await { break Ok(()); }
+                            }
+                        }
                         muted_turn = false;
-                        mic.listen(true, watch.as_ref());
                     }
                     Some(input @ (UserInput::Listen(false) | UserInput::Stop | UserInput::IslandStop { .. })) => {
                         let mute = matches!(input, UserInput::Listen(false) | UserInput::IslandStop { muted: true });
-                        show_after_cancel = false;
-                        if matches!(input, UserInput::IslandStop { .. }) {
-                            notify_after_local_stop = true;
-                            watch.island_stop(mute);
-                        }
                         if mute {
-                            muted_turn = true;
+                            // Revoke capture and queued PCM before any await.
                             mic.listen(false, watch.as_ref());
+                            let notice = routes.set_input(false);
+                            if routes.negotiated {
+                                mic.reset_timeline(watch.as_ref());
+                                if let Some(notice) = notice {
+                                    if !send_ctl(notice).await { break Ok(()); }
+                                }
+                                continue;
+                            }
+                            muted_turn = true;
                         }
+                        show_after_cancel = false;
                         let reason = mute.then_some(STOP_MUTED);
                         takeover.stopping(reason.unwrap_or("user_stop"));
                         executor.cancel_all();
@@ -1172,6 +1626,10 @@ pub async fn run(
                         voice.hush();
                         if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: reason.map(String::from) }).await {
                             break Ok(());
+                        }
+                        if mute || matches!(input, UserInput::IslandStop { .. }) {
+                            notify_after_local_stop = true;
+                            watch.island_stop(mute);
                         }
                     }
                     Some(UserInput::Quit) | None => break Ok(()),
@@ -1199,6 +1657,7 @@ pub async fn run(
         }
     };
 
+    mic.gate.mute(true);
     dismiss();
     requests.cancel();
     drop(capture);
@@ -1211,4 +1670,373 @@ pub async fn run(
     // The process may end now.
     let _ = tokio::time::timeout(Duration::from_secs(2), executor.quit()).await;
     result
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+    use crate::audio::CHUNK_SAMPLES;
+    use crate::capture::microphone_channel;
+    use crate::playback::pair;
+    use futures_util::FutureExt;
+    use std::future::Future;
+    use std::task::Waker;
+
+    // The first readiness check stalls. A test can revoke the frame before
+    // polling again without involving a runtime, network or sleep.
+    #[derive(Default)]
+    struct SlowSink {
+        ready: bool,
+        sent: usize,
+    }
+
+    impl Stream for SlowSink {
+        type Item = Message;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Message>> {
+            Poll::Pending
+        }
+    }
+
+    impl Sink<Message> for SlowSink {
+        type Error = ();
+
+        fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            if self.ready {
+                Poll::Ready(Ok(()))
+            } else {
+                self.ready = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, _: Message) -> Result<(), ()> {
+            self.sent += 1;
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[test]
+    fn writer_rechecks_mute_replacement_and_budget_after_a_blocked_sink() {
+        let mut cx = Context::from_waker(Waker::noop());
+        for change in ["mute", "replacement", "pause", "unchanged"] {
+            let media = MediaGate::default();
+            let (tx, rx) = microphone_channel(1);
+            tx.opened();
+            let epoch = tx.epoch();
+            let (mut sink, stream) = SessionSocket {
+                socket: SlowSink::default(),
+                media: media.clone(),
+                mic: rx.gate.clone(),
+                refresh: || {},
+            }
+            .split();
+            {
+                let mut send = std::pin::pin!(sink.send(Outbound::Audio {
+                    media_epoch: 0,
+                    mic_epoch: epoch,
+                    msg: Message::Binary(vec![7].into()),
+                }));
+                assert!(send.as_mut().poll(&mut cx).is_pending());
+                match change {
+                    "mute" => {
+                        rx.gate.mute(true);
+                        rx.gate.mute(false);
+                        assert_eq!(media.active(), Some(0));
+                    }
+                    "replacement" => {
+                        tx.closed();
+                        tx.opened();
+                    }
+                    "pause" => {
+                        media.transition();
+                        media.transition();
+                    }
+                    _ => {}
+                }
+                assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+            }
+            let socket = sink.reunite(stream).ok().unwrap().socket;
+            assert_eq!(socket.sent, usize::from(change == "unchanged"), "{change}");
+        }
+    }
+
+    #[test]
+    fn route_negotiation_and_coalesced_replacements_preserve_both_boundaries() {
+        let mut legacy = AudioRoutes {
+            input: Some(true),
+            output: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(legacy.welcome(false), None);
+        assert_eq!(legacy.input(false).count(), 0);
+        assert_eq!(legacy.output(true).count(), 0);
+        assert!(legacy.can_play());
+        assert_eq!(legacy.welcome(true), None);
+        assert!(!legacy.negotiated);
+
+        let mut routes = AudioRoutes {
+            input: Some(true),
+            output: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(routes.input(false).count(), 0);
+        assert_eq!(routes.output(false).count(), 0);
+        assert_eq!(
+            routes.welcome(true),
+            Some(ClientMsg::AudioRoute {
+                input: Some(false),
+                output: Some(false)
+            })
+        );
+        let input = |up| ClientMsg::AudioRoute {
+            input: Some(up),
+            output: None,
+        };
+        let output = |up| ClientMsg::AudioRoute {
+            input: None,
+            output: Some(up),
+        };
+        assert!(routes.input(true).eq([input(true)]));
+        assert!(routes.output(true).eq([output(true)]));
+        assert!(!routes.can_play());
+        routes.acknowledge_output();
+        assert!(routes.can_play());
+        assert!(routes.input(true).eq([input(false), input(true)]));
+        assert!(routes.output(true).eq([output(false), output(true)]));
+        assert!(routes.input(false).eq([input(false)]));
+        assert_eq!(routes.input(false).count(), 0);
+        assert!(routes.output(false).eq([output(false)]));
+        let mut absent = AudioRoutes::default();
+        assert_eq!(absent.welcome(true), None);
+        assert!(!absent.negotiated);
+    }
+
+    #[test]
+    fn only_live_input_waits_for_welcome_and_keeps_the_pending_route_boundary() {
+        let (raw, file) = mpsc::channel(1);
+        raw.try_send(vec![1]).unwrap();
+        let mut file = Microphone::new(Some(file), None);
+        assert!(matches!(
+            file.recv(false).now_or_never(),
+            Some(Some(MicEvent::Frame(_)))
+        ));
+
+        let (tx, mut rx) = microphone_channel(4);
+        tx.opened();
+        let mut routes = AudioRoutes {
+            input: Some(rx.initial_route()),
+            ..Default::default()
+        };
+        let mut mic = Microphone::new(None, Some(rx));
+        let first = tx.epoch();
+        tx.send(first, vec![111]);
+        assert!(mic.recv(routes.welcomed).now_or_never().is_none());
+        tx.closed();
+        tx.opened();
+        tx.send(first, vec![222]);
+        tx.send(tx.epoch(), vec![333]);
+        assert!(mic.recv(routes.welcomed).now_or_never().is_none());
+        assert!(routes.welcome(true).is_none());
+        let Some(Some(MicEvent::Route(up))) = mic.recv(routes.welcomed).now_or_never() else {
+            panic!("route lost before welcome");
+        };
+        assert!(routes.input(up).eq([
+            ClientMsg::AudioRoute {
+                input: Some(false),
+                output: None
+            },
+            ClientMsg::AudioRoute {
+                input: Some(true),
+                output: None
+            },
+        ]));
+        let Some(Some(MicEvent::Frame(frame))) = mic.recv(routes.welcomed).now_or_never() else {
+            panic!("missing first valid frame");
+        };
+        assert_eq!(frame.samples, [333]);
+        assert_eq!(frame.epoch, tx.epoch());
+        assert!(mic.recv(routes.welcomed).now_or_never().is_none());
+    }
+
+    fn ready_output() -> AudioRoutes {
+        let mut routes = AudioRoutes {
+            output: Some(true),
+            ..Default::default()
+        };
+        assert!(routes.welcome(true).is_none());
+        routes
+    }
+
+    #[test]
+    fn text_during_handshake_cannot_consume_a_pending_speaker_replacement() {
+        let (player, mut outlet) = pair();
+        outlet.open(SAMPLE_RATE);
+        let mut voice = Voice::new(Some(player), Arc::default());
+        let mut routes = AudioRoutes {
+            output: voice.routes.as_ref().map(|rx| *rx.borrow()),
+            ..Default::default()
+        };
+        outlet.close();
+        outlet.open(SAMPLE_RATE);
+        assert!(voice.pending_route(routes.welcomed).is_none());
+        voice.begin_turn();
+        assert!(routes.welcome(true).is_none());
+        let up = voice.pending_route(routes.welcomed).unwrap();
+        assert!(routes.output(up).eq([false, true].map(|connected| {
+            ClientMsg::AudioRoute {
+                input: None,
+                output: Some(connected),
+            }
+        })));
+        assert!(!routes.can_play());
+        voice.begin_turn();
+        voice.say(&routes, &speech(), 400);
+        assert_eq!(voice.until_us, 0);
+        routes.acknowledge_output();
+        assert!(routes.can_play());
+    }
+
+    #[test]
+    fn lost_input_resets_meter_clock_and_echo_without_hushing_or_unmuting() {
+        let (tx, mut rx) = microphone_channel(4);
+        let status = Arc::new(Mutex::new(Vec::new()));
+        let received = status.clone();
+        tx.opened();
+        rx.on_status(move |there, on| received.lock().unwrap().push((there, on)));
+        assert!(rx.initial_route());
+        let mut mic = Microphone::new(None, Some(rx));
+        let (player, mut outlet) = pair();
+        outlet.open(SAMPLE_RATE);
+        let mut voice = Voice::new(Some(player), Arc::default());
+        voice.say(&ready_output(), &speech(), 123);
+        let mut out = vec![0.; CHUNK_SAMPLES];
+        assert!(outlet.pull(&mut out).1);
+        let mut echo: Vec<_> = out.iter().map(|s| (s * 16000.).round() as i16).collect();
+        let original = echo.clone();
+        voice.player.as_mut().unwrap().remove_echo(&mut echo);
+        assert_ne!(echo, original);
+        let _ = mic.packet(vec![123; CHUNK_SAMPLES], SessionClock::start(), &Unwatched);
+        assert!(mic.ts.is_some());
+        tx.closed();
+        mic.changed_route(&mut voice, &Unwatched);
+        assert!(mic.ts.is_none());
+        assert!(voice.until_us > 123);
+        let mut fresh = original.clone();
+        voice.player.as_mut().unwrap().remove_echo(&mut fresh);
+        assert_eq!(fresh, original);
+        assert!(outlet.pull(&mut out).1);
+        mic.pause(&Unwatched);
+        assert!(!mic.listen(true, &Unwatched));
+        assert!(mic.muted);
+        tx.opened();
+        mic.changed_route(&mut voice, &Unwatched);
+        assert_eq!(tx.epoch() & 1, 1);
+        mic.listen(true, &Unwatched);
+        assert_eq!(
+            *status.lock().unwrap(),
+            [
+                (true, true),
+                (false, false),
+                (false, false),
+                (true, false),
+                (true, true)
+            ]
+        );
+    }
+
+    fn speech() -> AudioChunk {
+        AudioChunk {
+            seq: 0,
+            ts_us: 0,
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            samples: (0..CHUNK_SAMPLES * 8)
+                .map(|i| ((i as f32 * 0.127).sin() * 16000.).round() as i16)
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn speaker_change_blocks_the_old_reply_and_only_releases_its_deadline() {
+        let (player, mut outlet) = pair();
+        outlet.open(SAMPLE_RATE);
+        let takeover = Arc::new(Takeover::connected(false));
+        let mut voice = Voice::new(Some(player), takeover.clone());
+        let a = speech();
+        let mut routes = ready_output();
+        voice.say(&routes, &a, 100);
+        assert!(takeover.engaged(200, false));
+        outlet.close();
+        assert_eq!(voice.route_changed().now_or_never(), Some(false));
+        assert_eq!(routes.output(false).count(), 1);
+        assert!(!takeover.engaged(200, false));
+        takeover.turn(true, 250);
+        outlet.open(SAMPLE_RATE);
+        // An in-flight packet arrives before the session handles recovery.
+        voice.say(&routes, &a, 300);
+        let mut output = [1.; CHUNK_SAMPLES];
+        assert_eq!(outlet.pull(&mut output), (0., false));
+        assert!(output.iter().all(|&s| s == 0.));
+        assert!(takeover.engaged(350, false));
+        takeover.turn(false, 400);
+        assert!(!takeover.engaged(450, false));
+        assert_eq!(voice.route_changed().now_or_never(), Some(true));
+        assert_eq!(routes.output(true).count(), 1);
+        routes.acknowledge_output();
+        voice.say(&routes, &a, 480);
+        assert_eq!(voice.until_us, 0, "interrupted answer cannot restart");
+        voice.turn_ended();
+        voice.say(&routes, &a, 500);
+        assert_eq!(voice.until_us, 500 + a.duration_us());
+        assert!(takeover.engaged(600, false));
+        assert!(outlet.pull(&mut output).1);
+        assert!(output.iter().any(|&s| s.abs() > 0.1));
+        voice.hush();
+        assert!(!takeover.engaged(700, false));
+    }
+
+    #[test]
+    fn each_loss_needs_an_ack_even_after_a_typed_turn_or_delayed_vad() {
+        let (player, mut outlet) = pair();
+        outlet.open(SAMPLE_RATE);
+        let mut voice = Voice::new(Some(player), Arc::default());
+        let mut routes = ready_output();
+        routes.acknowledge_output();
+        let a = speech();
+        let mut out = [0.; CHUNK_SAMPLES];
+        for _ in 0..2 {
+            outlet.close();
+            outlet.open(SAMPLE_RATE);
+            // Old audio may race ahead of the device notification itself.
+            voice.begin_turn();
+            voice.say(&routes, &a, 100);
+            assert_eq!(outlet.pull(&mut out), (0., false));
+            let up = voice.pending_route(routes.welcomed).unwrap();
+            assert_eq!(routes.output(up).count(), 2);
+            voice.begin_turn();
+            voice.say(&routes, &a, 200);
+            assert_eq!(outlet.pull(&mut out), (0., false));
+        }
+        assert_eq!(routes.output_acks, 2);
+        routes.acknowledge_output();
+        voice.turn_ended();
+        voice.begin_turn();
+        voice.say(&routes, &a, 300);
+        assert_eq!(outlet.pull(&mut out), (0., false));
+        assert_eq!(voice.until_us, 0);
+        routes.acknowledge_output();
+        voice.say(&routes, &a, 400);
+        assert!(outlet.pull(&mut out).1);
+        assert_eq!(voice.until_us, 400 + a.duration_us());
+    }
 }

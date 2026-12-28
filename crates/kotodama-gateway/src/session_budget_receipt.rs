@@ -25,6 +25,55 @@ fn result(id: &str, status: ActionStatus) -> ClientMsg {
 }
 
 #[tokio::test(start_paused = true)]
+async fn clear_while_thinking_blocks_delayed_highlights_and_the_final_mark_only_for_this_turn() {
+    use kotodama_proto::{collaboration::SPEECH_PREVIEW_ID, AnnotationKind, Point};
+    let mut st = session();
+    let (link, _backend) = link_pair(16);
+    let (out, mut client) = mpsc::channel(16);
+    let annotation = |id: &str| ModelOutput::Annotation {
+        annotation: Annotation {
+            kind: AnnotationKind::Highlight,
+            id: id.into(),
+            points: vec![Point::new(12, 13), Point::new(35, 32)],
+            ttl_ms: 2800,
+            ..Default::default()
+        },
+        after_interrupt: 0,
+    };
+    let typed = |text: &str| ClientMsg::UserText {
+        text: text.into(),
+        ts_us: 1,
+        receipt: None,
+    };
+    on_model(&mut st, annotation(SPEECH_PREVIEW_ID), &link.input, &out).await;
+    assert!(matches!(
+        client.try_recv(),
+        Ok(Out::Json(GatewayMsg::Annotation { .. }))
+    ));
+    on_client(&mut st, typed("/clear"), &link.input, &out).await;
+    assert!(
+        matches!(client.try_recv(), Ok(Out::Json(GatewayMsg::Annotation { annotation }))
+        if annotation.kind == AnnotationKind::Clear && annotation.id.is_empty())
+    );
+    assert!(st.model_active);
+    for id in [SPEECH_PREVIEW_ID, "final"] {
+        on_model(&mut st, annotation(id), &link.input, &out).await;
+    }
+    assert!(client.try_recv().is_err());
+    turn_done(&mut st, &out).await;
+    assert!(matches!(
+        client.try_recv(),
+        Ok(Out::Json(GatewayMsg::TurnDone))
+    ));
+    on_client(&mut st, typed("圈出保存按钮"), &link.input, &out).await;
+    on_model(&mut st, annotation("new"), &link.input, &out).await;
+    assert!(
+        matches!(client.try_recv(), Ok(Out::Json(GatewayMsg::Annotation { annotation }))
+        if annotation.id == "new")
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn reviewed_checkbox_requires_stable_pixels_and_a_dispatched_receipt() {
     use crate::safety::{Region, SafetyMonitor, SafetyPolicy};
     use kotodama_proto::{MouseButton, Point, VideoFrame};

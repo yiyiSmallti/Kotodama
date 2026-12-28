@@ -30,7 +30,7 @@ use tracing::{debug, warn};
 
 use crate::input::{ActionTiming, Dir, InputDriver, User};
 use crate::keep_off::KeepOff;
-use crate::takeover::{InputProbe, NativeProbe};
+use crate::takeover::{InputProbe, InputTarget, NativeProbe};
 use set::{Held, Set};
 
 #[cfg(target_os = "macos")]
@@ -42,7 +42,9 @@ mod win;
 mod x11;
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::System;
+use kotodama_proto::MacApp;
+#[cfg(target_os = "macos")]
+pub(crate) use mac::{launch_app, System};
 #[cfg(windows)]
 pub(crate) use win::{move_to, System};
 #[cfg(target_os = "linux")]
@@ -163,6 +165,18 @@ trait Seat {
     const OPENS: Duration = Duration::ZERO;
 
     fn start_action(&mut self, _timing: &ActionTiming) {}
+    #[cfg(target_os = "macos")]
+    fn launch_app(&mut self, app: MacApp) -> Result<()>;
+    fn watch_frames(&self, _hint: &crate::executor::FrameHint) {}
+    fn input_target(
+        &mut self,
+        _points: &[Way],
+        _ours: Option<Self::Window>,
+        _borrowed_from: Option<Self::Window>,
+        _frame: Option<u32>,
+    ) -> Result<Option<InputTarget>> {
+        Ok(None)
+    }
     fn protect(&mut self, keep_off: KeepOff);
     fn cursor(&mut self) -> Result<Way>;
     /// Whether a button of the mouse is down, whoever holds it.
@@ -385,7 +399,7 @@ fn off(from: Way, to: Way) -> bool {
 }
 
 /// A window on the desktop.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
     x: i32,
     y: i32,
@@ -461,7 +475,18 @@ impl<S: Seat> Borrow<S> {
         let (mut at, mut dropped) = (still.map(|s| s.0), false);
         loop {
             ensure!(!self.timing.cancelled(), "cancelled");
+            self.check_user()?;
             let drags = self.buttons == 0 && self.seat.holding()?;
+            if drags {
+                // A press can predate the tap. Never wait out such a drag
+                // and click the same place as if nothing happened there.
+                if let Some(share) = &self.timing.sharing {
+                    share
+                        .takeover
+                        .pointer_input(self.seat.cursor()?, None, share.clock.now_us());
+                    share.check()?;
+                }
+            }
             let held = drags || self.seat.bent()?;
             if held && self.caught(true)? == Caught::Something {
                 // This may take a while, and they cannot let go of a key that is held back.
@@ -522,6 +547,14 @@ impl<S: Seat> Borrow<S> {
 
     fn give_back(&mut self) -> Result<()> {
         match self.loan.take() {
+            Some(loan)
+                if loan.until.is_some()
+                    && self.timing.sharing.is_some()
+                    && self.seat.holding()? =>
+            {
+                // A warp would move the user's selection during a drag.
+                Ok(())
+            }
             Some(loan) if !self.seat.placed()? => {
                 self.seat.act(&[Act::Back(loan.way)], &[]).map(|_| ())
             }
@@ -532,6 +565,7 @@ impl<S: Seat> Borrow<S> {
     fn down(&mut self, b: MouseButton) -> Result<()> {
         self.ready()?;
         ensure!(!self.timing.cancelled(), "cancelled");
+        self.check_user()?;
         self.timing.check_strict_frame()?;
         self.act(&[Act::Down(b)])?;
         self.buttons += 1;
@@ -557,6 +591,7 @@ impl<S: Seat> Borrow<S> {
                 self.timing.pause(Duration::from_millis(gap));
             }
             ensure!(!self.timing.cancelled(), "cancelled");
+            self.check_user()?;
             self.timing.check_strict_frame()?;
             let tap = [Act::Down(b), Act::Up(b)];
             // One that moves away in between is no double click to everybody.
@@ -564,6 +599,7 @@ impl<S: Seat> Borrow<S> {
                 true => self.act(&tap)?,
                 false => self.dart(&tap)?,
             }
+            self.timing.sent_input();
             self.arrive(b)?;
         }
         Ok(())
@@ -599,6 +635,16 @@ impl<S: Seat> Borrow<S> {
 
 /// The keyboard.
 impl<S: Seat> Borrow<S> {
+    /// A captured Esc still belongs to the kill switch; only a regular key
+    /// destined for this window can yield the current action.
+    fn check_user(&mut self) -> Result<()> {
+        if self.timing.sharing.is_some() && self.seat.caught()? == Caught::Something {
+            self.timing.guarded_key()?;
+        }
+        self.timing.check_user()?;
+        Ok(())
+    }
+
     /// The model clicks next. What is there may get the keyboard.
     fn aim(&mut self) -> Result<()> {
         if self.buttons == 0 {
@@ -885,6 +931,7 @@ impl<S: Seat> Borrow<S> {
 
     /// Presses keys that belong together. False if the user goes first.
     fn press(&mut self, keys: &[(S::Key, bool)]) -> Result<bool> {
+        self.check_user()?;
         if self.wanted()? {
             return Ok(false);
         }
@@ -893,6 +940,9 @@ impl<S: Seat> Borrow<S> {
             return Ok(false);
         }
         let n = keys.iter().filter(|k| k.1).count();
+        if n > 0 {
+            self.timing.sent_input();
+        }
         self.struck += n;
         // A complete chord or Unicode character is one strike. The executor
         // adds the longer deliberate pause between strikes, outside the guard.
@@ -941,6 +991,7 @@ impl<S: Seat> Borrow<S> {
             Caught::Esc => return Ok(false),
             Caught::Something => {
                 self.hand_back(true)?;
+                self.timing.guarded_key()?;
                 return Ok(false);
             }
         }
@@ -968,6 +1019,9 @@ impl<S: Seat> Borrow<S> {
     }
 
     fn try_end(&mut self) -> Result<()> {
+        if self.timing.yielded() {
+            return self.yield_input();
+        }
         if self.buttons == 0 && self.loan.as_ref().is_some_and(|l| l.until.is_none()) {
             // The model moved its pointer, but did not come to click.
             self.give_back()?;
@@ -991,6 +1045,40 @@ impl<S: Seat> Borrow<S> {
             self.close()?;
         }
         Ok(())
+    }
+
+    /// Abandon a half-prepared click without keeping a guard for the next
+    /// one. Never switch back over a user's deliberate click or window switch.
+    fn yield_input(&mut self) -> Result<()> {
+        self.acts = false;
+        self.still = None;
+        self.aftermath = None;
+        self.tapped = None;
+        self.clicked = None;
+        let activation = self.seat.take_activation().or(self.hit.take());
+        if self.buttons == 0 {
+            self.give_back()?;
+        }
+        self.seat.plain(false)?;
+        if !self.kept {
+            return Ok(());
+        }
+        let user = self.timing.user().unwrap_or_default();
+        let typed = self.caught(true)? == Caught::Something;
+        let now = self.seat.focus()?;
+        let changed = now != self.seen && now != activation && now != self.ours;
+        if changed
+            || user.switches
+            || self.seat.holding()?
+            || user.clicks && {
+                let at = self.seat.cursor()?;
+                self.seat.under(at)? == now
+            }
+        {
+            self.theirs = now;
+        }
+        self.seen = now;
+        self.hand_back(typed)
     }
 
     fn try_rest(&mut self, user: User) -> Result<Option<Duration>> {
@@ -1045,9 +1133,53 @@ impl<S: Seat> Borrow<S> {
 }
 
 impl<S: Seat> InputDriver for Borrow<S> {
+    fn watch_frames(&self, hint: &crate::executor::FrameHint) {
+        self.seat.watch_frames(hint);
+    }
+
+    fn input_target(
+        &mut self,
+        points: &[Point],
+        user: User,
+        frame: Option<u32>,
+    ) -> Result<Option<InputTarget>> {
+        let points: Vec<_> = points.iter().map(|&p| self.os(p)).collect();
+        let ours = self.ours.filter(|_| user.bout == self.bout);
+        // A key caught while the model has borrowed focus belongs to the
+        // user's previous window, unless they explicitly chose another one.
+        let borrowed_from = self
+            .theirs
+            .filter(|_| self.kept && self.guarded && !user.clicks && !user.switches);
+        self.seat.input_target(&points, ours, borrowed_from, frame)
+    }
+
     fn start_action(&mut self, timing: ActionTiming) {
         self.seat.start_action(&timing);
         self.timing = timing;
+    }
+
+    #[cfg(target_os = "macos")]
+    fn launch_app(&mut self, app: MacApp) -> Result<()> {
+        self.check_user()?;
+        if self.buttons != 0
+            || self.keys != 0
+            || self.seat.holding()?
+            || self.caught(true)? != Caught::Nothing
+        {
+            return Err(crate::executor::interrupted(
+                "input in progress before launch",
+            ));
+        }
+        self.timing.check_launch(app)?;
+        // Return any hover and release the old window's guard before the
+        // switch. Neither a queued key nor a later rest() may pull focus back.
+        self.give_back()?;
+        self.let_go()?;
+        self.acts = false;
+        self.aftermath = None;
+        self.ours = None;
+        self.theirs = None;
+        self.seat.launch_app(app)
     }
 
     fn protect(&mut self, keep_off: KeepOff) {
@@ -1062,16 +1194,25 @@ impl<S: Seat> InputDriver for Borrow<S> {
         true
     }
     fn move_to(&mut self, p: Point) -> Result<()> {
-        self.at = p;
-        match self.loan {
-            Some(_) => self.act(&[]),
-            None => Ok(()),
+        let was = std::mem::replace(&mut self.at, p);
+        if self.loan.is_some() {
+            if let Err(e) = self.act(&[]) {
+                // A refused drag step never moved the pointer. Cleanup must
+                // release at the last accepted position.
+                self.at = was;
+                return Err(e);
+            }
         }
+        Ok(())
     }
 
     // Nobody but the user needs to see the way there.
     fn pass(&mut self, p: Point) -> Result<()> {
-        self.at = p;
+        // These are overlay-only positions. An interrupted drag must
+        // release at the last position actually delivered to the window.
+        if self.buttons == 0 || self.timing.sharing.is_none() {
+            self.at = p;
+        }
         Ok(())
     }
 
@@ -1114,6 +1255,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
         if self.buttons == 0 {
             self.wait_for_it(DRAG)?;
             ensure!(!self.timing.cancelled(), "cancelled");
+            self.check_user()?;
             self.act(&[])?;
             if let Some(loan) = &mut self.loan {
                 loan.until = Some(Instant::now() + HOVER);
@@ -1125,6 +1267,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
         self.wait_for_it(BRIEFLY)?;
         ensure!(!self.timing.cancelled(), "cancelled");
+        self.check_user()?;
         let r = self.dart(&[Act::Wheel(dx, dy)]);
         self.done(MouseButton::Left).and(r)
     }
@@ -1175,12 +1318,16 @@ impl<S: Seat> InputDriver for Borrow<S> {
     fn begin(&mut self, user: User) -> Result<bool> {
         let r = self.try_begin(user);
         if let Err(e) = &r {
+            if self.timing.yielded() {
+                return r;
+            }
             self.failed("asking for the keyboard", e);
         }
         r
     }
 
     fn face(&mut self) -> Result<()> {
+        self.check_user()?;
         if self.keys > 0 {
             // rest() cannot propagate errors. The hold loop calls face()
             // before each rest so that a failed repeat ends the hold.
@@ -1278,6 +1425,13 @@ mod tests {
     impl Seat for Fake {
         type Window = u32;
         type Key = char;
+        #[cfg(target_os = "macos")]
+        fn launch_app(&mut self, app: MacApp) -> Result<()> {
+            let mut world = self.0.borrow_mut();
+            world.log.push(format!("launch_app {}", app.name()));
+            world.focus = 3;
+            Ok(())
+        }
         fn protect(&mut self, keep_off: KeepOff) {
             self.0.borrow_mut().keep_off = keep_off;
         }
@@ -1518,6 +1672,62 @@ mod tests {
         d.rest(user);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_app_does_not_return_focus_to_the_previous_window() {
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        assert_eq!(seat.state().0, 2);
+        seat.log();
+        d.start_action(ActionTiming {
+            authorized_app: Some(MacApp::Preview),
+            ..Default::default()
+        });
+        act(&mut d, WATCHES, |d| d.launch_app(MacApp::Preview));
+        rest(&mut d, WATCHES);
+        assert_eq!(seat.log(), ["launch_app Preview"]);
+        assert_eq!(seat.state(), (3, vec![]));
+        act(&mut d, WATCHES, write);
+        assert_eq!(seat.log(), ["x in 3"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_app_leaves_a_guarded_key_in_its_original_window() {
+        let (mut d, seat) = driver();
+        d.start_action(ActionTiming {
+            authorized_app: Some(MacApp::Notes),
+            ..sharing(true)
+        });
+        assert!(d.begin(WATCHES).unwrap());
+        seat.user_types("x");
+        assert!(d.launch_app(MacApp::Notes).is_err());
+        d.end();
+        assert_eq!(seat.log(), ["user's x in 1"]);
+        assert_eq!(seat.state(), (1, vec![]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_app_cancelled_during_hand_checks_never_reaches_the_seat() {
+        let (mut d, seat) = driver();
+        let timing = ActionTiming {
+            authorized_app: Some(MacApp::Notes),
+            ..Default::default()
+        };
+        let epoch = timing.epoch.clone();
+        d.start_action(timing);
+        assert!(d.begin(WATCHES).unwrap());
+        *seat.1.borrow_mut() = Some(Box::new(move || {
+            epoch.store(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let err = d.launch_app(MacApp::Notes).unwrap_err();
+        assert!(err.is::<crate::executor::Refused>());
+        d.end();
+        assert!(seat.log().is_empty());
+        assert_eq!(seat.state(), (1, vec![]));
+    }
+
     #[test]
     fn a_click_borrows_the_cursor_too_quickly_to_be_seen() {
         let (mut d, seat) = driver();
@@ -1715,6 +1925,57 @@ mod tests {
     }
 
     #[test]
+    fn interrupting_a_glide_does_not_drop_on_an_overlay_only_position() {
+        let (mut d, seat) = driver();
+        d.start_action(sharing(true));
+        d.button(MouseButton::Left, Dir::Press).unwrap();
+        d.pass(Point::new(400, 260)).unwrap();
+        let share = d.timing.sharing.as_ref().unwrap();
+        share
+            .takeover
+            .pointer_input((500, 500), None, share.clock.now_us());
+        assert!(d.check_user().is_err());
+        d.button(MouseButton::Left, Dir::Release).unwrap();
+        d.end();
+        assert_eq!(
+            seat.log(),
+            ["go 1050 5, down", "go 1050 5, up", "back to 500 500"]
+        );
+        assert!(!seat.0.borrow().down);
+    }
+
+    #[test]
+    fn a_physical_drag_during_hover_keeps_the_users_position_and_button() {
+        let (mut d, seat) = driver();
+        d.start_action(sharing(true));
+        act(&mut d, WATCHES, |d| d.hover());
+        seat.log();
+        {
+            let mut w = seat.0.borrow_mut();
+            w.cursor = (1123, 75);
+            w.down = true;
+        }
+        rest(&mut d, CLICKS);
+        assert!(d.loan.is_none());
+        assert_eq!(seat.0.borrow().cursor, (1123, 75));
+        assert!(seat.0.borrow().down);
+        assert!(seat.log().is_empty());
+    }
+
+    #[test]
+    fn an_existing_drag_at_the_target_cannot_be_waited_out_then_clicked() {
+        let (mut d, seat) = driver();
+        d.start_action(sharing(true));
+        seat.0.borrow_mut().down = true;
+        assert!(click(&mut d).is_err());
+        assert!(d.timing.yielded());
+        assert!(seat.0.borrow().down);
+        seat.0.borrow_mut().down = false;
+        assert!(click(&mut d).is_err());
+        assert!(seat.log().is_empty());
+    }
+
+    #[test]
     fn waits_for_the_user_to_drop_what_they_drag() {
         let (mut d, seat) = driver();
         seat.0.borrow_mut().down = true;
@@ -1765,6 +2026,87 @@ mod tests {
         act(&mut d, BUSY, write);
         assert_eq!(seat.log(), ["x in 2"]);
         assert_eq!(seat.state(), (1, vec![]));
+    }
+
+    fn sharing(keyboard: bool) -> ActionTiming {
+        use crate::input::Sharing;
+        use crate::takeover::{Interaction, Takeover};
+        use std::sync::Arc;
+        let takeover = Arc::new(Takeover::new(true));
+        takeover.turn(true, 0);
+        ActionTiming {
+            sharing: Some(Arc::new(Sharing {
+                target: Box::new(move |i| i != Interaction::Keyboard || keyboard),
+                takeover,
+                clock: Default::default(),
+                source_us: 0,
+                yielded: Default::default(),
+                sent: Default::default(),
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn same_window_guard_gives_the_first_key_back_once_and_never_clicks() {
+        let (mut d, seat) = driver();
+        seat.put(1, Some(1));
+        d.start_action(sharing(true));
+        assert!(d.begin(BUSY).unwrap());
+        seat.user_types("a");
+        seat.user_types("b");
+        assert!(click(&mut d).unwrap_err().is::<crate::executor::Refused>());
+        assert!(d.timing.yielded());
+        d.end();
+        assert_eq!(seat.state(), (1, vec![]));
+        assert_eq!(seat.log(), ["user's a in 1", "user's b in 1"]);
+        assert!(!d.kept && !d.room && !d.stopped());
+        // A decision on a fresh image starts without a stale guard or key.
+        d.start_action(sharing(true));
+        act(&mut d, WATCHES, click);
+        assert_eq!(seat.log(), ["go 1050 5, down, up, back to 500 500"]);
+    }
+
+    #[test]
+    fn another_window_keeps_its_keys_and_esc_remains_a_hard_stop() {
+        let (mut d, seat) = driver();
+        d.start_action(sharing(false));
+        act(&mut d, BUSY, |d| {
+            seat.user_types("x");
+            click(d)
+        });
+        assert_eq!(
+            seat.log(),
+            ["go 1050 5, down, up, back to 500 500", "user's x in 1"]
+        );
+        assert!(!d.timing.yielded());
+        d.start_action(sharing(true));
+        assert!(d.begin(WATCHES).unwrap());
+        d.face().unwrap();
+        seat.user_types("esc");
+        assert_eq!(d.text("z").unwrap(), 0);
+        d.end();
+        assert!(d.stopped());
+        assert!(!d.timing.yielded());
+        assert!(seat.log().is_empty());
+    }
+
+    #[test]
+    fn handoff_after_activation_returns_focus_unless_the_user_switched() {
+        for (focus, expected) in [(2, 1), (3, 3)] {
+            let (mut d, seat) = driver();
+            d.start_action(sharing(true));
+            assert!(d.begin(BUSY).unwrap());
+            d.aim().unwrap();
+            seat.user_types("a");
+            seat.0.borrow_mut().activation = Some(2);
+            seat.0.borrow_mut().focus = focus;
+            assert!(d.check_user().is_err());
+            d.end();
+            assert_eq!(seat.state(), (expected, vec![]));
+            assert_eq!(seat.log(), [format!("user's a in {expected}")]);
+            assert!(d.loan.is_none() && d.tapped.is_none() && !d.kept);
+        }
     }
 
     #[test]

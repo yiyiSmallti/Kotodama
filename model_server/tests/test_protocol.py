@@ -27,6 +27,25 @@ def test_audio_roundtrip():
     assert p.body.duration_s == pytest.approx(0.02)
 
 
+def test_tagged_audio_wire_layout_and_incomplete_frames():
+    a = Audio(15, 230, 24_000, 2, bytes([1, 0, 254, 255]))
+    epoch = 0x0807060504030201
+    wire = encode(Kind.TAGGED_AUDIO_OUT, a, audio_epoch=epoch)
+    assert wire[:4] == b"KT\x01\x05"
+    assert wire[20:] == bytes(range(1, 9)) + a.pcm
+    p = decode(wire)
+    assert p.kind == Kind.TAGGED_AUDIO_OUT and p.body == a and p.audio_epoch == epoch
+    for n in range(len(wire)):
+        with pytest.raises(ProtocolError):
+            decode(wire[:n])
+    for invalid in [None, -1, 2**64]:
+        with pytest.raises(ProtocolError):
+            encode(Kind.TAGGED_AUDIO_OUT, a, audio_epoch=invalid)
+    with pytest.raises(ProtocolError):
+        encode(Kind.AUDIO_OUT, a, audio_epoch=epoch)
+    assert decode(encode(Kind.AUDIO_OUT, a)).audio_epoch is None
+
+
 def test_crop_kind():
     f = Frame(0, 1, 960, 960, b"x")
     assert decode(encode(Kind.CROP, f)).kind == Kind.CROP

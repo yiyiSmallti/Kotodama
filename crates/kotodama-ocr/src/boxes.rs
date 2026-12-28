@@ -249,6 +249,25 @@ impl CheckboxList {
         self.boxes.iter().map(|s| [s.x, s.y])
     }
 
+    /// A page count and button must be outside the list. Avoid invoking
+    /// native OCR on an empty margin. This can only veto a paging offer.
+    pub fn has_margin_detail(&self) -> bool {
+        let (width, height) = self.image.dimensions();
+        let (Some(first), Some(last)) = (self.boxes.first(), self.boxes.last()) else {
+            return false;
+        };
+        let above = first.y.saturating_sub(first.side);
+        let below = last.y + last.side;
+        (0..above).chain(below..height).step_by(2).any(|y| {
+            // Enough local contrast reversals on one scan line for a label.
+            (2..width)
+                .step_by(2)
+                .filter(|&x| light(&self.image, x, y).abs_diff(light(&self.image, x - 2, y)) >= 40)
+                .nth(5)
+                .is_some()
+        })
+    }
+
     /// Consume the old observation. Only the intended row may change.
     /// Small counter updates above and below the list are allowed.
     pub fn after_check(mut self, index: usize, jpeg: &[u8]) -> Option<Self> {
@@ -375,6 +394,21 @@ mod tests {
             .encode_image(image)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn avoids_ocr_on_a_blank_list_margin() {
+        let mut page = list(24, 0);
+        let content = |page: &RgbImage| {
+            CheckboxList::detect(&jpeg(page, 85), W, H)
+                .unwrap()
+                .has_margin_detail()
+        };
+        assert!(!content(&page));
+        for x in [80, 90, 100, 110] {
+            rect(&mut page, x, 12, 6, 16, DARK);
+        }
+        assert!(content(&page));
     }
 
     #[test]

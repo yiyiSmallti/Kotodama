@@ -6,6 +6,7 @@ pub mod capture;
 pub mod client;
 #[cfg(all(feature = "native", target_os = "linux"))]
 mod clipboard;
+mod echo;
 pub mod executor;
 #[cfg(feature = "native")]
 pub mod hand;

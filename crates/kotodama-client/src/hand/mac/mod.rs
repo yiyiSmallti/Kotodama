@@ -13,7 +13,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use kotodama_proto::MouseButton;
+use kotodama_proto::{MacApp, MouseButton};
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
 };
@@ -25,16 +25,20 @@ use super::{minus, off, plus, shows, Act, Caught, Rect, Seat, Strokes, Way, SETT
 use crate::executor::{interrupted, Refused};
 use crate::input::ActionTiming;
 use crate::keep_off::{KeepOff, Windows};
+use crate::takeover::InputTarget;
 use guard::Guard;
 use keys::{kind, layout, modifier, named, shifted, IDLE, RETURN, TAB};
 
 mod guard;
 mod keys;
+mod launch;
 mod probe;
 mod sys;
 mod tap;
+mod target;
 
 pub use keys::learn;
+pub(crate) use launch::launch_app;
 pub use probe::Probe;
 
 const OURS: i64 = super::OURS as i64;
@@ -72,6 +76,7 @@ pub struct Win {
 }
 
 /// One that can be seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seen {
     win: Win,
     level: i32,
@@ -96,7 +101,12 @@ unsafe impl Send for Source {}
 // capture ticks. Refuse before moving the pointer. The stale receipt also
 // requires a capture that started after this action finished.
 fn check_press(timing: &ActionTiming, activated: bool, user_down: bool) -> Result<()> {
+    timing.check_user()?;
     if user_down {
+        if timing.sharing.is_some() {
+            // Activation itself might have changed the layout.
+            return Err(Refused::stale("user pressed during window activation").into());
+        }
         return Err(interrupted("user took the mouse during activation"));
     }
     ensure!(!timing.cancelled(), "cancelled");
@@ -116,7 +126,11 @@ fn post_mouse(timing: &ActionTiming, what: CGEventType, post: impl FnOnce()) -> 
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
     ) {
         ensure!(!timing.cancelled(), "cancelled");
+        timing.check_user()?;
         timing.check_strict_frame()?;
+        post();
+        timing.sent_input();
+        return Ok(());
     }
     post();
     Ok(())
@@ -130,7 +144,9 @@ pub struct Desk {
     /// Last observation and the original target across yields in one action.
     front: Option<Win>,
     target: Option<Win>,
-    /// Focus borrowed by a strict action that cannot go on to press.
+    plan: target::Plan,
+    frames: target::History,
+    /// Focus borrowed for a press that might still be refused.
     activation: Option<Win>,
     looked: Instant,
     /// The menus that were open before the last click, and those that came up after it.
@@ -271,8 +287,10 @@ impl Windows for System {
 
 /// The window that has the keyboard.
 fn front() -> Option<Win> {
-    let pid = sys::front()?;
-    let mut own = shown();
+    front_in(sys::front()?, shown())
+}
+
+fn front_in(pid: i32, mut own: Vec<Seen>) -> Option<Win> {
     own.retain(|w| w.win.pid == pid && (0..=DIALOG).contains(&w.level));
     let dialog = own.iter().find(|w| w.level == DIALOG);
     let mut plain = own.iter().filter(|w| w.level == 0);
@@ -323,6 +341,8 @@ impl Desk {
             guard: Guard::new(),
             front: None,
             target: None,
+            plan: target::Plan::default(),
+            frames: target::History::default(),
             activation: None,
             looked: Instant::now(),
             before: Vec::new(),
@@ -412,29 +432,32 @@ impl Desk {
             let e = e.context("no event")?;
             CGEvent::set_location(Some(&e), place(at));
             CGEvent::set_flags(Some(&e), with);
+            ensure!(!self.timing.cancelled(), "cancelled");
+            self.timing.check_user()?;
             CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&e));
+            self.timing.sent_input();
         }
         Ok(())
     }
 
     /// The window that is about to be clicked gets the keyboard.
     fn go_ahead(&mut self, to: Way) -> Result<()> {
-        let Some(w) = self.under(to)? else {
+        let Some(w) = self.check_pointer(to)? else {
             return Ok(());
         };
         self.keep_off.owner(w.pid as u32)?;
         if self.focus()? != Some(w) {
             ensure!(!self.timing.cancelled(), "cancelled");
+            self.check_user()?;
             self.activate(w, false)?;
-            if self.timing.strict_frame.is_some() {
-                self.activation = Some(w);
-            }
+            self.activation = Some(w);
             let start = Instant::now();
             while self.focus()? != Some(w) && start.elapsed() < SETTLE {
                 ensure!(!self.timing.cancelled(), "cancelled");
+                self.check_user()?;
                 sleep(Duration::from_millis(2));
             }
-            if self.under(to)? != Some(w) {
+            if self.check_pointer(to)? != Some(w) {
                 return Err(interrupted("click target changed during activation"));
             }
             // Ordinary windows can consume a first click just to activate.
@@ -446,9 +469,25 @@ impl Desk {
         Ok(())
     }
 
+    fn check_pointer(&self, to: Way) -> Result<Option<Win>> {
+        let hit = target::at(&shown(), to);
+        self.plan.verify(to, hit)?;
+        Ok(hit.filter(|s| s.level < SYSTEM).map(|s| s.win))
+    }
+
+    fn check_user(&self) -> Result<()> {
+        if self.guard.caught() == Caught::Something {
+            self.timing.guarded_key()?;
+        }
+        self.timing.check_user()?;
+        Ok(())
+    }
+
     fn check_key_target(&mut self) -> Result<()> {
+        self.check_user()?;
         check_focus(self.target, self.focus()?)?;
         ensure!(!self.timing.cancelled(), "cancelled");
+        self.check_user()?;
         Ok(())
     }
 
@@ -458,15 +497,16 @@ impl Desk {
         // What the last event says is held, the system takes for held until the next one comes. So
         // whatever was only for this key is over when it goes up.
         let mut only = Flags::empty();
+        let mut flags = self.flags;
         if let Some((flag, side)) = modifier(k.code) {
             let side = Flags::from_bits_retain(side);
-            self.flags.set(flag | side, down);
+            flags.set(flag | side, down);
             CGEvent::set_type(Some(&e), CGEventType::FlagsChanged);
         } else if down {
             only = k.with | kind(k.code);
         }
-        CGEvent::set_flags(Some(&e), self.flags | only);
-        let text = match self.flags.0 & ALL.0 {
+        CGEvent::set_flags(Some(&e), flags | only);
+        let text = match flags.0 & ALL.0 {
             0 => k.text,
             only if only == Flags::MaskShift.0 => k.text.and_then(|_| shifted(k.code)),
             // Shortcuts write nothing.
@@ -482,7 +522,12 @@ impl Desk {
             let field = CGEventField::KeyboardEventAutorepeat;
             CGEvent::set_integer_value_field(Some(&e), field, 1);
         }
+        if down {
+            ensure!(!self.timing.cancelled(), "cancelled");
+            self.check_user()?;
+        }
         self.guard.post(&e);
+        self.flags = flags;
         Ok(())
     }
 }
@@ -498,14 +543,62 @@ fn check_focus(target: Option<Win>, now: Option<Win>) -> Result<()> {
     Ok(())
 }
 
+fn check_button(held: Option<MouseButton>, what: &[Act]) -> Result<()> {
+    // A late mouse_up after we have yielded must never release a physical
+    // button or move the user's cursor to the old point.
+    if let [Act::Go(_), Act::Up(b)] = what {
+        if held != Some(*b) {
+            return Err(interrupted("no matching virtual button press"));
+        }
+    }
+    if held.is_some() && what.iter().any(|a| matches!(a, Act::Down(_))) {
+        return Err(interrupted("already holding a virtual button"));
+    }
+    Ok(())
+}
+
 impl Seat for Desk {
     type Window = Win;
     type Key = Key;
 
+    fn watch_frames(&self, hint: &crate::executor::FrameHint) {
+        let frames = self.frames.clone();
+        let _ = hint
+            .observe_windows
+            .set(Box::new(move |seq| frames.record(seq, shown())));
+    }
+
+    fn input_target(
+        &mut self,
+        points: &[Way],
+        ours: Option<Win>,
+        borrowed_from: Option<Win>,
+        frame: Option<u32>,
+    ) -> Result<Option<InputTarget>> {
+        let all = shown();
+        if let Some(seq) = frame.filter(|_| !points.is_empty()) {
+            self.frames.verify(seq, points, &all)?;
+        }
+        let user = sys::front().and_then(|pid| front_in(pid, all.clone()));
+        let (plan, shares) = target::Plan::new(all, points, user, ours, borrowed_from);
+        self.plan = plan;
+        Ok(Some(shares))
+    }
+
     fn start_action(&mut self, timing: &ActionTiming) {
+        if self.timing.yielded() {
+            self.last = None;
+        }
         self.timing = timing.clone();
+        if timing.sharing.is_none() {
+            self.plan = target::Plan::default();
+        }
         self.target = None;
         self.activation = None;
+    }
+
+    fn launch_app(&mut self, app: MacApp) -> Result<()> {
+        launch_app(&self.timing, app)
     }
 
     fn take_activation(&mut self) -> Option<Win> {
@@ -525,12 +618,17 @@ impl Seat for Desk {
     }
 
     fn act(&mut self, what: &[Act], with: &[Key]) -> Result<Way> {
+        check_button(self.button, what)?;
         let flags = with.iter().filter_map(|k| modifier(k.code));
         let flags = flags.fold(self.flags, |all, (f, side)| {
             all | f | Flags::from_bits_retain(side)
         });
         let mut at = self.cursor()?;
         let presses = what.iter().any(|a| matches!(a, Act::Down(_)));
+        let cleanup = matches!(what, [Act::Back(_)] | [Act::Go(_), Act::Up(_)]);
+        if !cleanup {
+            self.check_user()?;
+        }
         if presses {
             let to = what.iter().find_map(|a| match a {
                 Act::Go(to) => Some(*to),
@@ -545,12 +643,22 @@ impl Seat for Desk {
         }
         // Activation can take a while and may itself uncover a different window.
         super::check_mouse(what, &self.keep_off)?;
+        if !cleanup {
+            if let Some(&Act::Go(to)) = what.first() {
+                if self.button.is_none() {
+                    self.check_pointer(to)?;
+                }
+            }
+            self.check_user()?;
+        }
         if presses {
-            check_press(
-                &self.timing,
-                self.activation.is_some(),
-                self.button.is_none() && button_down(),
-            )?;
+            let user_down = self.button.is_none() && button_down();
+            if user_down {
+                if let Some(share) = &self.timing.sharing {
+                    share.takeover.pointer_input(at, None, share.clock.now_us());
+                }
+            }
+            check_press(&self.timing, self.activation.is_some(), user_down)?;
         }
         let mut way = (0, 0);
         for a in what {
@@ -558,7 +666,11 @@ impl Seat for Desk {
                 Act::Go(to) => {
                     way = plus(way, minus(to, at));
                     at = to;
-                    self.go(at, flags)?;
+                    // MouseUp carries its own coordinates. Never add another
+                    // MouseDragged event on the way out of a handoff.
+                    if !cleanup || !self.timing.yielded() {
+                        self.go(at, flags)?;
+                    }
                 }
                 Act::Back(so_far) => {
                     at = minus(at, plus(so_far, way));
@@ -566,7 +678,10 @@ impl Seat for Desk {
                     self.go(at, Flags::empty())?;
                 }
                 Act::Down(b) => {
-                    if let Err(err) = self.click(b, true, at, flags) {
+                    if let Err(err) = self
+                        .check_user()
+                        .and_then(|_| self.click(b, true, at, flags))
+                    {
                         // The batch will miss its Back and the caller hasn't
                         // recorded a loan yet. Undo only our own movement.
                         if way != (0, 0) {
@@ -574,9 +689,17 @@ impl Seat for Desk {
                         }
                         return Err(err);
                     }
+                    self.activation = None;
                 }
                 Act::Up(b) => self.click(b, false, at, flags)?,
-                Act::Wheel(dx, dy) => self.wheel(dx, dy, at, flags)?,
+                Act::Wheel(dx, dy) => {
+                    if let Err(e) = self.wheel(dx, dy, at, flags) {
+                        if way != (0, 0) {
+                            let _ = self.go(minus(at, way), Flags::empty());
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
         // All that is on its way there.
@@ -609,6 +732,7 @@ impl Seat for Desk {
         // Pin before the first stroke, including when it yields to the user.
         // Only start_action, not a pause between chunks, clears this target.
         if on && self.target.is_none() {
+            self.plan.verify_keyboard(self.front)?;
             self.target = self.front;
         }
         Ok(())
@@ -639,27 +763,34 @@ impl Seat for Desk {
     }
 
     fn strike(&mut self, keys: &[(Key, bool)], first: bool) -> Result<bool> {
-        if keys.iter().any(|k| k.1) && self.guard.holds() && !first {
-            return Ok(false);
+        if keys.iter().any(|k| k.1) {
+            self.check_user()?;
+            if self.guard.holds() && !first {
+                return Ok(false);
+            }
         }
         let held = self.held.len();
         for &(key, down) in keys {
-            if down {
-                if let Err(e) = self
-                    .keep_off
+            let ready = if down {
+                self.keep_off
                     .keyboard()
                     .and_then(|_| self.check_key_target())
-                {
-                    // Part of a chord may already be down.
-                    while self.held.len() > held {
-                        let k = self.held.pop().unwrap();
-                        let _ = self.press(k, false, false);
-                    }
-                    self.guard.pass();
-                    return Err(e);
+            } else {
+                Ok(())
+            };
+            if let Err(e) = ready.and_then(|_| self.press(key, down, false)) {
+                // Part of a chord may already be down, including if the
+                // hand intervened between event creation and dispatch.
+                while self.held.len() > held {
+                    let k = self.held.pop().unwrap();
+                    let _ = self.press(k, false, false);
                 }
+                self.guard.pass();
+                return Err(e);
             }
-            self.press(key, down, false)?;
+            if down {
+                self.timing.sent_input();
+            }
             self.held.retain(|k| *k != key);
             if down {
                 self.held.push(key);
@@ -703,19 +834,10 @@ impl Seat for Desk {
         Ok(())
     }
 
-    fn under(&mut self, (x, y): Way) -> Result<Option<Win>> {
-        for w in shown() {
-            let r = w.rect;
-            let there = (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y);
-            match w.level {
-                _ if !there => {}
-                l if (0..SYSTEM).contains(&l) => return Ok(Some(w.win)),
-                l if l == MENU || MENU_BAR.contains(&l) => return Ok(None),
-                // Clicks go through most of what the system has all over the screen.
-                _ => {}
-            }
-        }
-        Ok(None)
+    fn under(&mut self, at: Way) -> Result<Option<Win>> {
+        Ok(target::at(&shown(), at)
+            .filter(|s| s.level < SYSTEM)
+            .map(|s| s.win))
     }
 
     fn visible(&mut self, w: Win) -> Result<bool> {
@@ -764,6 +886,54 @@ impl Seat for Desk {
 mod tests {
     use super::*;
     use std::sync::{atomic::Ordering, Arc};
+
+    #[test]
+    fn a_late_up_never_releases_a_users_button() {
+        let go = Act::Go((50, 30));
+        let up = [go, Act::Up(MouseButton::Left)];
+        assert!(check_button(None, &up).is_err());
+        assert!(check_button(Some(MouseButton::Right), &up).is_err());
+        check_button(Some(MouseButton::Left), &up).unwrap();
+        let click = [go, Act::Down(MouseButton::Left), Act::Up(MouseButton::Left)];
+        check_button(None, &click).unwrap();
+        assert!(check_button(Some(MouseButton::Left), &click).is_err());
+    }
+
+    #[test]
+    fn manual_intervention_after_aiming_blocks_down_but_allows_return_and_release() {
+        use crate::input::Sharing;
+        use crate::takeover::Takeover;
+        let takeover = Arc::new(Takeover::new(true));
+        let timing = ActionTiming {
+            sharing: Some(Arc::new(Sharing {
+                target: Box::new(|_| true),
+                takeover: takeover.clone(),
+                clock: Default::default(),
+                source_us: 1,
+                yielded: Default::default(),
+                sent: Default::default(),
+            })),
+            ..Default::default()
+        };
+        check_press(&timing, false, false).unwrap();
+        let mut sent = Vec::new();
+        post_mouse(&timing, CGEventType::MouseMoved, || {
+            sent.push("move");
+            takeover.pointer_input((20, 20), None, 2);
+        })
+        .unwrap();
+        for kind in [
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+        ] {
+            assert!(post_mouse(&timing, kind, || sent.push("down")).is_err());
+        }
+        assert!(timing.yielded());
+        post_mouse(&timing, CGEventType::LeftMouseUp, || sent.push("up")).unwrap();
+        post_mouse(&timing, CGEventType::MouseMoved, || sent.push("back")).unwrap();
+        assert_eq!(sent, ["move", "up", "back"]);
+    }
 
     #[test]
     fn strict_activation_without_a_capture_requires_a_new_frame() {

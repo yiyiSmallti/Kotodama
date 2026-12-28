@@ -4,7 +4,7 @@
 
 use crate::glow::{Column, Light};
 use crate::orb;
-use crate::scene::{Isle, Mark, Rect, Tip, IT};
+use crate::scene::{Isle, Mark, MicButton, Rect, Tip, IT, YOU};
 
 /// What lies under the words in the island, and the thin line round it.
 pub(crate) const INK: [u8; 3] = [0x0b, 0x0c, 0x0f];
@@ -261,6 +261,9 @@ pub fn isle(
     if let Some(button) = i.stop {
         stop(out, k, corner, button, stop_label, i.shown);
     }
+    if let Some(button) = i.mic {
+        microphone(out, k, corner, button, i.shown);
+    }
     if i.words <= 0.0 {
         return;
     }
@@ -269,7 +272,7 @@ pub fn isle(
         d.max(0) as u32..(d + long as i32).clamp(0, end as i32) as u32
     };
     // During expansion the page may be wider than the available space.
-    let end = i.stop.map_or(size[0], |b| {
+    let end = i.mic.map(|m| m.rect).or(i.stop).map_or(size[0], |b| {
         ((b.x - 3.0) * k - corner[0] as f32).floor() as u32
     });
     for y in span(dy, words.h, size[1]) {
@@ -287,6 +290,37 @@ pub fn isle(
             } else {
                 out.over(x, y, s, a);
             }
+        }
+    }
+}
+
+/// A blue microphone when listening, a crossed-out one when muted. Keep
+/// both legible over arbitrary subtitle colours, even without an icon font.
+fn microphone(out: &mut Bitmap, k: f32, corner: [i32; 2], button: MicButton, shown: f32) {
+    let r = button.rect;
+    let (fill, ink) = if button.listening {
+        (YOU, INK)
+    } else {
+        ([68, 76, 90], WHITE)
+    };
+    let x0 = r.x * k - corner[0] as f32;
+    let y0 = r.y * k - corner[1] as f32;
+    for y in y0.floor() as u32..((y0 + r.h * k).ceil() as u32).min(out.h) {
+        for x in x0.floor() as u32..((x0 + r.w * k).ceil() as u32).min(out.w) {
+            let (u, v) = ((x as f32 + 0.5 - x0) / k, (y as f32 + 0.5 - y0) / k);
+            let d = r.pill_distance([r.x + u, r.y + v]);
+            out.lay(x, y, fill, cover(d * k) * shown);
+            let p = [u - r.w / 2.0, v - r.h / 2.0];
+            let capsule = beside(p, [0.0, -4.5], [0.0, 0.0]) - 2.5;
+            let arc = (p[0].hypot(p[1].max(0.0)) - 4.7).hypot((-1.5 - p[1]).max(0.0));
+            let stand = beside(p, [0.0, 4.7], [0.0, 6.5]);
+            let foot = beside(p, [-2.0, 6.5], [2.0, 6.5]);
+            let mut icon = capsule.min(arc.min(stand).min(foot) - 0.75);
+            if !button.listening {
+                let slash = beside(p, [-5.0; 2], [5.0; 2]);
+                icon = icon.max(2.0 - slash).min(slash - 0.85);
+            }
+            out.lay(x, y, ink, cover(icon * k) * shown);
         }
     }
 }

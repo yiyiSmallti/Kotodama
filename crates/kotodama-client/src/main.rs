@@ -294,9 +294,9 @@ type Device<T> = (Option<Box<dyn std::any::Any>>, Option<T>);
 
 /// The microphone, if there is one. Without it, there is still the keyboard to talk to the model.
 #[cfg(feature = "mic")]
-fn microphone() -> anyhow::Result<Device<mpsc::Receiver<Vec<i16>>>> {
-    let (tx, rx) = mpsc::channel(256);
-    Ok(match kotodama_client::audio::MicSource::start(tx) {
+fn microphone() -> anyhow::Result<Device<kotodama_client::capture::MicReceiver>> {
+    let (tx, rx) = kotodama_client::capture::microphone_channel(32);
+    Ok(match kotodama_client::audio::MicSource::start_live(tx) {
         Ok(guard) => (Some(Box::new(guard)), Some(rx)),
         Err(e) => {
             tracing::warn!("the model will not hear you: {e:#}");
@@ -306,7 +306,7 @@ fn microphone() -> anyhow::Result<Device<mpsc::Receiver<Vec<i16>>>> {
 }
 
 #[cfg(not(feature = "mic"))]
-fn microphone() -> anyhow::Result<Device<mpsc::Receiver<Vec<i16>>>> {
+fn microphone() -> anyhow::Result<Device<kotodama_client::capture::MicReceiver>> {
     anyhow::bail!("--mic needs a build with `--features mic`")
 }
 
@@ -400,7 +400,7 @@ async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>) {
             }
             GatewayMsg::Annotation { annotation } => eprintln!("annotation: {annotation:?}"),
             GatewayMsg::Welcome { session_id, .. } => eprintln!(
-                "connected, session {session_id}. Type to talk; /stop cancels, /quit exits."
+                "connected, session {session_id}. Type to talk. /mic on|off, /speaker on|off, /stop cancels, /quit exits."
             ),
             GatewayMsg::AssistantText {
                 text,
@@ -436,7 +436,7 @@ async fn report(mut events: mpsc::UnboundedReceiver<GatewayMsg>) {
                 "ESCALATED: {reason}{}",
                 context.map(|c| format!(" {c}")).unwrap_or_default()
             ),
-            GatewayMsg::Error { message } => match kotodama_proto::direct_pause_summary(&message) {
+            GatewayMsg::Error { message, .. } => match kotodama_proto::direct_pause_summary(&message) {
                 Some(summary) => eprintln!("{summary}"),
                 None => eprintln!("gateway error: {message}"),
             },
@@ -458,6 +458,10 @@ enum Eof {
 fn terminal(line: &str, pending: &Pending) -> Option<UserInput> {
     Some(match line.trim() {
         "/stop" => UserInput::Stop,
+        "/mic on" => UserInput::Listen(true),
+        "/mic off" => UserInput::Listen(false),
+        "/speaker on" => UserInput::Speaker(true),
+        "/speaker off" => UserInput::Speaker(false),
         "/continue-budget" => UserInput::ContinueBudget,
         "/quit" => UserInput::Quit,
         l if l.starts_with("/allow-tool ") || l.starts_with("/deny-tool ") => {
@@ -475,6 +479,21 @@ fn terminal(line: &str, pending: &Pending) -> Option<UserInput> {
             None => UserInput::Text(l.into()),
         },
     })
+}
+
+#[test]
+fn terminal_audio_controls_do_not_answer_a_pending_question() {
+    let pending = Pending::default();
+    pending.set(Some("review".into()));
+    for (line, expected) in [
+        ("/mic off", UserInput::Listen(false)),
+        ("/mic on", UserInput::Listen(true)),
+        ("/speaker off", UserInput::Speaker(false)),
+        ("/speaker on", UserInput::Speaker(true)),
+    ] {
+        assert_eq!(terminal(line, &pending), Some(expected));
+    }
+    assert_eq!(pending.current().as_deref(), Some("review"));
 }
 
 /// Hears what the user types.
@@ -640,26 +659,31 @@ fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()
     cfg.glide = args.look.glide && stage.is_some();
 
     // Audio.
-    let (_microphone, audio) = if let Some(path) = &args.audio_file {
+    let audio = if let Some(path) = &args.audio_file {
         let (tx, rx) = mpsc::channel(256);
         spawn_file_source(read_wav(path)?, tx);
-        (None, Some(rx))
-    } else if args.mic {
+        Some(rx)
+    } else {
+        None
+    };
+    let (_microphone, mut live_mic) = if audio.is_none() && args.mic {
         microphone()?
     } else {
         (None, None)
     };
+    let has_input = audio.is_some() || live_mic.is_some();
     let watch = match &stage {
-        Some(s) => s.watch(geometry, own_pointer, audio.is_some()),
+        Some(s) => s.watch(geometry, own_pointer, has_input),
         None => Arc::new(Unwatched),
     };
     let watch: Arc<dyn Watch> = if cli.json {
         let app = app::App {
             island: watch,
             events: events.clone(),
-            mic: audio.is_some(),
         };
-        app.listening(true);
+        if let Some(input) = &mut live_mic {
+            app.bind_mic(input);
+        }
         Arc::new(app)
     } else {
         watch
@@ -710,6 +734,7 @@ fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()
     let io = ClientIo {
         token,
         audio,
+        live_mic,
         player,
         takeover_probe,
         takeovers: Some(trip_tx),

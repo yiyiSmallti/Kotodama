@@ -186,7 +186,7 @@ fn wss_both_ways() {
         let mut c = client(format!("ws://{gw}"));
         let e = loop {
             match soon(c.events.recv()).await.expect("client closed") {
-                GatewayMsg::Error { message } => break message,
+                GatewayMsg::Error { message, .. } => break message,
                 _ => continue,
             }
         };

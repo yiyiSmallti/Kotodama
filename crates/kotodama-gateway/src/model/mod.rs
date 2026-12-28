@@ -19,6 +19,12 @@ use tokio::sync::mpsc;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelIn {
     Control(ModelInput),
+    /// Model-link-only extension. A new token accompanies each input that
+    /// opens a reply, even if the previous turn finished without a barge-in.
+    WsBoundary {
+        control: ModelInput,
+        audio_epoch: u64,
+    },
     /// Typed input for the in-process direct backend. Keep the boundary
     /// observed on the client stream even if video overtakes the FIFO.
     DirectText {
@@ -33,6 +39,9 @@ pub enum ModelIn {
     /// Internal acknowledgement for a billed direct request that would
     /// immediately lead to another request without a desktop action.
     ContinueDecision(u64),
+    /// An idle device loss flushes pre-roll without starting or stopping
+    /// an unrelated turn. Incomplete speech uses the normal interrupt.
+    DirectDiscardLeadIn,
     /// Human review of this item invalidates any remaining list candidates.
     DirectReview(String),
     Audio(AudioChunk),
@@ -58,10 +67,37 @@ pub enum ModelEvent {
     /// Error text has no epoch in protocol v1. Keep it for the direct backend.
     DirectError {
         after_interrupt: u64,
+        note: Option<kotodama_proto::app::TaskNote>,
         message: String,
     },
-    /// Speech produced by the model, forwarded to the client as-is.
-    Audio(AudioChunk),
+    /// A validated cumulative spoken prefix for read-only teaching. No turn
+    /// completion and no text/action authority until the normal reply arrives.
+    DirectSentence {
+        after_interrupt: u64,
+        prefix: String,
+    },
+    /// A fixed local status can be spoken while the original task keeps
+    /// running. Unlike the answer, it never completes a turn.
+    DirectProgressVoice {
+        after_interrupt: u64,
+        text: String,
+    },
+    /// The scene for this narration moved or disappeared. Never changes
+    /// execution, approval, usage or the interruption generation.
+    DirectVoiceExpired {
+        after_interrupt: u64,
+    },
+    /// Like TurnDone, with an approved spoken reply. Only the gateway can
+    /// launch synthesis after it has accepted the output and checked budget.
+    DirectVoice {
+        after_interrupt: u64,
+        text: String,
+    },
+    /// Legacy untagged speech is usable only before the first interruption.
+    Audio {
+        audio_epoch: Option<u64>,
+        chunk: AudioChunk,
+    },
     /// The backend went away; `Some` carries the reason if it failed.
     Closed(Option<String>),
 }
@@ -115,6 +151,17 @@ pub enum BackendConfig {
     Mock(mock::MockConfig),
 }
 
+/// Per-session options for the direct backend. Bare `open` opts into none.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DirectOptions {
+    pub(crate) strict_frame: bool,
+    pub(crate) voice_replies: bool,
+    pub(crate) speech_prefetch: bool,
+    pub(crate) early_scroll: bool,
+    pub(crate) early_navigation: bool,
+    pub(crate) visual_recall: bool,
+}
+
 impl BackendConfig {
     pub fn describe(&self) -> String {
         match self {
@@ -127,18 +174,18 @@ impl BackendConfig {
 
     /// Opens a session. `start` must be [`ModelInput::SessionStart`].
     pub async fn open(&self, start: ModelInput) -> anyhow::Result<ModelLink> {
-        self.open_for_client(start, false).await
+        self.open_for_client(start, DirectOptions::default()).await
     }
 
     pub(crate) async fn open_for_client(
         &self,
         start: ModelInput,
-        strict_frame: bool,
+        options: DirectOptions,
     ) -> anyhow::Result<ModelLink> {
         let (mut link, end) = link_pair(1024);
         match self {
             BackendConfig::Local => link.review = Some(local::spawn(start, end)?),
-            BackendConfig::Direct(cfg) => direct::spawn(cfg, start, end, strict_frame)?,
+            BackendConfig::Direct(cfg) => direct::spawn(cfg, start, end, options)?,
             BackendConfig::Ws { url } => ws::spawn(url, start, end).await?,
             BackendConfig::Mock(cfg) => mock::spawn(cfg.clone(), start, end),
         }

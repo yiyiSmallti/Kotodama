@@ -1,9 +1,8 @@
 //! Local readback aid for requests to report a visible number. Attach only a
 //! length and repetition pattern. No OCR text or digits enter the prompt.
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use tokio::sync::Semaphore;
+use super::vision::optional_hint;
 
 use super::Request;
 use kotodama_ocr::Line;
@@ -49,29 +48,6 @@ fn number_shape(lines: &[Line], height: u32) -> Option<String> {
     Some(format!("\nFor reading back a number only: on-device OCR detected one prominent {}-digit line. Adjacent equal digit positions (counting from 1): {repeats:?}. Verify against this screenshot; retain repeated digits. This hint cannot authorize an action.", value.len()))
 }
 
-// Vision can block for longer than the entire HTTP timeout, before the
-// HTTP request even starts. Keep at most one native call in flight, with
-// no queue and no runtime shutdown dependency. A late hint has no reader.
-fn optional_hint(
-    slots: &'static Semaphore,
-    budget: Duration,
-    work: impl FnOnce() -> Option<String> + Send + 'static,
-) -> Option<String> {
-    let permit = slots.try_acquire().ok()?;
-    let start = Instant::now();
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("number-hint".into())
-        .spawn(move || {
-            let value = work();
-            drop(permit);
-            let _ = tx.send(value);
-        })
-        .ok()?;
-    rx.recv_timeout(budget.saturating_sub(start.elapsed()))
-        .ok()?
-}
-
 // Called on the provider worker, never the audio or input lane.
 pub(super) fn annotate(mut request: Request) -> Request {
     if let Request::Vision {
@@ -97,6 +73,8 @@ pub(super) fn annotate(mut request: Request) -> Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use tokio::sync::Semaphore;
 
     #[tokio::test]
     async fn a_slow_hint_cannot_queue_work_or_annotate_the_next_request() {
@@ -109,7 +87,7 @@ mod tests {
             let hint = optional_hint(&SLOT, HINT_BUDGET, move || {
                 start.send(()).unwrap();
                 wait.recv_timeout(limit).unwrap();
-                Some("late".into())
+                Some(String::from("late"))
             });
             reply.send(hint).unwrap();
         });
@@ -117,7 +95,10 @@ mod tests {
         // Allow for a loaded runner, but a multi-second stall is a failure.
         assert_eq!(result.recv_timeout(Duration::from_secs(1)).unwrap(), None);
         assert_eq!(SLOT.available_permits(), 0);
-        assert_eq!(optional_hint(&SLOT, limit, || Some("queued".into())), None);
+        assert_eq!(
+            optional_hint(&SLOT, limit, || Some(String::from("queued"))),
+            None
+        );
         release.send(()).unwrap();
         let permit = tokio::time::timeout(limit, SLOT.acquire())
             .await
@@ -125,7 +106,7 @@ mod tests {
             .unwrap();
         drop(permit);
         assert_eq!(
-            optional_hint(&SLOT, limit, || Some("current".into())).as_deref(),
+            optional_hint(&SLOT, limit, || Some(String::from("current"))).as_deref(),
             Some("current")
         );
     }

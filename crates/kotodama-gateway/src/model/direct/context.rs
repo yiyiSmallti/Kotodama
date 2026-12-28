@@ -20,6 +20,31 @@ pub(super) fn unclear_reply(text: &str) -> &'static str {
     }
 }
 
+// A low word score must not resume an action. A complete request to point
+// at a named button has a narrower effect: both guidance gates forbid input.
+// Parse the whole clause, not just a verb somewhere in a longer correction.
+fn named_mark(command: &str) -> bool {
+    let phrase = command.strip_prefix("改成").unwrap_or(command);
+    let Some(name) = phrase
+        .strip_prefix("圈出")
+        .or_else(|| phrase.strip_prefix("标出"))
+        .and_then(|s| s.strip_suffix("按钮"))
+    else {
+        return false;
+    };
+    (2..=4).contains(&name.chars().count())
+        && name.chars().all(char::is_alphanumeric)
+        && !any(
+            name,
+            &[
+                "这个", "那个", "哪个", "它", "然后", "再", "点击", "按下", "执行", "打开", "删除",
+                "停止", "停手", "不要", "别",
+            ],
+        )
+        && !private(name)
+        && pointing(phrase) == Some(Pointing::Named)
+}
+
 /// A bare fragment does not tell us what to change in the old task. Be
 /// stricter with short, uncertain Mandarin dictation, but keep concrete
 /// references and edits usable. This never authorizes an action.
@@ -32,6 +57,9 @@ fn unclear_interruption(words: &str, command: &str, confidence: Option<f64>) -> 
         words.chars().filter(|c| c.is_alphanumeric()).count() <= 8
     };
     if !short {
+        return false;
+    }
+    if named_mark(command) {
         return false;
     }
     if confidence.is_some_and(|score| score < 0.45) {
@@ -50,6 +78,13 @@ fn unclear_interruption(words: &str, command: &str, confidence: Option<f64>) -> 
         "是否"
             | "询问一下"
             | "詢問一下"
+            | "不对"
+            | "说错了"
+            | "我说错了"
+            | "改成"
+            | "改为"
+            | "换成"
+            | "换为"
             | "其实会操作"
             | "操作"
             | "助手"
@@ -73,7 +108,6 @@ fn unclear_interruption(words: &str, command: &str, confidence: Option<f64>) -> 
         return false;
     }
     let concrete = follow_up(command)
-        || super::resume_request(command)
         || command.starts_with(['第', '左', '右'])
         || explicit_action_request(command)
         || [
@@ -133,11 +167,25 @@ impl InputSource {
         let Self::Spoken { confidence } = self else {
             return None;
         };
+        // Pauses are handled before this fallback. A low-confidence
+        // retry or skipped question must never become an ordinary edit
+        // that restarts work, even if longer than the fragment limit.
+        if super::pause_request(text) {
+            return None;
+        }
+        if active
+            && (super::resume_request(text)
+                || super::aside::progress(text)
+                || super::aside::question(text).is_some())
+        {
+            return confidence
+                .is_some_and(|score| !score.is_finite() || score < 0.45)
+                .then(|| unclear_reply(text));
+        }
         let words = text
-            .trim_end_matches(['。', '！', '!', '.', '？', '?', '，', ','])
+            .trim()
+            .trim_end_matches(['。', '！', '!', '.', '，', ','])
             .trim();
-        // Speech can add whitespace between Mandarin syllables. Never look
-        // for a stop as a substring of a quoted, negated or longer request.
         let normalized = if words.is_ascii() {
             words.to_ascii_lowercase()
         } else {
@@ -146,51 +194,32 @@ impl InputSource {
         let words = normalized.as_str();
         let polite = words.strip_prefix(['请', '請']).unwrap_or(words);
         let command = polite.strip_prefix('先').unwrap_or(polite);
-        if super::stop_request(command)
-            || matches!(
-                command,
-                "停守"
-                    | "听手"
-                    | "听一下"
-                    | "聽一下"
-                    | "听下来"
-                    | "聽下來"
-                    | "停止执行"
-                    | "停止執行"
-                    | "停止任务"
-                    | "停止任務"
-                    | "停一停"
-                    | "别点了"
-                    | "别再点了"
-                    | "别动"
-                    | "住手"
-                    | "别再操作了"
-                    | "stop it"
-                    | "stop working"
-                    | "stop the task"
-                    | "please stop now"
-            )
-        {
+        // Only dictation-specific aliases belong here. Re-interpreting
+        // a shortened command as a protocol control can turn a pause
+        // into a stop, or a question into a command.
+        if matches!(
+            command,
+            "停守"
+                | "停首"
+                | "听首"
+                | "聽首"
+                | "听手"
+                | "顶手"
+                | "頂手"
+                | "听一下"
+                | "聽一下"
+                | "听下来"
+                | "聽下來"
+                | "别点了"
+                | "别再点了"
+                | "别动"
+        ) {
             return Some(stopped);
         }
         if !active {
             return None;
         }
-        if matches!(
-            command,
-            "等一下"
-                | "等一等"
-                | "等会"
-                | "等会儿"
-                | "等等"
-                | "让我想想"
-                | "算了"
-                | "不做了"
-                | "打住"
-                | "停不了"
-                | "hold on"
-                | "wait"
-        ) {
+        if command == "停不了" {
             return Some(stopped);
         }
         unclear_interruption(words, command, *confidence).then(|| unclear_reply(text))
@@ -705,6 +734,59 @@ pub(super) fn explicit_action_request(text: &str) -> bool {
             .is_some_and(|verb| english.contains(&verb))
 }
 
+// A repair with a replacement refers to the previous task. It conveys
+// no action authority, even if the proposed replacement is a verb.
+fn correction(lower: &str) -> bool {
+    let replacement = [
+        "改成",
+        "改为",
+        "改用",
+        "换成",
+        "换为",
+        "换到",
+        "改一下",
+        "我说的是",
+        "我的意思是",
+        "说错了",
+        "我说错了",
+        "不对",
+        "错了",
+        "i meant ",
+        "i mean ",
+        "change it to ",
+        "switch to ",
+    ]
+    .into_iter()
+    .find_map(|prefix| lower.strip_prefix(prefix))
+    .or_else(|| {
+        // “不是第一张，是第三张” needs both sides. A bare veto or
+        // the name of a rejected item supplies no replacement.
+        let rest = lower.strip_prefix("不是")?;
+        let (old, new) = rest
+            .split_once(['，', ','])
+            .or_else(|| rest.split_once("而是"))?;
+        if old.trim().is_empty() {
+            return None;
+        }
+        let new = new.trim_start();
+        Some(
+            new.strip_prefix("而是")
+                .or_else(|| new.strip_prefix('是'))
+                .unwrap_or(new),
+        )
+    });
+    let Some(rest) = replacement else {
+        return false;
+    };
+    let rest = rest
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '：' | ':'));
+    rest.chars().any(char::is_alphanumeric)
+        && !private(lower)
+        && !super::pause_request(rest)
+        && !super::stop_request(rest)
+        && !super::resume_request(rest)
+}
+
 pub(crate) fn follow_up(text: &str) -> bool {
     let text = text.trim();
     let lower = text.to_ascii_lowercase();
@@ -729,6 +811,7 @@ pub(crate) fn follow_up(text: &str) -> bool {
     }
     let words = format!(" {} ", lower.replace(['.', ',', '!', '?'], " "));
     question(&lower)
+        || correction(&lower)
         || matches!(
             text.trim_end_matches(['。', '？', '?', '！', '!']),
             "还有呢"
@@ -1141,9 +1224,81 @@ pub(super) fn private(text: &str) -> bool {
     false
 }
 
+// Only for read-only model captions. A text field used as a landmark
+// ("below the input field") and checking the preview describe the UI.
+// Keep the original conservative classifier for requests, planning, labels,
+// conversational memory and every operation that can change the desktop.
+pub(super) fn private_guidance(text: &str) -> bool {
+    if !text.contains("输入") && !text.contains("查看确认效果") {
+        return private(text);
+    }
+    const BREAKS: [char; 11] = [
+        '。', '！', '？', '；', '，', '：', '.', ';', ',', '\n', '\r',
+    ];
+    for (at, _) in text.match_indices("输入") {
+        let before = text[..at].rsplit(BREAKS).next().unwrap_or("");
+        let after = text[at + "输入".len()..].split(BREAKS).next().unwrap_or("");
+        let Some(tail) = ["区域", "区", "框", "栏"]
+            .iter()
+            .find_map(|field| after.strip_prefix(field))
+        else {
+            return true;
+        };
+        // Either a position relative to the field, or a label at the end
+        // of a declarative clause. Never whitelist the contents of a field.
+        let location = tail.strip_prefix('的').unwrap_or(tail);
+        let landmark = [
+            "上方", "下方", "左侧", "右侧", "旁边", "上面", "下面", "左边", "右边",
+        ]
+        .iter()
+        .any(|word| location.starts_with(word));
+        let label = tail.trim().is_empty()
+            && before.contains('是')
+            && !before.contains(['请', '請', '把', '将', '將']);
+        if !landmark && !label {
+            return true;
+        }
+    }
+    private(
+        &text
+            .replace("输入", "文本")
+            .replace("查看确认效果", "查看效果"),
+    )
+}
+
 #[cfg(test)]
 mod selection_tests {
-    use super::{guidance, multiple_checks};
+    use super::{guidance, multiple_checks, private, private_guidance};
+
+    #[test]
+    fn screen_landmarks_do_not_grant_an_input_or_confirmation_exception() {
+        for description in [
+            "位于会议记录输入框下方。",
+            "页面中间是会议记录输入区，下方并排三个操作按钮。",
+            "预览在左侧输入栏的右边。",
+            "按钮在标题输入框的右侧。",
+            "预览可先查看确认效果。",
+        ] {
+            assert!(private(description));
+            assert!(!private_guidance(description));
+        }
+        for phrase in [
+            "输入框下方请点击确认。",
+            "输入框下方有验证码。",
+            "在此输入账号。",
+            "输入框里的内容是示例。",
+            "输入区域是隐私信息。",
+            "输入区下方有密码。",
+            "标题是输入区，请输入个人信息。",
+            "请确认这里是不是输入栏。",
+            "查看确认效果后输入内容。",
+            "密码输入框下方。",
+            "输入框下方 123 456",
+            "请确认效果。",
+        ] {
+            assert!(private_guidance(phrase), "{phrase}");
+        }
+    }
 
     #[test]
     fn inspection_and_deferred_selection_forbid_even_single_clicks() {
@@ -1183,6 +1338,129 @@ mod selection_tests {
         ] {
             assert!(!multiple_checks(text), "{text}");
             assert!(!guidance(text), "{text}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::{explicit_action_request, follow_up, unclear_reply, InputSource};
+
+    fn spoken(score: f64) -> InputSource {
+        InputSource::Spoken {
+            confidence: Some(score),
+        }
+    }
+
+    #[test]
+    fn speech_fallback_cannot_change_a_hold_into_a_stop() {
+        let typed = InputSource::Typed {
+            last_frame_seq: None,
+        };
+        for text in [
+            "停一下",
+            "先停下",
+            "先让我想想",
+            "请 等 我 一 下！",
+            "等会儿",
+            "hold on",
+        ] {
+            assert!(super::super::pause_request(text), "{text}");
+            assert_eq!(spoken(0.1).stop_reply(text, true), None, "{text}");
+            assert_eq!(typed.stop_reply(text, true), None, "{text}");
+        }
+        for text in ["请先停手。", "停 止 操 作", "取消任务", "别做了"] {
+            assert_eq!(
+                spoken(0.1).stop_reply(text, true),
+                Some("已停手。"),
+                "{text}"
+            );
+            assert_eq!(typed.stop_reply(text, true), Some("已停手。"), "{text}");
+        }
+        for text in ["听一下。", "先停守", "聽 首。"] {
+            assert_eq!(
+                spoken(0.9).stop_reply(text, true),
+                Some("已停手。"),
+                "{text}"
+            );
+            assert_eq!(typed.stop_reply(text, true), None, "{text}");
+        }
+        for text in [
+            "停止操作？",
+            "停一下？",
+            "不要停手",
+            "点击取消任务按钮",
+            "如果出错就停手",
+        ] {
+            assert_eq!(spoken(0.95).stop_reply(text, true), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn scores_apply_to_long_and_short_retries_but_not_typed_text() {
+        let typed = InputSource::Typed {
+            last_frame_seq: None,
+        };
+        for text in [
+            "继续刚才的",
+            "好，继续执行刚才的任务吧",
+            "continue where you left off",
+        ] {
+            assert!(super::super::resume_request(text), "{text}");
+            assert_eq!(
+                spoken(0.1).stop_reply(text, true),
+                Some(unclear_reply(text)),
+                "{text}"
+            );
+            assert_eq!(
+                spoken(f64::NAN).stop_reply(text, true),
+                Some(unclear_reply(text)),
+                "{text}"
+            );
+            assert_eq!(spoken(0.6).stop_reply(text, true), None, "{text}");
+            assert_eq!(typed.stop_reply(text, true), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn concrete_corrections_and_questions_are_not_action_authority() {
+        for text in [
+            "改为绿色",
+            "换为第三张",
+            "不对，是左边",
+            "不是第一张，是第三张",
+            "不是蓝色而是红色",
+            "我说的是预览",
+            "说错了，蓝色",
+            "改一下，雨衣也带上",
+            "I meant the other one",
+        ] {
+            assert!(follow_up(text), "{text}");
+            assert!(!explicit_action_request(text), "{text}");
+            assert_eq!(spoken(0.58).stop_reply(text, true), None, "{text}");
+        }
+        for text in [
+            "做到哪儿了",
+            "进度怎么样",
+            "完成多少步了",
+            "插一句，这是什么？",
+            "请问，现在已经完成了多少步了？",
+            "顺便问一下，屏幕上这个图标是什么意思？",
+        ] {
+            assert_eq!(spoken(0.58).stop_reply(text, true), None, "{text}");
+            assert_eq!(
+                spoken(0.12).stop_reply(text, true),
+                Some(unclear_reply(text)),
+                "{text}"
+            );
+            assert!(!explicit_action_request(text), "{text}");
+        }
+        for text in ["不对", "我说错了", "改为", "换成"] {
+            assert_eq!(
+                spoken(0.99).stop_reply(text, true),
+                Some(unclear_reply(text)),
+                "{text}"
+            );
         }
     }
 }

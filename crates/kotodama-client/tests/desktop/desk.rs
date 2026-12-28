@@ -16,7 +16,8 @@ use kotodama_client::takeover::{spawn_poller, Takeover, TakeoverConfig, Trip};
 use kotodama_client::watch::{Unwatched, Watch};
 use kotodama_media::{encode_jpeg, RawFrame, SessionClock};
 use kotodama_proto::{
-    Action, ActionResult, ActionStatus, MouseButton, Point, ScrollDirection, Size, StreamGeometry,
+    Action, ActionResult, ActionStatus, CropInfo, MouseButton, Point, ScrollDirection, Size,
+    StreamGeometry,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
@@ -562,6 +563,51 @@ impl Desk {
         }
     }
 
+    /// The Mac virtual hand must yield this window to the user until it
+    /// receives a decision based on a capture taken after the intervention.
+    #[cfg(all(target_os = "macos", feature = "overlay"))]
+    pub fn click_after_user(&mut self, capture: impl FnOnce() -> RawFrame) {
+        use kotodama_proto::{Rect, ACTION_TARGET_BUSY};
+
+        let down = format!("down {} {}", BLANK.0, BLANK.1);
+        let old = click(self.page.at(BLANK), MouseButton::Left, 1, &[]);
+        let r = self.model().submit(old, None);
+        check(
+            r.status == ActionStatus::Stale && r.error.as_deref() == Some(ACTION_TARGET_BUSY),
+            &format!("refused a click without a fresh frame after user input: {r:?}"),
+        );
+        check(self.page.count(&down) == 0, "no input from the stale click");
+
+        // No stream runs in this test. Use a full-size crop and the same
+        // session clock as the input observer. Timestamp capture start.
+        let ts_us = self.model().clock.now_us();
+        let frame = capture();
+        let rect = Rect::new(0, 0, frame.width, frame.height);
+        let crop = CropInfo {
+            req_id: "after-user".into(),
+            crop_seq: 0,
+            rect,
+            screen_rect: rect,
+            width: frame.width,
+            height: frame.height,
+            scale: 1.0,
+            frame_seq: None,
+            changed_since_request: false,
+            ts_us,
+        };
+        let at = self.page.at(BLANK);
+        assert!(crop.contains(at));
+        let next = click(at, MouseButton::Left, 1, &[]);
+        let r = self.model().submit(next, Some(crop));
+        check(
+            r.status == ActionStatus::Done,
+            &format!("fresh click: {r:?}"),
+        );
+        self.page.expect(&down);
+        self.page.expect(&format!("up {} {}", BLANK.0, BLANK.1));
+        check(self.page.count(&down) == 1, "only the fresh click landed");
+    }
+
     pub fn click(&mut self, at: (i32, i32)) {
         self.act(click(self.page.at(at), MouseButton::Left, 1, &[]));
     }
@@ -740,6 +786,8 @@ impl Drop for Window {
 
 /// The client without a gateway: we say what it does.
 struct Model {
+    #[cfg(all(target_os = "macos", feature = "overlay"))]
+    clock: SessionClock,
     executor: Executor,
     done: UnboundedReceiver<ActionResult>,
     stop: Arc<AtomicBool>,
@@ -790,6 +838,8 @@ impl Model {
         )
         .unwrap();
         Self {
+            #[cfg(all(target_os = "macos", feature = "overlay"))]
+            clock,
             executor,
             done,
             stop,
@@ -798,10 +848,18 @@ impl Model {
         }
     }
 
-    fn act(&mut self, a: Action) -> Result<(), String> {
+    fn submit(&mut self, a: Action, crop: Option<CropInfo>) -> ActionResult {
         self.n += 1;
-        self.executor.submit(self.n.to_string(), a, None);
-        let r = self.done.blocking_recv().unwrap();
+        let id = self.n.to_string();
+        match crop {
+            Some(crop) => self.executor.submit_in_crop(id, a, None, crop),
+            None => self.executor.submit(id, a, None),
+        }
+        self.done.blocking_recv().unwrap()
+    }
+
+    fn act(&mut self, a: Action) -> Result<(), String> {
+        let r = self.submit(a, None);
         match r.status {
             ActionStatus::Done => Ok(()),
             s => Err(format!("{s:?} {}", r.error.unwrap_or_default())),

@@ -24,6 +24,8 @@ async fn told(protocol: u32) -> String {
         .unwrap();
     let (mut tx, mut rx) = ws.split();
     let hello = ClientMsg::Hello {
+        audio_routes: false,
+        voice_replies: false,
         strict_frame: false,
         protocol,
         stream: StreamConfig {
@@ -58,7 +60,7 @@ async fn told(protocol: u32) -> String {
         panic!("not told why: {first:?}");
     };
     match serde_json::from_str(&t).unwrap() {
-        GatewayMsg::Error { message } => message,
+        GatewayMsg::Error { message, .. } => message,
         m => panic!("{m:?}"),
     }
 }

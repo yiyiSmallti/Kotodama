@@ -331,10 +331,14 @@ impl Overlay {
             }
             if !lost {
                 self.point(&shot)?;
-                // Input is updated on every tick. Never leave a moving stop
-                // button painted at the previous tick's hit target.
+                // Input is updated on every tick. Keep both controls painted
+                // at their current hit targets, even during expansion.
+                let isle = shot.picture.isle;
                 if now - shone >= FRAME - 0.002
-                    || self.drawn.isle.and_then(|(i, _)| i.stop) != shot.picture.isle.stop
+                    || self
+                        .drawn
+                        .isle
+                        .is_none_or(|(i, _)| i.stop != isle.stop || i.mic != isle.mic)
                 {
                     let button = over.and_then(|p| self.scene.button(p, &world));
                     if self.shine(now, &shot, &world, button)? {

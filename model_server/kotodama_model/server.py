@@ -100,6 +100,11 @@ class Session:
         self._crop_meta: dict[int, dict] = {}
         self._send_lock = asyncio.Lock()
         self._last_interrupt = 0
+        self._tagged_audio = start.get("audio_out_epoch") is True
+        self._current_audio_epoch = 0
+        # Child TTS tasks inherit the epoch of the hook that created them.
+        # Reading the current id at send time would relabel a late packet.
+        self._speech_epoch: ContextVar[int] = ContextVar("speech_epoch", default=0)
         self.teaching = False
         self.model_speed = "balanced"
         self.workspace_tools: set[str] = set()
@@ -275,10 +280,16 @@ class Session:
 
     async def speak(self, pcm: bytes, sample_rate: int = 24_000, channels: int = 1) -> None:
         """Model speech (s16le). Send it in small chunks (~20-100 ms) as it is generated."""
-        a = Audio(next(self._audio_seq), 0, sample_rate, channels, pcm)
+        epoch = self._speech_epoch.get()
         async with self._send_lock:
             self._require_current()
-            await self.ws.send(encode(Kind.AUDIO_OUT, a))
+            if epoch != self._current_audio_epoch:
+                raise asyncio.CancelledError
+            a = Audio(next(self._audio_seq), 0, sample_rate, channels, pcm)
+            if self._tagged_audio:
+                await self.ws.send(encode(Kind.TAGGED_AUDIO_OUT, a, audio_epoch=epoch))
+            else:
+                await self.ws.send(encode(Kind.AUDIO_OUT, a))
 
     async def escalate(self, reason: str, context: Any = None) -> None:
         """Hand the situation to a slower reasoner or a human."""
@@ -312,6 +323,17 @@ class Session:
 
     async def _dispatch_json(self, m: dict) -> bool:
         t = m.get("type")
+        if t in ("interrupt", "user_text", "speech_end", "resume_budget"):
+            # Keep the old-wire path safe on the sender too. Its epoch is
+            # local only and is never sent to a gateway lacking the extension.
+            if self._tagged_audio:
+                epoch = m.get("audio_epoch")
+                if type(epoch) is not int or not self._current_audio_epoch < epoch < 2**64:
+                    raise ProtocolError("missing or stale audio epoch")
+                self._current_audio_epoch = epoch
+            else:
+                self._current_audio_epoch += 1
+            self._speech_epoch.set(self._current_audio_epoch)
         if t == "preferences":
             if isinstance(m.get("teaching"), bool):
                 self.teaching = m["teaching"]

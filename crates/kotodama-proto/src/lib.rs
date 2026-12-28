@@ -16,7 +16,7 @@ pub mod geometry;
 pub mod media;
 pub mod record;
 
-pub use action::{Action, MouseButton, Point, ScrollDirection};
+pub use action::{Action, MacApp, MouseButton, Point, ScrollDirection};
 pub use control::*;
 pub use geometry::{fit_stream_size, Rect, Size, StreamGeometry};
 pub use media::{AudioChunk, MediaKind, MediaPacket, VideoFrame};

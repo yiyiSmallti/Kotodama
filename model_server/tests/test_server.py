@@ -71,6 +71,52 @@ def run():
     return lambda coro: asyncio.run(asyncio.wait_for(coro, 10))
 
 
+@pytest.mark.parametrize("tagged", [False, True])
+def test_speech_never_relabels_delayed_audio(run, tagged):
+    from kotodama_model import Session, decode
+
+    class Wire:
+        def __init__(self):
+            self.packets = []
+
+        async def send(self, data):
+            self.packets.append(decode(data))
+
+    async def go():
+        wire = Wire()
+        s = Session(wire, dict(START, audio_out_epoch=True) if tagged else START)
+        await s.speak(b"\x01\x00")
+        resume = asyncio.Event()
+
+        async def delayed():
+            await resume.wait()
+            await s.speak(b"\x02\x00")
+
+        stale = asyncio.create_task(delayed())
+        async with s._send_lock:
+            waiting = asyncio.create_task(s.speak(b"\x03\x00"))
+            await asyncio.sleep(0)
+            await s._dispatch_json({"type": "interrupt", "interrupt_id": 1, "audio_epoch": 7})
+        resume.set()
+        for task in [waiting, stale]:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await s.start_turn(s.speak(b"\x04\x00"))
+        assert [p.body.pcm for p in wire.packets] == [b"\x01\x00", b"\x04\x00"]
+        assert [p.audio_epoch for p in wire.packets] == ([0, 7] if tagged else [None, None])
+        assert all(p.kind == (Kind.TAGGED_AUDIO_OUT if tagged else Kind.AUDIO_OUT) for p in wire.packets)
+        # A normally completed turn can also leave a delayed child behind.
+        resume.clear()
+        delayed_after_done = asyncio.create_task(delayed())
+        await s._dispatch_json({"type": "user_text", "text": "new", "audio_epoch": 8})
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await delayed_after_done
+        await s.speak(b"\x05\x00")
+        assert wire.packets[-1].audio_epoch == (8 if tagged else None)
+    run(go())
+
+
 def test_echo_click_carries_frame_seq(run):
     async def go():
         s, ws, gw = await session(EchoAgent)

@@ -2,6 +2,33 @@ use block2::RcBlock;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 
+// Same enumeration and capacity as xcap's macOS ImplMonitor::all. This
+// queries geometry only, without taking a screenshot or requesting access.
+#[cfg(not(test))]
+pub fn capture_origins() -> Vec<(i32, i32)> {
+    use nsh_platform_macos::objc2_foundation::NSRect;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGGetActiveDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayBounds(display: u32) -> NSRect;
+    }
+    let mut ids = [0; 16];
+    let mut count = 0;
+    // SAFETY: both outputs are writable and max is the allocated capacity.
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0 {
+        return Vec::new();
+    }
+    ids.into_iter()
+        .take(count as usize)
+        .map(|id| {
+            // SAFETY: CGDisplayBounds takes a display identifier by value.
+            let p = unsafe { CGDisplayBounds(id) }.origin;
+            (p.x.round() as i32, p.y.round() as i32)
+        })
+        .collect()
+}
+
 /// NSH keeps a window of its own for the main window, and shows it, blank, when the app is opened
 /// again with none on the screen. Ours is always closed, so that one should never be seen, and it
 /// must not stay either: the model may not click where the App has a window.

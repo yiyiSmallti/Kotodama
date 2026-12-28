@@ -414,11 +414,19 @@ impl SemanticGuard {
     /// and its action. They can add risks but cannot reset the task or intent.
     pub fn transcript(&mut self, text: &str) {
         let lower = text.to_ascii_lowercase();
-        if let Some(goal) = commit_goal(&lower) {
-            self.goals.retain(|g| *g != goal);
-            self.goals.push(goal);
+        let mut add_risk = |s: &str| {
+            if let Some(goal) = commit_goal(s) {
+                self.goals.retain(|g| *g != goal);
+                self.goals.push(goal);
+            }
+            self.sensitive |= sensitive_label(s);
+        };
+        add_risk(&lower);
+        // Mandarin dictation sometimes splits a single word (e.g. 付 款).
+        // Normalization may only add a review, never remove one.
+        if lower.contains(char::is_whitespace) && lower.contains(|c| ('一'..='鿿').contains(&c)) {
+            add_risk(&lower.split_whitespace().collect::<String>());
         }
-        self.sensitive |= sensitive_label(&lower);
     }
 
     /// A model can raise a concern for one action. An unknown or "safe"
@@ -434,6 +442,7 @@ impl SemanticGuard {
         let goal = self.goals.last().copied();
         let risk = match action {
             // Consume any hint, but never leave a pressed button waiting for review.
+            Action::LaunchApp { .. } => goal,
             Action::Wait { .. }
             | Action::Scroll { .. }
             | Action::MouseMove { .. }
@@ -931,6 +940,7 @@ mod tests {
             ("清空废纸篓", Risk::Delete),
             ("Permanently delete these files", Risk::Delete),
             ("确认付款", Risk::Payment),
+            ("请点击付 款按钮", Risk::Payment),
             ("Place the order", Risk::Payment),
             ("提交申请", Risk::Submit),
             ("Submit the form", Risk::Submit),

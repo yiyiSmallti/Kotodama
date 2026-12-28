@@ -236,19 +236,28 @@ impl Dialogue {
             && names_item(&self.goal, target, false)
     }
 
-    pub fn can_group_checks(&self) -> bool {
-        self.platform.eq_ignore_ascii_case("macos")
-            && self.can_resume()
+    pub(super) fn standalone_request(&self) -> bool {
+        self.can_resume()
             && self.instructions.trim().is_empty()
             && self.previous.is_none()
             && self.corrections.is_empty()
             && self.earlier.is_empty()
             && !self.guidance
+    }
+
+    pub fn can_read_check_labels(&self) -> bool {
+        self.platform.eq_ignore_ascii_case("macos")
+            && self.standalone_request()
             && !self.progress.guarded_click
-            && self.progress.unchanged_clicks() == 0
             && self.progress.repeated_screen_cycles() == 0
             && !coordinates(&self.goal)
             && context::multiple_checks(&self.goal)
+    }
+
+    // A successful click provisionally counts as unchanged until request()
+    // observes its result. This guard belongs to decisions, not label reading.
+    pub fn checks_progressed(&self) -> bool {
+        self.progress.unchanged_clicks() == 0
     }
 
     pub fn sketch_request(&self, speed: ModelSpeed) -> Option<Request> {
@@ -274,6 +283,10 @@ impl Dialogue {
             user: self.goal.clone(),
             speed,
         })
+    }
+
+    pub(super) fn latest_request(&self) -> &str {
+        self.corrections.back().unwrap_or(&self.goal)
     }
 
     // Count questions often arrive as a correction while selecting items.
@@ -303,6 +316,73 @@ impl Dialogue {
 
     pub fn in_english(&self) -> bool {
         self.goal.is_ascii()
+    }
+
+    // One new image on an unusable response is allowed only when no input
+    // has ever been attempted for this self-contained browsing request.
+    pub(super) fn is_new_navigation(&self) -> bool {
+        self.standalone_request()
+            && !self.progress.has_action_attempt()
+            && !coordinates(&self.goal)
+            && self.goal.len() <= 768
+            && !crate::safety::review_goal(&self.goal.to_ascii_lowercase())
+            && [
+                "浏览",
+                "点击预览",
+                "点击详情",
+                "翻页",
+                "切换到",
+                "click preview",
+                "next page",
+                "open tab",
+            ]
+            .iter()
+            .any(|p| self.goal.to_ascii_lowercase().contains(p))
+    }
+
+    pub(super) fn task_note(&self) -> Option<kotodama_proto::app::TaskNote> {
+        use kotodama_proto::app::TaskNote;
+        let (done, unknown) = self.tally();
+        if done == 0
+            || unknown != 0
+            || self.guidance
+            || !self.can_resume()
+            || self.previous.is_some()
+            || !self.instructions.trim().is_empty()
+            || !self.earlier.is_empty()
+            || self.progress.guarded_click
+            || self
+                .progress
+                .milestones
+                .keys()
+                .any(|kind| !matches!(*kind, "click" | "scroll"))
+        {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for text in std::iter::once(&self.goal).chain(&self.corrections) {
+            if text.len() > 768
+                || text.contains(['\n', '\r', '@', '/', '\\'])
+                || context::private(text)
+                || crate::safety::review_goal(&text.to_ascii_lowercase())
+                || coordinates(text)
+            {
+                return None;
+            }
+            lines.push(TaskNote::index(text));
+        }
+        Some(TaskNote { lines, done })
+    }
+
+    pub(super) fn fresh_question(&self, text: &str) -> Result<Self, &'static str> {
+        let mut question = Self {
+            platform: self.platform.clone(),
+            instructions: self.instructions.clone(),
+            ..Default::default()
+        };
+        question.user(text, false)?;
+        question.guidance = true;
+        Ok(question)
     }
 
     pub fn can_resume(&self) -> bool {
@@ -448,6 +528,7 @@ impl Dialogue {
     fn reference(&self, answer: &str) -> Option<Reference> {
         let subject_only = self.guidance && context::subject_only(answer);
         if self.private
+            || self.progress.milestones.contains_key("type_text")
             || (!subject_only && context::private(answer))
             || self.quotes_instructions(answer)
         {
@@ -554,6 +635,7 @@ impl Dialogue {
         })
         .to_string();
         Request::Vision {
+            previous: None,
             system,
             user,
             image,
@@ -607,6 +689,10 @@ pub(super) struct Reply {
     #[serde(default = "omitted_intent")]
     pub intent: Option<String>,
     pub action: Option<Action>,
+    // Do not read aloud a proposed action converted to a teaching hint or
+    // a fallback label copied from an annotation.
+    #[serde(skip)]
+    pub silent: bool,
 }
 
 // An omitted intent has always defaulted to the action kind. An explicit
@@ -669,10 +755,13 @@ impl Reply {
             return Err(PARTIAL_MARK);
         }
         if reply.annotations.len() > 12
-            || reply
-                .annotations
-                .iter()
-                .any(|mark| mark.validate(size).is_err())
+            || reply.annotations.iter().any(|mark| {
+                mark.validate(size).is_err()
+                    || mark.id == kotodama_proto::collaboration::SPEECH_PREVIEW_ID
+                    || mark
+                        .id
+                        .starts_with(kotodama_proto::collaboration::TRACKED_MARK_PREFIX)
+            })
         {
             return Err(BAD_REPLY);
         }
@@ -695,6 +784,7 @@ impl Reply {
                 }
                 reply.action = None;
                 reply.intent = None;
+                reply.silent = true;
             } else {
                 let intent = reply.intent.as_mut().ok_or(NULL_INTENT)?;
                 if intent.is_empty() {
@@ -722,6 +812,7 @@ impl Reply {
                 }
             }
             reply.text = labels.join("\n");
+            reply.silent = true;
         }
         if reply.text.len() > 8192
             || (reply.action.is_none()
@@ -769,6 +860,8 @@ fn valid_action(action: &Action, size: Size) -> bool {
                 && keys == 1
                 && (1..=10).contains(repeat)
         }
+        // Only the local, opted-in dictation path can activate an application.
+        Action::LaunchApp { .. } => false,
         Action::Wait { duration_ms } => (1..=5000).contains(duration_ms),
         Action::MouseMove { .. } => true,
         // A drag is atomic. Never leave a button or key down on interruption.
