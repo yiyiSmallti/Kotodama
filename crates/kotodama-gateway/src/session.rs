@@ -537,11 +537,13 @@ where
         stream: stream_cfg.clone(),
         instructions: instructions.clone(),
     };
+    // Fresh-frame validation is a client capability. Model-specific planners
+    // decide separately whether to offer multi-step or provisional actions.
     let strict_frame = strict_frame
         && cfg.semantic_safety
         && stream_cfg.platform.eq_ignore_ascii_case("macos")
         && instructions.as_deref().is_none_or(|s| s.trim().is_empty())
-        && matches!(&cfg.backend, BackendConfig::Direct(cfg) if cfg.supports_checks());
+        && matches!(&cfg.backend, BackendConfig::Direct(_));
     let language = match &cfg.backend {
         BackendConfig::Direct(direct) if voice_replies && direct.speech_language != "off" => {
             Some(direct.speech_language.clone())

@@ -54,9 +54,6 @@ pub(super) fn recoverable(message: &str) -> bool {
 }
 
 impl Config {
-    pub(crate) fn supports_checks(&self) -> bool {
-        is_flash(&self.model)
-    }
     pub fn valid_speech_language(language: &str) -> bool {
         matches!(language, "auto" | "zh-CN" | "zh-TW" | "en-US" | "off")
     }
@@ -343,16 +340,17 @@ impl Provider {
             Request::Sketch { speed, .. } => effort_for(speed, 4, 8),
             Request::Transcribe(_) => (None, 0),
         };
-        // Flash sometimes switches to prose at the end of a long task,
-        // which would cost another full vision request. Ask for JSON without
-        // relaxing the local schema, intent, or receipt checks.
+        // A desktop decision needs a JSON object regardless of the model name.
+        // Negotiate inline on the real request, independently of SSE and effort.
+        // Only a successful fallback teaches this connection to omit the option.
         const JSON_OBJECT: u8 = 16;
         const STREAM: u8 = 32;
         let unsupported = self.unsupported.load(Ordering::Relaxed);
         let mut effort = effort.filter(|_| unsupported & bit == 0);
-        let flash_vision = matches!(request, Request::Vision { .. }) && is_flash(&self.model);
-        let mut json_object = flash_vision && unsupported & JSON_OBJECT == 0;
-        let mut stream = flash_vision && unsupported & STREAM == 0 && usage.wants_stream();
+        let vision = matches!(request, Request::Vision { .. });
+        let mut json_object = vision && unsupported & JSON_OBJECT == 0;
+        let mut stream =
+            vision && is_flash(&self.model) && unsupported & STREAM == 0 && usage.wants_stream();
         let mut rejected = 0;
         let text = loop {
             let (path, content_type, body) =
@@ -439,22 +437,21 @@ fn rejects_parameter(body: &Value, parameter: &str) -> bool {
         // elsewhere in the message, which may quote unrelated parameters.
         let matches_name = |name: &str| {
             name == parameter
+                || parameter == "response_format" && name == "response_format.type"
                 || parameter == "stream"
                     && matches!(name, "stream_options" | "stream_options.include_usage")
         };
         let named = if let Some(param) = value["param"].as_str() {
             matches_name(param)
         } else if let Some(parts) = value["loc"].as_array() {
-            if parameter == "stream" {
-                let mut fields = parts.iter().filter_map(Value::as_str);
-                fields
-                    .find(|name| *name != "body")
-                    .is_some_and(matches_name)
-            } else {
-                parts.iter().filter_map(Value::as_str).any(matches_name)
-            }
-        } else if parameter == "stream" {
-            return rejects_stream_message(&diagnostic);
+            // A nested field inside a message is not a rejected request option.
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|name| *name != "body")
+                .is_some_and(matches_name)
+        } else if matches!(parameter, "stream" | "response_format") {
+            return rejects_option_message(&diagnostic, parameter);
         } else {
             diagnostic.contains(&parameter.replace('_', " "))
         };
@@ -487,48 +484,59 @@ fn rejects_parameter(body: &Value, parameter: &str) -> bool {
     }
 }
 
-// Without a structured field name, require the rejection to describe the
-// stream itself. "Unsupported upstream model" or a quoted stream=true on an
-// image error must not cause another upload.
-fn rejects_stream_message(diagnostic: &str) -> bool {
+// Without a field location, require the rejection to describe the option.
+// An image error that also echoes response_format must not repeat the upload.
+fn rejects_option_message(diagnostic: &str, parameter: &str) -> bool {
+    // Parameter names may touch the surrounding Chinese text without spaces.
+    let diagnostic = diagnostic
+        .replace("不支持", " unsupported ")
+        .replace("未知参数", " unknown ")
+        .replace("无效参数", " invalid ")
+        .replace("参数", " parameter ");
     let words: Vec<_> = diagnostic
-        .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+        .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || c == '：')
         .filter(|s| !s.is_empty())
         .collect();
-    let Some(i) = words
-        .iter()
-        .position(|w| matches!(*w, "stream" | "streaming"))
-    else {
-        return false;
+    let (before, after) = if parameter == "response_format" {
+        let Some(i) = words.windows(2).position(|w| w == ["response", "format"]) else {
+            return false;
+        };
+        let after = match &words[i + 2..] {
+            ["of", "type", "json", "object", rest @ ..]
+            | ["json", "object", rest @ ..]
+            | ["type", rest @ ..] => rest,
+            rest => rest,
+        };
+        (&words[..i], after)
+    } else {
+        let Some(i) = words
+            .iter()
+            .position(|w| matches!(*w, "stream" | "streaming"))
+        else {
+            return false;
+        };
+        let after = match &words[i + 1..] {
+            ["options", "include", "usage", rest @ ..] | ["options" | "true", rest @ ..] => rest,
+            rest => rest,
+        };
+        (&words[..i], after)
     };
-    let before = match &words[..i] {
-        [prefix @ .., "parameter" | "argument" | "field" | "option"] => prefix,
+    let before = match before {
+        [prefix @ .., "parameter" | "parameters" | "argument" | "arguments" | "field" | "fields" | "option"]
+        | [prefix @ .., "request", "argument", "supplied"] => prefix,
         prefix => prefix,
-    };
-    let after = match &words[i + 1..] {
-        ["options", "include", "usage", rest @ ..] | ["options" | "true", rest @ ..] => rest,
-        rest => rest,
     };
     let after = after.strip_prefix(&["is"]).unwrap_or(after);
     matches!(
         before,
         [
             ..,
-            "unsupported"
-                | "unknown"
-                | "unexpected"
-                | "unrecognized"
-                | "invalid"
-                | "不支持"
-                | "未知参数"
-                | "无效参数"
+            "unsupported" | "unknown" | "unexpected" | "unrecognized" | "invalid"
         ] | [.., "not", "support"]
     ) || matches!(
         after,
-        ["unsupported" | "不支持", ..]
-            | ["not", "supported" | "permitted" | "allowed", ..]
-            | ["must", "be", "false", ..]
-    )
+        ["unsupported", ..] | ["not", "supported" | "permitted" | "allowed", ..]
+    ) || parameter == "stream" && after.starts_with(&["must", "be", "false"])
 }
 
 fn reported_tokens(usage: &Value) -> Option<u64> {
@@ -548,12 +556,25 @@ fn bearer(key: &str) -> Result<HeaderValue, &'static str> {
     Ok(value)
 }
 
+// Direct mode never supplies callable tools. Apply the same rule to a
+// complete message as to a delta, even when the server reports "stop".
+fn assistant_message(message: &Value) -> bool {
+    message.is_object()
+        && (message["role"].is_null() || message["role"] == "assistant")
+        && message["function_call"].is_null()
+        && (message["tool_calls"].is_null()
+            || message["tool_calls"].as_array().is_some_and(Vec::is_empty))
+}
+
 fn content(body: &Value, transcription: bool) -> Result<String, &'static str> {
     let text = if transcription {
         &body["text"]
     } else {
         let choice = &body["choices"][0];
-        if !choice["finish_reason"].is_null() && choice["finish_reason"] != "stop" {
+        if !body["error"].is_null()
+            || !assistant_message(&choice["message"])
+            || (!choice["finish_reason"].is_null() && choice["finish_reason"] != "stop")
+        {
             return Err(INVALID_REPLY);
         }
         &choice["message"]["content"]
@@ -802,9 +823,8 @@ mod tests {
     }
 
     #[test]
-    fn flash_json_support_is_independent_from_effort_and_never_replays_a_generic_error() {
-        let mut cfg = config("http://127.0.0.1:3425/v1");
-        cfg.model = "glm/glm-5.3-flash".into();
+    fn json_support_is_independent_from_effort_and_never_replays_a_generic_error() {
+        let cfg = config("http://127.0.0.1:3425/v1");
         let p = Provider::new(&cfg).unwrap();
         let live = Arc::new(());
         let mut usage = vec![];
@@ -846,6 +866,14 @@ mod tests {
             (400, json!({"error":"invalid request"})),
             (
                 400,
+                json!({"error":"Unsupported image; response_format=json_object"}),
+            ),
+            (
+                422,
+                json!({"detail":[{"loc":["body","messages",0,"response_format"],"type":"extra_forbidden"}]}),
+            ),
+            (
+                400,
                 json!({"error":{"param":"messages","message":"Unsupported image type, response_format=json_object"}}),
             ),
             (
@@ -859,6 +887,10 @@ mod tests {
             (
                 400,
                 json!({"error":{"message":"bad request","param":"other","input":{"response_format":{}}}}),
+            ),
+            (
+                400,
+                json!({"error":"不支持输入图片。response_format=json_object"}),
             ),
             (503, json!({"error":"response_format not supported"})),
         ] {
@@ -876,6 +908,115 @@ mod tests {
             );
             assert!(result.is_err());
             assert_eq!(sent, 1);
+        }
+    }
+
+    #[test]
+    fn only_explicit_format_errors_allow_a_compatibility_retry() {
+        for message in [
+            "Unrecognized request argument supplied: response_format",
+            "response_format of type 'json_object' is not supported",
+            "This endpoint does not support response_format",
+            "Unknown field: response_format",
+            "response_format.type not supported",
+            "该模型不支持参数response_format",
+            "未知参数：response_format",
+            "response_format不支持",
+        ] {
+            assert!(
+                rejects_parameter(&json!({"error":message}), "response_format"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_fallback_does_not_disable_json_on_the_next_request() {
+        let provider = Provider::new(&config("https://example.test/v1")).unwrap();
+        let live = Arc::new(());
+        let mut usage = vec![];
+        let mut formats = vec![];
+        for _ in 0..2 {
+            let result = provider.perform(
+                vision(ModelSpeed::Balanced),
+                &Arc::downgrade(&live),
+                &mut usage,
+                |_, _, bytes| {
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    formats.push(body.get("response_format").is_some());
+                    if formats.len() == 1 {
+                        Ok((400, json!({"error":"unsupported response_format"})))
+                    } else {
+                        Ok((503, json!({"error":"temporarily unavailable"})))
+                    }
+                },
+            );
+            assert_eq!(result, Err(SERVER_ERROR));
+        }
+        assert_eq!(formats, [true, false, true]);
+    }
+
+    #[test]
+    fn a_tool_call_cannot_smuggle_an_action_through_a_nonstreaming_reply() {
+        let content = r#"{"intent":"navigate","action":{"type":"key","combo":"enter"}}"#;
+        for extra in [
+            json!({"role":"tool"}),
+            json!({"tool_calls":[{"type":"function"}]}),
+            json!({"function_call":{"name":"unrequested"}}),
+        ] {
+            let mut msg = extra;
+            msg["content"] = json!(content);
+            let body = json!({"choices":[{"finish_reason":"stop","message":msg}]});
+            assert_eq!(super::content(&body, false), Err(INVALID_REPLY));
+        }
+        let ordinary =
+            json!({"choices":[{"message":{"content":content,"role":"assistant","tool_calls":[]}}]});
+        assert_eq!(super::content(&ordinary, false).unwrap(), content);
+    }
+
+    #[test]
+    fn vision_negotiates_json_per_connection_regardless_of_the_model_name() {
+        for model in [
+            "arbitrary",
+            "org/vision:latest",
+            "test/unknown-alias",
+            "glm/glm-5.3-flash",
+        ] {
+            let mut cfg = config("https://example.test/v1");
+            cfg.model = model.into();
+            let live = Arc::new(());
+            let mut usage = vec![];
+            for _ in 0..2 {
+                let provider = Provider::new(&cfg).unwrap();
+                let mut calls = 0;
+                let mut first = None;
+                for _ in 0..2 {
+                    let result = provider.perform(
+                        vision(ModelSpeed::Balanced),
+                        &Arc::downgrade(&live),
+                        &mut usage,
+                        |_, _, bytes| {
+                            let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+                            assert_eq!(body["model"], model);
+                            assert_eq!(body["stream"], false);
+                            assert!(body.get("tools").is_none());
+                            calls += 1;
+                            if calls == 1 {
+                                assert_eq!(body.as_object_mut().unwrap().remove("response_format"), Some(json!({"type":"json_object"})));
+                                first = Some(body);
+                                return Ok((400, json!({"error":{"param":"response_format.type","code":"unsupported_value"}})));
+                            }
+                            assert_eq!(Some(&body), first.as_ref());
+                            Ok((200, json!({"choices":[{"message":{"content":"{}"}}]})))
+                        },
+                    );
+                    assert_eq!(result, Ok("{}".to_owned()));
+                }
+                assert_eq!(
+                    calls, 3,
+                    "the next request must remember this connection's fallback"
+                );
+            }
         }
     }
 
@@ -954,7 +1095,7 @@ mod tests {
                 assert_eq!(body["messages"][0]["role"], "system");
                 assert_eq!(body["messages"][1]["content"][0]["text"], "看这里");
                 assert_eq!(body["messages"][1]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,/9j/2Q==");
-                assert!(body.get("response_format").is_none());
+                assert_eq!(body["response_format"], json!({"type":"json_object"}));
                 calls.push(body["reasoning_effort"].clone());
                 if calls.len() == 1 {
                     return Ok((422, json!({"error":{"message":"reasoning_effort not supported"},"usage":{"total_tokens":1}})));

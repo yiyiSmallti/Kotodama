@@ -82,6 +82,7 @@ class Model(ThreadingHTTPServer):
         check("Authorization" not in headers, "Unexpected credentials on local HTTP")
         body = json.loads(raw)
         check(body["model"] == "smoke-vision" and not body["stream"], "Wrong model or stream")
+        check(body.get("response_format") == {"type": "json_object"}, "Missing structured response format")
         speed = body["max_tokens"], body["reasoning_effort"]
         expected = (512, "low") if fast else (2048, "high")
         check(speed == expected, f"Expected speed {expected}, got {speed}")

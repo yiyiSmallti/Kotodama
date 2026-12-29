@@ -74,6 +74,15 @@ async fn start_with_model(
     tokens: u64,
     model: &str,
 ) -> (Gateway, TcpListener, Ws) {
+    start_with_client(transcribe, tokens, model, false).await
+}
+
+async fn start_with_client(
+    transcribe: bool,
+    tokens: u64,
+    model: &str,
+    strict_frame: bool,
+) -> (Gateway, TcpListener, Ws) {
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = tempfile::NamedTempFile::new().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kotodama-gateway"));
@@ -133,20 +142,23 @@ async fn start_with_model(
         ClientMsg::Hello {
             audio_routes: false,
             voice_replies: false,
-            strict_frame: false,
+            strict_frame,
             protocol: PROTOCOL_VERSION,
             stream: StreamConfig {
                 geometry: StreamGeometry::new(SIZE, SIZE),
                 max_fps: 8.0,
                 idle_fps: 1.0,
                 audio: Some(AudioFormat::default()),
-                platform: "synthetic".into(),
+                platform: if strict_frame { "macos" } else { "synthetic" }.into(),
             },
             instructions: None,
         },
     )
     .await;
-    assert!(matches!(next(&mut ws).await, GatewayMsg::Welcome { .. }));
+    assert!(
+        matches!(next(&mut ws).await, GatewayMsg::Welcome { strict_frame: accepted, .. }
+        if accepted == strict_frame)
+    );
     (gateway, api, ws)
 }
 
@@ -319,6 +331,7 @@ async fn vision_request(api: &TcpListener, goal: &str, url: &str) -> (TcpStream,
     assert_eq!(content_type, "application/json");
     let req: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(req["model"], "synthetic-vision");
+    assert_eq!(req["response_format"], json!({"type":"json_object"}));
     let user = &req["messages"][1];
     assert_eq!(user["role"], "user");
     let content = &user["content"];
@@ -651,9 +664,77 @@ async fn unrelated_spoken_task_does_not_inherit_a_failed_submission() {
 }
 
 #[tokio::test]
+async fn unknown_model_negotiates_fresh_frames_and_replans_a_bad_reply_once() {
+    let (gateway, api, mut ws) = start_with_client(false, 20, "synthetic-vision", true).await;
+    let usage = |tokens| GatewayMsg::TokenUsage {
+        tokens,
+        budget_tokens: 20,
+    };
+    assert_eq!(next(&mut ws).await, usage(0));
+    let goal = "打开视频网站看看直播";
+    send(
+        &mut ws,
+        ClientMsg::UserText {
+            text: goal.into(),
+            ts_us: 0,
+            receipt: None,
+        },
+    )
+    .await;
+    let first = screen(&mut ws, 10_000).await;
+    let (stream, _) = vision_request(&api, goal, &first).await;
+    reply(
+        stream,
+        json!({
+            "choices":[{"message":{"content":"An unavailable tool was requested."}}],
+            "usage":{"total_tokens":4}
+        }),
+    )
+    .await;
+    assert_eq!(next(&mut ws).await, usage(4));
+
+    // A completed response is charged. Never retry the original screenshot.
+    send(&mut ws, ClientMsg::Ping { ts_us: 11_000 }).await;
+    assert_eq!(next(&mut ws).await, GatewayMsg::Pong { ts_us: 11_000 });
+    let fresh = screen_at(&mut ws, 2, 20_000, [255, 200, 10]).await;
+    let (stream, task) = vision_request(&api, goal, &fresh).await;
+    assert!(!task.to_string().contains("unavailable tool"));
+    let click = propose_navigation(stream).await;
+    let GatewayMsg::Action {
+        action_id,
+        action,
+        frame_seq: Some(2),
+        strict_frame: true,
+        ..
+    } = next(&mut ws).await
+    else {
+        panic!("expected only the replacement click with a fresh frame check")
+    };
+    assert_eq!(action, click);
+    send(
+        &mut ws,
+        ClientMsg::ActionResult(ActionResult {
+            action_id,
+            status: ActionStatus::Cancelled,
+            error: None,
+            ts_us: 30_000,
+            after_frame_seq: None,
+        }),
+    )
+    .await;
+    assert_eq!(next(&mut ws).await, GatewayMsg::TurnDone);
+    gateway.finish(ws).await;
+}
+
+#[tokio::test]
 async fn billed_format_rejection_cannot_resend_an_image_across_a_budget_pause() {
-    for limit in [2, 9] {
-        let (gateway, api, mut ws) = start_with_model(false, limit, "glm-5.3-flash").await;
+    for (limit, model) in [
+        (2, "glm-5.3-flash"),
+        (9, "glm-5.3-flash"),
+        (2, "unknown"),
+        (9, "unknown"),
+    ] {
+        let (gateway, api, mut ws) = start_with_model(false, limit, model).await;
         let usage = |tokens| GatewayMsg::TokenUsage {
             tokens,
             budget_tokens: limit,

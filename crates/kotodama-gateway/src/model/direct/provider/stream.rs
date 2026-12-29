@@ -8,7 +8,8 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    content, reported_tokens, Charges, Outcome, INVALID_REPLY, MAX_CONTENT_BYTES, MAX_JSON_BYTES,
+    assistant_message, content, reported_tokens, Charges, Outcome, INVALID_REPLY,
+    MAX_CONTENT_BYTES, MAX_JSON_BYTES,
 };
 
 // Flash may send thousands of reasoning chunks before the first visible
@@ -109,11 +110,6 @@ impl Reply {
                         return Err(INVALID_REPLY);
                     }
                     let json = self.parse(&line)?;
-                    if !json["error"].is_null()
-                        || !assistant_message(&json["choices"][0]["message"])
-                    {
-                        return Err(INVALID_REPLY);
-                    }
                     return content(&json, false);
                 }
             }
@@ -256,12 +252,4 @@ impl Reply {
         }
         Ok(())
     }
-}
-
-fn assistant_message(message: &Value) -> bool {
-    message.is_object()
-        && (message["role"].is_null() || message["role"] == "assistant")
-        && message["function_call"].is_null()
-        && (message["tool_calls"].is_null()
-            || message["tool_calls"].as_array().is_some_and(Vec::is_empty))
 }
