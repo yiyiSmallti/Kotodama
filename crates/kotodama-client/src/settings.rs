@@ -135,7 +135,21 @@ impl ClientSettings {
     /// Parses the `[client]` section of a `kotodama.toml` text (other sections are ignored).
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let f: File = toml::from_str(text)?;
-        Ok(f.client.unwrap_or_default())
+        let mut client = f.client.unwrap_or_default();
+        // Older settings windows saved only fields that changed. A 4 or 8 fps
+        // preset could therefore omit its 1 fps idle rate. Keep explicit
+        // overrides (including 2) and the original TOML error spans above.
+        if matches!(client.fps, 4.0 | 8.0) && client.idle_fps == 2.0 {
+            let table: toml::Table = toml::from_str(text)?;
+            if table
+                .get("client")
+                .and_then(|c| c.get("idle_fps"))
+                .is_none()
+            {
+                client.idle_fps = 1.0;
+            }
+        }
+        Ok(client)
     }
 
     /// Loads the config file (see [`config_file::find`]); defaults when there is none.
@@ -217,8 +231,27 @@ mod tests {
     }
 
     #[test]
-    fn shipped_example_parses() {
+    fn legacy_frame_presets_keep_implicit_idle_rate_and_respect_overrides() {
+        for (text, rates) in [
+            ("[client]\nfps = 4", (4., 1.)),
+            ("client.fps = 8.0 # idle_fps is omitted", (8., 1.)),
+            ("[client]\nfps = 8\nidle_fps = 2", (8., 2.)),
+            ("client = { fps = 4, idle_fps = 0.5 }", (4., 0.5)),
+            ("[client]\nfps = 60\nidle_fps = 1", (60., 1.)),
+        ] {
+            let s = ClientSettings::from_toml(text).unwrap();
+            assert_eq!((s.fps, s.idle_fps), rates);
+            assert_eq!(ClientSettings::from_toml(&s.to_toml()).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn shipped_example_and_missing_settings_use_the_same_frame_rates() {
         let text = include_str!("../../../config/kotodama.example.toml");
-        ClientSettings::from_toml(text).unwrap();
+        for config in [text, "", "[client]\nmax_edge = 960"] {
+            let s = ClientSettings::from_toml(config).unwrap();
+            let c = s.client_config();
+            assert_eq!((c.max_fps, c.idle_fps), (24., 2.));
+        }
     }
 }

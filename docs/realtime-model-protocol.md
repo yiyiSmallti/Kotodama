@@ -100,7 +100,7 @@ offset size field
 ```jsonc
 {"type":"session_start","session_id":"s…-1","protocol":1,"audio_out_epoch":true,
  "stream":{"geometry":{"screen":{"width":2560,"height":1440},"stream":{"width":1280,"height":720}},
-           "max_fps":8.0,"idle_fps":1.0,"audio":{"sample_rate":16000,"channels":1},"platform":"macos"},
+           "max_fps":24.0,"idle_fps":2.0,"audio":{"sample_rate":16000,"channels":1},"platform":"macos"},
  "instructions":"可选，用户给的常驻指令"}
 {"type":"user_text","text":"把这个文件保存一下","ts_us":123,"audio_epoch":1}
 {"type":"speech_start","ts_us":123}

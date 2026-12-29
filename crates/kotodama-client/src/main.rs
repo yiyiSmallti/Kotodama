@@ -80,10 +80,10 @@ struct Args {
     /// Long edge of stream frames [default: 1280].
     #[arg(long)]
     max_edge: Option<u32>,
-    /// Max frames per second while the screen changes [default: 8].
+    /// Max frames per second while the screen changes [default: 24].
     #[arg(long)]
     fps: Option<f32>,
-    /// Keyframes per second while the screen is static [default: 1].
+    /// Keyframes per second while the screen is static [default: 2].
     #[arg(long)]
     idle_fps: Option<f32>,
     /// [default: 70]
