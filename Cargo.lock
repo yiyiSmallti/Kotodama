@@ -1366,7 +1366,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kotodama-app-core"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "getrandom 0.4.4",
  "kotodama-client",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-client"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "clap",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-gateway"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "base64",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-media"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "image",
  "kotodama-proto",
@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-ocr"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "image",
  "objc2",
@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-overlay"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "cosmic-text",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-proto"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "serde",
  "serde_json",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "kotodama-train"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "clap",
@@ -1854,6 +1854,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",

@@ -2,6 +2,7 @@
 //! channel. Only the session can turn a current response into a desktop action.
 
 mod anticipation;
+pub(crate) mod apps;
 mod aside;
 pub(crate) fn progress_request(text: &str) -> bool {
     aside::progress(text)
@@ -206,6 +207,7 @@ pub(super) fn spawn(
     options: super::DirectOptions,
 ) -> anyhow::Result<()> {
     let super::DirectOptions {
+        app_lookup,
         strict_frame,
         voice_replies,
         speech_prefetch,
@@ -222,6 +224,7 @@ pub(super) fn spawn(
     let mut session = Session::new(start, speech)?;
     session.flash = provider::is_flash(&cfg.model);
     session.strict_frame = strict_frame;
+    session.app_lookup = app_lookup && strict_frame;
     // Begin loading local labels while the person is still getting ready.
     // Warm-up sees only a generated blank image, never a desktop frame.
     #[cfg(target_os = "macos")]
@@ -312,6 +315,9 @@ struct Session {
     resumable: bool,
     flash: bool,
     strict_frame: bool,
+    app_lookup: bool,
+    opening: Option<apps::Command>,
+    search: apps::search::Search,
     correcting_reply: bool,
     voice_replies: bool,
     speech_prefetch: bool,
@@ -386,6 +392,9 @@ impl Session {
             resumable: false,
             flash: false,
             strict_frame: false,
+            app_lookup: false,
+            opening: None,
+            search: Default::default(),
             correcting_reply: false,
             voice_replies: false,
             speech_prefetch: false,
@@ -498,6 +507,13 @@ impl Session {
                     unreachable!()
                 };
                 Some(Request::Transcribe(audio))
+            }
+            // A local launch must be the first step. Do not race it with
+            // vision, but still allow transcription of an interruption.
+            Phase::NeedFrame(_)
+                if self.opening.is_some() || self.search == apps::search::Search::Browser =>
+            {
+                None
             }
             Phase::NeedFrame(_) => {
                 // A standalone drawing uses only the session geometry. No
@@ -641,6 +657,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
 
     fn user(&mut self, text: &str, source: InputSource, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         self.revision += 1;
+        self.opening = None;
+        self.search = Default::default();
         self.reset_continuation();
         self.pending_checks = None;
         let prior = std::mem::take(&mut self.route);
@@ -650,7 +668,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if self.restore_task() {
             self.continuing = true;
         }
-        let mut text = text.trim();
+        let original = text.trim();
+        let mut text = original;
         let resumable = std::mem::take(&mut self.resumable);
         let active = self.continuing || resumable;
         let spoken = matches!(source, InputSource::Spoken { .. });
@@ -739,7 +758,18 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if !self.dialogue.can_resume() {
             self.perception.reset();
         }
-        if was_guiding && !self.dialogue.guidance {
+        if self.app_lookup
+            && self.strict_frame
+            && !active
+            && clear_speech
+            && !self.dialogue.guidance
+            && !self.teaching
+            && self.dialogue.platform.eq_ignore_ascii_case("macos")
+            && !matches!(self.phase, Phase::Acting { .. })
+        {
+            self.opening = apps::parse(original);
+        }
+        if self.opening.is_some() || was_guiding && !self.dialogue.guidance {
             self.require_frame_after_input(source);
         } else {
             self.arm_route(prior, active, source);
@@ -773,6 +803,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
             && !self.resumable;
         self.revision += 1;
         self.interrupt = interrupt_id;
+        self.opening = None;
+        self.search = Default::default();
         if !matches!(reason, "barge_in" | "new_user_text") || !self.visual_recall {
             self.perception.reset();
         }
@@ -870,6 +902,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 *purpose = None;
                 self.pending_checks = None;
                 self.route = Default::default();
+                self.search = Default::default();
                 self.dialogue.reviewed_click();
                 self.reset_continuation();
             }
@@ -906,6 +939,10 @@ Read only the current visible count. Return just {"text":"the count and its unit
                     self.pending_checks = None;
                     self.route = Default::default();
                     self.teaching = teaching;
+                    if teaching {
+                        self.opening = None;
+                        self.search = Default::default();
+                    }
                     self.speed = model_speed;
                     self.read_scroll.disarm();
                     if self.continuing {
@@ -995,6 +1032,26 @@ Read only the current visible count. Return just {"text":"the count and its unit
         } else {
             self.pending_checks = None;
         }
+        let opened = if id.starts_with(apps::ID) {
+            self.opening.take()
+        } else {
+            None
+        };
+        if !acknowledged {
+            if self.search == apps::search::Search::Focus
+                && matches!(result.status, ActionStatus::Done | ActionStatus::Stale)
+            {
+                self.stop("没有确认浏览器地址栏已聚焦，已停止输入。", out);
+                return Ok(());
+            }
+            self.search = Default::default();
+        } else if opened
+            .as_ref()
+            .is_some_and(|c| c.more && c.app == kotodama_proto::MacApp::DefaultBrowser)
+            && self.dialogue.standalone_request()
+        {
+            self.search = apps::search::Search::begin(self.dialogue.latest_request());
+        }
         let planned = matches!(self.route, sequence::Route::Running(_));
         self.route.receipt(id, &result);
         if planned
@@ -1007,6 +1064,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
             return self.route_pause(out).map(|_| ());
         }
         self.dialogue.action_result(Some(result.status));
+        self.dialogue
+            .navigation_receipt(opened.is_some(), acknowledged);
         if let Some(label) = purpose
             .take()
             .filter(|_| result.status == ActionStatus::Done)
@@ -1025,6 +1084,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
         self.dialogue
             .remember(format!("{kind} on frame {frame}: {:?}", result.status));
         self.record_continuation_result(&result, frame);
+        if opened.is_some() {
+            if let Some(message) = apps::problem(&result, acknowledged) {
+                self.stop(message, out);
+                return Ok(());
+            }
+        }
         match result.status {
             ActionStatus::Cancelled
                 if result.error.as_deref() == Some(kotodama_proto::ACTION_PARTIAL_TAKEOVER) =>
@@ -1067,6 +1132,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.phase = Phase::Listening;
         } else if let Some(recording) = self.deferred_speech.take() {
             self.begin_transcription(recording)?;
+        } else if opened.is_some_and(|c| !c.more) && result.status == ActionStatus::Done {
+            let message = if self.dialogue.in_english() {
+                "The launch request was sent."
+            } else {
+                "已发出打开应用的指令。"
+            };
+            self.dialogue.answered(message);
+            self.local_reply(message, out);
         } else if result.status == ActionStatus::Done
             && kind == "click"
             && matches!(self.route, sequence::Route::Off)
@@ -1094,8 +1167,19 @@ Read only the current visible count. Return just {"text":"the count and its unit
             || self.stale != 0
             || self.teaching
             || self.recall_frame.is_some()
-            || !self.dialogue.can_recheck_format()
         {
+            return false;
+        }
+        if self.app_lookup
+            && self.strict_frame
+            && !self.dialogue.guidance
+            && self.speed != ModelSpeed::Thorough
+            && error == dialogue::BAD_REPLY
+            && self.search.retry(self.dialogue.latest_request(), None)
+        {
+            return true;
+        }
+        if !self.dialogue.can_recheck_format() {
             return false;
         }
         match error {
@@ -1107,6 +1191,11 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 // An explicit resume resets the per-turn cap, not the
                 // acknowledged task history. A new task still has none.
                 self.dialogue.only_completed_clicks() && (self.steps > 0 || self.list_task())
+                    || self.steps > 0
+                        && self.app_lookup
+                        && self.strict_frame
+                        && self.speed != ModelSpeed::Thorough
+                        && self.dialogue.after_local_open()
                     || self.steps == 0
                         && self.strict_frame
                         && self.speed != ModelSpeed::Thorough
@@ -1251,6 +1340,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 return Ok(None);
             }
         }
+        if self.correcting_reply
+            && self.search != apps::search::Search::Off
+            && !self
+                .search
+                .retry(self.dialogue.latest_request(), reply.action.as_ref())
+        {
+            return Err(dialogue::BAD_REPLY);
+        }
         self.present(frame, reply, out)?;
         self.correcting_reply = false;
         Ok(None)
@@ -1355,6 +1452,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 self.perception.reset();
             }
         }
+        // A typing caption is private for future conversation, but the
+        // verb "type" alone says nothing about the literal being entered.
+        // Query matching uses the user's text and the actual input only.
+        if self.search == apps::search::Search::Focus
+            && crate::safety::review_goal(&reply.text.to_ascii_lowercase())
+        {
+            self.search = Default::default();
+        }
         let after_interrupt = self.interrupt;
         let purpose = (matches!(reply.action, Some(kotodama_proto::Action::Click { .. }))
             && self.dialogue.can_resume()
@@ -1381,7 +1486,15 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.next_id += 1;
             // A replacement must still refer to the newly observed screen
             // when dispatched, even if it spent time awaiting approval.
-            let action_id = if strict
+            let search_return =
+                self.search
+                    .advance(self.dialogue.latest_request(), &action, &intent);
+            let action_id = if search_return {
+                format!("{}{}", apps::search::ID, self.next_id)
+            } else if matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
+                format!("{}{}", apps::ID, self.next_id)
+            } else if strict
+                || self.search != apps::search::Search::Off
                 || (self.strict_frame && self.correcting_reply)
                 || self.strict_continuation_step()
             {
@@ -1470,6 +1583,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
     }
 
     fn finish(&mut self, out: &mut Vec<ModelOutput>) {
+        self.opening = None;
+        self.search = Default::default();
         let sensitive = !self.dialogue.can_resume();
         if self.recall_frame.is_some() {
             self.dialogue.clear();
@@ -1768,6 +1883,12 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         let was_examining = matches!(session.phase, Phase::Thinking(_));
         let result = result.and_then(|_| session.expire_scene(&mut out));
         check_budget |= was_examining && matches!(session.phase, Phase::NeedFrame(_));
+        let result = result.and_then(|_| {
+            if !check_budget && waiting_for_budget.is_none() && input.is_empty() {
+                session.launch_if_ready(&mut out)?;
+            }
+            Ok(())
+        });
         if let Err(message) = result {
             session.scene.reset(session.interrupt, &mut out);
             session.fail(message, &mut out);

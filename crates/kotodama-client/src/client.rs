@@ -1052,6 +1052,7 @@ pub async fn run(
     let (mut ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true).await?;
 
     let hello = ClientMsg::Hello {
+        app_lookup: cfg.platform.eq_ignore_ascii_case("macos"),
         audio_routes: has_audio || voice.player.is_some(),
         voice_replies: has_audio && voice.player.is_some(),
         strict_frame: cfg.platform.eq_ignore_ascii_case("macos"),

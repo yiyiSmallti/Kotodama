@@ -45,7 +45,7 @@ fn check_pair(body: &Value) {
 #[test]
 fn ordinary_vision_still_sends_only_the_original_text_and_current_image() {
     let (_, _, bytes) = vision(ModelSpeed::Balanced)
-        .encode("vision:8b", None, false, false)
+        .encode("vision:8b", None, false, false, false)
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap(),
@@ -65,7 +65,9 @@ fn ordinary_vision_still_sends_only_the_original_text_and_current_image() {
 #[test]
 fn recall_orders_and_labels_both_frames_for_chat_and_streaming_flash() {
     for (model, stream, budget) in [("vision:8b", false, 500), ("glm/GLM-5.3-Flash", true, 2000)] {
-        let (path, mime, bytes) = recall().encode(model, Some("low"), stream, stream).unwrap();
+        let (path, mime, bytes) = recall()
+            .encode(model, Some("low"), stream, stream, true)
+            .unwrap();
         assert_eq!((path, mime), ("chat/completions", "application/json"));
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         check_pair(&body);

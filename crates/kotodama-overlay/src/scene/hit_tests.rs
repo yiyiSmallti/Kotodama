@@ -149,3 +149,61 @@ fn approval_hits_match_the_composited_pills_at_each_scale_and_dock() {
         }
     }
 }
+
+#[test]
+fn successive_actions_and_wait_times_keep_the_stop_target_stationary() {
+    let world = World {
+        size: [1920., 1080.],
+        top: 30.,
+        mic: 0.,
+        voice: 0.,
+        sounding: false,
+    };
+    for scale in [1., 1.25, 2.] {
+        let mut letters = Letters::new(scale);
+        for mic in [false, true] {
+            let mut scene = Scene::with_density(Look::default(), scale);
+            scene.tell(Msg::Mic(mic));
+            scene.tell(Msg::Sent);
+            let mut stops = Vec::new();
+            for tick in 0..1440 {
+                match tick {
+                    360 | 840 | 1080 => {
+                        scene.tell(Msg::Working(true));
+                        scene.tell(Msg::Step {
+                            id: tick.to_string(),
+                            label: match tick {
+                                360 => "打开应用",
+                                840 => "点击",
+                                _ => "⌘ L",
+                            },
+                            rehearsal: false,
+                        });
+                    }
+                    396 | 876 | 1116 => {
+                        scene.tell(Msg::StepResult {
+                            id: (tick - 36).to_string(),
+                            status: ActionStatus::Done,
+                        });
+                        scene.tell(Msg::Working(false));
+                    }
+                    _ => {}
+                }
+                let shot = scene.step(tick as f64 / 120., &world, &mut |body, w| {
+                    letters.lay(body, w)
+                });
+                if tick >= 120 {
+                    let isle = shot.picture.isle;
+                    let b = isle.stop.unwrap();
+                    assert!(shot.clickable);
+                    assert_eq!(isle.mic.is_some(), mic);
+                    stops.push(b.x as i32);
+                }
+            }
+            let range = stops.iter().max().unwrap() - stops.iter().min().unwrap();
+            let moves = stops.windows(2).filter(|p| p[0] != p[1]).count();
+            eprintln!("{scale}x mic={mic}: stop moves {moves}, range {range} pt");
+            assert_eq!(range, 0);
+        }
+    }
+}

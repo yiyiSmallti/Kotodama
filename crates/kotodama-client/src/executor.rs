@@ -903,7 +903,7 @@ impl Ctx<'_> {
                     self.my_turn()?;
                 }
                 self.check()?;
-                self.driver.launch_app(*app)?;
+                self.driver.launch_app(app.clone())?;
                 self.timing.sent_input();
                 Ok(())
             }
@@ -1057,15 +1057,19 @@ struct Hands {
 
 impl Hands {
     fn plan(&mut self, job: &Job) -> anyhow::Result<()> {
-        if let Action::LaunchApp { app } = job.action {
+        if let Action::LaunchApp { app } = &job.action {
             // The gateway verifies the named request. This client only
             // accepts its dedicated route, never an ordinary model action.
+            let route = match app {
+                MacApp::Installed(_) | MacApp::DefaultBrowser => "direct-check-open-",
+                _ => "direct-check-nav-",
+            };
             if !job.strict_frame
                 || job.frame_seq.is_none()
                 || job.crop.is_some()
                 || !job
                     .id
-                    .strip_prefix("direct-check-nav-")
+                    .strip_prefix(route)
                     .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             {
                 return Err(Refused(
@@ -1081,7 +1085,7 @@ impl Hands {
                 )
                 .into());
             }
-            self.timing.authorized_app = Some(app);
+            self.timing.authorized_app = Some(app.clone());
         }
         if !self.rig.takeover.apart()
             || matches!(job.action, Action::Wait { .. } | Action::MouseUp { .. })
@@ -1655,6 +1659,39 @@ mod tests {
             ["launch_app TextEdit", "text ok", "scroll 0 1"]
         );
         assert!(hint.force.load(Ordering::SeqCst));
+        ex.quit().await;
+    }
+
+    #[tokio::test]
+    async fn installed_apps_require_the_separate_strict_final_command_route() {
+        let (ex, log, mut rx, hint) = setup();
+        for app in [
+            MacApp::Installed("Test Editor".into()),
+            MacApp::DefaultBrowser,
+        ] {
+            let launch = Action::LaunchApp { app };
+            for id in [
+                "direct-check-nav-1",
+                "direct-check-open-",
+                "direct-check-open-1a",
+                "direct-1",
+            ] {
+                ex.submit_strict(id.into(), launch.clone(), Some(hint.reserve(1)));
+                assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Blocked);
+            }
+            ex.submit(
+                "direct-check-open-1".into(),
+                launch.clone(),
+                Some(hint.reserve(1)),
+            );
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Blocked);
+            ex.submit_strict("direct-check-open-2".into(), launch, Some(hint.reserve(1)));
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        }
+        assert_eq!(
+            log.lock().unwrap().log,
+            ["launch_app Test Editor", "launch_app 默认浏览器"]
+        );
         ex.quit().await;
     }
 
@@ -2388,6 +2425,56 @@ mod tests {
                 ["button left press", "move 0 0", "button left release"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scaled_click_and_visible_ripple_use_the_same_screen_pixel() {
+        #[derive(Default)]
+        struct Trace(Mutex<Vec<Point>>);
+        impl Watch for Trace {
+            fn moved(&self, p: Point) {
+                self.0.lock().unwrap().push(p);
+            }
+            fn pressed(&self, p: Point) {
+                self.0.lock().unwrap().push(p);
+            }
+        }
+        let trace = Arc::new(Trace::default());
+        let (ex, log, mut rx, _) = setup_with(|rig, _| {
+            rig.geometry = StreamGeometry::new(Size::new(1920, 1080), Size::new(1280, 720));
+            rig.watch = trace.clone();
+            rig.glide = false;
+        });
+        for (from, to) in [
+            ((0, 0), (0, 0)),
+            ((417, 333), (626, 500)),
+            ((1279, 719), (1919, 1079)),
+        ] {
+            ex.submit(
+                "scaled".into(),
+                Action::Click {
+                    at: Some(Point::new(from.0, from.1)),
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: vec![],
+                },
+                None,
+            );
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+            let target = Point::new(to.0, to.1);
+            assert_eq!(
+                std::mem::take(&mut *trace.0.lock().unwrap()),
+                [target, target]
+            );
+            assert_eq!(
+                std::mem::take(&mut log.lock().unwrap().log),
+                [
+                    format!("move {} {}", to.0, to.1),
+                    "button left click".into()
+                ]
+            );
+        }
+        ex.quit().await;
     }
 
     #[tokio::test]

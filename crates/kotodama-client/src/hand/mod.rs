@@ -1170,7 +1170,7 @@ impl<S: Seat> InputDriver for Borrow<S> {
                 "input in progress before launch",
             ));
         }
-        self.timing.check_launch(app)?;
+        self.timing.check_launch(&app)?;
         // Return any hover and release the old window's guard before the
         // switch. Neither a queued key nor a later rest() may pull focus back.
         self.give_back()?;

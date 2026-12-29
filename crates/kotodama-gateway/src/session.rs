@@ -64,6 +64,8 @@ pub struct SessionConfig {
     pub events: Events,
     pub backend: BackendConfig,
     pub policy: SafetyPolicy,
+    /// Only the built-in profile may adapt shortcuts at the client handshake.
+    pub(crate) platform_keys: bool,
     pub teaching: bool,
     pub semantic_safety: bool,
     pub model_speed: ModelSpeed,
@@ -91,11 +93,27 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
+    pub(crate) fn adapt_shortcuts(&mut self, platform: &str) {
+        // The client can be on a different OS than the gateway. Command-L
+        // focuses the location bar on Mac. Win-L locks a Windows desktop.
+        if self.platform_keys
+            && platform.eq_ignore_ascii_case("macos")
+            && self.policy == SafetyPolicy::default()
+        {
+            for combo in &mut self.policy.confirm_keys {
+                if combo == "super+l" {
+                    *combo = "ctrl+super+q".into();
+                }
+            }
+        }
+    }
+
     pub fn new(backend: BackendConfig) -> Self {
         Self {
             events: Events::default(),
             backend,
             policy: SafetyPolicy::default(),
+            platform_keys: false,
             teaching: false,
             semantic_safety: true,
             model_speed: Default::default(),
@@ -200,6 +218,8 @@ struct State {
     /// Direct uses our VAD. External v1 peers may segment speech independently.
     direct: bool,
     reading: reading::Reading,
+    app_lookup: bool,
+    requested_app: Option<kotodama_proto::MacApp>,
     strict_frame: bool,
     awaiting_transcript: bool,
     /// An interrupt closed the previous reply. Do not reopen it with untagged
@@ -400,7 +420,34 @@ impl State {
         self.awaiting_transcript || (!self.direct && !self.waiting_for_input)
     }
 
+    fn bind_app(&mut self, text: &str) {
+        self.requested_app = (self.app_lookup
+            && self.direct
+            && self.strict_frame
+            && !self.teaching
+            && !self.guidance)
+            .then(|| crate::model::direct::apps::parse(text))
+            .flatten()
+            .map(|cmd| cmd.app);
+    }
+
+    fn accept_app(&mut self, action: &Action) -> bool {
+        let requested = self.requested_app.take();
+        self.app_lookup
+            && self.direct
+            && self.strict_frame
+            && !self.hearing()
+            && !self.teaching
+            && !self.guidance
+            && !self.usage.paused()
+            && self.held.is_empty()
+            && self.in_flight.is_empty()
+            && self.queued_check.is_none()
+            && matches!(action, Action::LaunchApp{app} if Some(app)==requested.as_ref())
+    }
+
     fn begin_turn(&mut self, now: u64) {
+        self.requested_app = None;
         self.routes.begin_turn();
         if !self.spoken_prefix.is_empty() {
             if let Some(voice) = &mut self.narration {
@@ -478,7 +525,7 @@ async fn write_out(
 
 pub async fn run_session<S>(
     ws: WebSocketStream<S>,
-    cfg: SessionConfig,
+    mut cfg: SessionConfig,
     session_id: String,
 ) -> anyhow::Result<LatencySummary>
 where
@@ -487,12 +534,13 @@ where
     let (mut sink, mut stream) = ws.split();
 
     // 1. Handshake: the first text message must be Hello.
-    let (stream_cfg, instructions, strict_frame, voice_replies, audio_routes) = loop {
+    let (stream_cfg, instructions, strict_frame, voice_replies, audio_routes, app_lookup) = loop {
         match stream.next().await {
             Some(Ok(Message::Text(t))) => match serde_json::from_str::<ClientMsg>(&t)? {
                 ClientMsg::Hello {
                     protocol,
                     stream: offered,
+                    app_lookup,
                     audio_routes,
                     voice_replies,
                     instructions,
@@ -519,6 +567,7 @@ where
                         strict_frame,
                         voice_replies,
                         audio_routes,
+                        app_lookup,
                     );
                 }
                 other => anyhow::bail!("expected hello, got {other:?}"),
@@ -529,6 +578,8 @@ where
             None => anyhow::bail!("client closed before hello"),
         }
     };
+
+    cfg.adapt_shortcuts(&stream_cfg.platform);
 
     // 2. Open the model session.
     let start = ModelInput::SessionStart {
@@ -550,6 +601,7 @@ where
         }
         _ => None,
     };
+    let app_lookup = app_lookup && strict_frame;
     let temporary = cfg.barge_in && strict_frame && stream_cfg.audio.is_some();
     let early_scroll = cfg.early_scroll && temporary;
     let early_navigation = cfg.early_navigation && temporary;
@@ -558,6 +610,7 @@ where
         .open_for_client(
             start,
             crate::model::DirectOptions {
+                app_lookup,
                 strict_frame,
                 voice_replies: language.is_some(),
                 speech_prefetch: cfg.speech_prefetch,
@@ -630,6 +683,7 @@ where
 
     let mut st = session_state(cfg, &session_id, stream_cfg.geometry, link.review, rec);
     st.strict_frame = strict_frame;
+    st.app_lookup = app_lookup;
     st.reading.allowed = early_scroll;
     st.reading.navigation = early_navigation;
     st.routes.negotiated = audio_routes;
@@ -700,6 +754,8 @@ fn session_state(
         captions: captions::Style::default(),
         direct: matches!(cfg.backend, BackendConfig::Direct(_)),
         reading: reading::Reading::default(),
+        app_lookup: false,
+        requested_app: None,
         strict_frame: false,
         awaiting_transcript: false,
         waiting_for_input: false,
@@ -1125,6 +1181,7 @@ async fn expire_narration(st: &mut State, out: &mpsc::Sender<Out>) {
 }
 
 async fn turn_done(st: &mut State, out: &mpsc::Sender<Out>) {
+    st.requested_app = None;
     st.prepared = None;
     if !st.spoken_prefix.is_empty() {
         st.narration = None;
@@ -1426,6 +1483,7 @@ async fn interrupt(
     } else {
         reason
     };
+    st.requested_app = None;
     st.lat.interrupts += 1;
     st.sync_check(true);
     st.direct_receipt = None;
@@ -1779,6 +1837,7 @@ async fn on_client(
             }
             st.marks_cleared = false;
             st.begin_turn(now);
+            st.bind_app(cmd);
             let input = if st.direct {
                 ModelIn::DirectText {
                     text,
@@ -2227,7 +2286,13 @@ async fn on_model(
             let mut d = st.safety.check(&checked, now);
             // Never accept a launch proposal from a provider or an external peer.
             // These exceptions exist only for an explicit, matching local command.
-            if matches!(checked, Action::LaunchApp { .. }) && !navigating
+            let opening = st.direct && action_id.starts_with(crate::model::direct::apps::ID);
+            // A later action cannot reuse a name from an earlier step.
+            if !opening {
+                st.requested_app = None;
+            }
+            if opening && (!st.accept_app(&checked) || crop.is_some() || frame_seq.is_none())
+                || matches!(checked, Action::LaunchApp { .. }) && !navigating && !opening
                 || reading && (crop.is_some() || !st.accept_scroll(&checked))
                 || navigating && (crop.is_some() || !st.accept_navigation(&checked))
             {
@@ -2262,9 +2327,15 @@ async fn on_model(
             {
                 d.verdict = Verdict::Block;
                 d.reason = Some("wait for the user to finish speaking".into());
-            } else if let Some(reason) =
-                st.semantic.as_mut().and_then(|guard| guard.check(&checked))
-            {
+            } else if let Some(reason) = st.semantic.as_mut().and_then(|guard| {
+                guard.check_with_search(
+                    &checked,
+                    st.direct
+                        && st.strict_frame
+                        && st.app_lookup
+                        && action_id.starts_with(crate::model::direct::apps::search::ID),
+                )
+            }) {
                 if d.verdict == Verdict::Allow {
                     d.verdict = Verdict::Confirm;
                     d.reason = Some(reason);
@@ -2303,7 +2374,13 @@ async fn on_model(
                 // The human sees the action in stream pixels, like every other one.
                 Verdict::Confirm => Some((checked, d.reason.unwrap_or_default())),
             };
-            if ask_for.is_some() && st.direct && matches!(action, Action::Click { .. }) {
+            if ask_for.is_some()
+                && st.direct
+                && matches!(
+                    action,
+                    Action::Click { .. } | Action::Key { .. } | Action::TypeText { .. }
+                )
+            {
                 to_model(st, model_in, ModelIn::DirectReview(action_id.clone())).await;
             }
             st.held.push_back(Held {
@@ -2402,6 +2479,9 @@ async fn on_model(
                     crate::model::direct::guidance_after(&text, st.spoken_follow_up)
                 };
                 st.spoken_follow_up = false;
+                if natural && !correction {
+                    st.bind_app(&text);
+                }
                 if let Some(guard) = st.semantic.as_mut().filter(|_| !local) {
                     if st.direct && !correction && crate::model::direct::follow_up(text.trim()) {
                         guard.correction(&text);
@@ -2489,4 +2569,51 @@ fn sketch_rate_limit_reserves_all_strokes_or_none() {
     assert_eq!(marks.front(), Some(&12));
     assert!(!admit_marks(&mut marks, 1_000_010, 0));
     assert!(!admit_marks(&mut marks, 1_000_010, usize::MAX));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_named_app_is_bound_to_one_request_one_target_and_one_turn() {
+    use kotodama_proto::{MacApp, Size};
+    let size = Size::new(1024, 768);
+    let mut st = session_state(
+        SessionConfig::new(BackendConfig::Local),
+        "app",
+        StreamGeometry::new(size, size),
+        None,
+        None,
+    );
+    let launch = Action::LaunchApp {
+        app: MacApp::Installed("Pixel Editor".into()),
+    };
+    let goal = "打开 Pixel Editor";
+    for (local, capability, strict) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        (st.direct, st.app_lookup, st.strict_frame) = (local, capability, strict);
+        st.bind_app(goal);
+        assert!(!st.accept_app(&launch));
+    }
+    st.strict_frame = true;
+    st.bind_app(goal);
+    assert!(!st.accept_app(&Action::LaunchApp {
+        app: MacApp::DefaultBrowser
+    }));
+    assert!(!st.accept_app(&launch));
+    st.bind_app(goal);
+    assert!(st.accept_app(&launch));
+    assert!(!st.accept_app(&launch));
+    st.bind_app(goal);
+    st.begin_turn(1);
+    assert!(!st.accept_app(&launch));
+    let (send, _recv) = mpsc::channel(8);
+    let (out, _events) = mpsc::channel(8);
+    st.bind_app(goal);
+    turn_done(&mut st, &out).await;
+    assert!(!st.accept_app(&launch));
+    st.bind_app(goal);
+    interrupt(&mut st, "user_stop", &send, &out).await;
+    assert!(!st.accept_app(&launch));
 }

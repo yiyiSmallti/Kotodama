@@ -167,6 +167,7 @@ enum Risk {
     Delete,
     Payment,
     Submit,
+    Search,
     Sensitive,
 }
 
@@ -179,7 +180,7 @@ impl Risk {
             Self::Share => "may share or publish data",
             Self::Delete => "may permanently delete data",
             Self::Payment => "may make a payment or place an order",
-            Self::Submit => "may submit a form",
+            Self::Submit | Self::Search => "may submit a form",
             Self::Sensitive => "may enter credentials or other sensitive data",
         }
         .into()
@@ -211,6 +212,7 @@ fn intent_risk(intent: &str) -> Option<Risk> {
     let lower = intent.trim().to_ascii_lowercase();
     match lower.as_str() {
         "sensitive_input" | "sensitive_data" | "credentials" => Some(Risk::Sensitive),
+        "submit_search" | "submit_search_query" => Some(Risk::Search),
         "payment" | "transfer_money" | "place_order" => Some(Risk::Payment),
         "delete" => Some(Risk::Delete),
         "post" | "grant_access" => Some(Risk::Share),
@@ -447,13 +449,29 @@ impl SemanticGuard {
     /// A model can raise a concern for one action. An unknown or "safe"
     /// label cannot cancel an existing concern.
     pub fn intent(&mut self, intent: &str) {
-        self.next = self.next.or_else(|| intent_risk(intent));
+        if self.next.is_none() || self.next == Some(Risk::Search) {
+            self.next = intent_risk(intent).or(self.next);
+        }
     }
 
     /// `None` means no additional reason for review. The caller retains
     /// the declarative verdict, including any block or confirmation.
     pub fn check(&mut self, action: &Action) -> Option<String> {
-        let intent = self.next.take();
+        self.check_with_search(action, false)
+    }
+
+    pub(crate) fn check_with_search(
+        &mut self,
+        action: &Action,
+        query_return: bool,
+    ) -> Option<String> {
+        let intent = self.next.take().filter(|risk| {
+            !(*risk == Risk::Search
+                && query_return
+                && self.goals.is_empty()
+                && !self.sensitive
+                && matches!(action,Action::Key{combo,repeat:1} if normalize_combo(combo)=="return"))
+        });
         let goal = self.goals.last().copied();
         let risk = match action {
             // Consume any hint, but never leave a pressed button waiting for review.
@@ -916,6 +934,24 @@ mod tests {
         );
         guard.intent("submit_form");
         assert_eq!(guard.check(&Action::MouseUp { button }), None);
+    }
+
+    #[test]
+    fn a_search_label_alone_cannot_waive_submission_review() {
+        let mut guard = SemanticGuard::default();
+        guard.user_text("search for a book");
+        guard.intent("submit_search");
+        assert!(guard.check(&key("return")).is_some());
+        guard.intent("submit_search_query");
+        assert!(guard.check_with_search(&click(), true).is_some());
+        guard.intent("submit_search");
+        assert!(guard.check_with_search(&key("enter"), true).is_none());
+        guard.intent("submit_search");
+        guard.intent("submit_form");
+        assert!(guard.check_with_search(&key("return"), true).is_some());
+        guard.user_text("search and submit the order");
+        guard.intent("submit_search");
+        assert!(guard.check_with_search(&key("return"), true).is_some());
     }
 
     #[test]

@@ -159,6 +159,8 @@ impl GatewaySettings {
     pub fn session_config(&self) -> anyhow::Result<SessionConfig> {
         let mut cfg = SessionConfig::new(self.backend()?);
         cfg.policy = self.safety_policy()?;
+        cfg.platform_keys =
+            !self.unsafe_allow_all && self.policy_file.is_none() && self.policy.is_none();
         anyhow::ensure!(
             self.budget_minutes <= 1440,
             "budget_minutes must be in 0..=1440"
@@ -201,6 +203,55 @@ mod tests {
         assert_eq!(p.max_text_len, 10);
         assert_eq!(p.blocked_keys, SafetyPolicy::default().blocked_keys);
         assert_eq!(s.listen, GatewaySettings::default().listen);
+    }
+
+    #[test]
+    fn built_in_lock_shortcut_follows_the_client_and_respects_policy_overrides() {
+        use crate::SafetyMonitor;
+        use kotodama_proto::{record::Verdict, Action};
+        let check = |s: GatewaySettings, platform: &str, combo: &str| {
+            let mut cfg = s.session_config().unwrap();
+            cfg.adapt_shortcuts(platform);
+            SafetyMonitor::new(cfg.policy)
+                .check(
+                    &Action::Key {
+                        combo: combo.into(),
+                        repeat: 1,
+                    },
+                    1,
+                )
+                .verdict
+        };
+        for alias in ["cmd+l", "Command+L", "meta+l", "super+l"] {
+            assert_eq!(check(Default::default(), "macOS", alias), Verdict::Allow);
+            for os in ["windows", "linux", ""] {
+                assert_eq!(check(Default::default(), os, alias), Verdict::Confirm);
+            }
+        }
+        for combo in ["cmd+q", "cmd+control+q", "ctrl+w"] {
+            assert_eq!(check(Default::default(), "macos", combo), Verdict::Confirm);
+        }
+        // Even an explicitly supplied copy of the generic profile wins.
+        let mut custom = GatewaySettings {
+            policy: Some(SafetyPolicy::default()),
+            ..Default::default()
+        };
+        assert_eq!(check(custom.clone(), "macos", "cmd+l"), Verdict::Confirm);
+        custom
+            .policy
+            .as_mut()
+            .unwrap()
+            .blocked_keys
+            .push("cmd+l".into());
+        assert_eq!(check(custom, "macos", "cmd+l"), Verdict::Block);
+        let file = GatewaySettings {
+            policy_file: Some(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../config/policy.example.toml"),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(check(file, "macos", "cmd+l"), Verdict::Confirm);
     }
 
     #[test]

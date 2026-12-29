@@ -368,9 +368,9 @@ fn fixed_mac_combos_and_app_identity_are_exact() {
     for app in [
         Calculator, Preview, TextEdit, Notes, Safari, Finder, Freeform,
     ] {
-        let act = Action::LaunchApp { app };
-        assert_eq!(resolve(&Launch(app), &frame).as_ref(), Some(&act));
-        assert!(matches(&Launch(app), &act));
+        let act = Action::LaunchApp { app: app.clone() };
+        assert_eq!(resolve(&Launch(app.clone()), &frame).as_ref(), Some(&act));
+        assert!(matches(&Launch(app.clone()), &act));
         assert_eq!(matches(&Launch(Calculator), &act), app == Calculator);
         assert!(!matches(&preview(), &act));
     }

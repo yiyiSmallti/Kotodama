@@ -326,7 +326,9 @@ impl Dialogue {
         self.can_resume()
             && !self.guidance
             && self.earlier.is_empty()
-            && (!self.progress.has_action_attempt() || self.only_completed_clicks())
+            && (!self.progress.has_action_attempt()
+                || self.only_completed_clicks()
+                || self.after_local_open())
             && std::iter::once(&self.goal)
                 .chain(&self.corrections)
                 .all(|text| !crate::safety::review_goal(&text.to_ascii_lowercase()))
@@ -745,6 +747,25 @@ pub(super) fn json_body(raw: &str) -> Result<&str, &'static str> {
 }
 
 impl Reply {
+    pub(super) fn open_app(app: kotodama_proto::MacApp) -> Self {
+        Self {
+            intent: Some("navigate".into()),
+            action: Some(Action::LaunchApp { app }),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn focus_location() -> Self {
+        Self {
+            intent: Some("focus_address_bar".into()),
+            action: Some(Action::Key {
+                combo: "cmd+l".into(),
+                repeat: 1,
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn checkbox(at: kotodama_proto::Point, text: String) -> Self {
         Self {
             text,
@@ -893,7 +914,7 @@ fn valid_action(action: &Action, size: Size) -> bool {
                 && keys == 1
                 && (1..=10).contains(repeat)
         }
-        // Only the local, opted-in dictation path can activate an application.
+        // Only local commands can activate an application. Never accept a provider launch.
         Action::LaunchApp { .. } => false,
         Action::Wait { duration_ms } => (1..=5000).contains(duration_ms),
         Action::MouseMove { .. } => true,

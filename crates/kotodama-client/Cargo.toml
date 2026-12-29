@@ -18,6 +18,8 @@ native = [
     "dep:enigo",
     "dep:libc",
     "dep:objc2-core-foundation",
+    "dep:objc2-foundation",
+    "dep:objc2-app-kit",
     "dep:objc2-core-graphics",
     "dep:windows-sys",
     "dep:x11rb",
@@ -64,6 +66,8 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "ibu
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2", optional = true }
 objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSString", "NSURL"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSRunningApplication", "libc"], optional = true }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "CFArray",

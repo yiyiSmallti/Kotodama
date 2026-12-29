@@ -24,9 +24,9 @@ pub enum ScrollDirection {
     Right,
 }
 
-/// The only applications a direct, named macOS navigation request may open.
-/// Display names are never used to resolve a bundle on disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Early speech uses fixed system bundles. Only a completed command may
+/// request a local lookup. A name is never a path, shell command or URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MacApp {
     TextEdit,
@@ -36,10 +36,35 @@ pub enum MacApp {
     Notes,
     Safari,
     Finder,
+    Installed(#[serde(deserialize_with = "installed_name")] String),
+    DefaultBrowser,
+}
+
+fn installed_name<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let name = String::deserialize(de)?;
+    if !MacApp::valid_name(&name) {
+        return Err(serde::de::Error::custom(
+            "expected a single application name",
+        ));
+    }
+    Ok(name)
 }
 
 impl MacApp {
-    pub fn name(self) -> &'static str {
+    pub fn valid_name(s: &str) -> bool {
+        s.len() <= 192
+            && s.trim() == s
+            && !s.starts_with(['.', '-'])
+            && !s.contains("..")
+            && !s
+                .split_whitespace()
+                .any(|part| part.starts_with('-') && part != "-")
+            && s.chars().any(char::is_alphanumeric)
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || " .-+_&'’()（）!".contains(c))
+    }
+
+    pub fn name(&self) -> &str {
         match self {
             Self::TextEdit => "TextEdit",
             Self::Calculator => "Calculator",
@@ -48,6 +73,8 @@ impl MacApp {
             Self::Notes => "Notes",
             Self::Safari => "Safari",
             Self::Finder => "Finder",
+            Self::Installed(name) => name,
+            Self::DefaultBrowser => "默认浏览器",
         }
     }
 }
@@ -135,7 +162,7 @@ pub enum Action {
         combo: String,
         duration_ms: u64,
     },
-    /// Open or activate a built-in macOS app, without documents or arguments.
+    /// Open or activate a macOS app, without documents or arguments.
     #[serde(deserialize_with = "launch_app")]
     LaunchApp {
         app: MacApp,
@@ -263,7 +290,7 @@ mod tests {
             (MacApp::Safari, "safari", "Safari"),
             (MacApp::Finder, "finder", "Finder"),
         ] {
-            let action = Action::LaunchApp { app };
+            let action = Action::LaunchApp { app: app.clone() };
             let json = serde_json::json!({"type":"launch_app", "app":wire});
             assert_eq!(app.name(), name);
             assert_eq!(action.kind(), "launch_app");
@@ -274,6 +301,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installed_apps_use_a_name_only_and_cannot_smuggle_arguments() {
+        for name in [
+            "QQ",
+            "音乐",
+            "Visual Studio Code",
+            "Zed - Preview",
+            "7-Zip",
+            "xx/../yy",
+            "/Applications/X.app",
+            "https://example.test",
+            "-a",
+            "App --args",
+            "A\nB",
+            "X;open",
+            "..",
+            "",
+        ] {
+            let obj = serde_json::json!({"type":"launch_app","app":{"installed":name}});
+            let decoded = serde_json::from_value::<Action>(obj);
+            assert_eq!(
+                decoded.is_ok(),
+                matches!(
+                    name,
+                    "QQ" | "音乐" | "Visual Studio Code" | "Zed - Preview" | "7-Zip"
+                ),
+                "{name}"
+            );
+        }
+        for app in [
+            serde_json::json!({"installed":"Mail","url":"a"}),
+            serde_json::json!({"installed":{"name":"Mail","args":[]}}),
+        ] {
+            assert!(serde_json::from_value::<Action>(
+                serde_json::json!({"type":"launch_app","app":app})
+            )
+            .is_err());
+        }
+    }
     #[test]
     fn launch_app_rejects_unlisted_apps_and_extra_fields() {
         for value in [

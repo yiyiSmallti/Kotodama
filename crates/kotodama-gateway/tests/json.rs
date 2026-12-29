@@ -131,6 +131,7 @@ async fn connect(url: &str, auth: Option<&str>) -> Result<Ws, Error> {
 
 async fn hello(ws: &mut Ws) -> GatewayMsg {
     let msg = ClientMsg::Hello {
+        app_lookup: false,
         audio_routes: false,
         voice_replies: false,
         strict_frame: false,

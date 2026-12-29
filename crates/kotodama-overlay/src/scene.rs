@@ -33,6 +33,10 @@ pub(crate) const STOP_SIZE: [f32; 2] = [58.0, 22.0];
 const STOP_SPACE: f32 = STOP_SIZE[0] + 4.0;
 /// A circular microphone control and a gap beside the stop pill.
 const MIC_SPACE: f32 = STOP_SIZE[1] + 6.0;
+/// Room for a numbered step, its label and a two-digit wait counter.
+/// Reserve it once, so both the visible controls and their native input
+/// region stay put when the executor and the model take turns.
+const STATUS_WIDTH: f32 = 256.0;
 /// The light that travels round the screen needs this many seconds.
 const ROUND: f32 = 6.0;
 /// The model counts as working this long after its last action: it is choosing the next one.
@@ -372,7 +376,7 @@ impl Step {
         let mut line = format!("{prefix}第 {} 步 · {}", self.number, self.label);
         let elapsed = (now - self.since) as u32;
         match self.result {
-            Some(ActionStatus::Stale) => line.push_str(" · 画面已变，已跳过"),
+            Some(ActionStatus::Stale) => line.push_str(" · 画面已变，跳过"),
             Some(ActionStatus::Failed) => line.push_str(" · 失败"),
             Some(ActionStatus::Cancelled) => line.push_str(" · 已取消"),
             Some(ActionStatus::Blocked) => line.push_str(" · 已拦截"),
@@ -591,6 +595,7 @@ impl Scene {
                 self.words.its(&text, done);
             }
             Msg::Sent => {
+                self.disarm_stop();
                 self.annotations.reset_dismissals();
                 self.step = None;
                 self.told = Some((now, STEP_TIMEOUT));
@@ -754,7 +759,12 @@ impl Scene {
         } else {
             0.0
         };
-        let aside = (i.w - controls - self.page.w).max(0.0);
+        let mut aside = (i.w - controls - self.page.w).max(0.0);
+        if controls > 0.0 && self.source == Source::Notice {
+            // Keep short activity labels near the orb. The text compositor
+            // clips the trailing edge before either control during expansion.
+            aside = aside.min(SIDE);
+        }
         [i.x + aside, i.y + (i.h - self.page.h) / 2.0]
     }
 
@@ -1195,10 +1205,20 @@ impl Scene {
         let to = if open {
             let side = if n.voice { 0.0 } else { SIDE };
             if n.status.is_some() {
+                let content = if !n.voice && self.source == Source::Notice {
+                    let extra = if self.step.as_ref().is_some_and(|s| s.rehearsal) {
+                        42.0
+                    } else {
+                        0.0
+                    };
+                    self.page.w.max(STATUS_WIDTH + extra)
+                } else {
+                    self.page.w
+                };
                 [
                     // Even a single narrow glyph must leave enough room for
                     // both controls and keep Stop away from the idle centre.
-                    (self.page.w + side).max(BEAD[0]) + n.controls,
+                    (content + side).max(BEAD[0]) + n.controls,
                     self.page.h.max(STOP_SIZE[1] + 8.0),
                 ]
             } else {
@@ -1584,7 +1604,10 @@ mod tests {
             let i = p.run(0.01).isle;
             assert_ne!(p.s.target(at, &p.w), Some(Reply::Stop), "width {}", i.w);
         }
-        assert_eq!(p.click(at), Some(Reply::Listen(false)));
+        // The old idle centre now holds only the status line.
+        assert_eq!(p.click(at), None);
+        let mic = p.run(0.01).isle.mic.unwrap();
+        assert_eq!(p.click(center(mic.rect)), Some(Reply::Listen(false)));
         assert!(p.run(0.5).isle.stop.is_some());
         assert_eq!(*p.s.body(), caption("思考中"));
     }
@@ -2641,7 +2664,7 @@ mod tests {
         });
         p.s.tell(Msg::Working(false));
         let stop = p.run(5.1).isle.stop.unwrap();
-        assert_eq!(*p.s.body(), caption("第 2 步 · ⌘ 空格 · 画面已变，已跳过"));
+        assert_eq!(*p.s.body(), caption("第 2 步 · ⌘ 空格 · 画面已变，跳过"));
         assert_eq!(p.click(center(stop)), Some(Reply::Stop));
         p.s.tell(Msg::StepResult {
             id: "two".into(),

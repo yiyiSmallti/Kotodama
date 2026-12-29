@@ -140,6 +140,7 @@ async fn start_with_client(
     send(
         &mut ws,
         ClientMsg::Hello {
+            app_lookup: false,
             audio_routes: false,
             voice_replies: false,
             strict_frame,
