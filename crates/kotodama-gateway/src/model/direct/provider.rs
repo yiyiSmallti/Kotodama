@@ -154,6 +154,7 @@ impl Request {
         effort: Option<&str>,
         json_object: bool,
         stream: bool,
+        no_tools: bool,
     ) -> Result<(&'static str, &'static str, Vec<u8>), &'static str> {
         let (mut body, encode_error) = match self {
             Self::Vision {
@@ -225,6 +226,9 @@ impl Request {
                 return Ok(("audio/transcriptions", content_type, body));
             }
         };
+        if no_tools {
+            body["tool_choice"] = "none".into();
+        }
         if json_object {
             body["response_format"] = json!({"type":"json_object"});
         }
@@ -345,16 +349,20 @@ impl Provider {
         // Only a successful fallback teaches this connection to omit the option.
         const JSON_OBJECT: u8 = 16;
         const STREAM: u8 = 32;
+        const NO_TOOLS: u8 = 64;
         let unsupported = self.unsupported.load(Ordering::Relaxed);
         let mut effort = effort.filter(|_| unsupported & bit == 0);
         let vision = matches!(request, Request::Vision { .. });
         let mut json_object = vision && unsupported & JSON_OBJECT == 0;
+        // Some compatible routers try to invoke ambient tools even when
+        // no definitions are supplied. Direct vision only consumes text.
+        let mut no_tools = vision && unsupported & NO_TOOLS == 0;
         let mut stream =
             vision && is_flash(&self.model) && unsupported & STREAM == 0 && usage.wants_stream();
         let mut rejected = 0;
         let text = loop {
             let (path, content_type, body) =
-                request.encode(&self.model, effort, json_object, stream)?;
+                request.encode(&self.model, effort, json_object, stream, no_tools)?;
             // An interrupt also prevents queued work and compatibility retries.
             if live.strong_count() == 0 {
                 return Err("Request cancelled");
@@ -383,6 +391,10 @@ impl Provider {
                     if stream && rejects_parameter(&json, "stream") {
                         stream = false;
                         rejected |= STREAM;
+                    }
+                    if no_tools && rejects_parameter(&json,"tool_choice") {
+                        no_tools=false;
+                        rejected |= NO_TOOLS;
                     }
                     if json_object && rejects_parameter(&json, "response_format") {
                         json_object = false;
@@ -450,13 +462,14 @@ fn rejects_parameter(body: &Value, parameter: &str) -> bool {
                 .filter_map(Value::as_str)
                 .find(|name| *name != "body")
                 .is_some_and(matches_name)
-        } else if matches!(parameter, "stream" | "response_format") {
+        } else if matches!(parameter, "stream" | "response_format" | "tool_choice") {
             return rejects_option_message(&diagnostic, parameter);
         } else {
             diagnostic.contains(&parameter.replace('_', " "))
         };
         named
             && (parameter == "stream" && diagnostic.contains("must be false")
+                || parameter == "tool_choice" && diagnostic.contains("only allowed")
                 || [
                     "unsupported",
                     "not supported",
@@ -497,7 +510,12 @@ fn rejects_option_message(diagnostic: &str, parameter: &str) -> bool {
         .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || c == '：')
         .filter(|s| !s.is_empty())
         .collect();
-    let (before, after) = if parameter == "response_format" {
+    let (before, after) = if parameter == "tool_choice" {
+        let Some(i) = words.windows(2).position(|w| w == ["tool", "choice"]) else {
+            return false;
+        };
+        (&words[..i], &words[i + 2..])
+    } else if parameter == "response_format" {
         let Some(i) = words.windows(2).position(|w| w == ["response", "format"]) else {
             return false;
         };
@@ -537,6 +555,7 @@ fn rejects_option_message(diagnostic: &str, parameter: &str) -> bool {
         after,
         ["unsupported", ..] | ["not", "supported" | "permitted" | "allowed", ..]
     ) || parameter == "stream" && after.starts_with(&["must", "be", "false"])
+        || parameter == "tool_choice" && after.starts_with(&["only", "allowed"])
 }
 
 fn reported_tokens(usage: &Value) -> Option<u64> {
@@ -814,12 +833,44 @@ mod tests {
             ("other", 500),
         ] {
             let (_, _, bytes) = vision(ModelSpeed::Balanced)
-                .encode(model, None, false, false)
+                .encode(model, None, false, false, false)
                 .unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["max_tokens"], expected);
             assert_eq!(body["model"], model);
         }
+    }
+
+    #[test]
+    fn vision_disables_tool_calls_and_only_retries_an_explicit_rejection() {
+        let p = Provider::new(&config("https://example.test/v1")).unwrap();
+        let live = Arc::new(());
+        let mut usage = vec![];
+        let mut calls = 0;
+        for _ in 0..2 {
+            p.perform(vision(ModelSpeed::Balanced),&Arc::downgrade(&live),&mut usage,|_,_,bytes|{
+                calls+=1;
+                let body:Value=serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["response_format"],json!({"type":"json_object"}));
+                assert!(body.get("tools").is_none());
+                if calls==1 {
+                    assert_eq!(body["tool_choice"],"none");
+                    return Ok((400,json!({"error":{"message":"tool_choice is only allowed when tools are specified"},"usage":{"total_tokens":1}})))
+                }
+                assert!(body.get("tool_choice").is_none());
+                Ok((200,json!({"choices":[{"message":{"content":"{}"}}]})))
+            }).unwrap();
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(usage, [1]);
+        assert!(!rejects_parameter(
+            &json!({"error":"Unsupported image; tool_choice=none"}),
+            "tool_choice"
+        ));
+        assert!(rejects_parameter(
+            &json!({"error":{"param":"tool_choice","code":"unsupported_parameter"}}),
+            "tool_choice"
+        ));
     }
 
     #[test]

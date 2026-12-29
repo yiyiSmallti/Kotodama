@@ -83,6 +83,7 @@ class Model(ThreadingHTTPServer):
         check("Authorization" not in headers, "Unexpected credentials on local HTTP")
         body = json.loads(raw)
         check(body["model"] == "smoke-vision" and not body["stream"], "Wrong model or stream")
+        check(body.get("tool_choice") == "none" and "tools" not in body, "Unexpected tool capability")
         check(body.get("response_format") == {"type": "json_object"}, "Missing structured response format")
         speed = body["max_tokens"], body["reasoning_effort"]
         expected = (512, "low") if fast else (2048, "high")
@@ -434,7 +435,11 @@ api_model = "smoke-vision"
                         # Reject the entire malformed response before asking
                         # about a new frame. Never replay the typed query.
                         model.request(goal, fast=True, progress=True)(unexpected_field=True)
-                    model.request(goal, fast=True, progress=True)(intent=intent, action=expected)
+                    if expected == enter:
+                        model.request(goal, fast=True, progress=True)(text="提交搜索词", intent=intent, action=expected)
+                        client.expect("model_text", final=False, text="提交搜索词")
+                    else:
+                        model.request(goal, fast=True, progress=True)(intent=intent, action=expected)
                     step = client.expect("action", action=expected)
                     check(step["action_id"].startswith("direct-check-"), "Unprotected search action")
                     client.expect("action_result", action_id=step["action_id"], status="done")

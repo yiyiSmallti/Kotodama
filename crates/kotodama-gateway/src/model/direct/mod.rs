@@ -1453,7 +1453,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
             }
         }
         if context::private(&reply.text)
-            || crate::safety::review_goal(&reply.text.to_ascii_lowercase())
+            || self.search != apps::search::Search::Typed
+                && crate::safety::review_goal(&reply.text.to_ascii_lowercase())
         {
             self.search = Default::default();
         }

@@ -257,7 +257,7 @@ def mock(jpeg):
 def check_request(raw, jpeg, step):
     """Never edit the gateway prompt or attach fixture state to an upstream request."""
     body = json.loads(raw)
-    fields = {"model", "messages", "max_tokens", "stream", "response_format"}
+    fields = {"model", "messages", "max_tokens", "stream", "response_format", "tool_choice"}
     # Balanced can request less reasoning for navigation. GLM still gets
     # the full balanced output budget, including its reasoning tokens.
     if "reasoning_effort" in body:
@@ -266,7 +266,7 @@ def check_request(raw, jpeg, step):
         fields.add("reasoning_effort")
     require(set(body) == fields
             and body["model"] == MODEL and body["stream"] is False
-            and body["response_format"] == {"type": "json_object"}
+            and body["tool_choice"] == "none" and body["response_format"] == {"type": "json_object"}
             and 0 < body["max_tokens"] <= 4096, "unexpected model or request options")
     system, user = body["messages"]
     require(set(system) == {"role", "content"} and system["role"] == "system"
@@ -536,7 +536,7 @@ def offline(run):
         url = "data:image/jpeg;base64," + base64.b64encode(run.jpeg).decode("ascii")
         parts = [{"type": "text", "text": dump(task)}, {"type": "image_url", "image_url": {"url": url}}]
         messages = [{"role": "system", "content": ""}, {"role": "user", "content": parts}]
-        raw = dump(dict(model=MODEL, stream=False, response_format={"type": "json_object"},
+        raw = dump(dict(model=MODEL, stream=False, tool_choice="none", response_format={"type": "json_object"},
                         max_tokens=4096, messages=messages)).encode()
         data = run.request(raw)
         reply = json.loads(json.loads(data)["choices"][0]["message"]["content"])
