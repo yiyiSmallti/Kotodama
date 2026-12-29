@@ -12,6 +12,120 @@ const W: u32 = 1440;
 const H: u32 = 292;
 const SCALE: f32 = 2.0;
 
+fn composite(frame: &mut Bitmap, b: &Bitmap, [x, y]: [i32; 2]) {
+    assert!(x >= 0 && y >= 0 && x as u32 + b.w <= frame.w && y as u32 + b.h <= frame.h);
+    for (i, pixel) in b.px.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[3] != 0 {
+            frame.over(
+                x as u32 + i as u32 % b.w,
+                y as u32 + i as u32 / b.w,
+                pixel,
+                1.0,
+            );
+        }
+    }
+}
+
+#[test]
+fn render_step_sequence() {
+    use kotodama_proto::ActionStatus;
+    const WIDTH: u32 = 960;
+    const ROW: u32 = 164;
+    let mut scene = Scene::with_density(Look::default(), SCALE);
+    let world = World {
+        size: [WIDTH as f32 / SCALE, ROW as f32 / SCALE],
+        top: 19.0,
+        mic: 0.0,
+        voice: 0.0,
+        sounding: false,
+    };
+    let mut letters = Letters::new(SCALE);
+    let mut film = RawFrame::solid(WIDTH, ROW * 3, [237, 241, 247]);
+    let (mut layer, mut words, mut frame) =
+        (Bitmap::default(), Bitmap::default(), Bitmap::default());
+    let mut now = 0.0;
+    scene.tell(Msg::Sent);
+    scene.tell(Msg::Working(true));
+    scene.tell(Msg::Step {
+        id: "1".into(),
+        label: "点击",
+        rehearsal: false,
+    });
+    scene.tell(Msg::At([42.0, 37.0]));
+    scene.tell(Msg::Press([42.0, 37.0]));
+    for (row, ticks) in [30, 490, 60].into_iter().enumerate() {
+        if row == 1 {
+            scene.tell(Msg::StepResult {
+                id: "1".into(),
+                status: ActionStatus::Done,
+            });
+            scene.tell(Msg::Working(false));
+        } else if row == 2 {
+            scene.tell(Msg::Working(true));
+            scene.tell(Msg::Step {
+                id: "2".into(),
+                label: "⌘ 空格",
+                rehearsal: false,
+            });
+            scene.tell(Msg::StepResult {
+                id: "2".into(),
+                status: ActionStatus::Stale,
+            });
+            scene.tell(Msg::Working(false));
+        }
+        let mut tick = || {
+            now += 1.0 / 60.0;
+            scene.step(now, &world, &mut |b, w| letters.lay(b, w))
+        };
+        for _ in 1..ticks {
+            tick();
+        }
+        let pic = tick().picture;
+        assert!(pic.isle.stop.is_some());
+        assert_eq!(pic.mark.is_some(), row == 0);
+        frame.clear(WIDTH, ROW);
+        frame.px.as_chunks_mut::<4>().0.fill(if row == 1 {
+            [49, 37, 29, 255]
+        } else {
+            [247, 241, 237, 255]
+        });
+        letters.paint(&mut words, None);
+        paint::isle(
+            &mut layer,
+            SCALE,
+            [0, 0],
+            [WIDTH, ROW],
+            &pic.isle,
+            (&words, scene.page_pixels(&world)),
+            &letters.stop_label,
+        );
+        composite(&mut frame, &layer, [0, 0]);
+        if let Some(mark) = pic.mark {
+            paint::mark(&mut layer, SCALE, &mark);
+            composite(
+                &mut frame,
+                &layer,
+                mark.at.map(|v| (v * SCALE) as i32 - layer.w as i32 / 2),
+            );
+        }
+        let tip = pic.tip.unwrap();
+        let [x, y] = tip.at.map(|v| (v * SCALE) as i32);
+        let [dx, dy] = paint::tip(&mut layer, SCALE, &tip);
+        composite(&mut frame, &layer, [x - dx, y - dy]);
+        for (dst, &[b, g, r, a]) in film.rgba[row * (WIDTH * ROW * 4) as usize..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(frame.px.as_chunks::<4>().0)
+        {
+            *dst = [r, g, b, a];
+        }
+    }
+    if let Some(path) = std::env::var_os("KOTODAMA_STEP_PREVIEW") {
+        std::fs::write(path, encode_jpeg(&film.to_rgb_scaled(film.size()), 97)).unwrap();
+    }
+}
+
 /// Real font layout and paint, without opening a window or reading the screen.
 #[test]
 fn render_stop_sequence() {
@@ -240,25 +354,12 @@ fn render_fixture() {
         for pixel in frame.px.as_chunks_mut::<4>().0 {
             *pixel = bg;
         }
-        let mut composite = |b: &Bitmap, [x, y]: [i32; 2]| {
-            assert!(x >= 0 && y >= 0 && x as u32 + b.w <= W && y as u32 + b.h <= H);
-            for (i, pixel) in b.px.as_chunks::<4>().0.iter().enumerate() {
-                if pixel[3] != 0 {
-                    frame.over(
-                        x as u32 + i as u32 % b.w,
-                        y as u32 + i as u32 / b.w,
-                        pixel,
-                        1.0,
-                    );
-                }
-            }
-        };
         let origin = scene
             .annotations
             .paint(&mut sheet, &mut letters, [W, H], SCALE);
         assert_eq!(origin.is_some(), row != 2);
         if let Some(at) = origin {
-            composite(&sheet, at);
+            composite(&mut frame, &sheet, at);
         }
         assert!(letters.paint(&mut words, None));
         let at = scene.page_pixels(&world);
@@ -271,7 +372,7 @@ fn render_fixture() {
             (&words, at),
             &letters.stop_label,
         );
-        composite(&sheet, [0, 0]);
+        composite(&mut frame, &sheet, [0, 0]);
         let from = (row * W * H * 4) as usize;
         for (dst, &[b, g, r, a]) in film.rgba[from..]
             .as_chunks_mut::<4>()

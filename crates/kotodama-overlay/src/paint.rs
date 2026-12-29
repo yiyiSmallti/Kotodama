@@ -23,11 +23,11 @@ const ARROW: [[[f32; 2]; 4]; 4] = [
 /// Its white rim reaches this far to both sides of the outline.
 const RIM: f32 = 0.75;
 /// The pointer's sheet, and where in it the arrow points.
-pub const TIP: [f32; 2] = [27.0, 28.0];
-pub const HOT: [f32; 2] = [7.0, 6.0];
+pub const TIP: [f32; 2] = [38.0, 40.0];
+pub const HOT: [f32; 2] = [9.0, 9.0];
 
 /// Thickness of a ring.
-const THICK: f32 = 1.5;
+const THICK: f32 = 2.5;
 /// Largest ring, with room around it.
 pub const MARK: f32 = 46.0;
 
@@ -157,14 +157,14 @@ pub fn tip(out: &mut Bitmap, density: f32, t: &Tip) -> [i32; 2] {
     let [w, h] = TIP.map(|v| (v * density).ceil() as u32);
     let hot = HOT.map(|v| (v * density).round());
     out.clear(w, h);
-    let k = density * t.size;
+    let k = density * t.size * 1.4;
     let arrow = outline();
     for y in 0..h {
         for x in 0..w {
             let p = [x as f32 + 0.5, y as f32 + 0.5];
             let at = |down: f32| [(p[0] - hot[0]) / k, (p[1] - hot[1]) / k - down];
             let under = shade((outside(&arrow, at(1.0)) - RIM) / 1.5);
-            out.lay(x, y, [0, 6, 16], 0.3 * under * t.shown);
+            out.lay(x, y, [0, 6, 16], 0.65 * under * t.shown);
             let d = outside(&arrow, at(0.0));
             out.lay(x, y, IT, cover(d * k) * t.shown);
             out.lay(x, y, WHITE, cover((d.abs() - RIM) * k) * t.shown);
@@ -182,6 +182,8 @@ pub fn mark(out: &mut Bitmap, density: f32, m: &Mark) {
         for x in 0..side {
             let far = apart([x as f32 + 0.5, y as f32 + 0.5], mid);
             let d = (far - (m.r - THICK / 2.0) * density).abs() - THICK / 2.0 * density;
+            // A dark keyline keeps the warm ripple legible on white pages.
+            out.lay(x, y, INK, cover(d - density) * 0.65 * m.shown);
             out.lay(x, y, m.color, cover(d) * m.shown);
         }
     }
@@ -387,7 +389,7 @@ mod tests {
             let see =
                 |x: f32, y: f32| at(&b, hot[0] as f32 + x * density, hot[1] as f32 + y * density);
             assert_eq!(see(5.0, 6.0), [153, 203, 255, 255]);
-            assert_eq!(see(5.5, 12.0), [153, 203, 255, 255]);
+            assert_eq!(see(8.0, 16.0), [153, 203, 255, 255]);
             assert!(see(0.5, 0.5)[3] > 200, "it begins where it points");
             assert_eq!(see(-4.0, 18.0)[3], 0);
             // It fits its sheet with everything it throws.

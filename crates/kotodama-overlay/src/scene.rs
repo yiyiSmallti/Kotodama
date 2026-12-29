@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use kotodama_proto::{collaboration::caption_contrast, Annotation};
+use kotodama_proto::{collaboration::caption_contrast, ActionStatus, Annotation};
 
 use crate::annotations::Annotations;
 use crate::border::{Edge, Voices};
@@ -42,9 +42,12 @@ const SETTLE: f64 = 0.5;
 /// The model's pointer stays this long after it moved last.
 const STAYS: f64 = 4.0;
 /// Seconds the ripple of a click lasts.
-const RIPPLE: f32 = 0.45;
-/// The model answers sooner than this, or not at all.
+const RIPPLE: f32 = 0.85;
+/// A sound alone might never lead to a request.
 const PATIENCE: f64 = 20.0;
+// Leave Stop available across a slow direct response. Also bound the
+// fallback for older peers that never send a turn boundary.
+const STEP_TIMEOUT: f64 = 100.0;
 
 /// Something the person has to allow first.
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +93,17 @@ pub enum Msg {
     Sent,
     /// The model began to use mouse and keyboard, or has nothing left to do.
     Working(bool),
+    /// Only the executor starts steps. A provisional or queued action is
+    /// not necessarily the one under the pointer.
+    Step {
+        id: String,
+        label: &'static str,
+        rehearsal: bool,
+    },
+    StepResult {
+        id: String,
+        status: ActionStatus,
+    },
     /// The model's own pointer is here now, if it has one;
     At([f32; 2]),
     /// it pressed a mouse button here,
@@ -343,6 +357,34 @@ struct Rim {
     level: [f32; 2],
 }
 
+struct Step {
+    id: String,
+    label: &'static str,
+    rehearsal: bool,
+    number: u32,
+    result: Option<ActionStatus>,
+    since: f64,
+}
+
+impl Step {
+    fn caption(&self, now: f64) -> String {
+        let prefix = if self.rehearsal { "演练 · " } else { "" };
+        let mut line = format!("{prefix}第 {} 步 · {}", self.number, self.label);
+        let elapsed = (now - self.since) as u32;
+        match self.result {
+            Some(ActionStatus::Stale) => line.push_str(" · 画面已变，已跳过"),
+            Some(ActionStatus::Failed) => line.push_str(" · 失败"),
+            Some(ActionStatus::Cancelled) => line.push_str(" · 已取消"),
+            Some(ActionStatus::Blocked) => line.push_str(" · 已拦截"),
+            Some(ActionStatus::Done) if elapsed >= 2 => {
+                line.push_str(&format!(" · 等待模型 {elapsed} 秒"));
+            }
+            _ => {}
+        }
+        line
+    }
+}
+
 /// What goes on at this moment.
 struct Now {
     /// How loud the person and the model are.
@@ -375,6 +417,7 @@ pub struct Scene {
     hearing: bool,
     working: bool,
     worked: f64,
+    step: Option<Step>,
     stop_button: Option<Rect>,
     mic_button: Option<Rect>,
     /// Local microphone feedback only fills an otherwise idle island.
@@ -398,8 +441,9 @@ pub struct Scene {
     /// The person talks, and when their voice was last heard.
     talks: bool,
     heard: f64,
-    /// Since when an answer is due.
-    told: Option<f64>,
+    /// Start time and timeout. A submitted request can take longer than a
+    /// gap in microphone activity.
+    told: Option<(f64, f64)>,
     voices: Voices,
     rim: Rim,
     ring: f32,
@@ -442,6 +486,7 @@ impl Scene {
             hearing: false,
             working: false,
             worked: f64::MIN,
+            step: None,
             stop_button: None,
             mic_button: None,
             mic_hint_until: f64::MIN,
@@ -527,7 +572,7 @@ impl Scene {
                     if on {
                         self.annotations.reset_dismissals();
                     } else {
-                        self.told = Some(now);
+                        self.told = Some((now, PATIENCE));
                     }
                     self.hearing = on;
                     self.words.hearing(now, on);
@@ -547,7 +592,35 @@ impl Scene {
             }
             Msg::Sent => {
                 self.annotations.reset_dismissals();
-                self.told = Some(now);
+                self.step = None;
+                self.told = Some((now, STEP_TIMEOUT));
+            }
+            Msg::Step {
+                id,
+                label,
+                rehearsal,
+            } => {
+                if self.working && !self.budget_paused {
+                    let number = self.step.as_ref().map_or(1, |s| s.number.saturating_add(1));
+                    self.step = Some(Step {
+                        id,
+                        label,
+                        rehearsal,
+                        number,
+                        result: None,
+                        since: now,
+                    });
+                }
+            }
+            Msg::StepResult { id, status } => {
+                if let Some(s) = self
+                    .step
+                    .as_mut()
+                    .filter(|s| s.id == id && s.result.is_none())
+                {
+                    s.result = Some(status);
+                    s.since = now;
+                }
             }
             Msg::Working(on) => {
                 // The worker drains a cancelled queue asynchronously. A late
@@ -592,6 +665,7 @@ impl Scene {
                     self.told = None;
                     self.working = false;
                     self.worked = f64::MIN;
+                    self.step = None;
                 }
             }
             Msg::Note(text) => {
@@ -636,6 +710,7 @@ impl Scene {
         self.told = None;
         self.working = false;
         self.worked = f64::MIN;
+        self.step = None;
         self.moved = f64::MIN;
         self.questions.clear();
     }
@@ -894,8 +969,14 @@ impl Scene {
         let it = if self.hushed { 0.0 } else { world.voice };
         let replying = sounding && !self.hushed;
         let voice = self.talks || replying;
-        let thinking =
-            self.told.is_some_and(|t| now - t < PATIENCE) && !voice && !asking && !drives;
+        let waiting = self.step.as_ref().is_some_and(|s| {
+            matches!(s.result, Some(ActionStatus::Done | ActionStatus::Stale))
+                && now - s.since < STEP_TIMEOUT
+        });
+        let thinking = (waiting || self.told.is_some_and(|(t, timeout)| now - t < timeout))
+            && !voice
+            && !asking
+            && !drives;
         let status = if asking || self.budget_paused {
             None
         } else if drives {
@@ -989,13 +1070,17 @@ impl Scene {
         n: &Now,
         lay: &mut dyn FnMut(&Body, f32) -> Page,
     ) {
+        let current = self
+            .step
+            .as_ref()
+            .filter(|_| !n.voice && (n.drives || n.thinking));
         let said = self.words.step(now, world.sounding && !self.hushed);
-        let (body, source) = match (self.questions.front(), said, n.status) {
+        let (body, source) = match (self.questions.front(), said, n.status, current) {
             _ if self.budget_paused => (
                 Some(Body::Caption("会话已暂停，请确认用量".into())),
                 Source::Notice,
             ),
-            (Some(q), _, _) => (
+            (Some(q), _, _, _) => (
                 Some(Body::Question {
                     text: q.text.clone(),
                     no: q.no.clone(),
@@ -1003,9 +1088,22 @@ impl Scene {
                 }),
                 Source::Notice,
             ),
-            (None, Some((text, source)), _) => (Some(Body::Caption(text.to_string())), source),
-            (None, None, Some(status)) => (Some(Body::Caption(status.into())), Source::Notice),
-            (None, None, None) if !n.voice => match self.words.reminder(now) {
+            // A replaceable action caption may otherwise survive several
+            // subsequent silent steps. Never cover speech, notes or approvals.
+            (None, None | Some((_, Source::Model)), Some(_), Some(step)) => {
+                (Some(Body::Caption(step.caption(now))), Source::Notice)
+            }
+            (None, Some((text, source)), _, _) => (Some(Body::Caption(text.to_string())), source),
+            (None, None, Some(status), _) => {
+                let label = match self.told {
+                    Some((t, _)) if n.thinking && now - t >= 2.0 => {
+                        format!("等待模型 {} 秒", (now - t) as u32)
+                    }
+                    _ => status.into(),
+                };
+                (Some(Body::Caption(label)), Source::Notice)
+            }
+            (None, None, None, _) if !n.voice => match self.words.reminder(now) {
                 Some(text) => (Some(Body::Caption(text)), Source::Notice),
                 None if now < self.mic_hint_until && self.has_mic => (
                     Some(Body::Caption("没在听，点一下继续".into())),
@@ -1043,7 +1141,10 @@ impl Scene {
     fn track_pointer(&mut self, dt: f32, n: &Now) -> Option<Tip> {
         let hand = &mut self.hand;
         let at = hand.at?;
-        let on = n.drives || n.asking || self.now - self.moved < STAYS;
+        let on = n.drives
+            || n.asking
+            || self.now - self.moved < STAYS
+            || n.thinking && self.step.is_some() && self.moved != f64::MIN;
         hand.shown = toward(hand.shown, on as u8 as f32, if on { 20.0 } else { 7.0 }, dt);
         hand.dip = toward(hand.dip, 0.0, 9.0, dt);
         (hand.shown > 0.0).then_some(Tip {
@@ -1072,9 +1173,9 @@ impl Scene {
         if let Some((at, t)) = self.tap {
             return Some(Mark {
                 at,
-                r: 4.0 + 13.0 * (1.0 - (1.0 - t).powi(3)),
+                r: 6.0 + 15.0 * (1.0 - (1.0 - t).powi(3)),
                 color: IT,
-                shown: (1.0 - t).max(0.0).powf(1.4),
+                shown: 1.0 - t * t,
             });
         }
         let at = self.ring_at.filter(|_| self.ring > 0.0)?;
@@ -2000,7 +2101,7 @@ mod tests {
             [678.5 - (STOP_SPACE + MIC_SPACE) / 2.0, 7.0]
         );
         assert!(p.run(2.5).isle.stop.is_some());
-        assert_eq!(*p.s.body(), caption("思考中"));
+        assert_eq!(*p.s.body(), caption("等待模型 3 秒"));
         p.s.tell(Msg::Done { cut: false });
         let i = p.run(1.0).isle;
         assert!(i.stop.is_none());
@@ -2476,6 +2577,79 @@ mod tests {
         p.s.tell(Msg::Listening(true));
         assert!(!p.s.listening());
         assert_eq!(p.click([720.0, 16.0]), None);
+    }
+
+    #[test]
+    fn submitted_turn_stays_stoppable_and_rehearsals_are_explicit() {
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Sent);
+        assert!(p.run(PATIENCE + 1.0).isle.stop.is_some());
+        p.s.tell(Msg::Working(true));
+        p.s.tell(Msg::Step {
+            id: "one".into(),
+            label: "双击",
+            rehearsal: true,
+        });
+        p.run(0.5);
+        assert_eq!(*p.s.body(), caption("演练 · 第 1 步 · 双击"));
+        p.s.tell(Msg::Done { cut: false });
+        assert!(p.run(0.5).isle.stop.is_none());
+        assert!(p.s.step.is_none());
+    }
+
+    #[test]
+    fn silent_steps_keep_their_pointer_and_stop_between_slow_replies() {
+        let mut p = Play::new(Look::default());
+        p.s.tell(Msg::Mic(false));
+        p.s.tell(Msg::Sent);
+        p.run(4.1);
+        assert_eq!(*p.s.body(), caption("等待模型 4 秒"));
+        p.s.tell(Msg::Working(true));
+        p.s.tell(Msg::Step {
+            id: "one".into(),
+            label: "点击",
+            rehearsal: false,
+        });
+        p.s.tell(Msg::At([744.0, 550.0]));
+        p.s.tell(Msg::Press([744.0, 550.0]));
+        assert!(p.run(0.5).mark.is_some());
+        assert_eq!(*p.s.body(), caption("第 1 步 · 点击"));
+        p.s.tell(Msg::StepResult {
+            id: "one".into(),
+            status: ActionStatus::Done,
+        });
+        p.s.tell(Msg::Working(false));
+        let pic = p.run(8.1);
+        assert_eq!(tip(&pic).at, [744.0, 550.0]);
+        assert!(pic.isle.stop.is_some());
+        assert_eq!(*p.s.body(), caption("第 1 步 · 点击 · 等待模型 8 秒"));
+        p.s.tell(Msg::Working(true));
+        p.s.tell(Msg::Step {
+            id: "two".into(),
+            label: "⌘ 空格",
+            rehearsal: false,
+        });
+        p.s.tell(Msg::StepResult {
+            id: "one".into(),
+            status: ActionStatus::Failed,
+        });
+        p.run(0.5);
+        assert_eq!(*p.s.body(), caption("第 2 步 · ⌘ 空格"));
+        p.s.tell(Msg::StepResult {
+            id: "two".into(),
+            status: ActionStatus::Stale,
+        });
+        p.s.tell(Msg::Working(false));
+        let stop = p.run(5.1).isle.stop.unwrap();
+        assert_eq!(*p.s.body(), caption("第 2 步 · ⌘ 空格 · 画面已变，已跳过"));
+        assert_eq!(p.click(center(stop)), Some(Reply::Stop));
+        p.s.tell(Msg::StepResult {
+            id: "two".into(),
+            status: ActionStatus::Done,
+        });
+        let pic = p.run(1.5);
+        assert!(pic.isle.stop.is_none() && pic.tip.is_none());
+        assert!(p.s.step.is_none());
     }
 
     #[test]

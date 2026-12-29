@@ -2,7 +2,7 @@
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
-use image::{ImageBuffer, Rgb, RgbImage, RgbaImage};
+use image::{ImageBuffer, RgbImage, Rgba};
 use kotodama_proto::Size;
 
 /// A captured RGBA frame, row-major, no padding.
@@ -46,18 +46,35 @@ impl RawFrame {
 
     /// Downscales to `target` (aspect handled by the caller) and drops alpha.
     pub fn to_rgb_scaled(&self, target: Size) -> RgbImage {
-        let src: RgbaImage =
-            ImageBuffer::from_raw(self.width, self.height, self.rgba.clone()).expect("valid frame");
-        let scaled = if target == self.size() {
-            src
-        } else {
-            // Triangle is a good speed/quality trade-off for UI text at 2-3x reduction.
-            imageops::resize(&src, target.width, target.height, FilterType::Triangle)
+        let src = ImageBuffer::<Rgba<u8>, _>::from_raw(self.width, self.height, &self.rgba[..])
+            .expect("valid frame");
+        let mut rgb = RgbImage::new(target.width, target.height);
+        let mut convert = |rgba: &[u8]| {
+            for (d, s) in rgb
+                .as_mut()
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(rgba.as_chunks::<4>().0)
+            {
+                *d = [s[0], s[1], s[2]];
+            }
         };
-        let mut rgb = RgbImage::new(scaled.width(), scaled.height());
-        for (d, s) in rgb.pixels_mut().zip(scaled.pixels()) {
-            *d = Rgb([s[0], s[1], s[2]]);
+        if target == self.size() {
+            convert(&self.rgba);
+            return rgb;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(scaled) = scale_mac(self, target) {
+            convert(&scaled);
+            return rgb;
+        }
+        convert(&imageops::resize(
+            &src,
+            target.width,
+            target.height,
+            FilterType::Triangle,
+        ));
         rgb
     }
 
@@ -75,6 +92,44 @@ impl RawFrame {
         }
         RawFrame::new(w, h, out)
     }
+}
+
+/// Accelerate scales all four channels independently. Keep the original
+/// capture intact for crops and strict pixel comparisons.
+#[cfg(target_os = "macos")]
+fn scale_mac(frame: &RawFrame, target: Size) -> Option<Vec<u8>> {
+    #[repr(C)]
+    struct Buffer {
+        data: *mut u8,
+        height: usize,
+        width: usize,
+        row_bytes: usize,
+    }
+    #[link(name = "Accelerate", kind = "framework")]
+    extern "C" {
+        fn vImageScale_ARGB8888(src: &Buffer, dst: &Buffer, temp: *mut u8, flags: u32) -> isize;
+    }
+    let buffer = |data, size: Size| Buffer {
+        data,
+        height: size.height as usize,
+        width: size.width as usize,
+        row_bytes: size.width as usize * 4,
+    };
+    let src = buffer(frame.rgba.as_ptr().cast_mut(), frame.size());
+    if src.row_bytes.checked_mul(src.height)? != frame.rgba.len()
+        || frame.rgba.is_empty()
+        || target.width == 0
+        || target.height == 0
+    {
+        return None;
+    }
+    let mut pixels = vec![0; (target.width as usize * 4).checked_mul(target.height as usize)?];
+    let dst = buffer(pixels.as_mut_ptr(), target);
+    // SAFETY: both packed RGBA buffers cover height * row_bytes and do not
+    // alias. vImage reads only the source, writes the separate destination
+    // synchronously, and manages its temporary storage when passed null.
+    let error = unsafe { vImageScale_ARGB8888(&src, &dst, std::ptr::null_mut(), 0) };
+    (error == 0).then_some(pixels)
 }
 
 /// Encodes an RGB image as baseline JPEG.
@@ -237,6 +292,35 @@ mod tests {
             "{r:?}"
         );
         assert!(c.fraction > 0.0 && c.fraction < 0.5);
+    }
+
+    #[test]
+    fn scaling_preserves_orientation_channels_and_original_pixels() {
+        let mut f = RawFrame::solid(161, 99, [0, 0, 0]);
+        for (i, p) in f.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p[0] = if i % 161 < 80 { 225 } else { 16 };
+            p[1] = if i / 161 < 50 { 36 } else { 203 };
+            p[2] = 94;
+        }
+        let original = f.rgba.clone();
+        for size in [f.size(), Size::new(98, 55), Size::new(80, 49)] {
+            let rgb = f.to_rgb_scaled(size);
+            assert_eq!(rgb.dimensions(), (size.width, size.height));
+            for (x, y, expected) in [
+                (6, 6, [225, 36, 94]),
+                (size.width - 6, 6, [16, 36, 94]),
+                (6, size.height - 6, [225, 203, 94]),
+                (size.width - 6, size.height - 6, [16, 203, 94]),
+            ] {
+                assert!(rgb
+                    .get_pixel(x, y)
+                    .0
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 1));
+            }
+        }
+        assert_eq!(original, f.rgba);
     }
 
     #[test]

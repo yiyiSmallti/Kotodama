@@ -699,7 +699,7 @@ fn start(cli: Args, events: &Events, token: Option<String>) -> anyhow::Result<()
     };
     let has_input = audio.is_some() || live_mic.is_some();
     let watch = match &stage {
-        Some(s) => s.watch(geometry, own_pointer, has_input),
+        Some(s) => s.watch(geometry, own_pointer, has_input, args.live),
         None => Arc::new(Unwatched),
     };
     let watch: Arc<dyn Watch> = if cli.json {

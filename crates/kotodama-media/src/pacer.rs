@@ -33,6 +33,15 @@ impl FrameScheduler {
         Duration::from_micros(self.min_gap_us)
     }
 
+    /// Poll a resting desktop at most 10 times a second unless the next
+    /// idle keyframe is due sooner. Do not speed up a slower preset.
+    pub fn resting_interval(&self, now_us: u64) -> Duration {
+        let left = self.last_sent_us.map_or(0, |last| {
+            self.idle_gap_us.saturating_sub(now_us.saturating_sub(last))
+        });
+        Duration::from_micros(left.min(100_000).max(self.min_gap_us))
+    }
+
     /// Returns true if the frame captured at `now_us` should be sent.
     /// `changed` says whether the change detector saw any difference.
     pub fn should_send(&mut self, now_us: u64, changed: bool, force: bool) -> bool {
@@ -140,6 +149,20 @@ impl<T> LatestSlot<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resting_poll_respects_the_next_keyframe_and_the_configured_limit() {
+        let mut s = FrameScheduler::new(30.0, 2.0);
+        assert!(s.should_send(0, true, false));
+        assert_eq!(s.resting_interval(100_000), Duration::from_millis(100));
+        assert_eq!(s.resting_interval(450_000), Duration::from_millis(50));
+        assert_eq!(s.resting_interval(480_000), s.poll_interval());
+        for (fps, idle) in [(4., 1.), (8., 2.), (30., 30.)] {
+            let mut s = FrameScheduler::new(fps, idle);
+            assert!(s.should_send(0, true, false));
+            assert_eq!(s.resting_interval(0), s.poll_interval());
+        }
+    }
 
     #[test]
     fn scheduler_rates() {

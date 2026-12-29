@@ -361,6 +361,10 @@ impl Page {
         };
         match self {
             Self::Talk => {
+                let latest = s
+                    .conversation
+                    .iter()
+                    .rposition(|l| l.speaker == Speaker::User);
                 for (i, line) in s.conversation.iter().enumerate() {
                     add(
                         line.speaker == Speaker::User,
@@ -370,6 +374,26 @@ impl Page {
                             && line.speaker == Speaker::Model
                             && !line.text.trim().is_empty(),
                     );
+                    if Some(i) == latest && line.is_final && s.turn_actions > 0 {
+                        let shown = s.turn_actions.min(4).min(s.actions.len());
+                        let steps = s
+                            .actions
+                            .iter()
+                            .skip(s.actions.len() - shown)
+                            .enumerate()
+                            .map(|(j, a)| {
+                                let n = s.turn_actions - shown + j + 1;
+                                format!("{n}.  {}", step_summary(s, a))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let title = if s.turn_actions > shown {
+                            format!("最近 {shown} 步 · 本轮共 {} 步", s.turn_actions)
+                        } else {
+                            "本轮操作".into()
+                        };
+                        add(false, title, steps, false);
+                    }
                 }
             }
             Self::Actions => {
@@ -393,6 +417,30 @@ impl Page {
         }
         rows
     }
+}
+
+/// Show only a bounded label and the receipt, never arbitrary input,
+/// coordinates, destination names, or executor errors in conversation.
+pub fn step_summary(s: &State, entry: &ActionEntry) -> String {
+    let verb = kotodama_proto::app::step_label(&entry.action);
+    let state = match entry.status {
+        None if s.session_id.is_none() => "结果未知",
+        None if s
+            .confirmations
+            .iter()
+            .any(|q| q.action_id == entry.action_id) =>
+        {
+            "待确认"
+        }
+        None => "等待结果",
+        Some(ActionStatus::Done) if entry.mode == Mode::DryRun => "已演练",
+        Some(ActionStatus::Done) => "已执行",
+        Some(ActionStatus::Failed) => "失败",
+        Some(ActionStatus::Cancelled) => "已取消",
+        Some(ActionStatus::Blocked) => "已拦截",
+        Some(ActionStatus::Stale) => "已跳过",
+    };
+    format!("{verb} · {state}")
 }
 
 pub fn error(message: &str) -> &str {
@@ -524,6 +572,42 @@ pub fn details(tool: &ToolConfirmation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_turns_show_bounded_receipts_without_input_or_errors() {
+        let mut s = State::default();
+        s.conversation.push_back(Line {
+            speaker: Speaker::User,
+            text: "查看网页".into(),
+            is_final: true,
+        });
+        for i in 0..6 {
+            s.actions.push_back(ActionEntry {
+                action_id: i.to_string(),
+                action: Action::TypeText {
+                    text: "private".into(),
+                },
+                mode: Mode::Live,
+                status: Some(if i == 5 {
+                    ActionStatus::Stale
+                } else {
+                    ActionStatus::Done
+                }),
+                error: Some("unsanitized".into()),
+            });
+        }
+        s.turn_actions = 5;
+        let rows = Page::Talk.rows(&s, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].caption, "最近 4 步 · 本轮共 5 步");
+        assert_eq!(
+            rows[1].text,
+            "2.  输入文字 · 已执行\n3.  输入文字 · 已执行\n4.  输入文字 · 已执行\n5.  输入文字 · 已跳过"
+        );
+        assert!(!rows[1].copyable);
+        s.turn_actions = 0;
+        assert_eq!(Page::Talk.rows(&s, None).len(), 1);
+    }
 
     #[test]
     fn closed_history_distinguishes_missing_results_from_live_previews() {

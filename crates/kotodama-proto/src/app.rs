@@ -10,6 +10,48 @@ use crate::{Action, ActionStatus};
 
 pub const VERSION: u32 = 1;
 
+/// Shared by the island and the app’s compact activity summaries. Only display fixed labels, never a
+/// model-provided purpose, literal text, arbitrary key combo or app name.
+pub fn step_label(action: &Action) -> &'static str {
+    use crate::{MouseButton, ScrollDirection};
+    match action {
+        Action::Click {
+            button: MouseButton::Right,
+            ..
+        } => "右键点击",
+        Action::Click {
+            button: MouseButton::Middle,
+            ..
+        } => "中键点击",
+        Action::Click { count: 2, .. } => "双击",
+        Action::Click { count: 3, .. } => "连点三次",
+        Action::Click { .. } => "点击",
+        Action::MouseMove { .. } => "移动指针",
+        Action::MouseDown { .. } => "按下鼠标",
+        Action::MouseUp { .. } => "松开鼠标",
+        Action::Drag { .. } => "拖动",
+        Action::Scroll { direction, .. } => match direction {
+            ScrollDirection::Up => "向上滚动",
+            ScrollDirection::Down => "向下滚动",
+            ScrollDirection::Left => "向左滚动",
+            ScrollDirection::Right => "向右滚动",
+        },
+        Action::TypeText { .. } => "输入文字",
+        Action::Key { combo, .. } => match combo.to_ascii_lowercase().as_str() {
+            "cmd+space" | "command+space" => "⌘ 空格",
+            "cmd+l" | "command+l" => "⌘ L",
+            "ctrl+l" => "Ctrl + L",
+            "enter" | "return" => "回车",
+            "tab" => "Tab",
+            "esc" | "escape" => "Esc",
+            _ => "按键",
+        },
+        Action::HoldKey { .. } => "长按按键",
+        Action::LaunchApp { .. } => "打开应用",
+        Action::Wait { .. } => "等待画面",
+    }
+}
+
 /// References to acknowledged user lines in the same client's existing history.
 /// Never contains screenshots, quoted answers, text to type or permissions.
 /// This is a local lookup aid only. It cannot authorize or replay an action.
@@ -302,6 +344,23 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_labels_show_navigation_but_no_arbitrary_key_or_text() {
+        let key = |s: &str| Action::Key {
+            combo: s.into(),
+            repeat: 1,
+        };
+        assert_eq!(step_label(&key("Cmd+Space")), "⌘ 空格");
+        assert_eq!(step_label(&key("1")), "按键");
+        assert_eq!(step_label(&key("cmd+private")), "按键");
+        assert_eq!(
+            step_label(&Action::TypeText {
+                text: "secret".into()
+            }),
+            "输入文字"
+        );
+    }
 
     #[test]
     fn say_is_one_line() {

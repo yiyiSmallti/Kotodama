@@ -1,7 +1,6 @@
 //! Shared entry points for the record window and explicitly opened popup.
 //! A system-invited popup must never mount these controls or their content.
 use super::*;
-use kotodama_proto::{Action, ActionStatus};
 
 pub(super) fn presets(ui: Ui) -> bool {
     cfg!(target_os = "macos")
@@ -46,42 +45,12 @@ pub(super) fn switch_voice(ui: Ui) -> impl IntoElement {
     )
 }
 
-/// A compact status, never the contents of a keystroke, app name, or an
-/// executor error. The full record is a separate, explicit destination.
+/// The full action record is a separate, explicit destination.
 fn last_step(s: &State) -> Option<String> {
     if s.session_id.is_none() || s.actions.len() <= s.closed_actions() {
         return None;
     }
-    let entry = s.actions.back()?;
-    let verb = match &entry.action {
-        Action::Click { .. } => "点击",
-        Action::MouseMove { .. } => "移动",
-        Action::MouseDown { .. } => "按下",
-        Action::MouseUp { .. } => "松开",
-        Action::Drag { .. } => "拖动",
-        Action::Scroll { .. } => "滚动",
-        Action::TypeText { .. } => "输入",
-        Action::Key { .. } | Action::HoldKey { .. } => "按键",
-        Action::LaunchApp { .. } => "打开应用",
-        Action::Wait { .. } => "等待",
-    };
-    let state = match entry.status {
-        None if s
-            .confirmations
-            .iter()
-            .any(|q| q.action_id == entry.action_id) =>
-        {
-            "待确认"
-        }
-        None => "等待结果",
-        Some(ActionStatus::Done) if entry.mode == Mode::DryRun => "已演练",
-        Some(ActionStatus::Done) => "已执行",
-        Some(ActionStatus::Failed) => "失败",
-        Some(ActionStatus::Cancelled) => "已取消",
-        Some(ActionStatus::Blocked) => "已拦截",
-        Some(ActionStatus::Stale) => "已跳过",
-    };
-    Some(format!("{verb} · {state}"))
+    Some(words::step_summary(s, s.actions.back()?))
 }
 
 pub(super) fn connection(ui: Ui, editor: Editor) -> View {

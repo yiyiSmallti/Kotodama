@@ -270,6 +270,19 @@ impl Session {
                     && !browsing::fixed_coordinates(self.dialogue.latest_request())))
     }
 
+    // Only a cost/latency hint. This does not opt the model into automatic
+    // continuation, proactive input, or a different approval policy.
+    pub(super) fn routine_navigation(&self) -> bool {
+        self.strict_frame
+            && !self.teaching
+            && !self.correcting_reply
+            && self.stale == 0
+            && self.dialogue.navigation_request()
+            && self.dialogue.can_recheck_format()
+            && self.dialogue.checks_progressed()
+            && !browsing::consequential(self.dialogue.latest_request())
+    }
+
     // Only an image actually selected for inference can resolve a receipt.
     // A queued frame, a new timestamp or a model's progress report cannot.
     pub(super) fn observe_continuation(&mut self, image: &VideoFrame) {

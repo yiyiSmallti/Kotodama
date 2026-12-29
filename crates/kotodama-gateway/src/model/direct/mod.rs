@@ -526,13 +526,27 @@ impl Session {
                     self.speed,
                 );
                 if let Request::Vision {
-                    system, previous, ..
+                    system,
+                    previous,
+                    speed,
+                    ..
                 } = &mut request
                 {
                     if let Some(frame) = &self.recall_frame {
                         *previous = Some(frame.clone());
                         dialogue::add_hint(system, recall::prompt());
                         return Some(request);
+                    }
+                    if !self.teaching && !self.dialogue.guidance {
+                        dialogue::add_hint(system, &format!(
+                            "\nOn this screenshot use integer pixels x=0..{}, y=0..{} inclusive. Never use normalized coordinates or native display pixels. Click count 1..3, scroll amount 1..30, key repeat 1..10, wait 1..5000 ms.",
+                            image.width.saturating_sub(1), image.height.saturating_sub(1)
+                        ));
+                        // Keep Balanced's output budget. Only lower the optional
+                        // reasoning effort on ordinary navigation decisions.
+                        if self.speed == ModelSpeed::Balanced && self.routine_navigation() {
+                            *speed = ModelSpeed::Fast;
+                        }
                     }
                     if self.flash && self.dialogue.can_resume() {
                         if let Some(hint) = self.perception.hint(&image) {
@@ -1086,6 +1100,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
         }
         match error {
             dialogue::NULL_INTENT | dialogue::PARTIAL_MARK => true,
+            dialogue::OUTSIDE_CLICK => {
+                self.speed != ModelSpeed::Thorough && self.routine_navigation()
+            }
             dialogue::BAD_REPLY => {
                 // An explicit resume resets the per-turn cap, not the
                 // acknowledged task history. A new task still has none.
@@ -1423,6 +1440,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
                     MISSING_FRAME
                         | STEP_LIMIT
                         | dialogue::BAD_REPLY
+                        | dialogue::INVALID_ACTION
+                        | dialogue::OUTSIDE_CLICK
                         | dialogue::NULL_INTENT
                         | dialogue::PARTIAL_MARK
                 ));
@@ -1432,6 +1451,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 MISSING_FRAME => "未获取到新画面",
                 STEP_LIMIT => "已到单轮操作上限",
                 dialogue::BAD_REPLY => "模型回复不符合单步操作格式，本步未执行",
+                dialogue::INVALID_ACTION => "操作参数无效或位置超出画面，本步未执行",
+                dialogue::OUTSIDE_CLICK => "点击位置超出画面，本步未执行",
                 dialogue::NULL_INTENT => "模型未说明操作意图，本步未执行",
                 dialogue::PARTIAL_MARK => "标注范围不完整，本步未执行",
                 _ => "模型没有返回完整可用的下一步",

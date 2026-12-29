@@ -965,6 +965,114 @@ fn flash_read_only_answers_survive_503_teach_clear_and_resume() {
 }
 
 #[test]
+fn balanced_navigation_keeps_the_answer_budget_and_restores_effort_on_retry() {
+    let mut s = session();
+    s.strict_frame = true;
+    s.dialogue.instructions.clear();
+    let mut out = vec![];
+    s.control(
+        input("打开视频网站 看一下作者的主页 今天发布了什么内容"),
+        &mut out,
+    )
+    .unwrap();
+    s.frame(frame(8));
+    let Some(Request::Vision {
+        system,
+        speed,
+        tokens,
+        ..
+    }) = s.request()
+    else {
+        panic!()
+    };
+    assert_eq!((speed, tokens), (ModelSpeed::Fast, 1024));
+    assert_eq!(s.speed, ModelSpeed::Balanced);
+    assert!(system.contains("x=0..799, y=0..599"));
+    let invalid = r#"{"action":{"type":"click","at":{"x":800,"y":42}},"intent":"navigate"}"#;
+    s.frame(frame(9));
+    s.complete(invalid.into(), &mut out).unwrap();
+    assert!(out.is_empty() && s.request().is_none());
+    s.frame(frame(9));
+    assert!(s.request().is_none());
+    s.frame(frame(10));
+    let Some(Request::Vision { speed, image, .. }) = s.request() else {
+        panic!()
+    };
+    assert_eq!((speed, image.seq), (ModelSpeed::Balanced, 10));
+    assert_eq!(
+        s.complete(invalid.into(), &mut out),
+        Err(dialogue::OUTSIDE_CLICK)
+    );
+    assert!(out.is_empty() && s.next_id == 0);
+    s.fail(dialogue::OUTSIDE_CLICK, &mut out);
+    assert!(s.resumable);
+    assert!(matches!(&out[0], ModelOutput::Error {message} if message.contains("本步未执行")));
+}
+
+#[test]
+fn no_automatic_invalid_action_retry_or_lower_effort_for_other_requests() {
+    for (goal, selected) in [
+        ("打开网站并付款", ModelSpeed::Balanced),
+        ("打开网站并发布视频", ModelSpeed::Balanced),
+        ("打开浏览器并删除记录", ModelSpeed::Balanced),
+        ("请解释画面", ModelSpeed::Balanced),
+        ("打开视频网站", ModelSpeed::Thorough),
+    ] {
+        let mut s = session();
+        s.strict_frame = true;
+        s.dialogue.instructions.clear();
+        s.speed = selected;
+        s.control(input(goal), &mut vec![]).unwrap();
+        s.frame(frame(1));
+        let Some(Request::Vision { speed, .. }) = s.request() else {
+            panic!()
+        };
+        assert_eq!(speed, selected, "{goal}");
+        assert!(!s.can_recheck(dialogue::OUTSIDE_CLICK), "{goal}");
+    }
+}
+
+#[test]
+fn invalid_action_after_shortcut_pauses_and_resumes_without_replaying_it() {
+    let mut s = session();
+    s.strict_frame = true;
+    s.dialogue.instructions.clear();
+    let mut out = vec![];
+    s.control(input("打开浏览器看看今天发布了什么"), &mut out)
+        .unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    s.complete(
+        r#"{"action":{"type":"key","combo":"cmd+space"},"intent":"navigate"}"#.into(),
+        &mut out,
+    )
+    .unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    out.clear();
+    s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+        .unwrap();
+    s.frame(frame(2));
+    prompt(&mut s);
+    let invalid = r#"{"action":{"type":"click","at":{"x":40,"y":799}},"intent":"navigate"}"#;
+    assert_eq!(
+        s.complete(invalid.into(), &mut out),
+        Err(dialogue::OUTSIDE_CLICK)
+    );
+    assert!(out.is_empty());
+    s.fail(dialogue::OUTSIDE_CLICK, &mut out);
+    assert!(s.resumable);
+    out.clear();
+    s.control(input("继续执行"), &mut out).unwrap();
+    assert!(out.is_empty() && s.request().is_none());
+    s.frame(frame(3));
+    let (_, user, _) = prompt(&mut s);
+    assert_eq!(user["milestones"]["key"]["done"], 1);
+    assert_eq!(s.next_id, 1);
+}
+
+#[test]
 fn any_model_rechecks_a_plain_text_first_reply_only_once_on_a_new_frame() {
     for flash in [false, true] {
         for succeeds in [false, true] {

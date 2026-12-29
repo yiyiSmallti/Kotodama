@@ -173,6 +173,9 @@ pub struct State {
     pub(crate) stop_before_resume: bool,
     pub conversation: VecDeque<Line>,
     pub actions: VecDeque<ActionEntry>,
+    /// Dispatched actions since the latest user line, including failed and
+    /// skipped steps. Independent of the bounded history and success tally.
+    pub turn_actions: usize,
     // Prefixes sealed on disconnect. A missing final or receipt in that
     // prefix is permanent, even if the next helper reuses an action ID.
     closed_lines: usize,
@@ -472,6 +475,7 @@ impl State {
     }
 
     fn record_text(&mut self, text: String) {
+        self.turn_actions = 0;
         push(
             &mut self.conversation,
             &mut self.closed_lines,
@@ -536,6 +540,9 @@ impl State {
         {
             *partial = line;
         } else {
+            if speaker == Speaker::User {
+                self.turn_actions = 0;
+            }
             push(&mut self.conversation, &mut self.closed_lines, line);
         }
     }
@@ -768,17 +775,20 @@ impl State {
                 });
             }
             Event::ToolSettled { number } => self.tools.retain(|t| t.number != number),
-            Event::Action { action_id, action } => push(
-                &mut self.actions,
-                &mut self.closed_actions,
-                ActionEntry {
-                    action_id,
-                    action,
-                    mode: self.mode,
-                    status: None,
-                    error: None,
-                },
-            ),
+            Event::Action { action_id, action } => {
+                self.turn_actions = self.turn_actions.saturating_add(1);
+                push(
+                    &mut self.actions,
+                    &mut self.closed_actions,
+                    ActionEntry {
+                        action_id,
+                        action,
+                        mode: self.mode,
+                        status: None,
+                        error: None,
+                    },
+                );
+            }
             Event::ActionResult {
                 action_id,
                 status,
@@ -1244,6 +1254,35 @@ mod tests {
         });
         s.event(Event::TurnDone);
         assert_eq!(s.conversation.back().unwrap().text, "complete");
+    }
+
+    #[test]
+    fn turn_actions_follow_user_lines_without_losing_steps_during_dictation() {
+        let mut s = State::default();
+        let step = || Event::Action {
+            action_id: "a".into(),
+            action: Action::Wait { duration_ms: 20 },
+        };
+        s.said("看看这里".into());
+        s.event(step());
+        s.event(Event::TurnDone);
+        assert_eq!(s.turn_actions, 1);
+        s.said("看看别处".into());
+        assert_eq!(s.turn_actions, 0);
+        s.event(step());
+        s.event(Event::UserText {
+            text: "往下".into(),
+            is_final: false,
+        });
+        assert_eq!(s.turn_actions, 0);
+        s.event(step());
+        s.event(Event::UserText {
+            text: "往下滚".into(),
+            is_final: true,
+        });
+        s.end(None);
+        assert_eq!(s.turn_actions, 1);
+        assert_eq!(s.closed_actions(), 3);
     }
 
     #[test]
