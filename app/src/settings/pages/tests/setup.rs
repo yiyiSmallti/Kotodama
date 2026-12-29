@@ -30,6 +30,41 @@ fn click(core: &mut Core<impl TextEngine>, batch: &MountBatch, name: &str) -> Mo
 }
 
 #[component]
+fn AdvancedSettings() -> impl IntoElement {
+    let ui = fixture();
+    ui.settings.load(ui, false);
+    ui.settings.page.set(Page::Advanced);
+    window(ui)
+}
+
+#[test]
+fn frame_rates_fit_the_minimum_window_and_select_the_displayed_pair() {
+    use nsh_platform_macos::CoreTextEngine;
+    let mut core = Core::new(CoreTextEngine::default(), size(px(640.), px(480.)));
+    core.mount_root(&Root::of::<AdvancedSettings>());
+    let initial = core.commit().unwrap();
+    assert!(shows(&initial, "动态 24 帧/秒 · 静止 2 帧/秒"));
+    let mut right = 188.;
+    let mut row_y = None;
+    for (fps, idle) in [(4, 1), (8, 1), (12, 2), (24, 2), (30, 2), (60, 2)] {
+        let name = format!("画面帧率上限 · {fps} 帧");
+        let button = field_id(&initial, &name);
+        let m = core.measure(button).unwrap();
+        assert_eq!(m.page.y, *row_y.get_or_insert(m.page.y));
+        assert!(m.page.x.0 >= right && m.frame.size.width.0 >= 48.);
+        right = m.page.x.0 + m.frame.size.width.0;
+        assert!(right <= 620. && m.page.y.0 + m.frame.size.height.0 <= 422.);
+        let changed = click(&mut core, &initial, &name);
+        assert!(shows(
+            &changed,
+            &format!("动态 {fps} 帧/秒 · 静止 {idle} 帧/秒")
+        ));
+        assert!(changed.items.iter().any(|item| matches!(item,
+            MountItem::ViewProps { id, props } if *id == button && props.accessibility.state.selected)));
+    }
+}
+
+#[component]
 fn CompactModel() -> impl IntoElement {
     let ui = fixture();
     ui.settings.load(ui, false);

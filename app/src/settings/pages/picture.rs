@@ -3,7 +3,14 @@
 use super::*;
 
 const DETAILS: [(&str, u32, u8); 3] = [("省流", 960, 58), ("均衡", 1280, 70), ("清晰", 1600, 88)];
-const RATES: [(&str, f32, f32); 3] = [("4 帧", 4., 1.), ("8 帧", 8., 1.), ("12 帧", 12., 2.)];
+const RATES: [(&str, f32, f32); 6] = [
+    ("4 帧", 4., 1.),
+    ("8 帧", 8., 1.),
+    ("12 帧", 12., 2.),
+    ("24 帧", 24., 2.),
+    ("30 帧", 30., 2.),
+    ("60 帧", 60., 2.),
+];
 
 pub(super) fn controls(d: Signal<Draft>) -> View {
     let mut details = trough();
@@ -25,6 +32,9 @@ pub(super) fn controls(d: Signal<Draft>) -> View {
                 move || d.with(|s| (s.fps, s.idle_fps) == (active, idle)),
                 move || d.update(|s| (s.fps, s.idle_fps) = (active, idle)),
             )
+            .flex_1()
+            .min_w_0()
+            .px(px(4.))
             .accessibility_label(format!("画面帧率上限 · {title}")),
         );
     }
@@ -54,29 +64,61 @@ pub(super) fn controls(d: Signal<Draft>) -> View {
             format!("{name} {} 帧/秒 · 静止 {} 帧/秒", s.fps, s.idle_fps)
         })
     };
-    let section = |title, summary: Text, choices| {
-        row()
-            .child(
-                view()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(label(title))
-                    .child(summary),
-            )
-            .child(choices)
-    };
     group()
         .child(heading("画面传输"))
-        .child(section("清晰度", hint(detail), details))
+        .child(
+            row()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(label("清晰度"))
+                        .child(hint(detail)),
+                )
+                .child(details),
+        )
         .child(rule())
-        .child(section("帧率上限", hint(rate), rates))
-        .child(hint("清晰度越高，文字越容易辨认。帧率越高，画面更新越快，也会增加带宽和处理开销。保存后下次会话生效。"))
+        .child(
+            view()
+                .gap_2()
+                .child(
+                    row()
+                        .child(label("帧率上限").flex_shrink_0())
+                        .child(hint(rate).flex_1().min_w_0().text_right()),
+                )
+                .child(rates),
+        )
+        .child(hint(
+            "高画质更容易看清小字。高帧率会增加带宽和处理开销。\n实际帧率取决于画质和设备性能。保存后下次会话生效。",
+        ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_rate_round_trips_without_changing_custom_quality() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kotodama.toml");
+        std::fs::write(
+            &path,
+            "[client]\nfps=8\nidle_fps=1\nmax_edge=1152\njpeg_quality=65\n",
+        )
+        .unwrap();
+        let mut files = Files::load(&path).unwrap();
+        assert_eq!((files.draft().fps, files.draft().idle_fps), (8., 1.));
+        for (_, fps, idle) in RATES {
+            let mut draft = files.draft();
+            (draft.fps, draft.idle_fps) = (fps, idle);
+            files.save(&draft).unwrap();
+            files = Files::load(&path).unwrap();
+            let saved = files.draft();
+            assert_eq!((saved.fps, saved.idle_fps), (fps, idle));
+            assert_eq!((saved.max_edge, saved.jpeg_quality), (1152, 65));
+        }
+    }
 
     #[test]
     fn conflicting_reload_preserves_each_selected_pair_and_refreshes_the_other() {
