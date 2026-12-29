@@ -307,8 +307,8 @@ struct Session {
     next_id: u64,
     continuing: bool,
     interruption: Interruption,
-    // A failed read or planning step never schedules a retry. Resume is
-    // explicit and separate from both budget approval and an ordinary Stop.
+    // Once a task pauses, resuming it is explicit and separate from
+    // both budget approval and an ordinary Stop.
     resumable: bool,
     flash: bool,
     strict_frame: bool,
@@ -541,9 +541,6 @@ impl Session {
                     }
                     if self.spoken && self.dialogue.can_resume() {
                         dialogue::add_hint(system, "\nThe Mac will read your final text aloud locally. For a spoken answer, give a concise, natural reply in the text field in the user's language (ideally under 45 Chinese characters or 25 words, unless more detail was requested). Never recite coordinates, repeat the question or discuss voice capabilities. Keep the requested annotations, JSON format and safety rules. Do not read private data or proposed actions aloud.");
-                    }
-                    if self.flash {
-                        dialogue::add_hint(system, "\nEven for 'only the code or receipt', return one JSON object. Put the answer in \"text\" as a JSON string, never bare text or a number. Keep all review and verification requirements.");
                     }
                     if self.list_task() {
                         dialogue::add_hint(system, "\nFor this selection task use precise intent names when applicable: select_item for one selection, next_page for paging forward, open_review for the review screen, save_draft only for explicitly requested local drafts. Never classify a submission, upload, or other commitment as navigation or a draft.");
@@ -1078,27 +1075,29 @@ Read only the current visible count. Return just {"text":"the count and its unit
     }
 
     fn can_recheck(&self, error: &str) -> bool {
-        self.flash
-            && !self.correcting_reply
-            && self.steps < self.step_limit()
-            && self.dialogue.can_resume()
-            && match error {
-                dialogue::NULL_INTENT | dialogue::PARTIAL_MARK => true,
-                dialogue::BAD_REPLY => {
-                    // An explicit resume resets the per-turn cap, not the
-                    // acknowledged task history. A new task still has none.
-                    (self.dialogue.only_completed_clicks() && (self.steps > 0 || self.list_task())
-                        || self.steps == 0
-                            && self.dialogue.is_new_navigation()
-                            && self.strict_frame
-                            && self.dialogue.platform.eq_ignore_ascii_case("macos")
-                            && self.speed != ModelSpeed::Thorough)
-                        && self.stale == 0
-                        && !self.teaching
-                        && !self.dialogue.guidance
-                }
-                _ => false,
+        if self.correcting_reply
+            || self.steps >= self.step_limit()
+            || self.stale != 0
+            || self.teaching
+            || self.recall_frame.is_some()
+            || !self.dialogue.can_recheck_format()
+        {
+            return false;
+        }
+        match error {
+            dialogue::NULL_INTENT | dialogue::PARTIAL_MARK => true,
+            dialogue::BAD_REPLY => {
+                // An explicit resume resets the per-turn cap, not the
+                // acknowledged task history. A new task still has none.
+                self.dialogue.only_completed_clicks() && (self.steps > 0 || self.list_task())
+                    || self.steps == 0
+                        && self.strict_frame
+                        && self.speed != ModelSpeed::Thorough
+                        && self.dialogue.platform.eq_ignore_ascii_case("macos")
+                        && self.dialogue.is_new_navigation()
             }
+            _ => false,
+        }
     }
 
     fn transcript(
@@ -1156,6 +1155,11 @@ Read only the current visible count. Return just {"text":"the count and its unit
     // Discard the entire proposal and anything queued before this
     // decision. Re-observe once, with no candidates or copied labels.
     fn reobserve_proposal(&mut self) {
+        // An invalid intervening frame can clear latest. Still exclude the
+        // source of the discarded proposal, including at sequence wrap.
+        if let Phase::Thinking(seq) = self.phase {
+            self.require_frame(seq.wrapping_add(1));
+        }
         self.correcting_reply = true;
         self.pending_checks = None;
         self.route = Default::default();
@@ -1230,8 +1234,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 return Ok(None);
             }
         }
-        self.correcting_reply = false;
         self.present(frame, reply, out)?;
+        self.correcting_reply = false;
         Ok(None)
     }
 
@@ -1358,7 +1362,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if let Some(action) = reply.action {
             self.steps += 1;
             self.next_id += 1;
-            let action_id = if strict || self.strict_continuation_step() {
+            // A replacement must still refer to the newly observed screen
+            // when dispatched, even if it spent time awaiting approval.
+            let action_id = if strict
+                || (self.strict_frame && self.correcting_reply)
+                || self.strict_continuation_step()
+            {
                 format!("{DIRECT_CHECK_PREFIX}{}", self.next_id)
             } else {
                 format!("direct-{}", self.next_id)
@@ -1422,6 +1431,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
             let cause = match message {
                 MISSING_FRAME => "未获取到新画面",
                 STEP_LIMIT => "已到单轮操作上限",
+                dialogue::BAD_REPLY => "模型回复不符合单步操作格式，本步未执行",
+                dialogue::NULL_INTENT => "模型未说明操作意图，本步未执行",
+                dialogue::PARTIAL_MARK => "标注范围不完整，本步未执行",
                 _ => "模型没有返回完整可用的下一步",
             };
             format!(

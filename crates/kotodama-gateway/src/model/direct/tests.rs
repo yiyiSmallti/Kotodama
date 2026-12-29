@@ -714,10 +714,10 @@ fn flash_discards_the_entire_null_intent_proposal_and_reassesses_only_once() {
 }
 
 #[test]
-fn flash_reassesses_a_one_point_circle_but_does_not_reuse_or_approve_it() {
+fn reassesses_a_one_point_circle_but_does_not_reuse_or_approve_it() {
     let bad = r#"{"text":"discarded","annotations":[{"kind":"circle","points":[{"x":30,"y":60}]}],"action":{"type":"click","at":{"x":30,"y":60}},"intent":"select_option"}"#;
     for (flash, goal, recover) in [
-        (false, "check map", false),
+        (false, "check map", true),
         (true, "输入验证码", false),
         (true, "check map", true),
     ] {
@@ -830,7 +830,7 @@ fn flash_reads_a_bare_ticket_code_without_acting() {
 }
 
 #[test]
-fn flash_format_hint_preserves_review_and_only_applies_to_flash() {
+fn format_hint_preserves_review_for_every_vision_model() {
     for flash in [false, true] {
         let mut s = session();
         s.flash = flash;
@@ -838,7 +838,8 @@ fn flash_format_hint_preserves_review_and_only_applies_to_flash() {
         s.frame(frame(1));
         s.control(input("提交表单后只回答回执"), &mut out).unwrap();
         let (system, _, _) = prompt(&mut s);
-        assert_eq!(system.contains("code or receipt"), flash);
+        assert!(system.contains("code or receipt"));
+        assert!(system.contains("No callable tools"));
         assert!(system.ends_with("Use the staging desktop only"));
         assert!(system.contains("Never bypass review"));
         s.complete(CLICK.into(), &mut out).unwrap();
@@ -961,6 +962,83 @@ fn flash_read_only_answers_survive_503_teach_clear_and_resume() {
             ModelOutput::TurnDone { after_interrupt: Some(2) }
         ] if text == raw));
     }
+}
+
+#[test]
+fn any_model_rechecks_a_plain_text_first_reply_only_once_on_a_new_frame() {
+    for flash in [false, true] {
+        for succeeds in [false, true] {
+            let mut s = session();
+            s.flash = flash;
+            s.strict_frame = true;
+            s.dialogue.instructions.clear();
+            let mut out = vec![];
+            s.control(input("打开视频网站看看直播"), &mut out).unwrap();
+            s.frame(frame(8));
+            assert_eq!(prompt(&mut s).2, 8);
+            s.frame(frame(9));
+            let junk = "The assistant attempted an unavailable tool. discarded";
+            s.complete(junk.into(), &mut out).unwrap();
+            assert!(s.request().is_none() && out.is_empty());
+            assert_eq!((s.steps, s.next_id), (0, 0));
+            s.frame(frame(9));
+            assert!(s.request().is_none());
+            s.frame(frame(10));
+            let (system, user, seq) = prompt(&mut s);
+            assert_eq!(seq, 10);
+            assert!(system.contains("one valid JSON object"));
+            assert!(!system.contains(junk) && !user.to_string().contains(junk));
+            if succeeds {
+                s.complete(CLICK.into(), &mut out).unwrap();
+                assert!(matches!(&out[..], [
+                    ModelOutput::Intent {intent,..},
+                    ModelOutput::Action{frame_seq:Some(10),..}
+                ] if intent=="submit_form"));
+                assert_eq!((s.steps, s.next_id), (1, 1));
+            } else {
+                assert_eq!(s.complete(junk.into(), &mut out), Err(dialogue::BAD_REPLY));
+                assert!(out.is_empty());
+                s.fail(dialogue::BAD_REPLY, &mut out);
+                assert!(s.resumable);
+                assert!(matches!(&out[0],ModelOutput::Error{message}
+                    if message.lines().next().unwrap().contains("单步操作格式") && !message.contains(junk)));
+                s.frame(frame(11));
+                assert!(s.request().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_format_retry_never_reuses_a_lost_frame_or_rechecks_a_sensitive_goal() {
+    let mut s = session();
+    s.strict_frame = true;
+    s.dialogue.instructions.clear();
+    let mut out = vec![];
+    for goal in ["打开支付页面并付款", "打开申请表并提交", "打开验证码页面"]
+    {
+        s.control(input(goal), &mut out).unwrap();
+        for reason in [
+            dialogue::NULL_INTENT,
+            dialogue::PARTIAL_MARK,
+            dialogue::BAD_REPLY,
+        ] {
+            assert!(!s.can_recheck(reason), "{goal} {reason}");
+        }
+        s.stop("stop", &mut out);
+        out.clear();
+    }
+    s.control(input("Open the browser"), &mut out).unwrap();
+    s.frame(frame(u32::MAX));
+    prompt(&mut s);
+    let mut broken = frame(0);
+    broken.jpeg.clear();
+    s.frame(broken);
+    s.complete("not JSON".into(), &mut out).unwrap();
+    s.frame(frame(u32::MAX));
+    assert!(s.request().is_none());
+    s.frame(frame(0));
+    assert_eq!(prompt(&mut s).2, 0);
 }
 
 #[test]
