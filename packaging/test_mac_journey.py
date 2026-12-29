@@ -257,7 +257,14 @@ def mock(jpeg):
 def check_request(raw, jpeg, step):
     """Never edit the gateway prompt or attach fixture state to an upstream request."""
     body = json.loads(raw)
-    require(set(body) == {"model", "messages", "max_tokens", "stream", "response_format"}
+    fields = {"model", "messages", "max_tokens", "stream", "response_format"}
+    # Balanced can request less reasoning for navigation. GLM still gets
+    # the full balanced output budget, including its reasoning tokens.
+    if "reasoning_effort" in body:
+        require(body["reasoning_effort"] == "low" and body.get("max_tokens") == 4096,
+                "unexpected navigation effort or budget")
+        fields.add("reasoning_effort")
+    require(set(body) == fields
             and body["model"] == MODEL and body["stream"] is False
             and body["response_format"] == {"type": "json_object"}
             and 0 < body["max_tokens"] <= 4096, "unexpected model or request options")
