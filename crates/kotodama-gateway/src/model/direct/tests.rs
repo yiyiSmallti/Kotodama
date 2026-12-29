@@ -2766,3 +2766,181 @@ mod cooperation {
         assert!(out.is_empty());
     }
 }
+
+fn mac_with_apps() -> Session {
+    let mut state = session();
+    state.dialogue.instructions.clear();
+    state.app_lookup = true;
+    state.strict_frame = true;
+    state
+}
+
+#[test]
+fn app_launch_waits_for_a_fresh_frame_and_only_the_matching_receipt() {
+    let goal = "Open Pixel Editor and check the sidebar";
+    for spoken in [false, true] {
+        let mut state = mac_with_apps();
+        let mut out = vec![];
+        state.frame(frame(10));
+        if spoken {
+            state.transcript(goal.into(), Some(0.96), &mut out).unwrap();
+            assert!(matches!(
+                out.pop(),
+                Some(ModelOutput::UserTranscript { is_final: true, .. })
+            ));
+        } else {
+            state.typed(goal, Some(10), &mut out).unwrap();
+        }
+        assert!(state.opening.is_some());
+        state.launch_if_ready(&mut out).unwrap();
+        assert!(out.is_empty() && state.request().is_none());
+        state.frame(frame(11));
+        assert!(state.request().is_none());
+        state.launch_if_ready(&mut out).unwrap();
+        state.launch_if_ready(&mut out).unwrap();
+        let [ModelOutput::Intent { .. }, ModelOutput::Action {
+            action_id,
+            action:
+                Action::LaunchApp {
+                    app: kotodama_proto::MacApp::Installed(name),
+                },
+            frame_seq: Some(11),
+            crop: None,
+            ..
+        }] = &out[..]
+        else {
+            panic!("expected one local launch")
+        };
+        assert!(action_id.starts_with(apps::ID));
+        assert_eq!(name, "Pixel Editor");
+        let id = action_id.clone();
+        out.clear();
+        state
+            .result(outcome("other", ActionStatus::Done, Some(12)), &mut out)
+            .unwrap();
+        assert!(state.opening.is_some() && state.request().is_none());
+        state
+            .result(outcome(&id, ActionStatus::Done, Some(14)), &mut out)
+            .unwrap();
+        assert!(state.opening.is_none());
+        state.frame(frame(13));
+        assert!(state.request().is_none());
+        state.frame(frame(14));
+        let (_, task, seq) = prompt(&mut state);
+        assert_eq!(seq, 14);
+        assert_eq!(task["goal"], goal);
+        assert!(task["recent_progress"].to_string().contains("launch_app"));
+    }
+}
+
+#[test]
+fn standalone_app_launch_and_unconfirmed_results_never_retry_with_a_click() {
+    for (goal, status, after, error, notice) in [
+        ("打开日历", ActionStatus::Done, Some(2), None, "已发出"),
+        (
+            "打开日历，然后查看周视图",
+            ActionStatus::Done,
+            Some(1),
+            None,
+            "未能确认",
+        ),
+        (
+            "打开日历，然后查看周视图",
+            ActionStatus::Done,
+            None,
+            None,
+            "未能确认",
+        ),
+        (
+            "打开日历",
+            ActionStatus::Done,
+            Some(2),
+            Some("unknown"),
+            "未能确认",
+        ),
+        (
+            "打开日历",
+            ActionStatus::Failed,
+            None,
+            Some("ambiguous installed application"),
+            "同名",
+        ),
+        (
+            "打开日历",
+            ActionStatus::Failed,
+            None,
+            Some("no matching installed application"),
+            "没有找到",
+        ),
+        ("打开日历", ActionStatus::Stale, None, None, "已变化"),
+    ] {
+        let mut state = mac_with_apps();
+        let mut out = vec![];
+        state.typed(goal, None, &mut out).unwrap();
+        state.frame(frame(1));
+        state.launch_if_ready(&mut out).unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!("missing launch")
+        };
+        out.clear();
+        let mut receipt = outcome(&action_id, status, after);
+        receipt.error = error.map(str::to_owned);
+        state.result(receipt, &mut out).unwrap();
+        state.frame(frame(2));
+        state.launch_if_ready(&mut out).unwrap();
+        assert!(state.opening.is_none() && state.request().is_none());
+        assert!(
+            out.iter().any(
+                |m| matches!(m,ModelOutput::Text{text,is_final:true} if text.contains(notice))
+            ),
+            "{out:?}"
+        );
+        assert!(matches!(out.last(), Some(ModelOutput::TurnDone { .. })));
+    }
+}
+
+#[test]
+fn app_launch_requires_negotiation_and_is_revoked_by_interruption_or_teaching() {
+    let mut out = vec![];
+    for veto in 0..6 {
+        let mut state = mac_with_apps();
+        match veto {
+            0 => state.app_lookup = false,
+            1 => state.strict_frame = false,
+            2 => state.teaching = true,
+            _ => {}
+        }
+        if veto == 3 {
+            state
+                .transcript("打开日历".into(), Some(0.1), &mut out)
+                .unwrap();
+        } else {
+            state.typed("打开日历", None, &mut out).unwrap();
+        }
+        match veto {
+            4 => state.control(interrupt(1, "user_stop"), &mut out).unwrap(),
+            5 => state
+                .control(
+                    ModelInput::Preferences {
+                        teaching: true,
+                        model_speed: ModelSpeed::Balanced,
+                    },
+                    &mut out,
+                )
+                .unwrap(),
+            _ => {}
+        }
+        state.frame(frame(1));
+        state.launch_if_ready(&mut out).unwrap();
+        assert!(state.opening.is_none());
+        assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+    }
+    for app in [
+        json!({"installed":"Terminal"}),
+        json!("default_browser"),
+        json!("safari"),
+    ] {
+        let proposal = json!({"intent":"navigate","action":{"type":"launch_app","app":app}});
+        assert!(Reply::parse(&proposal.to_string(), Size::new(800, 600), false).is_err());
+    }
+}

@@ -16,6 +16,7 @@ import secrets
 import select
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -395,6 +396,25 @@ api_model = "smoke-vision"
             client.say("Find the menu")
             model.request("Find the menu", fast=True)(text="Menu")
             client.done("Menu")
+
+            if sys.platform == "darwin":
+                # The dry-run driver has no real targets. The local first step
+                # must precede any provider decision, even for a multiword name.
+                for goal, app, more in [
+                    ("打开日历", {"installed": "日历"}, False),
+                    ("Open Pixel Editor and check the title", {"installed": "Pixel Editor"}, True),
+                    ("打开图书馆网站，查看开放时间", "default_browser", True),
+                ]:
+                    client.say(goal)
+                    step = client.expect("action", action={"type": "launch_app", "app": app})
+                    check(step["action_id"].startswith("direct-check-open-"), "Missing launch guard")
+                    client.expect("action_result", action_id=step["action_id"], status="done")
+                    if more:
+                        model.request(goal, fast=True, progress=True)(text="Checked")
+                        client.done("Checked")
+                    else:
+                        client.done("已发出打开应用的指令。")
+                        check(model.calls.empty(), "An app-only request called the model")
         gateway.expect("session_ended", session_id=session)
     check(model.calls.empty(), "The gateway retried an already finished turn")
 

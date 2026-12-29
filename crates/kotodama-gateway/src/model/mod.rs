@@ -154,6 +154,7 @@ pub enum BackendConfig {
 /// Per-session options for the direct backend. Bare `open` opts into none.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DirectOptions {
+    pub(crate) app_lookup: bool,
     pub(crate) strict_frame: bool,
     pub(crate) voice_replies: bool,
     pub(crate) speech_prefetch: bool,

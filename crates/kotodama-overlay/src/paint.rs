@@ -111,12 +111,17 @@ fn apart(a: [f32; 2], b: [f32; 2]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-/// How far `p` is from the line between `a` and `b`.
-fn beside(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+/// Squared distance to the segment. Only the nearest segment needs a square root.
+fn distance_squared(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let (e, q) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
     let t = (q[0] * e[0] + q[1] * e[1]) / (e[0] * e[0] + e[1] * e[1]).max(1e-9);
     let t = t.clamp(0.0, 1.0);
-    (q[0] - e[0] * t).hypot(q[1] - e[1] * t)
+    let (x, y) = (q[0] - e[0] * t, q[1] - e[1] * t);
+    x * x + y * y
+}
+
+fn beside(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    distance_squared(p, a, b).sqrt()
 }
 
 /// The outline of the arrow: its corners cut into short straight pieces.
@@ -136,7 +141,7 @@ fn outside(shape: &[[f32; 2]], p: [f32; 2]) -> f32 {
     let (mut d, mut inside) = (f32::MAX, false);
     let mut a = shape[shape.len() - 1];
     for &b in shape {
-        d = d.min(beside(p, a, b));
+        d = d.min(distance_squared(p, a, b));
         if (a[1] > p[1]) != (b[1] > p[1])
             && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
         {
@@ -144,6 +149,7 @@ fn outside(shape: &[[f32; 2]], p: [f32; 2]) -> f32 {
         }
         a = b;
     }
+    let d = d.sqrt();
     if inside {
         -d
     } else {

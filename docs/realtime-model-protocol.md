@@ -20,7 +20,7 @@
 模型端收到 `session_start` 即可接收媒体，无需回复 `welcome`。下文每条 JSON 消息各占一个 WebSocket 文本帧。
 
 客户端协议版本不匹配时，网关返回 `error` 并断开。v1 按扩展分别声明能力，握手成功无法证明对端支持所有扩展。
-`audio_routes`、`strict_frame` 由客户端和网关协商，`voice_replies` 是客户端的请求。`audio_out_epoch` 只出现在网关发给模型的 `session_start` 中。
+`audio_routes`、`strict_frame` 由客户端和网关协商，`app_lookup` 声明客户端支持本机应用查找，`voice_replies` 是客户端的请求。`audio_out_epoch` 只出现在网关发给模型的 `session_start` 中。
 旧版 Python 模型会忽略陌生消息，旧版网关和客户端会记录警告并跳过无法解析的消息。
 旧网关可能把 `/teach` 当作普通输入转发，不能依赖它限制操作。启用预算前应确认客户端支持 `continue_budget`，模型支持 `resume_budget` 才能自动续跑。
 
@@ -481,7 +481,10 @@ Python 模板通过 `Session.on_resume_budget()` 处理续跑，默认实现结�
 
 Mac 客户端可在 `hello` 中声明 `"strict_frame":true`。网关在平台为 `macos`、启用语义安全检查、无常驻指令且使用直连模式时通过 `welcome` 回传 `true`，与模型名称无关。省略字段默认为关闭。网关可对格式重看后的替代动作、同屏勾选、导航、提前动作及长任务中的单个动作标记 `strict_frame: true`。客户端要求有效的 `frame_seq` 且不允许裁剪坐标，执行前复核局部变化，失效时回 `stale`。这项保护独立于大面积变化阈值。各项提前动作和连续执行功能仍须分别满足其启用条件。
 
-`{"type":"launch_app","app":"calculator"}` 仅用于网关向 Mac 客户端下发[提前导航](#mac-提前动作)。`app` 只接受 `text_edit`、`calculator`、`freeform`、`preview`、`notes`、`safari`、`finder`。客户端按固定系统路径打开或激活应用，动作不接受文档、网址、参数、坐标或其他字段。网关拦截外部模型的启动请求，动作 ID 不能授予权限。
+`launch_app` 仅供网关内置直连模式向 Mac 客户端下发。两种用法均要求严格画面检查，均不接受文档、网址、启动参数、路径、坐标或额外字段。外部模型不能提议启动应用，动作 ID 本身不能授予权限。
+
+- 完整指令需要客户端在 `hello` 中声明 `"app_lookup":true`，省略时默认关闭。网关核对本轮键入或最终转写中明确指定的目标，首步可发一次 `{"type":"launch_app","app":{"installed":"Calendar"}}` 或 `{"type":"launch_app","app":"default_browser"}`。客户端按本机应用名称或 Bundle ID 查找唯一匹配，或通过系统的 HTTPS 处理程序确定默认浏览器。真实执行时须核对前台应用包路径。只有收到匹配的成功回执和操作后的新画面，才继续处理剩余请求。
+- [提前导航](#mac-提前动作)仍使用 `{"type":"launch_app","app":"calculator"}` 这类固定系统目标。临时转写只可使用 `text_edit`、`calculator`、`freeform`、`preview`、`notes`、`safari`、`finder`。
 
 ## 5. 安全
 

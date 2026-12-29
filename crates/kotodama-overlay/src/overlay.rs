@@ -148,8 +148,15 @@ impl Handle {
     pub fn make_way(&self, at: [i32; 2]) -> bool {
         let end = Instant::now() + ASIDE;
         let mut way = lock(&self.shared.way);
-        way.reserve(at);
+        // Don't hide the pad under an existing press. Hiding it cancels
+        // the native grab and discards the person's Stop on mouse-up.
+        // Wait for release before reserving, with the same bounded timeout.
+        let mut reserved = false;
         loop {
+            if !reserved && !way.pressed {
+                way.reserve(at);
+                reserved = true;
+            }
             let hit = way.caught.is_some_and(|r| Way::hit(r, at));
             if (!hit && !way.pressed && !way.dismiss) || self.shared.gone.load(Relaxed) {
                 return true;
@@ -312,11 +319,17 @@ impl Overlay {
         loop {
             let tick = Instant::now();
             let now = (tick - start).as_secs_f64();
-            loop {
+            // Bound the work between native input polls even if an input
+            // driver is streaming pointer positions faster than we paint.
+            let mut backlog = true;
+            for _ in 0..128 {
                 match self.rx.try_recv() {
                     Ok(Msg::Quit) | Err(TryRecvError::Disconnected) => return Ok(()),
                     Ok(m) => self.scene.tell(m),
-                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Empty) => {
+                        backlog = false;
+                        break;
+                    }
                 }
             }
             let cursor = self
@@ -406,6 +419,9 @@ impl Overlay {
             // region. Note bounds also have to be laid out before hover.
             self.catch(&shot, &world, cursor.filter(|_| !lost))?;
 
+            if backlog {
+                continue;
+            }
             let nap = if now - moved.max(shone) < 0.5 { 8 } else { 16 };
             self.desk
                 .wait(Duration::from_millis(nap).saturating_sub(tick.elapsed()));
@@ -628,6 +644,33 @@ mod tests {
         assert!(handle.make_way([600, 400]));
         handle.passed();
         assert!(lock(&handle.shared.way).aside());
+    }
+
+    #[test]
+    fn a_held_stop_has_priority_over_a_model_click_even_elsewhere() {
+        let handle = Handle {
+            tx: mpsc::channel().0,
+            shared: Arc::new(Shared::default()),
+            windows: vec![],
+            density: 1.0,
+            start: [0; 2],
+        };
+        let area = [100, 20, 300, 60];
+        {
+            let mut way = lock(&handle.shared.way);
+            way.pressed = true;
+            way.caught = Some(area);
+        }
+        assert!(!handle.make_way([600, 400]));
+        {
+            let mut way = lock(&handle.shared.way);
+            assert!(!way.aside());
+            assert!(way.allows(area, true));
+            way.pressed = false;
+        }
+        assert!(handle.make_way([600, 400]));
+        assert!(lock(&handle.shared.way).allows(area, true));
+        handle.passed();
     }
 
     #[test]

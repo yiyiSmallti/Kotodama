@@ -194,8 +194,11 @@ impl ActionTiming {
     /// Verify the exact job before releasing a virtual hand and again at
     /// the native dispatch boundary, after any driver-side waits.
     #[cfg(all(feature = "native", target_os = "macos"))]
-    pub(crate) fn check_launch(&self, app: MacApp) -> anyhow::Result<()> {
-        anyhow::ensure!(self.authorized_app == Some(app), "unauthorized app launch");
+    pub(crate) fn check_launch(&self, app: &MacApp) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.authorized_app.as_ref() == Some(app),
+            "unauthorized app launch"
+        );
         self.check_user()?;
         self.check_strict_frame()?;
         if self.cancelled() {

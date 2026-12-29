@@ -377,6 +377,9 @@ pub enum ClientMsg {
         /// This client can guard a click against even a small frame change.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         strict_frame: bool,
+        /// The Mac client can resolve an installed app by name for a final request.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        app_lookup: bool,
         /// Optional standing instruction for the whole session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<String>,
@@ -918,6 +921,7 @@ mod tests {
     #[test]
     fn hello_roundtrip() {
         let hello = ClientMsg::Hello {
+            app_lookup: false,
             audio_routes: false,
             voice_replies: false,
             strict_frame: false,

@@ -24,6 +24,7 @@ async fn told(protocol: u32) -> String {
         .unwrap();
     let (mut tx, mut rx) = ws.split();
     let hello = ClientMsg::Hello {
+        app_lookup: false,
         audio_routes: false,
         voice_replies: false,
         strict_frame: false,

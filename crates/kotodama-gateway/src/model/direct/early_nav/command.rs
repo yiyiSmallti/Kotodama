@@ -37,7 +37,7 @@ fn literal<'a>(mut text: &'a str, phrase: &str) -> Option<&'a str> {
     Some(text)
 }
 
-fn take<'a>(text: &'a str, choices: &[&str]) -> Option<&'a str> {
+pub(in crate::model::direct) fn take<'a>(text: &'a str, choices: &[&str]) -> Option<&'a str> {
     choices.iter().find_map(|p| literal(text, p))
 }
 
@@ -49,7 +49,7 @@ fn pause(text: &str) -> &str {
     text.strip_prefix(['，', ',']).unwrap_or(text).trim_start()
 }
 
-fn request(text: &str) -> &str {
+pub(in crate::model::direct) fn request(text: &str) -> &str {
     let text = take(
         text,
         &[
@@ -92,13 +92,13 @@ fn launch(text: &str) -> Option<(Nav, &str)> {
         &["打开", "打開", "启动", "啟動", "open", "launch", "start"],
     )?;
     let rest = optional(rest, &["一下", "the"]);
-    APPS.iter().find_map(|&(app, aliases)| {
+    APPS.iter().find_map(|(app, aliases)| {
         let mut tail = take(rest, aliases)?;
-        if app == Safari {
+        if *app == Safari {
             tail = optional(tail, &["浏览器", "瀏覽器", "browser"]);
         }
         Some((
-            Nav::Launch(app),
+            Nav::Launch(app.clone()),
             optional(tail, &["应用程序", "應用程式", "应用", "應用", "app"]),
         ))
     })

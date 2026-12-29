@@ -1,6 +1,6 @@
 //! One optional Mac navigation proposal per utterance. The session owns
 //! stability, opt-in, freshness and receipts. No transcript supplies a point.
-mod command;
+pub(super) mod command;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -39,7 +39,7 @@ pub(crate) fn reconcile(text: &str, nav: &Nav) -> Follow {
 
 fn fixed(nav: &Nav) -> Option<Action> {
     let combo = match nav {
-        Nav::Launch(app) => return Some(Action::LaunchApp { app: *app }),
+        Nav::Launch(app) => return Some(Action::LaunchApp { app: app.clone() }),
         Nav::NextTab => "super+shift+]",
         Nav::PreviousTab => "super+shift+[",
         Nav::Label(_) => return None,
