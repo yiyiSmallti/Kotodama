@@ -2327,9 +2327,15 @@ async fn on_model(
             {
                 d.verdict = Verdict::Block;
                 d.reason = Some("wait for the user to finish speaking".into());
-            } else if let Some(reason) =
-                st.semantic.as_mut().and_then(|guard| guard.check(&checked))
-            {
+            } else if let Some(reason) = st.semantic.as_mut().and_then(|guard| {
+                guard.check_with_search(
+                    &checked,
+                    st.direct
+                        && st.strict_frame
+                        && st.app_lookup
+                        && action_id.starts_with(crate::model::direct::apps::search::ID),
+                )
+            }) {
                 if d.verdict == Verdict::Allow {
                     d.verdict = Verdict::Confirm;
                     d.reason = Some(reason);
@@ -2368,7 +2374,13 @@ async fn on_model(
                 // The human sees the action in stream pixels, like every other one.
                 Verdict::Confirm => Some((checked, d.reason.unwrap_or_default())),
             };
-            if ask_for.is_some() && st.direct && matches!(action, Action::Click { .. }) {
+            if ask_for.is_some()
+                && st.direct
+                && matches!(
+                    action,
+                    Action::Click { .. } | Action::Key { .. } | Action::TypeText { .. }
+                )
+            {
                 to_model(st, model_in, ModelIn::DirectReview(action_id.clone())).await;
             }
             st.held.push_back(Held {

@@ -317,6 +317,7 @@ struct Session {
     strict_frame: bool,
     app_lookup: bool,
     opening: Option<apps::Command>,
+    search: apps::search::Search,
     correcting_reply: bool,
     voice_replies: bool,
     speech_prefetch: bool,
@@ -393,6 +394,7 @@ impl Session {
             strict_frame: false,
             app_lookup: false,
             opening: None,
+            search: Default::default(),
             correcting_reply: false,
             voice_replies: false,
             speech_prefetch: false,
@@ -508,7 +510,11 @@ impl Session {
             }
             // A local launch must be the first step. Do not race it with
             // vision, but still allow transcription of an interruption.
-            Phase::NeedFrame(_) if self.opening.is_some() => None,
+            Phase::NeedFrame(_)
+                if self.opening.is_some() || self.search == apps::search::Search::Browser =>
+            {
+                None
+            }
             Phase::NeedFrame(_) => {
                 // A standalone drawing uses only the session geometry. No
                 // screenshot needs to be ready or attached to the request.
@@ -652,6 +658,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
     fn user(&mut self, text: &str, source: InputSource, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         self.revision += 1;
         self.opening = None;
+        self.search = Default::default();
         self.reset_continuation();
         self.pending_checks = None;
         let prior = std::mem::take(&mut self.route);
@@ -797,6 +804,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         self.revision += 1;
         self.interrupt = interrupt_id;
         self.opening = None;
+        self.search = Default::default();
         if !matches!(reason, "barge_in" | "new_user_text") || !self.visual_recall {
             self.perception.reset();
         }
@@ -894,6 +902,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 *purpose = None;
                 self.pending_checks = None;
                 self.route = Default::default();
+                self.search = Default::default();
                 self.dialogue.reviewed_click();
                 self.reset_continuation();
             }
@@ -932,6 +941,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                     self.teaching = teaching;
                     if teaching {
                         self.opening = None;
+                        self.search = Default::default();
                     }
                     self.speed = model_speed;
                     self.read_scroll.disarm();
@@ -1027,6 +1037,21 @@ Read only the current visible count. Return just {"text":"the count and its unit
         } else {
             None
         };
+        if !acknowledged {
+            if self.search == apps::search::Search::Focus
+                && matches!(result.status, ActionStatus::Done | ActionStatus::Stale)
+            {
+                self.stop("没有确认浏览器地址栏已聚焦，已停止输入。", out);
+                return Ok(());
+            }
+            self.search = Default::default();
+        } else if opened
+            .as_ref()
+            .is_some_and(|c| c.more && c.app == kotodama_proto::MacApp::DefaultBrowser)
+            && self.dialogue.standalone_request()
+        {
+            self.search = apps::search::Search::begin(self.dialogue.latest_request());
+        }
         let planned = matches!(self.route, sequence::Route::Running(_));
         self.route.receipt(id, &result);
         if planned
@@ -1142,8 +1167,19 @@ Read only the current visible count. Return just {"text":"the count and its unit
             || self.stale != 0
             || self.teaching
             || self.recall_frame.is_some()
-            || !self.dialogue.can_recheck_format()
         {
+            return false;
+        }
+        if self.app_lookup
+            && self.strict_frame
+            && !self.dialogue.guidance
+            && self.speed != ModelSpeed::Thorough
+            && error == dialogue::BAD_REPLY
+            && self.search.retry(self.dialogue.latest_request(), None)
+        {
+            return true;
+        }
+        if !self.dialogue.can_recheck_format() {
             return false;
         }
         match error {
@@ -1304,6 +1340,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 return Ok(None);
             }
         }
+        if self.correcting_reply
+            && self.search != apps::search::Search::Off
+            && !self
+                .search
+                .retry(self.dialogue.latest_request(), reply.action.as_ref())
+        {
+            return Err(dialogue::BAD_REPLY);
+        }
         self.present(frame, reply, out)?;
         self.correcting_reply = false;
         Ok(None)
@@ -1408,6 +1452,11 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 self.perception.reset();
             }
         }
+        if context::private(&reply.text)
+            || crate::safety::review_goal(&reply.text.to_ascii_lowercase())
+        {
+            self.search = Default::default();
+        }
         let after_interrupt = self.interrupt;
         let purpose = (matches!(reply.action, Some(kotodama_proto::Action::Click { .. }))
             && self.dialogue.can_resume()
@@ -1434,9 +1483,15 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.next_id += 1;
             // A replacement must still refer to the newly observed screen
             // when dispatched, even if it spent time awaiting approval.
-            let action_id = if matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
+            let search_return =
+                self.search
+                    .advance(self.dialogue.latest_request(), &action, &intent);
+            let action_id = if search_return {
+                format!("{}{}", apps::search::ID, self.next_id)
+            } else if matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
                 format!("{}{}", apps::ID, self.next_id)
             } else if strict
+                || self.search != apps::search::Search::Off
                 || (self.strict_frame && self.correcting_reply)
                 || self.strict_continuation_step()
             {
@@ -1526,6 +1581,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
 
     fn finish(&mut self, out: &mut Vec<ModelOutput>) {
         self.opening = None;
+        self.search = Default::default();
         let sensitive = !self.dialogue.can_resume();
         if self.recall_frame.is_some() {
             self.dialogue.clear();

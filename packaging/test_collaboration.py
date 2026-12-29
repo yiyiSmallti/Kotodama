@@ -415,6 +415,34 @@ api_model = "smoke-vision"
                     else:
                         client.done("已发出打开应用的指令。")
                         check(model.calls.empty(), "An app-only request called the model")
+
+                # Focus the address bar without a guessed click. Only the
+                # model can propose the actual input on the post-focus frame.
+                # A subsequent form submission still needs review.
+                goal = "Open the browser and search for cloud maps"
+                client.say(goal)
+                step = client.expect("action", action={"type": "launch_app", "app": "default_browser"})
+                client.expect("action_result", action_id=step["action_id"], status="done")
+                query = {"type": "type_text", "text": "cloud maps"}
+                focus = {"type": "key", "combo": "cmd+l", "repeat": 1}
+                enter = {"type": "key", "combo": "return", "repeat": 1}
+                step = client.expect("action", action=focus)
+                check(step["action_id"].startswith("direct-check-"), "Unprotected shortcut")
+                client.expect("action_result", action_id=step["action_id"], status="done")
+                for intent, expected in [("type_query", query), ("submit_search", enter)]:
+                    if expected == enter:
+                        # Reject the entire malformed response before asking
+                        # about a new frame. Never replay the typed query.
+                        model.request(goal, fast=True, progress=True)(unexpected_field=True)
+                    model.request(goal, fast=True, progress=True)(intent=intent, action=expected)
+                    step = client.expect("action", action=expected)
+                    check(step["action_id"].startswith("direct-check-"), "Unprotected search action")
+                    client.expect("action_result", action_id=step["action_id"], status="done")
+                model.request(goal, fast=True, progress=True)(intent="submit_form", action=enter)
+                review = client.expect("confirm", action=enter)
+                client.send("confirm", action_id=review["action_id"], approved=False)
+                client.expect("settled", action_id=review["action_id"])
+                client.expect("turn_done")
         gateway.expect("session_ended", session_id=session)
     check(model.calls.empty(), "The gateway retried an already finished turn")
 

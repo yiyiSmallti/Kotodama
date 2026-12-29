@@ -1,5 +1,6 @@
-//! One local first step for a completed request. Only the user's current
+//! Local navigation for a completed request. Only the user's current
 //! command supplies the name. The model never gets an application catalog.
+pub(crate) mod search;
 use super::early_nav::command::{request, take};
 use super::{at_least, context, ModelOutput, Outcome, Phase, Reply, Session, FRAME_TIMEOUT};
 use kotodama_proto::{ActionResult, ActionStatus, MacApp};
@@ -278,17 +279,19 @@ pub(super) fn problem(result: &ActionResult, acknowledged: bool) -> Option<&'sta
 
 impl Session {
     pub(super) fn launch_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
-        if self.opening.is_none() || !matches!(self.phase, Phase::NeedFrame(_)) {
+        let focus = self.search == search::Search::Browser;
+        if (self.opening.is_none() && !focus) || !matches!(self.phase, Phase::NeedFrame(_)) {
             return Ok(());
         }
         if !self.app_lookup
             || !self.strict_frame
             || self.teaching
             || self.dialogue.guidance
-            || self.steps != 0
+            || self.steps != u32::from(focus)
             || self.speech.speaking()
         {
             self.opening = None;
+            self.search = Default::default();
             return Ok(());
         }
         self.take_latest();
@@ -300,8 +303,15 @@ impl Session {
         {
             return Ok(());
         }
-        let command = self.opening.as_ref().unwrap();
-        self.emit_reply(image.seq, Reply::open_app(command.app.clone()), true, out)
+        // A confirmed browser and an explicit web search can use the
+        // standard location shortcut. Never infer a text field from pixels
+        // or send query text here. The model sees the post-focus frame.
+        let reply = if focus {
+            Reply::focus_location()
+        } else {
+            Reply::open_app(self.opening.as_ref().unwrap().app.clone())
+        };
+        self.emit_reply(image.seq, reply, true, out)
     }
 }
 

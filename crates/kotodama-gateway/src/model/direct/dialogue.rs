@@ -755,6 +755,17 @@ impl Reply {
         }
     }
 
+    pub(super) fn focus_location() -> Self {
+        Self {
+            intent: Some("focus_address_bar".into()),
+            action: Some(Action::Key {
+                combo: "cmd+l".into(),
+                repeat: 1,
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn checkbox(at: kotodama_proto::Point, text: String) -> Self {
         Self {
             text,
