@@ -1039,6 +1039,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
             return self.route_pause(out).map(|_| ());
         }
         self.dialogue.action_result(Some(result.status));
+        self.dialogue
+            .navigation_receipt(opened.is_some(), acknowledged);
         if let Some(label) = purpose
             .take()
             .filter(|_| result.status == ActionStatus::Done)
@@ -1153,6 +1155,11 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 // An explicit resume resets the per-turn cap, not the
                 // acknowledged task history. A new task still has none.
                 self.dialogue.only_completed_clicks() && (self.steps > 0 || self.list_task())
+                    || self.steps > 0
+                        && self.app_lookup
+                        && self.strict_frame
+                        && self.speed != ModelSpeed::Thorough
+                        && self.dialogue.after_local_open()
                     || self.steps == 0
                         && self.strict_frame
                         && self.speed != ModelSpeed::Thorough

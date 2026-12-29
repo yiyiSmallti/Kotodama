@@ -2944,3 +2944,82 @@ fn app_launch_requires_negotiation_and_is_revoked_by_interruption_or_teaching() 
         assert!(Reply::parse(&proposal.to_string(), Size::new(800, 600), false).is_err());
     }
 }
+
+#[test]
+fn bad_format_after_a_confirmed_local_open_gets_one_new_frame_without_replaying_input() {
+    for (next, review, after, retry) in [
+        (None, false, Some(4), true),
+        (
+            Some(r#"{"intent":"navigate","action":{"type":"click","at":{"x":40,"y":42}}}"#),
+            false,
+            Some(4),
+            true,
+        ),
+        (
+            Some(r#"{"intent":"navigate","action":{"type":"click","at":{"x":40,"y":42}}}"#),
+            false,
+            None,
+            false,
+        ),
+        (
+            Some(r#"{"intent":"navigate","action":{"type":"click","at":{"x":40,"y":42}}}"#),
+            true,
+            Some(4),
+            false,
+        ),
+        (
+            Some(r#"{"intent":"navigate","action":{"type":"key","combo":"cmd+l"}}"#),
+            false,
+            Some(4),
+            false,
+        ),
+        (Some(CLICK), false, Some(4), false),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("打开浏览器，查看天气", Some(1), &mut out).unwrap();
+        s.frame(frame(2));
+        s.launch_if_ready(&mut out).unwrap();
+        s.result(
+            outcome("direct-check-open-1", ActionStatus::Done, Some(3)),
+            &mut out,
+        )
+        .unwrap();
+        out.clear();
+        s.frame(frame(3));
+        prompt(&mut s);
+        if let Some(raw) = next {
+            s.complete(raw.into(), &mut out).unwrap();
+            let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+                panic!()
+            };
+            if review {
+                s.review(&action_id)
+            }
+            s.result(outcome(&action_id, ActionStatus::Done, after), &mut out)
+                .unwrap();
+            s.frame(frame(4));
+            prompt(&mut s);
+            out.clear();
+        }
+        assert_eq!(
+            s.can_recheck(dialogue::BAD_REPLY),
+            retry,
+            "{next:?} {review} {after:?}"
+        );
+        if retry {
+            s.complete("invalid".into(), &mut out).unwrap();
+            assert!(out.is_empty() && s.request().is_none());
+            s.frame(frame(5));
+            s.launch_if_ready(&mut out).unwrap();
+            let (_, user, seq) = prompt(&mut s);
+            assert_eq!(seq, 5);
+            assert_eq!(user["milestones"]["launch_app"]["done"], 1);
+            assert_eq!(
+                s.complete("invalid".into(), &mut out),
+                Err(dialogue::BAD_REPLY)
+            );
+            assert!(out.is_empty());
+        }
+    }
+}

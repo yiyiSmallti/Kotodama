@@ -1,5 +1,5 @@
 # 网关安全策略，使用 kotodama-gateway --policy config/policy.example.toml，
-# 或在 kotodama.toml 的 [gateway] 中指定 policy_file。此文件与内置默认值一致。
+# 或在 kotodama.toml 的 [gateway] 中指定 policy_file。此文件展示跨平台基础策略。
 # 省略的字段保留默认值。显式列表替换同名默认列表，空列表清空该项。
 #
 # 网关还会根据当前请求、动作和模型意图提示，在本机识别可能的发送、分享、
@@ -9,6 +9,8 @@
 # 禁止发往桌面的组合键。修饰键顺序和常见别名会归一化。
 blocked_keys = ["ctrl+alt+delete", "ctrl+alt+backspace"]
 
+# 不指定策略时，Mac 客户端默认确认锁屏快捷键 Ctrl+Command+Q，Command+L 可用于定位地址栏。
+# 显式提供此策略时，仍按下面的列表确认，包括 Mac 上的 Command+L。
 # 需要本人确认。使用 App 或灵动岛上的按钮，终端交互模式用 y / n。
 confirm_keys = ["alt+f4", "super+q", "super+l", "ctrl+q", "ctrl+w", "ctrl+shift+delete"]
 

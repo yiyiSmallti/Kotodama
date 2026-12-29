@@ -55,6 +55,9 @@ pub(super) struct Progress {
     // Some review aliases share the generic "click" milestone. The
     // aggregate alone does not establish a history of ordinary clicks.
     pub(super) guarded_click: bool,
+    // Set only from the receipt of a locally bound first step. This is
+    // not a click milestone or permission to launch again.
+    confirmed_open: bool,
     screen: Option<u64>,
     pending: Option<Pending>,
     repeated: Option<(Click, u8)>,
@@ -144,6 +147,29 @@ impl Dialogue {
                 .milestones
                 .get("click")
                 .is_some_and(|entry| entry.done == progress.step && entry.unknown == 0)
+    }
+
+    pub fn navigation_receipt(&mut self, opening: bool, acknowledged: bool) {
+        self.progress.confirmed_open = acknowledged && (self.progress.confirmed_open || opening);
+    }
+
+    // A local launch may precede an ordinary sequence of clicks. Only use
+    // this for fresh observation, never for a selection or step extension.
+    pub fn after_local_open(&self) -> bool {
+        let p = &self.progress;
+        p.confirmed_open
+            && !p.guarded_click
+            && p.pending.is_none()
+            && p.milestones
+                .get("launch_app")
+                .is_some_and(|e| e.last_step == 1 && e.done == 1 && e.unknown == 0)
+            && (p.step == 1
+                || p.milestones
+                    .get("click")
+                    .is_some_and(|e| e.done == p.step - 1 && e.unknown == 0))
+            && self.standalone_request()
+            && self.checks_progressed()
+            && p.repeated_screen_cycles() == 0
     }
 
     /// Policy can require a human review even for a benign-looking

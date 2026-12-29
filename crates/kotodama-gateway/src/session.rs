@@ -64,6 +64,8 @@ pub struct SessionConfig {
     pub events: Events,
     pub backend: BackendConfig,
     pub policy: SafetyPolicy,
+    /// Only the built-in profile may adapt shortcuts at the client handshake.
+    pub(crate) platform_keys: bool,
     pub teaching: bool,
     pub semantic_safety: bool,
     pub model_speed: ModelSpeed,
@@ -91,11 +93,27 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
+    pub(crate) fn adapt_shortcuts(&mut self, platform: &str) {
+        // The client can be on a different OS than the gateway. Command-L
+        // focuses the location bar on Mac. Win-L locks a Windows desktop.
+        if self.platform_keys
+            && platform.eq_ignore_ascii_case("macos")
+            && self.policy == SafetyPolicy::default()
+        {
+            for combo in &mut self.policy.confirm_keys {
+                if combo == "super+l" {
+                    *combo = "ctrl+super+q".into();
+                }
+            }
+        }
+    }
+
     pub fn new(backend: BackendConfig) -> Self {
         Self {
             events: Events::default(),
             backend,
             policy: SafetyPolicy::default(),
+            platform_keys: false,
             teaching: false,
             semantic_safety: true,
             model_speed: Default::default(),
@@ -507,7 +525,7 @@ async fn write_out(
 
 pub async fn run_session<S>(
     ws: WebSocketStream<S>,
-    cfg: SessionConfig,
+    mut cfg: SessionConfig,
     session_id: String,
 ) -> anyhow::Result<LatencySummary>
 where
@@ -560,6 +578,8 @@ where
             None => anyhow::bail!("client closed before hello"),
         }
     };
+
+    cfg.adapt_shortcuts(&stream_cfg.platform);
 
     // 2. Open the model session.
     let start = ModelInput::SessionStart {

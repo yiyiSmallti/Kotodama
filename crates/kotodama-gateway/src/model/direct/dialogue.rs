@@ -326,7 +326,9 @@ impl Dialogue {
         self.can_resume()
             && !self.guidance
             && self.earlier.is_empty()
-            && (!self.progress.has_action_attempt() || self.only_completed_clicks())
+            && (!self.progress.has_action_attempt()
+                || self.only_completed_clicks()
+                || self.after_local_open())
             && std::iter::once(&self.goal)
                 .chain(&self.corrections)
                 .all(|text| !crate::safety::review_goal(&text.to_ascii_lowercase()))
