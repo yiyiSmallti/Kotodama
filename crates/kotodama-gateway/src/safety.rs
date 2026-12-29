@@ -219,6 +219,34 @@ fn intent_risk(intent: &str) -> Option<Risk> {
     }
 }
 
+// A question about an existing post is not an instruction to post. Match
+// each occurrence separately so a second, imperative clause still counts.
+fn requests_effect(text: &str, verb: &str) -> bool {
+    text.match_indices(verb).any(|(i, _)| {
+        let rest = text[i + verb.len()..].trim_start();
+        if let Some(past) = rest.strip_prefix(['了', '过']) {
+            let question = past.trim_start();
+            if ["什么", "哪些", "多少", "几条", "几个", "几份", "几篇", "啥"]
+                .iter()
+                .any(|q| question.starts_with(q))
+            {
+                return false;
+            }
+        }
+        // Keep the noun form narrow. In particular, "点击发布的按钮"
+        // and "把今天发布的内容再发布一次" must still trigger review.
+        let before = text[..i].trim_end();
+        !(["的内容", "的视频", "的动态", "的帖子", "的消息", "的文章"]
+            .iter()
+            .any(|noun| rest.starts_with(noun))
+            && contains_any(
+                before,
+                &["查看", "看看", "看一下", "查询", "查一下", "浏览"],
+            )
+            && !contains_any(before, &["点击", "点按", "按下", "帮我发", "帮我把"]))
+    })
+}
+
 fn commit_goal(text: &str) -> Option<Risk> {
     let word = |words: &[&str]| has_word(text, words);
     let phrase = |phrases: &[&str]| contains_any(text, phrases);
@@ -253,34 +281,21 @@ fn commit_goal(text: &str) -> Option<Risk> {
     {
         Some(Risk::Delete)
     } else if word(&["share", "publish", "upload"])
-        || phrase(&[
-            "make public",
-            "grant access",
-            "分享",
-            "共享",
-            "公开",
-            "发布",
-            "上传",
-            "授予访问",
-        ])
+        || phrase(&["make public", "grant access", "共享", "公开", "授予访问"])
+        || ["分享", "发布", "上传"]
+            .iter()
+            .any(|v| requests_effect(text, v))
     {
         Some(Risk::Share)
     } else if word(&["send", "reply"])
         || (word(&["forward"]) && word(&["message", "mail", "email", "attachment"]))
-        || phrase(&[
-            "发送",
-            "发给",
-            "发消息",
-            "发邮件",
-            "发个消息",
-            "发一封",
-            "发条消息",
-            "回复",
-            "转发",
-        ])
+        || phrase(&["发给", "发消息", "发邮件", "发个消息", "发一封", "发条消息"])
+        || ["发送", "回复", "转发"]
+            .iter()
+            .any(|v| requests_effect(text, v))
     {
         Some(Risk::Send)
-    } else if word(&["submit"]) || text.contains("提交") {
+    } else if word(&["submit"]) || requests_effect(text, "提交") {
         Some(Risk::Submit)
     } else {
         None
@@ -929,6 +944,51 @@ mod tests {
         guard.intent("share");
         guard.user_text("new task");
         assert_eq!(guard.check(&click()), None);
+    }
+
+    #[test]
+    fn reading_previous_posts_does_not_require_approval_to_navigate() {
+        let mut guard = SemanticGuard::default();
+        for text in [
+            "打开视频网站 看一下作者的主页 今天发布了什么内容",
+            "看看他今天发布的视频",
+            "查看之前上传过哪些文件",
+            "查一下最近发 布 了什么",
+            "他回复了什么？",
+            "昨天提交了几份表单",
+        ] {
+            guard.user_text(text);
+            assert!(!review_goal(text), "{text}");
+            for action in [click(), key("cmd+space"), key("return"), click()] {
+                guard.intent("navigate");
+                assert_eq!(guard.check(&action), None, "{text}");
+            }
+            guard.intent("publish");
+            assert_eq!(guard.check(&click()), Some(Risk::Share.reason()));
+            guard.correction("再发给我");
+            assert_eq!(guard.check(&click()), Some(Risk::Send.reason()));
+        }
+    }
+
+    #[test]
+    fn a_lookup_does_not_cancel_a_real_commitment() {
+        let mut guard = SemanticGuard::default();
+        for (text, risk) in [
+            ("看一下今天发布了什么，然后发布一条评论", Risk::Share),
+            ("先发布视频，再看看昨天发布了什么", Risk::Share),
+            ("查看今天发布的内容并上传报告", Risk::Share),
+            ("点击发布的按钮", Risk::Share),
+            ("看看他回复了什么，再回复收到", Risk::Send),
+            ("查看今天发布的视频并发给同事", Risk::Send),
+            ("查一下提交了什么，再提交申请", Risk::Submit),
+            ("看看他发布了什么再付款", Risk::Payment),
+        ] {
+            guard.user_text(text);
+            guard.intent("navigate");
+            assert_eq!(guard.check(&click()), Some(risk.reason()), "{text}");
+            guard.correction("看看他今天发布了什么");
+            assert_eq!(guard.check(&key("return")), Some(risk.reason()), "{text}");
+        }
     }
 
     #[test]

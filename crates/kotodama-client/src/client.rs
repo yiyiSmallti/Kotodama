@@ -360,12 +360,14 @@ fn capture_loop(
     raw: LatestRaw,
     stop: Arc<AtomicBool>,
     media: MediaGate,
+    takeover: Arc<Takeover>,
 ) {
     let mut sched = FrameScheduler::new(cfg.max_fps, cfg.idle_fps);
     let mut detector = ChangeDetector::new(32, 6);
     let period = sched.poll_interval();
     let mut slow_warned = false;
     let mut refreshed_after = 0;
+    let mut active_until = 0;
     while !stop.load(Ordering::Acquire) {
         let Some(epoch) = media.active() else {
             // The session loop wakes us on resume or shutdown.
@@ -390,7 +392,8 @@ fn capture_loop(
                     continue;
                 }
                 let change = detector.observe(&frame);
-                if media.changed(&raw, &frame, !change.is_static()) {
+                let changed = media.changed(&raw, &frame, !change.is_static());
+                if changed {
                     hint.mark_any_change();
                 }
                 if cfg.stale_change_fraction > 0.0 && change.fraction >= cfg.stale_change_fraction {
@@ -400,6 +403,11 @@ fn capture_loop(
                 // A capture already in progress must not consume this request.
                 let force =
                     hint.force.swap(false, Ordering::SeqCst) || resume_min > refreshed_after;
+                // Stay at the configured rate during work, including model
+                // latency and human review. Back off only on a quiet desktop.
+                if changed || !change.is_static() || force || takeover.engaged(started_us, false) {
+                    active_until = started_us.saturating_add(1_000_000);
+                }
                 refreshed_after = resume_min;
                 let sent = sched
                     .should_send(started_us, !change.is_static(), force)
@@ -461,6 +469,8 @@ fn capture_loop(
         // Poll fast after input, but don't spin on persistent capture errors.
         let wait = if !failed && hint.force.load(Ordering::Relaxed) {
             Duration::from_millis(5)
+        } else if !failed && started_us >= active_until {
+            sched.resting_interval(started_us).saturating_sub(spent)
         } else {
             period.saturating_sub(spent)
         };
@@ -542,6 +552,7 @@ fn strict_capture_gap_invalidates_immediately_and_resends_identical_pixels() {
             LatestRaw::default(),
             stop,
             media,
+            Arc::new(Takeover::connected(false)),
         );
         let ((_, frame), _) = video.try_take().unwrap();
         assert_eq!(frame.seq, u32::from(strict));
@@ -1107,6 +1118,7 @@ pub async fn run(
     let raw: LatestRaw = Arc::new(Mutex::new(None));
     let handle = {
         let media = media.clone();
+        let takeover = takeover.clone();
         let (video, hint, stop, cfg, raw) = (
             video.clone(),
             hint.clone(),
@@ -1117,7 +1129,9 @@ pub async fn run(
         std::thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                capture_loop(screen, geometry, cfg, clock, hint, video, raw, stop, media)
+                capture_loop(
+                    screen, geometry, cfg, clock, hint, video, raw, stop, media, takeover,
+                )
             })?
     };
     let capture = CaptureThread { handle, stop };
@@ -1322,7 +1336,10 @@ pub async fn run(
                                 }
                                 takeover.turn(true, clock.now_us());
                             }
-                            GatewayMsg::Vad { speaking: true, .. } => takeover.addressed(false),
+                            GatewayMsg::Vad { speaking: true, .. } => {
+                                takeover.addressed(false);
+                                capture.handle.thread().unpark();
+                            }
                             GatewayMsg::UserTranscript { text, is_final: true }
                                 if !budget_paused && !muted_turn && (routes.negotiated || !mic.muted)
                                     && !takeover.awaiting_cancel() && kotodama_proto::resume_request(text) => {
@@ -1563,6 +1580,7 @@ pub async fn run(
                             }
                             takeover.addressed(true);
                             takeover.turn(true, clock.now_us());
+                            capture.handle.thread().unpark();
                         }
                         if !send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us(), receipt }).await {
                             break Ok(());

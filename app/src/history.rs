@@ -335,7 +335,8 @@ pub(super) fn history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kotodama_app_core::{Line, Speaker};
+    use kotodama_app_core::{ActionEntry, Line, Speaker};
+    use kotodama_proto::{Action, ActionStatus};
     use nsh_core::element::Root;
     use nsh_core::{
         ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, NodeId,
@@ -360,6 +361,17 @@ mod tests {
             });
         }
         state.logs.push_back("仅在日志".into());
+        state.turn_actions = 1;
+        state.actions.push_back(ActionEntry {
+            action_id: "step".into(),
+            action: Action::Key {
+                combo: "cmd+space".into(),
+                repeat: 1,
+            },
+            mode: Mode::Live,
+            status: Some(ActionStatus::Stale),
+            error: Some("仅在动作".into()),
+        });
         state.conversation.back_mut().unwrap().text = "第 9 页\n".repeat(24);
         ui.state.set(state.into());
         view().flex_1().child(main(ui)).child(label(move || {
@@ -443,7 +455,7 @@ mod tests {
         ));
         let prompt = core.commit().unwrap();
         let input = id(&prompt, "查找当前记录");
-        assert!(has(&prompt, "3 条"));
+        assert!(has(&prompt, "4 条"));
         assert!(has(&change(&mut core, input, 1, "第8页 · PHOTO"), "1 条"));
         let none = change(&mut core, input, 2, "仅在日志");
         assert!(has(&none, "0 条") && has(&none, "没有匹配的记录"));
@@ -463,6 +475,16 @@ mod tests {
         let closed = core.commit().unwrap();
         assert!(core.measure(input).is_none() && core.measure(draft).is_some());
         assert!(has(&closed, "第 8 页 · Photo"));
+    }
+
+    #[test]
+    fn conversation_mounts_the_step_receipt_without_the_raw_record() {
+        let (_, initial) = mounted();
+        assert!(has(&initial, "本轮操作"));
+        assert!(has(&initial, "1.  ⌘ 空格 · 已跳过"));
+        assert!(!initial.items.iter().any(
+            |item| matches!(item, MountItem::Text {text,..} if text.text.contains("仅在动作"))
+        ));
     }
 
     #[test]

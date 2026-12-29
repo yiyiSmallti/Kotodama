@@ -232,6 +232,10 @@ impl Watch for App {
         self.events.send(Event::Working { on });
     }
 
+    fn acting(&self, id: &str, action: &kotodama_proto::Action) {
+        self.island.acting(id, action);
+    }
+
     fn yielding(&self) {
         self.island.yielding();
     }

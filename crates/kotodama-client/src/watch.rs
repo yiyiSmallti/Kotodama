@@ -1,6 +1,6 @@
 //! Lets a user interface see what happens while it happens.
 
-use kotodama_proto::{ActionResult, GatewayMsg, Point};
+use kotodama_proto::{Action, ActionResult, GatewayMsg, Point};
 
 use crate::takeover::Trip;
 
@@ -25,6 +25,8 @@ pub trait Watch: Send + Sync {
     fn voice(&self, _level: f32, _sounding: bool) {}
     /// The model has something to do, or nothing left.
     fn working(&self, _on: bool) {}
+    /// The executor has reached this action, which may still fail its checks.
+    fn acting(&self, _id: &str, _action: &Action) {}
     /// The hand has already let go. The executor will request a new image
     /// after the user has finished in the same window.
     fn yielding(&self) {}

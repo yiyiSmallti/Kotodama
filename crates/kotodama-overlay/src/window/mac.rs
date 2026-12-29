@@ -458,12 +458,37 @@ impl Eye {
         let data = CGDataProvider::data(from.as_deref()).context("an empty picture")?;
         // Blue, green, red, and rows that may be longer than they are wide.
         let px = unsafe { data.as_bytes_unchecked() };
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for row in px.chunks(CGImage::bytes_per_row(image)).take(h) {
-            for p in row[..w * 4].as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
-            }
-        }
-        Ok(RawFrame::new(w as u32, h as u32, rgba))
+        unpack(px, w, h, CGImage::bytes_per_row(image))
     }
+}
+
+// Give the compiler a fixed output slice per row for vectorized BGRA → RGBA.
+fn unpack(px: &[u8], w: usize, h: usize, stride: usize) -> Result<RawFrame> {
+    let row_bytes = w.checked_mul(4).context("invalid screen width")?;
+    anyhow::ensure!(
+        row_bytes > 0 && h > 0 && stride >= row_bytes && px.len() / stride >= h,
+        "incomplete screen image"
+    );
+    let mut rgba = vec![0; row_bytes * h];
+    for (row, dst) in px
+        .chunks_exact(stride)
+        .zip(rgba.chunks_exact_mut(row_bytes))
+    {
+        let src = row[..row_bytes].as_chunks::<4>().0;
+        for (d, &[b, g, r, _]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *d = [r, g, b, 255];
+        }
+    }
+    Ok(RawFrame::new(w as u32, h as u32, rgba))
+}
+
+#[test]
+fn screen_rows_drop_padding_and_ignore_unused_alpha() {
+    let data = [3, 2, 1, 0, 9, 9, 9, 9, 6, 5, 4, 19, 9, 9, 9, 9];
+    assert_eq!(
+        unpack(&data, 1, 2, 8).unwrap().rgba,
+        [1, 2, 3, 255, 4, 5, 6, 255]
+    );
+    assert!(unpack(&data[..8], 1, 2, 8).is_err());
+    assert!(unpack(&data, 1, 2, 0).is_err());
 }

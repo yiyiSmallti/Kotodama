@@ -50,7 +50,7 @@ pub fn main(mut desk: Desk) -> Desk {
         size,
     };
     let (stage, eye) = Stage::open(monitor, &Look::default(), false).unwrap();
-    desk.watch = stage.watch(StreamGeometry::new(size, size), true, true);
+    desk.watch = stage.watch(StreamGeometry::new(size, size), true, true, true);
     desk.glide = true;
     let (to, replies) = channel();
     *SHOWN.lock().unwrap() = Some(Shown {

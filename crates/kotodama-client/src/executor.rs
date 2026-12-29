@@ -1209,6 +1209,7 @@ impl Hands {
         let planned = if self.timing.cancelled() {
             Ok(())
         } else {
+            self.rig.watch.acting(&job.id, &job.action);
             self.plan(job)
         };
         self.driver.inner.start_action(self.timing.clone());
@@ -2676,6 +2677,12 @@ mod tests {
         way: Mutex<Vec<Point>>,
     }
     impl Watch for Diary {
+        fn acting(&self, id: &str, action: &Action) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{id} {}", action.kind()));
+        }
         fn working(&self, on: bool) {
             self.log.lock().unwrap().push(format!("working {on}"));
         }
@@ -2736,7 +2743,14 @@ mod tests {
         }
         assert_eq!(
             *diary.log.lock().unwrap(),
-            ["working true", "pressed 900 500", "typed", "working false"]
+            [
+                "working true",
+                "a click",
+                "pressed 900 500",
+                "b type_text",
+                "typed",
+                "working false"
+            ]
         );
 
         // Our own window will not go away there, so nothing is clicked.

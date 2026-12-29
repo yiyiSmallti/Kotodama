@@ -181,7 +181,7 @@ impl Stage {
     pub fn start(&self) -> Point {
         match *self {}
     }
-    pub fn watch(&self, _: StreamGeometry, _: bool, _: bool) -> Arc<dyn Watch> {
+    pub fn watch(&self, _: StreamGeometry, _: bool, _: bool, _: bool) -> Arc<dyn Watch> {
         match *self {}
     }
     pub fn run(self, _: impl FnMut(UserInput)) -> anyhow::Result<()> {
@@ -259,12 +259,19 @@ mod shown {
 
         /// What tells the overlay about everything. `own_pointer`: the model has one, which is to
         /// be drawn. `hears`: there is a microphone.
-        pub fn watch(&self, g: StreamGeometry, own_pointer: bool, hears: bool) -> Arc<dyn Watch> {
+        pub fn watch(
+            &self,
+            g: StreamGeometry,
+            own_pointer: bool,
+            hears: bool,
+            live: bool,
+        ) -> Arc<dyn Watch> {
             self.handle.tell(Msg::Mic(hears));
             Arc::new(Ui {
                 handle: self.handle.clone(),
                 geometry: g,
                 own_pointer,
+                live,
             })
         }
 
@@ -329,6 +336,7 @@ mod shown {
         handle: Handle,
         geometry: StreamGeometry,
         own_pointer: bool,
+        live: bool,
     }
 
     impl Ui {
@@ -352,12 +360,24 @@ mod shown {
     }
 
     impl Watch for Ui {
+        fn acting(&self, id: &str, action: &Action) {
+            self.handle.tell(Msg::Step {
+                id: id.to_owned(),
+                label: kotodama_proto::app::step_label(action),
+                rehearsal: !self.live,
+            });
+        }
+
         fn yielding(&self) {
             self.handle
                 .tell(Msg::Note("你先操作，停下来后我会重新看画面。".into()));
         }
 
         fn result(&self, r: &kotodama_proto::ActionResult) {
+            self.handle.tell(Msg::StepResult {
+                id: r.action_id.clone(),
+                status: r.status,
+            });
             if let Some(note) = super::handoff_note(r.status, r.error.as_deref()) {
                 self.handle.tell(Msg::Note(note.into()));
             }
