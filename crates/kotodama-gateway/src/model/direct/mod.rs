@@ -1452,9 +1452,11 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 self.perception.reset();
             }
         }
-        if context::private(&reply.text)
-            || self.search != apps::search::Search::Typed
-                && crate::safety::review_goal(&reply.text.to_ascii_lowercase())
+        // A typing caption is private for future conversation, but the
+        // verb "type" alone says nothing about the literal being entered.
+        // Query matching uses the user's text and the actual input only.
+        if self.search == apps::search::Search::Focus
+            && crate::safety::review_goal(&reply.text.to_ascii_lowercase())
         {
             self.search = Default::default();
         }

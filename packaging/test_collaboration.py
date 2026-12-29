@@ -435,11 +435,9 @@ api_model = "smoke-vision"
                         # Reject the entire malformed response before asking
                         # about a new frame. Never replay the typed query.
                         model.request(goal, fast=True, progress=True)(unexpected_field=True)
-                    if expected == enter:
-                        model.request(goal, fast=True, progress=True)(text="提交搜索词", intent=intent, action=expected)
-                        client.expect("model_text", final=False, text="提交搜索词")
-                    else:
-                        model.request(goal, fast=True, progress=True)(intent=intent, action=expected)
+                    caption = "提交搜索词" if expected == enter else "输入关键词"
+                    model.request(goal, fast=True, progress=True)(text=caption, intent=intent, action=expected)
+                    client.expect("model_text", final=False, text=caption)
                     step = client.expect("action", action=expected)
                     check(step["action_id"].startswith("direct-check-"), "Unprotected search action")
                     client.expect("action_result", action_id=step["action_id"], status="done")
