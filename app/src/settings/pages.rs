@@ -842,11 +842,41 @@ fn open(f: Form, path: PathBuf, reveal: bool) {
     });
 }
 
+fn workspace_controls(ui: Ui) -> View {
+    let f = ui.settings;
+    group()
+        .child(row().child(heading("工作区工具").flex_1())
+            .child(control("选择文件夹", move || {
+                spawn(async move {
+                    match file_dialog().title("选择本次会话的工作区").button_label("选择工作区").open_folder().await {
+                        Ok(Some(path)) => match kotodama_app_core::WorkspaceFolder::select(&path) {
+                            Ok(folder) => {
+                                ui.workspace.set(Some(folder));
+                                f.message.set(None);
+                            }
+                            Err(e) => f.message.set(Some(e.into())),
+                        },
+                        Ok(None) => (),
+                        Err(_) => f.message.set(Some("无法选择工作区文件夹。".into())),
+                    }
+                });
+            })))
+        .child(hint("仅下次直连会话可搜索和读取所选目录，文件内容可能发送给当前模型。需开启真实操作并关闭教学模式。"))
+        .child(dynamic(move || ui.workspace.get().map(|folder| {
+            view().gap_2()
+                .child(row().child(label(folder.root().display().to_string()).flex_1().selectable(true))
+                    .child(control("移除工作区", move || ui.workspace.set(None))))
+                .child(toggle("允许申请写入", "每次写入和编辑都需你确认。", move || ui.workspace.get().is_some_and(|w| w.write),
+                    move |write| ui.workspace.update(|w| { if let Some(w) = w { w.write = write; } })))
+        })))
+}
+
 fn advanced(ui: Ui) -> View {
     let f = ui.settings;
     let path = ui.config.get();
     view()
         .gap_3()
+        .child(workspace_controls(ui))
         .child(picture::controls(f.draft))
         .child(
             group()

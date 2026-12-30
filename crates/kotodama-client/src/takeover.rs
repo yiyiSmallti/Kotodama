@@ -113,16 +113,31 @@ pub enum Interaction {
 /// The test must use that snapshot, including for a window that later moves.
 pub type InputTarget = Box<dyn Fn(Interaction) -> bool + Send + Sync>;
 
+// A launch may be selected without any screen data. While the model
+// chooses, a new physical gesture revokes the original handoff even if a
+// later capture falls outside the ordinary per-window pause.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Submission {
+    #[default]
+    None,
+    Sent(u64),
+    Interrupted,
+}
+
 #[derive(Default)]
 struct Activity {
     // Bounded history covers input while the model thinks, including a
     // pointer that crosses the target and is already elsewhere at dispatch.
     recent: VecDeque<(Interaction, u64)>,
     lost_until: u64,
+    submission: Submission,
 }
 
 impl Activity {
     fn note(&mut self, what: Interaction, until: u64) {
+        if matches!(self.submission, Submission::Sent(_)) {
+            self.submission = Submission::Interrupted;
+        }
         // A high-rate drag in one known window must not exhaust the
         // history and make work in every other window look stale.
         if let Some((prev, end)) = self.recent.back_mut() {
@@ -345,6 +360,7 @@ impl Takeover {
     pub fn turn(&self, open: bool, now_us: u64) {
         let was = self.turn.swap(open, SeqCst);
         if was && !open {
+            self.activity.lock().unwrap().submission = Submission::None;
             self.ended_us.store(now_us, SeqCst);
         } else if open && !was && self.touched_us.load(SeqCst) > self.ended_us.load(SeqCst) {
             self.bout.fetch_add(1, SeqCst);
@@ -413,6 +429,11 @@ impl Takeover {
     /// The user turned to the model, and is done with what they did before.
     /// `by_hand`: what they typed or clicked last was meant for the model.
     pub fn addressed(&self, by_hand: bool) {
+        self.activity.lock().unwrap().submission = Submission::None;
+        self.reset_gesture(by_hand);
+    }
+
+    fn reset_gesture(&self, by_hand: bool) {
         self.addressed.store(true, SeqCst);
         for t in [&self.typed_us, &self.clicked_us, &self.switched_us] {
             t.store(0, SeqCst);
@@ -420,6 +441,16 @@ impl Takeover {
         if by_hand {
             self.touched_us.store(0, SeqCst);
         }
+    }
+
+    pub(crate) fn submitted(&self, now_us: u64) {
+        let mut activity = self.activity.lock().unwrap();
+        self.reset_gesture(true);
+        activity.submission = Submission::Sent(now_us);
+    }
+
+    pub(crate) fn submission(&self) -> Submission {
+        self.activity.lock().unwrap().submission
     }
 
     /// The model does not move the user's cursor.

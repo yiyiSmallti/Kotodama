@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use kotodama_proto::{ActionSpeed, MacApp, MouseButton, Point};
 
 use crate::executor::{FrameHint, Refused};
-use crate::takeover::{InputTarget, Takeover, USER_INPUT};
+use crate::takeover::{InputTarget, Submission, Takeover, USER_INPUT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -154,7 +154,30 @@ impl ActionTiming {
     }
 
     pub(crate) fn check_user(&self) -> Result<(), Refused> {
-        self.sharing.as_ref().map_or(Ok(()), |s| s.check())
+        let Some(s) = &self.sharing else {
+            return Ok(());
+        };
+        // A named launch is a direct, locally verified command. The key
+        // or click that submitted it may still be in the pause history.
+        // Keep that history intact for every screen-targeted action.
+        if matches!(
+            self.authorized_app,
+            Some(MacApp::Installed(_) | MacApp::DefaultBrowser)
+        ) && !s.yielded.load(Ordering::SeqCst)
+        {
+            match s.takeover.submission() {
+                Submission::Sent(submitted) if s.source_us < submitted => {
+                    return Err(Refused::stale("capture predates text submission"));
+                }
+                Submission::Sent(_) => return Ok(()),
+                Submission::Interrupted => {
+                    s.yielded.store(true, Ordering::SeqCst);
+                    return Err(Refused::stale(USER_INPUT));
+                }
+                Submission::None => {}
+            }
+        }
+        s.check()
     }
 
     #[cfg(feature = "native")]

@@ -61,7 +61,16 @@ class Completions(BaseHTTPRequestHandler):
         self.server.calls.put((self.path, self.headers, body, answer))
         reply, billed = answer.get(timeout=2 * TIMEOUT)
         message = {"role": "assistant", "content": json.dumps(reply)}
-        response = {"choices": [{"message": message, "finish_reason": "stop"}]}
+        finish = "stop"
+        if isinstance(reply, tuple):
+            name, arguments = reply
+            message["content"] = None
+            message["tool_calls"] = [{
+                "type": "function", "id": "call-test",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }]
+            finish = "tool_calls"
+        response = {"choices": [{"message": message, "finish_reason": finish}]}
         if billed:
             response["usage"] = {"total_tokens": billed}
         data = json.dumps(response).encode()
@@ -77,14 +86,36 @@ class Model(ThreadingHTTPServer):
         super().__init__((HOST, 0), Completions)
         self.calls = queue.Queue()
 
+    def choose_application(self, goal, application):
+        path, headers, raw, answer = receive(self.calls, "bound application tool")
+        check(path == "/v1/chat/completions" and "Authorization" not in headers, "Unexpected endpoint")
+        body = json.loads(raw)
+        names = [t["function"]["name"] for t in body["tools"]]
+        check(names == ["open_application"] and body["tool_choice"] == "auto", "Unbound launch")
+        content = body["messages"][1]["content"]
+        check(len(content) == 1 and content[0]["type"] == "text", "Launch sent the prior desktop")
+        task = json.loads(content[0]["text"])
+        check(task == {"goal": goal, "bound_application": application}, "Incorrect launch target")
+        answer.put((("open_application", {}), 0))
+
     def request(self, goal, *, corrections=(), fast=False, progress=False, previous=None, teaching=None):
         path, headers, raw, answer = receive(self.calls, f"model request for {goal!r}")
         check(path == "/v1/chat/completions", f"Unexpected endpoint {path}")
         check("Authorization" not in headers, "Unexpected credentials on local HTTP")
         body = json.loads(raw)
         check(body["model"] == "smoke-vision" and not body["stream"], "Wrong model or stream")
-        check(body.get("tool_choice") == "none" and "tools" not in body, "Unexpected tool capability")
-        check(body.get("response_format") == {"type": "json_object"}, "Missing structured response format")
+        system = body["messages"][0]["content"]
+        if sys.platform == "darwin" and "Teaching only." not in system:
+            names = [t["function"]["name"] for t in body.get("tools", [])]
+            expected_tools = ["click", "press_key", "type_text", "scroll", "wait"]
+            task = json.loads(body["messages"][1]["content"][0]["text"])
+            if task.get("browser_launch") == "foreground_confirmed":
+                expected_tools.insert(0, "focus_address_bar")
+            check(body.get("tool_choice") == "auto" and names == expected_tools, f"Wrong tool set {names}")
+            check("No callable tools" not in system and "response_format" not in body, "Conflicting tool protocol")
+        else:
+            check(body.get("tool_choice") == "none" and "tools" not in body, "Unexpected tool capability")
+            check(body.get("response_format") == {"type": "json_object"}, "Missing structured response format")
         speed = body["max_tokens"], body["reasoning_effort"]
         expected = (512, "low") if fast else (2048, "high")
         check(speed == expected, f"Expected speed {expected}, got {speed}")
@@ -416,6 +447,18 @@ api_model = "smoke-vision"
                     else:
                         client.done("已发出打开应用的指令。")
                         check(model.calls.empty(), "An app-only request called the model")
+
+                # A text-only launch decision becomes exactly one local
+                # action. Only a subsequent request may inspect the result.
+                goal = "Use Pixel Editor to inspect the title"
+                client.say(goal)
+                model.choose_application(goal, "Pixel Editor")
+                step = client.expect("action", action={"type": "launch_app", "app": {"installed": "Pixel Editor"}})
+                check(step["action_id"].startswith("direct-check-open-"), "Missing tool launch guard")
+                client.expect("action_result", action_id=step["action_id"], status="done")
+                model.request(goal, fast=True, progress=True)(text="Title checked")
+                client.done("Title checked")
+                check(model.calls.empty(), "A tool repeated the launch")
 
                 # Focus the address bar without a guessed click. Only the
                 # model can propose the actual input on the post-focus frame.

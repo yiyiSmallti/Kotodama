@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kotodama_app_core::settings::{self, AppSettings, Overlay, Preferences, Screen, Settings};
-use kotodama_app_core::{Command, Mode, Programs, Session, State, Status};
+use kotodama_app_core::{
+    Command, Mode, Programs, Session, State, Status, WorkspaceFolder, WorkspaceGrant,
+};
 use kotodama_proto::ModelSpeed;
 use nsh_core::desktop::Shortcut;
 use nsh_core::element::desktop::{WindowRef, quit};
@@ -289,6 +291,7 @@ impl VoiceEntry {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Safety {
+    pub workspace: Option<WorkspaceFolder>,
     /// Display name only. Never put service URLs or credentials in the toolbar.
     pub model: String,
     pub live: bool,
@@ -353,6 +356,7 @@ impl Safety {
         let flash_dictation = flash && voice == VoiceRoute::DirectLocal && no_instructions;
         let early = checked && flash_dictation && gateway.barge_in;
         Self {
+            workspace: None,
             model: match gateway.model.as_str() {
                 "mock" => "模拟模型",
                 "local" => "本机识字",
@@ -729,7 +733,8 @@ impl Pending {
 pub struct Ui {
     pub session: Stored<Session>,
     permission_check: fn(&Safety) -> Result<(), &'static str>,
-    launch_session: fn(&Session, Mode),
+    launch_session: fn(&Session, Mode, Option<WorkspaceGrant>),
+    pub workspace: Signal<Option<WorkspaceFolder>>,
     pub config: Stored<PathBuf>,
     pub settings: Form,
     pub restart_needed: Signal<bool>,
@@ -822,7 +827,8 @@ impl Ui {
         Self {
             session: stored(session),
             permission_check: permissions::check,
-            launch_session: Session::start,
+            launch_session: Session::start_with_workspace,
+            workspace: signal(None),
             config,
             settings: Form::new(),
             restart_needed: signal(false),
@@ -883,7 +889,7 @@ impl Ui {
         ui.permission_check = |_| Ok(());
         // Stop at the launch boundary, before resolving credentials or
         // opening any child, device, model or capture stream.
-        ui.launch_session = |_, _| {};
+        ui.launch_session = |_, _, _| {};
         cleanup(move || drop(dir));
         ui
     }
@@ -1458,7 +1464,7 @@ impl Ui {
         self.blocked.set(false);
         if !controls.running {
             self.settings.review_here.set(false);
-            let launch = match Launch::load(&self.config.get()) {
+            let mut launch = match Launch::load(&self.config.get()) {
                 Ok(launch) => launch,
                 Err(e) => {
                     self.forget_standby();
@@ -1470,7 +1476,19 @@ impl Ui {
                     return;
                 }
             };
+            launch.safety.workspace = self.workspace.get();
             let safety = &launch.safety;
+            if safety.workspace.is_some()
+                && (!safety.live
+                    || !safety.direct
+                    || safety.allow_all
+                    || launch.file.gateway().teaching)
+            {
+                self.confirm.set(None);
+                self.error.set(Some("工作区需要直连模型、真实操作和安全检查。请关闭教学模式，或在「高级」中移除工作区。".into()));
+                editor::show(self, Page::Advanced);
+                return;
+            }
             let approved = confirmed
                 && *safety == self.safety.get()
                 && self.review.with(|r| r.as_ref() == Some(&launch));
@@ -1558,7 +1576,12 @@ impl Ui {
             self.running_safety.replace(launch.safety);
             self.voice_requested.set(false);
             self.starting.set(Some(mode));
-            (self.launch_session)(&session, mode);
+            let workspace = self.workspace.get().map(|folder| WorkspaceGrant {
+                folder,
+                reviewed: launch.file,
+            });
+            self.workspace.set(None);
+            (self.launch_session)(&session, mode, workspace);
         }
         self.confirm.set(None);
         if let Some((editor, text)) = draft {
@@ -2416,12 +2439,53 @@ mod standby_tests {
     }
 
     #[component]
+    fn WorkspaceStart() -> impl IntoElement {
+        let mut ui = Ui::fixture();
+        let folder = tempfile::tempdir().unwrap();
+        let path = ui.config.get();
+        let config = VOICE.replace("mic=true", "mic=false\nlive=true");
+        std::fs::write(&path, &config).unwrap();
+        ui.launch_session = |_, mode, grant| {
+            assert_eq!(mode, Mode::Live);
+            let grant = grant.unwrap();
+            assert!(grant.folder.write);
+            assert_eq!(grant.reviewed.gateway().model, "direct");
+        };
+        assert!(ui.workspace.get().is_none());
+        let mut choice = WorkspaceFolder::select(folder.path()).unwrap();
+        assert!(!choice.write);
+        ui.workspace.set(Some(choice.clone()));
+        let request = Start::Session(Editor::Main);
+        ui.start(request, false);
+        assert_eq!(ui.confirm.get(), Some(request));
+        assert!(!ui.can_remember(request));
+        choice.write = true;
+        ui.workspace.set(Some(choice));
+        ui.start(request, true);
+        assert!(ui.starting.get().is_none());
+        assert_eq!(ui.confirm.get(), Some(request));
+        ui.start(request, true);
+        assert!(ui.workspace.get().is_none());
+        assert!(ui.running_safety.get().workspace.unwrap().write);
+        assert_eq!(ui.starting.get(), Some(Mode::Live));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+        text("本次授权")
+    }
+
+    #[test]
+    fn a_folder_is_consumed_once_and_write_changes_require_fresh_review() {
+        let mut core = core();
+        core.mount_root(&Root::of::<WorkspaceStart>());
+        assert!(has(&core.commit().unwrap(), "本次授权"));
+    }
+
+    #[component]
     fn GuardedStart() -> impl IntoElement {
         let mut ui = Ui::fixture();
         let path = ui.config.get();
         std::fs::write(&path, "[client]\nlive=true\nscreen='synthetic'\nmic=true\n").unwrap();
         ui.permission_check = |_| panic!("must reject before requesting any device");
-        ui.launch_session = |_, _| panic!("blind input must never reach either helper");
+        ui.launch_session = |_, _, _| panic!("blind input must never reach either helper");
         ui.main.set("保留这条消息".into());
         ui.submit(Editor::Main, false);
         assert!(ui.confirm.get().is_none() && ui.review.get().is_none());

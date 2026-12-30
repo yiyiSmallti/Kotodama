@@ -1579,9 +1579,15 @@ pub async fn run(
                             if std::mem::take(&mut notify_after_local_stop) && receipt.is_none() {
                                 watch.text_after_stop();
                             }
-                            takeover.addressed(true);
+                            takeover.submitted(clock.now_us());
                             takeover.turn(true, clock.now_us());
-                            capture.handle.thread().unpark();
+                            // A capture begun while entering the command cannot
+                            // establish a post-submission handoff.
+                            if media.strict_frame.load(Ordering::Acquire) {
+                                refresh_for_resume();
+                            } else {
+                                capture.handle.thread().unpark();
+                            }
                         }
                         if !send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us(), receipt }).await {
                             break Ok(());

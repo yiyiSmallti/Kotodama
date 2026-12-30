@@ -395,6 +395,20 @@ impl Settings {
         Ok(())
     }
 
+    /// Both helpers must read the reviewed settings, including the model and
+    /// its endpoint. Keep relative policy and data paths relative to this file.
+    pub(crate) fn pinned_copy(&self) -> Result<tempfile::TempPath, Error> {
+        self.file.check()?;
+        let dir = self
+            .file
+            .path
+            .parent()
+            .ok_or(Error::Settings("missing config directory"))?;
+        let mut tmp = NamedTempFile::new_in(dir)?;
+        tmp.write_all(self.file.text()?.as_bytes())?;
+        Ok(tmp.into_temp_path())
+    }
+
     pub(crate) fn for_session(path: &Path) -> Result<Self, Error> {
         let mut settings = Self::load(path)?;
         if settings.file.original.is_none() {

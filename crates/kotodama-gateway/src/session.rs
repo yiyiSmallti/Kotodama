@@ -219,7 +219,8 @@ struct State {
     direct: bool,
     reading: reading::Reading,
     app_lookup: bool,
-    requested_app: Option<kotodama_proto::MacApp>,
+    requested_app: Option<crate::model::direct::apps::Command>,
+    app_receipt: Option<(String, u32, crate::model::direct::apps::Command)>,
     strict_frame: bool,
     awaiting_transcript: bool,
     /// An interrupt closed the previous reply. Do not reopen it with untagged
@@ -421,19 +422,21 @@ impl State {
     }
 
     fn bind_app(&mut self, text: &str) {
+        self.app_receipt = None;
         self.requested_app = (self.app_lookup
             && self.direct
             && self.strict_frame
             && !self.teaching
             && !self.guidance)
             .then(|| crate::model::direct::apps::parse(text))
-            .flatten()
-            .map(|cmd| cmd.app);
+            .flatten();
     }
 
-    fn accept_app(&mut self, action: &Action) -> bool {
-        let requested = self.requested_app.take();
-        self.app_lookup
+    fn accept_app(&mut self, action: &Action, id: &str, frame: u32) -> bool {
+        let Some(requested) = self.requested_app.take() else {
+            return false;
+        };
+        let accepted = self.app_lookup
             && self.direct
             && self.strict_frame
             && !self.hearing()
@@ -443,11 +446,17 @@ impl State {
             && self.held.is_empty()
             && self.in_flight.is_empty()
             && self.queued_check.is_none()
-            && matches!(action, Action::LaunchApp{app} if Some(app)==requested.as_ref())
+            && requested.accepts(frame)
+            && matches!(action, Action::LaunchApp{app} if app==&requested.app);
+        if accepted {
+            self.app_receipt = Some((id.to_owned(), frame, requested));
+        }
+        accepted
     }
 
     fn begin_turn(&mut self, now: u64) {
         self.requested_app = None;
+        self.app_receipt = None;
         self.routes.begin_turn();
         if !self.spoken_prefix.is_empty() {
             if let Some(voice) = &mut self.narration {
@@ -756,6 +765,7 @@ fn session_state(
         reading: reading::Reading::default(),
         app_lookup: false,
         requested_app: None,
+        app_receipt: None,
         strict_frame: false,
         awaiting_transcript: false,
         waiting_for_input: false,
@@ -1182,6 +1192,7 @@ async fn expire_narration(st: &mut State, out: &mpsc::Sender<Out>) {
 
 async fn turn_done(st: &mut State, out: &mpsc::Sender<Out>) {
     st.requested_app = None;
+    st.app_receipt = None;
     st.prepared = None;
     if !st.spoken_prefix.is_empty() {
         st.narration = None;
@@ -1484,6 +1495,7 @@ async fn interrupt(
         reason
     };
     st.requested_app = None;
+    st.app_receipt = None;
     st.lat.interrupts += 1;
     st.sync_check(true);
     st.direct_receipt = None;
@@ -1871,6 +1883,16 @@ async fn on_client(
                     result: r.clone(),
                 });
             }
+            // in_flight above proves this was dispatched. A duplicate, held
+            // action, interrupted turn or unrelated receipt cannot rearm it.
+            if st
+                .app_receipt
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == r.action_id)
+            {
+                let (_, frame, cmd) = st.app_receipt.take().unwrap();
+                st.requested_app = cmd.next(frame, &r);
+            }
             // Local receipt checks compare timestamps with the original video
             // stream. Only the external model protocol uses gateway time.
             if !st.direct {
@@ -2202,6 +2224,8 @@ async fn on_model(
                 return; // The budget interrupt will end this request.
             }
             mark_first_output(st);
+            st.requested_app = None;
+            st.app_receipt = None;
             st.workspace_pending = Some(req_id.clone());
             slot.send(Out::Json(GatewayMsg::WorkspaceCall {
                 req_id,
@@ -2290,8 +2314,11 @@ async fn on_model(
             // A later action cannot reuse a name from an earlier step.
             if !opening {
                 st.requested_app = None;
+                st.app_receipt = None;
             }
-            if opening && (!st.accept_app(&checked) || crop.is_some() || frame_seq.is_none())
+            if opening
+                && (crop.is_some()
+                    || !frame_seq.is_some_and(|frame| st.accept_app(&checked, &action_id, frame)))
                 || matches!(checked, Action::LaunchApp { .. }) && !navigating && !opening
                 || reading && (crop.is_some() || !st.accept_scroll(&checked))
                 || navigating && (crop.is_some() || !st.accept_navigation(&checked))
@@ -2594,26 +2621,30 @@ async fn a_named_app_is_bound_to_one_request_one_target_and_one_turn() {
     ] {
         (st.direct, st.app_lookup, st.strict_frame) = (local, capability, strict);
         st.bind_app(goal);
-        assert!(!st.accept_app(&launch));
+        assert!(!st.accept_app(&launch, "test", 1));
     }
     st.strict_frame = true;
     st.bind_app(goal);
-    assert!(!st.accept_app(&Action::LaunchApp {
-        app: MacApp::DefaultBrowser
-    }));
-    assert!(!st.accept_app(&launch));
+    assert!(!st.accept_app(
+        &Action::LaunchApp {
+            app: MacApp::DefaultBrowser
+        },
+        "test",
+        1
+    ));
+    assert!(!st.accept_app(&launch, "test", 1));
     st.bind_app(goal);
-    assert!(st.accept_app(&launch));
-    assert!(!st.accept_app(&launch));
+    assert!(st.accept_app(&launch, "test", 1));
+    assert!(!st.accept_app(&launch, "test", 1));
     st.bind_app(goal);
     st.begin_turn(1);
-    assert!(!st.accept_app(&launch));
+    assert!(!st.accept_app(&launch, "test", 1));
     let (send, _recv) = mpsc::channel(8);
     let (out, _events) = mpsc::channel(8);
     st.bind_app(goal);
     turn_done(&mut st, &out).await;
-    assert!(!st.accept_app(&launch));
+    assert!(!st.accept_app(&launch, "test", 1));
     st.bind_app(goal);
     interrupt(&mut st, "user_stop", &send, &out).await;
-    assert!(!st.accept_app(&launch));
+    assert!(!st.accept_app(&launch, "test", 1));
 }

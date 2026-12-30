@@ -35,6 +35,7 @@ mod sketch;
 mod sketch_flow_tests;
 mod steering;
 mod streaming;
+mod tools;
 mod tracking;
 mod vision;
 pub(crate) mod voice;
@@ -139,6 +140,7 @@ trait Charges {
         false
     }
     fn delta(&mut self, _text: &str) {}
+    fn rate_limit(&mut self, _seconds: u32) {}
     fn push(&mut self, tokens: u64);
     fn before_retry(&mut self) -> Outcome<()>;
 }
@@ -153,6 +155,7 @@ struct WorkerCharges {
     revision: u64,
     checks: tokio::sync::mpsc::Sender<RetryCheck>,
     remaining: Vec<u64>,
+    retry_after: Option<u32>,
     feed: Option<streaming::Feed>,
 }
 
@@ -164,6 +167,10 @@ impl Charges for WorkerCharges {
         if let Some(feed) = &mut self.feed {
             feed.push(text);
         }
+    }
+
+    fn rate_limit(&mut self, seconds: u32) {
+        self.retry_after = Some(seconds);
     }
 
     fn push(&mut self, tokens: u64) {
@@ -272,6 +279,12 @@ enum Phase {
     NeedFrame(Instant),
     Thinking(u32),
     Sketching,
+    Tool {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        until: Instant,
+    },
     Acting {
         id: String,
         kind: &'static str,
@@ -317,6 +330,7 @@ struct Session {
     strict_frame: bool,
     app_lookup: bool,
     opening: Option<apps::Command>,
+    tools: tools::Tools,
     search: apps::search::Search,
     correcting_reply: bool,
     voice_replies: bool,
@@ -394,6 +408,7 @@ impl Session {
             strict_frame: false,
             app_lookup: false,
             opening: None,
+            tools: Default::default(),
             search: Default::default(),
             correcting_reply: false,
             voice_replies: false,
@@ -511,7 +526,8 @@ impl Session {
             // A local launch must be the first step. Do not race it with
             // vision, but still allow transcription of an interruption.
             Phase::NeedFrame(_)
-                if self.opening.is_some() || self.search == apps::search::Search::Browser =>
+                if self.opening.as_ref().is_some_and(|c| !c.optional)
+                    || self.search == apps::search::Search::Browser =>
             {
                 None
             }
@@ -560,7 +576,10 @@ impl Session {
                         ));
                         // Keep Balanced's output budget. Only lower the optional
                         // reasoning effort on ordinary navigation decisions.
-                        if self.speed == ModelSpeed::Balanced && self.routine_navigation() {
+                        if self.speed == ModelSpeed::Balanced
+                            && self.routine_navigation()
+                            && !self.tools.planning
+                        {
                             *speed = ModelSpeed::Fast;
                         }
                     }
@@ -595,6 +614,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                         dialogue::add_hint(system, "\nYour previous proposal was discarded. An action caption lacked its action, the intent was null or contained a destination name, a mark was incomplete, the format was invalid or a selection label included an exclusion. No input was sent. Do not repeat exclusions or plans in action captions. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent. For a click solely to browse a page or view a picture, use exactly \"navigate\" without any other words. Never relabel another operation.");
                     }
                 }
+                self.offer_tools(&mut request);
                 Some(request)
             }
             _ => None,
@@ -658,6 +678,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
     fn user(&mut self, text: &str, source: InputSource, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         self.revision += 1;
         self.opening = None;
+        self.tools.reset();
         self.search = Default::default();
         self.reset_continuation();
         self.pending_checks = None;
@@ -768,6 +789,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
             && !matches!(self.phase, Phase::Acting { .. })
         {
             self.opening = apps::parse(original);
+            self.tools.planning = self.opening.as_ref().is_some_and(|cmd| cmd.more);
         }
         if self.opening.is_some() || was_guiding && !self.dialogue.guidance {
             self.require_frame_after_input(source);
@@ -804,6 +826,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         self.revision += 1;
         self.interrupt = interrupt_id;
         self.opening = None;
+        self.tools.reset();
         self.search = Default::default();
         if !matches!(reason, "barge_in" | "new_user_text") || !self.visual_recall {
             self.perception.reset();
@@ -940,6 +963,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                     self.route = Default::default();
                     self.teaching = teaching;
                     if teaching {
+                        self.tools.reset();
                         self.opening = None;
                         self.search = Default::default();
                     }
@@ -954,6 +978,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
                     }
                 }
             }
+            ModelInput::WorkspaceTools { tools } => self.tools.workspace(tools),
+            ModelInput::WorkspaceResult { req_id, result } => self.tool_result(req_id, result, out),
             ModelInput::ResumeBudget => self.resume_budget(None, out),
             _ if matches!(self.phase, Phase::Paused) => (),
             ModelInput::UserText { text, .. } => {
@@ -1021,6 +1047,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
             && result
                 .after_frame_seq
                 .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)));
+        self.tools.receipt(&result, acknowledged);
         if self.pending_checks.is_some() && result.status == ActionStatus::Done && !acknowledged {
             self.dialogue.action_result(None);
             return self.route_pause(out).map(|_| ());
@@ -1084,7 +1111,31 @@ Read only the current visible count. Return just {"text":"the count and its unit
         self.dialogue
             .remember(format!("{kind} on frame {frame}: {:?}", result.status));
         self.record_continuation_result(&result, frame);
-        if opened.is_some() {
+        if let Some(command) = &opened {
+            if acknowledged && command.app == kotodama_proto::MacApp::DefaultBrowser {
+                self.tools.browser = true;
+            }
+            if !self.speech.speaking()
+                && self.deferred_speech.is_none()
+                && !self.teaching
+                && !self.dialogue.guidance
+                && self.app_lookup
+                && self.strict_frame
+            {
+                if let Some(next) = command.next(frame, &result) {
+                    if next.optional {
+                        self.tools.missing = true;
+                        out.push(ModelOutput::Text {
+                            text: "未找到本机应用，正在判断网页访问方式".into(),
+                            is_final: false,
+                        });
+                    }
+                    self.require_frame(next.min_seq.unwrap());
+                    self.opening = Some(next);
+                    self.need_frame();
+                    return Ok(());
+                }
+            }
             if let Some(message) = apps::problem(&result, acknowledged) {
                 self.stop(message, out);
                 return Ok(());
@@ -1140,10 +1191,15 @@ Read only the current visible count. Return just {"text":"the count and its unit
             };
             self.dialogue.answered(message);
             self.local_reply(message, out);
+        } else if result.status == ActionStatus::Stale
+            && kind == "click"
+            && self.dialogue.click_once_only()
+        {
+            self.stop("点击前画面或输入状态已变化，未点击。请确认目标位置。", out);
         } else if result.status == ActionStatus::Done
             && kind == "click"
             && matches!(self.route, sequence::Route::Off)
-            && self.single_click()
+            && (self.single_click() || self.dialogue.click_once_only())
         {
             // One requested click is one input, even when a second button
             // with the same label appears. A receipt proves dispatch only,
@@ -1175,7 +1231,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
             && !self.dialogue.guidance
             && self.speed != ModelSpeed::Thorough
             && error == dialogue::BAD_REPLY
-            && self.search.retry(self.dialogue.latest_request(), None)
+            && (self.search.retry(self.dialogue.latest_request(), None)
+                || self.opening.as_ref().is_some_and(|c| c.optional))
         {
             return true;
         }
@@ -1283,6 +1340,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
         let Phase::Thinking(frame) = self.phase else {
             return Ok(None);
         };
+        let normalized = match self.tool_reply(text, frame, out) {
+            Ok(response) => response,
+            Err(error) => return self.reject_proposal(error),
+        };
+        let Some(text) = normalized.as_deref() else {
+            self.correcting_reply = false;
+            return Ok(None);
+        };
         let reply = match Reply::parse(text, self.size, self.teaching || self.dialogue.guidance) {
             Err(dialogue::BAD_REPLY)
                 if self.flash
@@ -1295,6 +1360,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
+        if self.opening.is_some() && (reply.action.is_some() || !reply.annotations.is_empty()) {
+            return self.reject_proposal(dialogue::BAD_REPLY);
+        }
         if self.recall_frame.is_some() {
             // A historical reference cannot establish a current location,
             // become a permission, or supply coordinates to a later request.
@@ -1482,6 +1550,11 @@ Read only the current visible count. Return just {"text":"the count and its unit
             });
         }
         if let Some(action) = reply.action {
+            self.tools.record(&action, &intent);
+            if !matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
+                self.opening = None;
+                self.tools.browser = false;
+            }
             self.steps += 1;
             self.next_id += 1;
             // A replacement must still refer to the newly observed screen
@@ -1525,7 +1598,28 @@ Read only the current visible count. Return just {"text":"the count and its unit
         Ok(())
     }
 
+    #[cfg(test)]
     fn fail(&mut self, message: &'static str, out: &mut Vec<ModelOutput>) {
+        self.fail_request(message, None, out);
+    }
+
+    fn fail_request(
+        &mut self,
+        message: &'static str,
+        retry_after: Option<u32>,
+        out: &mut Vec<ModelOutput>,
+    ) {
+        let diagnostic = match (message, retry_after) {
+            (provider::RATE_LIMIT, Some(seconds)) => {
+                let delay = if seconds < 60 {
+                    format!("{seconds} 秒")
+                } else {
+                    format!("{} 分钟", seconds.div_ceil(60))
+                };
+                format!("当前模型受限（HTTP 429），服务建议等待 {delay} 再试。")
+            }
+            _ => message.to_owned(),
+        };
         // The missing instruction may have been Stop. Keep the diagnostic
         // visible, but never let a bare retry start another desktop task.
         if (self.continuing || self.resumable)
@@ -1536,7 +1630,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             self.disarm_task(out);
             out.push(ModelOutput::Error {
-                message: format!("已停手。{message}"),
+                message: format!("已停手。{diagnostic}"),
             });
             self.finish(out);
             return;
@@ -1570,13 +1664,20 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 dialogue::PARTIAL_MARK => "标注范围不完整，本步未执行",
                 _ => "模型没有返回完整可用的下一步",
             };
-            format!(
-                "{}{cause}，请检查当前画面后说或输入「继续」。\n{message}",
-                kotodama_proto::DIRECT_TASK_PAUSED
-            )
+            if message == provider::RATE_LIMIT {
+                format!(
+                    "{}{diagnostic}恢复后请核对画面，再点「继续执行」。",
+                    kotodama_proto::DIRECT_TASK_PAUSED
+                )
+            } else {
+                format!(
+                    "{}{cause}，请检查当前画面后说或输入「继续」。\n{message}",
+                    kotodama_proto::DIRECT_TASK_PAUSED
+                )
+            }
         } else {
             self.dialogue.clear();
-            message.into()
+            diagnostic
         };
         out.push(ModelOutput::Error { message });
         self.finish(out);
@@ -1584,6 +1685,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
 
     fn finish(&mut self, out: &mut Vec<ModelOutput>) {
         self.opening = None;
+        self.tools.reset();
         self.search = Default::default();
         let sensitive = !self.dialogue.can_resume();
         if self.recall_frame.is_some() {
@@ -1620,7 +1722,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
 }
 
 enum Ticket {
-    Confirmed(u64),
+    Confirmed(u64, Option<u32>),
     Draft(u64),
 }
 type DecisionJob = (Ticket, Vec<u64>, Outcome<checks::Decision>);
@@ -1649,8 +1751,12 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
     loop {
         let revision = session.revision;
         let mut check_budget = false;
+        let mut retry_after = None;
         let deadline = match session.phase {
-            Phase::NeedFrame(deadline) => Some(deadline),
+            Phase::NeedFrame(deadline)
+            | Phase::Tool {
+                until: deadline, ..
+            } => Some(deadline),
             _ => None,
         };
         let refresh_at = preview.deadline();
@@ -1802,7 +1908,12 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                         click_frame=planner.draft_click_frame(id);
                     }
                     let accepted=match ticket {
-                        Ticket::Confirmed(id)=>id==revision,
+                        Ticket::Confirmed(id, delay) => {
+                            if id == revision {
+                                retry_after = delay;
+                            }
+                            id == revision
+                        }
                         Ticket::Draft(id)=>planner.returned(id,&reply)==Some(revision),
                     };
                     let transcribing = accepted && matches!(session.phase, Phase::Transcribing);
@@ -1858,7 +1969,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                 Err(e) if e.is_panic() => Err("Direct model worker stopped"),
                 _ => Ok(()),
             },
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => Err(MISSING_FRAME),
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => Err(if matches!(session.phase,Phase::Tool{..}) { "工作区工具未及时返回结果，已停止。" } else { MISSING_FRAME }),
             _ = tokio::time::sleep_until(allow_at.unwrap_or_else(Instant::now)), if allow_at.is_some() => {
                 if let Some(list) = &mut session.pending_checks {
                     list.ready = None;
@@ -1891,7 +2002,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         });
         if let Err(message) = result {
             session.scene.reset(session.interrupt, &mut out);
-            session.fail(message, &mut out);
+            session.fail_request(message, retry_after, &mut out);
         }
         planner.revalidate(&mut session);
         session.watch_scene(&mut tracking);
@@ -1989,13 +2100,18 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     revision,
                     checks: checks.clone(),
                     remaining: Vec::new(),
+                    retry_after: None,
                     feed: session
                         .stream_explanation()
                         .then(|| streaming::Feed::new(revision, segments.clone())),
                 };
                 jobs.spawn_blocking(move || {
                     let reply = work.decide(request, &service, &live, &mut usage);
-                    (Ticket::Confirmed(revision), usage.remaining, reply)
+                    (
+                        Ticket::Confirmed(revision, usage.retry_after),
+                        usage.remaining,
+                        reply,
+                    )
                 });
             }
         }
