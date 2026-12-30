@@ -1665,8 +1665,11 @@ async fn on_client(
                 let _ = out.send(Out::Json(st.usage.message(resumed_at))).await;
             }
         }
-        ClientMsg::WorkspaceTools { tools } => {
-            if st.workspace_tools.is_empty() && tools.len() <= 8 {
+        ClientMsg::WorkspaceTools { mut tools } => {
+            let focus = st.direct && st.strict_frame && st.app_lookup;
+            tools.retain(|n| n != "inspect_focus" || focus);
+            let limit = 8 + usize::from(tools.iter().any(|n| n == "inspect_focus"));
+            if st.workspace_tools.is_empty() && tools.len() <= limit {
                 st.workspace_tools.clone_from(&tools);
                 to_model(
                     st,
@@ -2186,6 +2189,7 @@ async fn on_model(
                 || st.hearing()
                 || after_interrupt != st.interrupt_id
                 || !st.model_active
+                || name == "inspect_focus" && !(st.direct && st.strict_frame && st.app_lookup)
                 || !st.workspace_tools.contains(&name)
                 || req_id.len() > 128
                 || !args.is_object()

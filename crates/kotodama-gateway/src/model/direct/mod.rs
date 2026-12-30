@@ -21,6 +21,7 @@ pub(crate) mod early_nav;
 mod recall;
 pub(crate) use during_speech::{NAV_ID, SCROLL_ID};
 pub(crate) use early::SpokenScroll;
+mod harness;
 mod navigation;
 mod paging;
 mod perception;
@@ -1123,10 +1124,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 && self.strict_frame
             {
                 if let Some(next) = command.next(frame, &result) {
-                    if next.optional {
+                    if next.app == kotodama_proto::MacApp::DefaultBrowser
+                        && matches!(command.app, kotodama_proto::MacApp::Installed(_))
+                    {
                         self.tools.missing = true;
                         out.push(ModelOutput::Text {
-                            text: "未找到本机应用，正在判断网页访问方式".into(),
+                            text: "未找到本机应用，正在打开默认浏览器继续查询".into(),
                             is_final: false,
                         });
                     }
@@ -1217,6 +1220,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
         Ok(())
     }
 
+    fn can_repair_click(&self) -> bool {
+        self.steps == 0
+            && self.strict_frame
+            && self.app_lookup
+            && self.dialogue.click_once_only()
+            && self.tools.offered.as_slice() == ["click"]
+    }
+
     fn can_recheck(&self, error: &str) -> bool {
         if self.correcting_reply
             || self.steps >= self.step_limit()
@@ -1242,12 +1253,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
         match error {
             dialogue::NULL_INTENT | dialogue::PARTIAL_MARK => true,
             dialogue::OUTSIDE_CLICK => {
-                self.speed != ModelSpeed::Thorough && self.routine_navigation()
+                self.speed != ModelSpeed::Thorough
+                    && (self.routine_navigation() || self.can_repair_click())
             }
             dialogue::BAD_REPLY => {
                 // An explicit resume resets the per-turn cap, not the
                 // acknowledged task history. A new task still has none.
-                self.dialogue.only_completed_clicks() && (self.steps > 0 || self.list_task())
+                self.can_repair_click()
+                    || self.dialogue.only_completed_clicks() && (self.steps > 0 || self.list_task())
                     || self.steps > 0
                         && self.app_lookup
                         && self.strict_frame
@@ -1311,6 +1324,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if !self.can_recheck(error) {
             return Err(error);
         }
+        self.tools.harness.repair = Some(match error {
+            dialogue::NULL_INTENT => "missing_action_intent",
+            dialogue::OUTSIDE_CLICK => "outside_current_image",
+            _ if self.can_repair_click() => {
+                "one_click_only_use_integer_image_pixels_and_snake_case_intent"
+            }
+            _ => "invalid_or_incomplete_single_action",
+        });
         self.reobserve_proposal();
         Ok(None)
     }
@@ -1340,6 +1361,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         let Phase::Thinking(frame) = self.phase else {
             return Ok(None);
         };
+        self.tools.harness.repair = None;
         let normalized = match self.tool_reply(text, frame, out) {
             Ok(response) => response,
             Err(error) => return self.reject_proposal(error),
@@ -1360,7 +1382,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
-        if self.opening.is_some() && (reply.action.is_some() || !reply.annotations.is_empty()) {
+        if (self.opening.is_some() || self.tools.harness.files_only)
+            && (reply.action.is_some() || !reply.annotations.is_empty())
+        {
             return self.reject_proposal(dialogue::BAD_REPLY);
         }
         if self.recall_frame.is_some() {
@@ -1493,6 +1517,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 &reply.text,
                 strict && self.list_task(),
             )?;
+            if !self.tools.offered.is_empty() {
+                self.tools.harness.before_input(action)?;
+            }
             self.dialogue.before_action(action, &intent)?;
         }
         if reply.action.is_none() {
@@ -1548,6 +1575,17 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 // answer. In particular it must not survive a budget stop.
                 is_final: reply.action.is_none(),
             });
+        } else if let Some(action) = &reply.action {
+            if !self.tools.offered.is_empty() {
+                // Progress is replaceable. Do not echo keys, typed values,
+                // model-authored planning notes or a speculative outcome.
+                if let Some(label) = tools::progress_label(action, self.dialogue.in_english()) {
+                    out.push(ModelOutput::Text {
+                        text: label.into(),
+                        is_final: false,
+                    });
+                }
+            }
         }
         if let Some(action) = reply.action {
             self.tools.record(&action, &intent);

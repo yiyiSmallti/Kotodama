@@ -177,6 +177,9 @@ impl ClientSettings {
 
     pub fn client_config(&self) -> ClientConfig {
         ClientConfig {
+            inspect_focus: cfg!(all(feature = "native", target_os = "macos"))
+                && self.live
+                && self.screen == Screen::Native,
             gateway_url: self.gateway.clone(),
             action_speed: self.action_speed,
             max_edge: self.max_edge,
@@ -198,6 +201,26 @@ impl ClientSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_observation_requires_native_live_input_and_screen() {
+        for live in [false, true] {
+            for screen in [Screen::Synthetic, Screen::Native] {
+                let cfg = ClientSettings {
+                    live,
+                    screen,
+                    ..Default::default()
+                }
+                .client_config();
+                assert_eq!(
+                    cfg.inspect_focus,
+                    cfg!(all(target_os = "macos", feature = "native"))
+                        && live
+                        && screen == Screen::Native
+                );
+            }
+        }
+    }
 
     #[test]
     fn missing_fields_keep_defaults_and_other_sections_are_ignored() {

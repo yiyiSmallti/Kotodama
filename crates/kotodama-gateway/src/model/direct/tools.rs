@@ -1,7 +1,7 @@
 //! One turn at a time. Tools propose work through the same state machines
 //! as ordinary input. The service cannot specify an action id, client path,
 //! frame number, interrupt epoch or workspace root.
-use super::{dialogue, ModelOutput, Outcome, Phase, Reply, Request, Session};
+use super::{dialogue, harness, ModelOutput, Outcome, Phase, Reply, Request, Session};
 use kotodama_proto::{Action, ActionResult, MacApp};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,8 +19,11 @@ pub(super) const FALLBACK: &str = r#"For one available tool use {"tool":{"name":
 
 #[derive(Default)]
 pub(super) struct Tools {
+    inspect_focus: bool,
+    focus: Option<kotodama_proto::collaboration::FocusRole>,
     workspace: Vec<&'static str>,
-    offered: Vec<&'static str>,
+    pub(super) harness: harness::Harness,
+    pub(super) offered: Vec<&'static str>,
     results: VecDeque<Value>,
     pending: Option<Value>,
     observe_input: bool,
@@ -32,6 +35,8 @@ pub(super) struct Tools {
 
 impl Tools {
     pub(super) fn reset(&mut self) {
+        self.focus = None;
+        self.harness = Default::default();
         self.offered.clear();
         self.results.clear();
         self.pending = None;
@@ -75,6 +80,7 @@ impl Tools {
         ) {
             step["intent"] = json!(intent);
         }
+        self.focus = None;
         self.pending = Some(step);
     }
 
@@ -82,6 +88,11 @@ impl Tools {
         let Some(mut step) = self.pending.take() else {
             return;
         };
+        self.harness.receipt(
+            result.status,
+            acknowledged,
+            step["action"].as_str().unwrap_or_default(),
+        );
         step["status"] = json!(result.status);
         step["acknowledged"] = json!(acknowledged);
         if self.desktop.len() == 5 {
@@ -92,6 +103,7 @@ impl Tools {
     }
 
     pub(super) fn workspace(&mut self, names: Vec<String>) {
+        self.inspect_focus = names.iter().any(|n| n == "inspect_focus");
         self.workspace = FILES
             .iter()
             .copied()
@@ -100,11 +112,23 @@ impl Tools {
     }
 }
 
+pub(super) fn progress_label(action: &Action, english: bool) -> Option<&'static str> {
+    let (zh, en) = match action {
+        Action::Click { .. } => ("准备点击", "Preparing to click"),
+        Action::Key { .. } => ("准备按键", "Preparing a key press"),
+        Action::TypeText { .. } => ("准备输入文字", "Preparing text input"),
+        Action::Scroll { .. } => ("正在滚动", "Scrolling"),
+        Action::Wait { .. } => ("等待画面更新", "Waiting for a screen update"),
+        _ => return None,
+    };
+    Some(if english { en } else { zh })
+}
+
 pub(super) fn definition(name: &str) -> Value {
     let string = json!({"type":"string"});
     let int = json!({"type":"integer","minimum":0});
     let intent = json!({"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$","description":"Short English snake_case intent, e.g. navigate, type_query, submit_search, submit_form, send_message, sensitive_input. Describe any commitment accurately."});
-    let (description, properties, required) = match name {
+    let (description, mut properties, required) = match name {
         "open_application" => (
             "Open the one application named by the user, resolved on this Mac.",
             json!({"intent":{"type":"string","enum":["navigate","open_application"]}}),
@@ -145,6 +169,14 @@ pub(super) fn definition(name: &str) -> Value {
             json!({"duration_ms":{"type":"integer","minimum":1,"maximum":5000}}),
             vec!["duration_ms"],
         ),
+        "inspect_focus" => (
+            "Read only the foreground control role when keyboard focus is ambiguous. No labels, values, URLs or other windows. A hint only. Recheck against the fresh screen.",
+            json!({}),vec![],
+        ),
+        "observe_screen" => (
+            "Resume desktop observation on a fresh image when the remaining work requires the UI.",
+            json!({}),vec![],
+        ),
         "ls" => (
             "List a directory in the user-selected workspace. All paths are relative.",
             json!({"path":string}),
@@ -177,6 +209,9 @@ pub(super) fn definition(name: &str) -> Value {
         ),
         _ => unreachable!("not a registered direct tool"),
     };
+    if !matches!(name, "open_browser" | "open_application" | "observe_screen") {
+        properties["remaining"] = json!({"type":"array","maxItems":5,"items":{"type":"string","maxLength":80},"description":"Optional brief remaining objectives and final check. No secrets, copied data or reasoning."});
+    }
     json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
 }
 
@@ -251,7 +286,7 @@ impl Session {
             system,
             user,
             tools,
-            launch_choice,
+            text_only,
             speed,
             ..
         } = request
@@ -270,7 +305,8 @@ impl Session {
             return;
         }
         let single = self.dialogue.click_once_only();
-        if self.app_lookup
+        if !self.tools.harness.files_only
+            && self.app_lookup
             && self.strict_frame
             && self.dialogue.platform.eq_ignore_ascii_case("macos")
         {
@@ -288,10 +324,20 @@ impl Session {
                     tools.push("focus_address_bar");
                 }
                 tools.extend_from_slice(DESKTOP);
+                if self.tools.inspect_focus
+                    && self.tools.focus.is_none()
+                    && !self.correcting_reply
+                    && self.search == Default::default()
+                {
+                    tools.push("inspect_focus");
+                }
             }
         }
         if self.opening.is_none() && !single {
             tools.extend_from_slice(&self.tools.workspace);
+            if self.tools.harness.files_only && self.app_lookup && self.strict_frame {
+                tools.push("observe_screen");
+            }
         }
         if tools.is_empty() {
             return;
@@ -307,12 +353,29 @@ impl Session {
         if let Some(cmd) = &self.opening {
             // A choice about where to start needs the user's request and the
             // lookup result only. Never send the unrelated previous window.
-            *launch_choice = true;
+            *text_only = true;
             *system = format!(
                 r#"You are Kotodama. Decide whether to use the available launch function to continue the user's request. Only the listed application is authorized. The target is not open yet. No screen is available. Use the function to proceed, or return {{"text":"a clarification"}} in the user's language if the task requires a different destination. Never claim an action has run. {PROTOCOL}"#
             );
             task = json!({"goal":self.dialogue.latest_request()});
             task["bound_application"] = json!(cmd.app.name());
+        }
+        if self.tools.harness.files_only {
+            *text_only = true;
+            task["workspace_only"] = json!(true);
+            dialogue::add_hint(system,"\nThis turn has file evidence only. No image is attached. Use workspace tools or finish in text. Only observe_screen can switch back to the desktop when required by the user's goal. No UI actions or annotations on this turn.");
+        }
+        if self.opening.is_none() {
+            self.tools.harness.observe(self.dialogue.same_screen());
+            self.tools
+                .harness
+                .describe(&mut task, self.step_limit().saturating_sub(self.steps));
+            if !single {
+                dialogue::add_hint(system, &format!("\n{}", harness::GUIDE));
+            }
+        }
+        if let Some(role) = self.tools.focus.take() {
+            task["focus_role_before_frame"] = json!(role);
         }
         if self.tools.missing {
             task["application_lookup"] = json!("not_installed");
@@ -320,7 +383,7 @@ impl Session {
         if self.tools.browser {
             task["browser_launch"] = json!("foreground_confirmed");
         }
-        if !*launch_choice && !self.tools.desktop.is_empty() {
+        if !*text_only && !self.tools.desktop.is_empty() {
             if std::mem::take(&mut self.tools.observe_input) && self.dialogue.same_screen() {
                 task["screen_unchanged_since_last_input"] = json!(true);
             }
@@ -344,7 +407,7 @@ impl Session {
         let Ok(Envelope {
             tool: Call {
                 name,
-                arguments: args,
+                arguments: mut args,
             },
         }) = serde_json::from_str::<Envelope>(dialogue::json_body(raw).unwrap_or(""))
         else {
@@ -356,6 +419,14 @@ impl Session {
             return Ok(Some(Cow::Borrowed(raw)));
         };
         let bad = dialogue::BAD_REPLY;
+        let plan = if matches!(
+            name.as_str(),
+            "open_application" | "open_browser" | "observe_screen"
+        ) {
+            None
+        } else {
+            harness::Harness::checklist(&mut args, &self.dialogue)
+        };
         if !self.tools.offered.contains(&name.as_str())
             || self.teaching
             || self.dialogue.guidance
@@ -364,6 +435,7 @@ impl Session {
         {
             return Err(bad);
         }
+        self.tools.harness.plan(plan);
         let intent = args["intent"].as_str().unwrap_or(&name);
         let action = match name.as_str() {
             "open_application" | "open_browser" => {
@@ -393,6 +465,13 @@ impl Session {
                 self.emit_reply(frame, Reply::focus_location(), true, out)?;
                 return Ok(None);
             }
+            "observe_screen" if self.tools.harness.files_only && self.steps < self.step_limit() => {
+                self.steps += 1;
+                self.tools.harness.files_only = false;
+                self.fresh_only();
+                self.need_frame();
+                return Ok(None);
+            }
             "click" => json!({"type":"click","at":{"x":args["x"],"y":args["y"]}}),
             "press_key" => json!({"type":"key","combo":args["combo"]}),
             "type_text" => json!({"type":"type_text","text":args["text"]}),
@@ -400,12 +479,18 @@ impl Session {
                 json!({"type":"scroll","direction":args["direction"],"amount":args["amount"]})
             }
             "wait" => json!({"type":"wait","duration_ms":args["duration_ms"]}),
-            file if self.tools.workspace.contains(&file) => {
+            file if file == "inspect_focus" || self.tools.workspace.contains(&file) => {
+                let inspect = file == "inspect_focus";
                 if self.steps >= self.step_limit()
                     || self.correcting_reply
                     || self.search != Default::default()
                     || self.dialogue.quotes_instructions(&args.to_string())
                 {
+                    return Err(bad);
+                }
+                if !inspect {
+                    self.tools.harness.file_call(file, &args)?;
+                } else if !self.tools.inspect_focus || !self.app_lookup || !self.strict_frame {
                     return Err(bad);
                 }
                 self.steps += 1;
@@ -420,16 +505,19 @@ impl Session {
                 if let Some(fields) = input.as_object_mut() {
                     fields.retain(|key, _| matches!(key.as_str(), "path" | "pattern" | "offset"));
                 }
-                self.dialogue.sensitive_step();
+                if !inspect {
+                    self.dialogue.sensitive_step();
+                }
                 self.perception.reset();
                 self.phase = Phase::Tool {
                     id: req_id.clone(),
                     input,
                     name: name.clone(),
-                    until: Instant::now() + Duration::from_secs(60),
+                    until: Instant::now() + Duration::from_secs(if inspect { 3 } else { 60 }),
                 };
                 out.push(ModelOutput::Text {
                     text: match name.as_str() {
+                        "inspect_focus" => "核对键盘焦点",
                         "ls" => "列出工作区文件",
                         "find" => "查找文件",
                         "grep" => "搜索文件内容",
@@ -499,6 +587,23 @@ impl Session {
         if result.to_string().len() > 65536 {
             self.stop("工作区返回的内容过大，请缩小范围。", out);
             return;
+        }
+        if name == "inspect_focus" {
+            self.tools.focus =
+                Some(serde_json::from_value(result["role"].clone()).unwrap_or_default());
+            self.fresh_only();
+            self.need_frame();
+            return;
+        }
+        if let Err(reason) = self.tools.harness.file_result(name, input, &result) {
+            self.stop(reason, out);
+            return;
+        }
+        if matches!(name.as_str(), "write" | "edit") {
+            out.push(ModelOutput::Text {
+                text: "文件已写入并读回校验".into(),
+                is_final: false,
+            });
         }
         if self.tools.results.len() >= 4 {
             self.tools.results.pop_front();

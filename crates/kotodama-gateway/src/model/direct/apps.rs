@@ -46,7 +46,9 @@ impl Command {
             {
                 next.app = MacApp::DefaultBrowser;
                 next.allow_web = false;
-                next.optional = true;
+                // Both gates verified the exact failure and the original
+                // public lookup. Opening a blank browser needs no model turn.
+                next.optional = false;
             }
             (
                 ActionStatus::Stale,
@@ -337,6 +339,39 @@ pub(crate) fn parse(text: &str) -> Option<Command> {
         && !browser
         && !name.contains('.')
         && ![
+            "个人",
+            "私人",
+            "私有",
+            "私密",
+            "账号",
+            "账户",
+            "聊天",
+            "消息",
+            "邮件",
+            "通讯录",
+            "联系人",
+            "网盘",
+            "剪贴板",
+            "文件",
+            "我的",
+            "不要",
+            "不许",
+            "只能",
+            "内网",
+            "private",
+            "my ",
+            "personal",
+            "inbox",
+            "mail",
+            "messages",
+            "contacts",
+            "account",
+            "files",
+            "intranet",
+            "never",
+            "do not",
+            "don't",
+            "only ",
             "本地",
             "本机",
             "离线",
@@ -473,6 +508,9 @@ mod tests {
         for goal in [
             "打开应用资料馆，查看目录",
             "打开资料馆，查看本机内容",
+            "打开资料馆，查看我的消息",
+            "打开资料馆，查找内部文件",
+            "open Gallery and read my account",
             "打开资料馆，查看离线目录",
             "打开资料馆，查看目录然后付款",
             "open Gallery and read local only files",

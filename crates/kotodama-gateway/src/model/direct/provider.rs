@@ -132,7 +132,7 @@ pub(super) fn is_flash(model: &str) -> bool {
 pub(super) enum Request {
     Vision {
         tools: Vec<&'static str>,
-        launch_choice: bool,
+        text_only: bool,
         system: String,
         user: String,
         image: Arc<VideoFrame>,
@@ -206,13 +206,13 @@ impl Request {
                 user,
                 image,
                 previous,
-                launch_choice,
+                text_only,
                 tokens,
                 ..
             } => {
                 let mut content = Vec::with_capacity(if previous.is_some() { 5 } else { 2 });
                 content.push(json!({"type":"text","text":user}));
-                if let Some(previous) = previous.as_ref().filter(|_| !*launch_choice) {
+                if let Some(previous) = previous.as_ref().filter(|_| !*text_only) {
                     // Keep both labels and images together in a single user turn.
                     // A compatibility retry must never drop or swap either frame.
                     content.push(json!({
@@ -225,7 +225,7 @@ impl Request {
                         "text":"\nImage 2: CURRENT screenshot. Read-only comparison."
                     }));
                 }
-                if !launch_choice {
+                if !text_only {
                     content.push(image_part(image));
                 }
                 // GLM counts reasoning against the same completion ceiling
@@ -794,7 +794,7 @@ mod tests {
     fn vision(speed: ModelSpeed) -> Request {
         Request::Vision {
             tools: vec![],
-            launch_choice: false,
+            text_only: false,
             system: "standing".into(),
             user: "看这里".into(),
             previous: None,
@@ -822,7 +822,7 @@ mod tests {
             let mut request = vision(ModelSpeed::Balanced);
             let Request::Vision {
                 tools,
-                launch_choice,
+                text_only,
                 previous,
                 image,
                 ..
@@ -831,7 +831,7 @@ mod tests {
                 panic!()
             };
             tools.push("open_browser");
-            *launch_choice = true;
+            *text_only = true;
             *previous = Some(image.clone());
             let result=provider.perform(request,&Arc::downgrade(&live),&mut usage,|_,_,bytes|{
                 let body:Value=serde_json::from_slice(&bytes).unwrap();

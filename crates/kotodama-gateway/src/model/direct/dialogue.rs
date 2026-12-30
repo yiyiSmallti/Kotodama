@@ -725,7 +725,7 @@ impl Dialogue {
         .to_string();
         Request::Vision {
             tools: vec![],
-            launch_choice: false,
+            text_only: false,
             previous: None,
             system,
             user,

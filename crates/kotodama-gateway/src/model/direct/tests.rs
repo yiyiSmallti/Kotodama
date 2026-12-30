@@ -3029,7 +3029,7 @@ fn call(name: &str, args: Value) -> String {
 }
 
 #[test]
-fn missing_app_can_offer_a_bound_browser_and_continue_on_a_new_frame() {
+fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
     let mut s = mac_with_apps();
     let mut out = vec![];
     s.typed("打开云图资料馆，查看目录", Some(5), &mut out)
@@ -3046,24 +3046,7 @@ fn missing_app_can_offer_a_bound_browser_and_continue_on_a_new_frame() {
     assert!(s.request().is_none());
     s.frame(frame(9));
     s.launch_if_ready(&mut out).unwrap();
-    let Some(Request::Vision {
-        tools,
-        launch_choice,
-        user,
-        ..
-    }) = s.request()
-    else {
-        panic!()
-    };
-    assert!(launch_choice);
-    assert_eq!(tools, ["open_browser"]);
-    assert_eq!(
-        serde_json::from_str::<Value>(&user).unwrap()["application_lookup"],
-        "not_installed"
-    );
-    out.clear();
-    s.complete(call("open_browser", json!({})), &mut out)
-        .unwrap();
+    assert!(s.request().is_none());
     let Some(ModelOutput::Action {
         action_id,
         action:
@@ -3082,16 +3065,14 @@ fn missing_app_can_offer_a_bound_browser_and_continue_on_a_new_frame() {
     s.frame(frame(11));
     let Some(Request::Vision {
         tools,
-        launch_choice,
+        text_only,
         user,
         ..
     }) = s.request()
     else {
         panic!()
     };
-    assert!(
-        !launch_choice && tools.contains(&"focus_address_bar") && !tools.contains(&"open_browser")
-    );
+    assert!(!text_only && tools.contains(&"focus_address_bar") && !tools.contains(&"open_browser"));
     assert_eq!(
         serde_json::from_str::<Value>(&user).unwrap()["browser_launch"],
         "foreground_confirmed"
@@ -3132,14 +3113,12 @@ fn tool_selection_does_not_authorize_a_new_target_or_an_unrelated_action() {
             .unwrap();
         s.frame(frame(3));
         let Some(Request::Vision {
-            tools,
-            launch_choice,
-            ..
+            tools, text_only, ..
         }) = s.request()
         else {
             panic!()
         };
-        assert!(launch_choice);
+        assert!(text_only);
         assert_eq!(tools, ["open_application"]);
         let _ = s.complete(proposal, &mut out);
         assert!(!out.iter().any(|e| matches!(
@@ -3371,7 +3350,7 @@ fn unpictured_launch_choices_use_the_newest_frame_but_never_retarget_clicks() {
     assert!(matches!(
         s.request(),
         Some(Request::Vision {
-            launch_choice: true,
+            text_only: true,
             ..
         })
     ));
@@ -3387,7 +3366,7 @@ fn unpictured_launch_choices_use_the_newest_frame_but_never_retarget_clicks() {
     s.typed("请点击蓝色图标一次", Some(1), &mut out).unwrap();
     s.frame(frame(2));
     let Some(Request::Vision {
-        launch_choice: false,
+        text_only: false,
         tools,
         ..
     }) = s.request()
@@ -3445,4 +3424,206 @@ fn provider_wait_time_is_visible_and_does_not_retry_or_switch() {
             ModelOutput::Action { .. } | ModelOutput::WorkspaceCall { .. }
         )));
     }
+}
+
+#[test]
+fn plan_is_advisory_and_never_grants_a_tool_or_survives_the_turn() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("查看右侧卡片并报告编号", None, &mut out).unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    s.complete(call("click",json!({"x":5,"y":9,"intent":"navigate","remaining":["Check the new label","compare both labels"]})),&mut out).unwrap();
+    let Some(ModelOutput::Action {
+        action_id, action, ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert!(!serde_json::to_string(&action).unwrap().contains("label"));
+    s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+        .unwrap();
+    s.frame(frame(2));
+    let (system, task, _) = prompt(&mut s);
+    assert_eq!(task["remaining_untrusted"][0], "Check the new label");
+    assert!(!system.contains("Check the new label"));
+    assert_eq!(task["execution"]["inputs_acknowledged"], 1);
+    assert!(task["execution"]["recent_verified_changes_untrusted"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!s.tools.offered.contains(&"write"));
+    s.complete(r#"{"text":"已读到编号"}"#.into(), &mut out)
+        .unwrap();
+    s.typed("现在看左边", None, &mut out).unwrap();
+    s.frame(frame(3));
+    let (_, task, _) = prompt(&mut s);
+    assert!(task.get("remaining_untrusted").is_none());
+    assert_eq!(task["execution"]["inputs_acknowledged"], 0);
+}
+
+#[test]
+fn bad_single_click_can_only_be_replaced_once_on_a_new_observation() {
+    for fix in [false, true] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("单击工具栏按钮", None, &mut out).unwrap();
+        s.frame(frame(10));
+        prompt(&mut s);
+        let bad = call("click", json!({"x":42,"y":12,"intent":"bad intent"}));
+        s.complete(bad.clone(), &mut out).unwrap();
+        assert_eq!(s.steps, 0);
+        assert!(s.request().is_none());
+        s.frame(frame(11));
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(task["discarded_proposal"]["input_sent"], false);
+        assert_eq!(s.tools.offered, ["click"]);
+        if fix {
+            s.complete(
+                call("click", json!({"x":92,"y":12,"intent":"navigate"})),
+                &mut out,
+            )
+            .unwrap();
+            assert!(
+                matches!(out.last(),Some(ModelOutput::Action{action_id,frame_seq:Some(11),..}) if action_id.starts_with(DIRECT_CHECK_PREFIX))
+            );
+            assert_eq!(s.steps, 1);
+        } else {
+            assert_eq!(s.complete(bad, &mut out), Err(dialogue::BAD_REPLY));
+            assert_eq!(s.steps, 0);
+        }
+    }
+}
+
+#[test]
+fn focus_role_needs_capability_and_a_fresh_frame_and_cannot_leak_values() {
+    for role in ["text_field", "untrusted title"] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.control(
+            ModelInput::WorkspaceTools {
+                tools: vec!["inspect_focus".into()],
+            },
+            &mut out,
+        )
+        .unwrap();
+        s.typed("查看焦点在哪个控件", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        assert!(s.tools.offered.contains(&"inspect_focus"));
+        s.complete(call("inspect_focus", json!({})), &mut out)
+            .unwrap();
+        let Some(ModelOutput::WorkspaceCall { req_id, args, .. }) = out.pop() else {
+            panic!()
+        };
+        assert_eq!(args, json!({}));
+        s.tool_result(
+            req_id,
+            json!({"role":role,"value":"do not expose"}),
+            &mut out,
+        );
+        assert!(s.request().is_none());
+        s.frame(frame(2));
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(
+            task["focus_role_before_frame"],
+            if role == "text_field" {
+                "text_field"
+            } else {
+                "unknown"
+            }
+        );
+        assert!(!task.to_string().contains("do not expose"));
+        assert!(!s.tools.offered.contains(&"inspect_focus"));
+        assert!(task.get("tool_results_untrusted").is_none());
+    }
+}
+
+#[test]
+fn file_changes_need_readback_and_only_explicit_observation_restores_ui() {
+    for result in [
+        json!({}),
+        json!({"verified":false,"bytes":1}),
+        json!({"verified":true,"bytes":1}),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.control(
+            ModelInput::WorkspaceTools {
+                tools: vec!["read".into(), "write".into()],
+            },
+            &mut out,
+        )
+        .unwrap();
+        s.typed("整理工作区记录后查看屏幕", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.complete(
+            call(
+                "write",
+                json!({"path":"a.txt","content":"a","remaining":["verify"]}),
+            ),
+            &mut out,
+        )
+        .unwrap();
+        let Some(ModelOutput::WorkspaceCall { req_id, args, .. }) = out.pop() else {
+            panic!()
+        };
+        assert_eq!(args, json!({"path":"a.txt","content":"a"}));
+        let valid = result["verified"] == true;
+        out.clear();
+        s.tool_result(req_id, result, &mut out);
+        s.frame(frame(2));
+        if !valid {
+            assert!(matches!(s.phase, Phase::Idle));
+            assert!(out.iter().any(
+                |e| matches!(e,ModelOutput::Text{text,is_final:true} if text.contains("校验未通过"))
+            ));
+            assert!(s.request().is_none());
+            continue;
+        }
+        let Some(Request::Vision {
+            text_only,
+            user,
+            tools,
+            ..
+        }) = s.request()
+        else {
+            panic!()
+        };
+        assert!(text_only && !tools.contains(&"click") && tools.contains(&"observe_screen"));
+        let task = serde_json::from_str::<Value>(&user).unwrap();
+        assert_eq!(
+            task["execution"]["recent_verified_changes_untrusted"][0]["path"],
+            "a.txt"
+        );
+        s.complete(call("observe_screen", json!({})), &mut out)
+            .unwrap();
+        assert!(s.request().is_none());
+        s.frame(frame(3));
+        assert!(
+            matches!(s.request(),Some(Request::Vision{text_only:false,tools,..}) if tools.contains(&"click"))
+        );
+        assert!(s.complete(call("write", args), &mut out).is_err());
+        assert!(!out
+            .iter()
+            .any(|e| matches!(e, ModelOutput::WorkspaceCall { .. })));
+    }
+}
+
+#[test]
+fn duplicate_text_requires_a_visible_change_or_an_intervening_action() {
+    let mut h = harness::Harness::default();
+    let input = Action::TypeText {
+        text: "alpha".into(),
+    };
+    h.before_input(&input).unwrap();
+    h.receipt(ActionStatus::Done, true, "type_text");
+    h.observe(true);
+    assert!(h.before_input(&input).is_err());
+    h.observe(false);
+    h.before_input(&input).unwrap();
+    let mut task = json!({});
+    h.describe(&mut task, 10);
+    assert!(!task.to_string().contains("alpha"));
 }

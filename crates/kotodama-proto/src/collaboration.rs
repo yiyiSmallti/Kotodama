@@ -155,3 +155,22 @@ mod tests {
         assert!(mark.validate(size).is_err());
     }
 }
+
+/// Closed vocabulary for the optional read-only inspect_focus capability.
+/// No application identifiers, labels, values or accessibility objects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusRole {
+    TextField,
+    TextArea,
+    SearchField,
+    ComboBox,
+    Button,
+    Link,
+    WebArea,
+    List,
+    Table,
+    CheckBox,
+    #[default]
+    Unknown,
+}

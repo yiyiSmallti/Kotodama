@@ -483,7 +483,7 @@ Mac 客户端可在 `hello` 中声明 `"strict_frame":true`。网关在平台为
 
 `launch_app` 仅供网关内置直连模式向 Mac 客户端下发。两种用法均要求严格画面检查，均不接受文档、网址、启动参数、路径、坐标或额外字段。外部模型不能提议启动应用，动作 ID 本身不能授予权限。
 
-- 完整指令需要客户端在 `hello` 中声明 `"app_lookup":true`，省略时默认关闭。网关核对本轮键入或最终转写中明确指定的目标，首步可发一次 `{"type":"launch_app","app":{"installed":"Calendar"}}` 或 `{"type":"launch_app","app":"default_browser"}`。客户端按本机应用名称或 Bundle ID 查找唯一匹配，或通过系统的 HTTPS 处理程序确定默认浏览器。真实执行时须核对前台应用包路径。只有收到匹配的成功回执和操作后的新画面，才继续处理剩余请求。若未安装指定名称且本轮允许网页查询，可根据同一动作 ID 和后续帧下限授权一次 `open_browser`。明确限定使用本机应用、同名冲突、用户接管或没有回执时无法转用浏览器。启动前帧失效最多刷新一次。模型无权指定安装路径或启动参数。
+- 完整指令需要客户端在 `hello` 中声明 `"app_lookup":true`，省略时默认关闭。网关核对本轮键入或最终转写中明确指定的目标，首步可发一次 `{"type":"launch_app","app":{"installed":"Calendar"}}` 或 `{"type":"launch_app","app":"default_browser"}`。客户端按本机应用名称或 Bundle ID 查找唯一匹配，或通过系统的 HTTPS 处理程序确定默认浏览器。真实执行时须核对前台应用包路径。只有收到匹配的成功回执和操作后的新画面，才继续处理剩余请求。若未安装指定名称且本轮允许网页查询，网关根据同一动作 ID 和后续帧下限在本机发出一次默认浏览器启动请求。明确限定使用本机应用、同名冲突、用户接管或没有回执时无法转用浏览器。启动前帧失效最多刷新一次。模型无权指定安装路径或启动参数。
 - [提前导航](#mac-提前动作)仍使用 `{"type":"launch_app","app":"calculator"}` 这类固定系统目标。临时转写只可使用 `text_edit`、`calculator`、`freeform`、`preview`、`notes`、`safari`、`finder`。
 
 ## 5. 安全
@@ -517,6 +517,10 @@ Mac 客户端可在 `hello` 中声明 `"strict_frame":true`。网关在平台为
 {"type":"workspace_call","req_id":"tool-1","after_interrupt":0,"name":"read","args":{"path":"summary.txt"}}
 {"type":"workspace_result","req_id":"tool-1","result":{"text":"hello","next_offset":5,"truncated":false}}
 ```
+
+Mac 本机客户端还可在 `workspace_tools` 通道声明 `inspect_focus`。仅在真实屏幕、真实操作、回环连接、直连和严格画面检查生效时可用。它接受空参数并且只返回控件类别 `role`，无需工作区目录。未知类别按 `unknown` 处理，结果只供下一帧参考。此能力不提供网页 DOM、控件文本或键盘输入权限。
+
+直连工具提案中的可选 `remaining` 最多包含 5 条短目标。网关先剥离清单再检查工具参数，清单只作为不可信参考。工作区写入的成功回执须有 `verified=true` 和整数 `bytes`。文件结果后的请求省略截图，`observe_screen` 只触发重新观察。工作区根目录、动作 ID、回执和权限均由本机管理。
 
 请求 ID 在会话中唯一，`after_interrupt` 必须和当前中断序号相同。一次只允许一个请求，操作桌面、审批和工具调用不应交叠。中断撤销未完成请求，丢弃晚到的结果。失败结果带 `error`。Python 端可通过 `session.workspace_tools` 查看已声明的工具，用 `await session.workspace_call(name, args)` 调用。桥接示例只向 director 模式的 Guide 暴露这些工具。
 

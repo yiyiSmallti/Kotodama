@@ -40,6 +40,7 @@ mod target;
 pub use keys::learn;
 pub(crate) use launch::launch_app;
 pub use probe::Probe;
+pub(crate) use sys::focus_role;
 
 const OURS: i64 = super::OURS as i64;
 const THEIRS: i64 = super::THEIRS as i64;

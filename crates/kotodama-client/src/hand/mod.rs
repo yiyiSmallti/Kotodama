@@ -44,7 +44,7 @@ mod x11;
 #[cfg(target_os = "macos")]
 use kotodama_proto::MacApp;
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{launch_app, System};
+pub(crate) use mac::{focus_role, launch_app, System};
 #[cfg(windows)]
 pub(crate) use win::{move_to, System};
 #[cfg(target_os = "linux")]
