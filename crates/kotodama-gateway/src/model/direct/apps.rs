@@ -7,10 +7,66 @@ use kotodama_proto::{ActionResult, ActionStatus, MacApp};
 
 pub(crate) const ID: &str = "direct-check-open-";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Command {
     pub(crate) app: MacApp,
     pub(super) more: bool,
+    // The user named a service, not necessarily an installed application.
+    allow_web: bool,
+    pub(super) optional: bool,
+    refreshed: bool,
+    pub(super) min_seq: Option<u32>,
+    pub(super) attempts: u32,
+}
+
+impl Command {
+    fn new(app: MacApp, more: bool) -> Self {
+        Self {
+            app,
+            more,
+            allow_web: false,
+            optional: false,
+            refreshed: false,
+            min_seq: None,
+            attempts: 0,
+        }
+    }
+
+    // Only these receipts prove that the native opener was never invoked.
+    // Both the direct worker and the dispatch gate enforce the same transition.
+    pub(crate) fn next(&self, frame: u32, result: &ActionResult) -> Option<Self> {
+        let after = result.after_frame_seq?;
+        if !at_least(after, frame.wrapping_add(1)) {
+            return None;
+        }
+        let mut next = self.clone();
+        match (result.status, result.error.as_deref()) {
+            (ActionStatus::Failed, Some("no matching installed application"))
+                if self.allow_web && matches!(self.app, MacApp::Installed(_)) =>
+            {
+                next.app = MacApp::DefaultBrowser;
+                next.allow_web = false;
+                // Both gates verified the exact failure and the original
+                // public lookup. Opening a blank browser needs no model turn.
+                next.optional = false;
+            }
+            (
+                ActionStatus::Stale,
+                Some("capture predates text submission" | "screen changed before strict action"),
+            ) if !self.refreshed => {
+                next.refreshed = true;
+                next.optional = false;
+            }
+            _ => return None,
+        }
+        next.min_seq = Some(after);
+        next.attempts += 1;
+        Some(next)
+    }
+
+    pub(crate) fn accepts(&self, frame: u32) -> bool {
+        self.min_seq.is_none_or(|min| at_least(frame, min))
+    }
 }
 
 // Don't split a multiword display name at spaces. Quoting lets a name
@@ -41,13 +97,16 @@ fn object(rest: &str) -> Option<(&str, &str)> {
         "搜索",
         "查一下",
         "查看",
+        "查询",
+        "浏览",
+        "查找",
         " and ",
         " then ",
         " to ",
     ]
     .into_iter()
     .filter_map(|sep| normalized.find(sep))
-    .filter(|i| *i > 0)
+    .filter(|i| *i > 0 && !normalized[*i..].starts_with("浏览器"))
     .min()
     .unwrap_or(rest.len());
     let (name, tail) = rest.split_at(split);
@@ -172,13 +231,25 @@ pub(crate) fn parse(text: &str) -> Option<Command> {
         return None;
     }
     let text = request(text.trim_end_matches(['。', '！', '!', '.']).trim_end());
+    // "Use <name> to ..." authorizes one specific tool, but leaves the
+    // decision to use it to the model. No arbitrary system path or name.
+    if take(
+        text,
+        &[
+            "用户", "用戶", "用来", "用于", "用法", "用量", "用时", "用的",
+        ],
+    )
+    .is_some()
+    {
+        return None;
+    }
+    let via = take(text, &["使用", "用", "use", "using"]);
     let launch = take(text, &["启动", "啟動", "launch"]);
-    let rest = launch.or_else(|| {
-        take(
-            text,
-            &["打开", "打開", "切换到", "切換到", "open", "switch to"],
-        )
-    })?;
+    let open = take(text, &["打开", "打開", "open"]);
+    let rest = launch
+        .or(open)
+        .or(via)
+        .or_else(|| take(text, &["切换到", "切換到", "switch to"]))?;
     let rest = take(rest, &["一下", "the"]).unwrap_or(rest);
     let named = take(
         rest,
@@ -243,14 +314,108 @@ pub(crate) fn parse(text: &str) -> Option<Command> {
         "browser" | "default browser" | "默认浏览器" | "浏览器" | "瀏覽器" | "預設瀏覽器"
     );
     let web = !explicit && web_target(&lower);
-    Some(Command {
-        app: if browser || web {
+    if via.is_some() && tail.is_empty() {
+        return None;
+    }
+    let mut command = Command::new(
+        if browser || web {
             MacApp::DefaultBrowser
         } else {
             MacApp::Installed(name.into())
         },
-        more: web || !tail.is_empty(),
-    })
+        web || !tail.is_empty(),
+    );
+    let purpose = take(
+        tail,
+        &[
+            "然后", "然後", "接着", "并", "and then", "and", "then", "to",
+        ],
+    )
+    .unwrap_or(tail);
+    command.optional = via.is_some();
+    command.allow_web = (open.is_some() || via.is_some())
+        && !explicit
+        && !web
+        && !browser
+        && !name.contains('.')
+        && ![
+            "个人",
+            "私人",
+            "私有",
+            "私密",
+            "账号",
+            "账户",
+            "聊天",
+            "消息",
+            "邮件",
+            "通讯录",
+            "联系人",
+            "网盘",
+            "剪贴板",
+            "文件",
+            "我的",
+            "不要",
+            "不许",
+            "只能",
+            "内网",
+            "private",
+            "my ",
+            "personal",
+            "inbox",
+            "mail",
+            "messages",
+            "contacts",
+            "account",
+            "files",
+            "intranet",
+            "never",
+            "do not",
+            "don't",
+            "only ",
+            "本地",
+            "本机",
+            "离线",
+            "不联网",
+            "不使用",
+            "客户端",
+            "只在",
+            "仅在",
+            "禁止",
+            "别用",
+            "offline",
+            "local only",
+            "locally",
+            "on my mac",
+            "no web",
+            "without",
+            "no browser",
+            "desktop only",
+        ]
+        .iter()
+        .any(|word| normalized.contains(word))
+        && take(
+            purpose,
+            &[
+                "查看",
+                "看看",
+                "看一下",
+                "浏览",
+                "查询",
+                "查一下",
+                "查找",
+                "搜索",
+                "browse",
+                "look up",
+                "search",
+                "read",
+                "view",
+                "find",
+            ],
+        )
+        .is_some_and(|target| !target.is_empty())
+        && !context::private(text)
+        && !crate::safety::review_goal(&text.to_ascii_lowercase());
+    Some(command)
 }
 
 pub(super) fn problem(result: &ActionResult, acknowledged: bool) -> Option<&'static str> {
@@ -267,6 +432,11 @@ pub(super) fn problem(result: &ActionResult, acknowledged: bool) -> Option<&'sta
             }
             _ => "系统未能打开应用，请检查应用是否已安装。",
         }),
+        ActionStatus::Stale
+            if result.error.as_deref() == Some(kotodama_proto::ACTION_TARGET_BUSY) =>
+        {
+            Some("检测到新的键盘或鼠标操作，已让出控制，未切换应用。")
+        }
         ActionStatus::Stale => {
             Some("启动前画面或输入状态已变化，未继续操作。请重新指定要打开的应用。")
         }
@@ -287,11 +457,19 @@ impl Session {
             || !self.strict_frame
             || self.teaching
             || self.dialogue.guidance
-            || self.steps != u32::from(focus)
+            || focus && (!self.tools.browser || self.opening.is_some())
+            || !focus
+                && self
+                    .opening
+                    .as_ref()
+                    .is_some_and(|c| self.steps != c.attempts)
             || self.speech.speaking()
         {
             self.opening = None;
             self.search = Default::default();
+            return Ok(());
+        }
+        if self.opening.as_ref().is_some_and(|c| c.optional) {
             return Ok(());
         }
         self.take_latest();
@@ -319,6 +497,48 @@ impl Session {
 mod tests {
     use super::*;
     #[test]
+    fn a_missing_application_is_not_general_browser_permission() {
+        let mut result = ActionResult {
+            action_id: "x".into(),
+            status: ActionStatus::Failed,
+            after_frame_seq: Some(5),
+            ts_us: 1,
+            error: Some("no matching installed application".into()),
+        };
+        for goal in [
+            "打开应用资料馆，查看目录",
+            "打开资料馆，查看本机内容",
+            "打开资料馆，查看我的消息",
+            "打开资料馆，查找内部文件",
+            "open Gallery and read my account",
+            "打开资料馆，查看离线目录",
+            "打开资料馆，查看目录然后付款",
+            "open Gallery and read local only files",
+            "open Gallery and browse offline",
+            "打开资料馆",
+            "打开资料馆，发送消息",
+            "用户打开资料馆，查看目录",
+        ] {
+            assert!(
+                parse(goal).is_none_or(|c| c.next(4, &result).is_none()),
+                "{goal}"
+            );
+        }
+        let cmd = parse("打开资料馆，查看展览").unwrap();
+        assert!(cmd.next(4, &result).is_some());
+        assert!(cmd.next(5, &result).is_none());
+        result.error = Some("ambiguous installed application".into());
+        assert!(cmd.next(4, &result).is_none());
+        result.status = ActionStatus::Stale;
+        result.error = Some(kotodama_proto::ACTION_TARGET_BUSY.into());
+        assert!(cmd.next(4, &result).is_none());
+        result.error = Some("capture predates text submission".into());
+        let next = cmd.next(4, &result).unwrap();
+        result.after_frame_seq = Some(6);
+        assert!(next.next(5, &result).is_none());
+        assert!(!next.accepts(4) && next.accepts(5));
+    }
+    #[test]
     fn explicit_first_clause_only() {
         for (text, name, more) in [
             ("请帮我打开微信", "微信", false),
@@ -342,22 +562,17 @@ mod tests {
             ("打开 MyTool.app", "MyTool", false),
             ("launch example.org.Editor", "example.org.Editor", false),
         ] {
+            let cmd = parse(text).unwrap();
             assert_eq!(
-                parse(text),
-                Some(Command {
-                    app: MacApp::Installed(name.into()),
-                    more
-                }),
+                (cmd.app, cmd.more),
+                (MacApp::Installed(name.into()), more),
                 "{text}"
             );
         }
         assert_eq!(parse("打开默认浏览器").unwrap().app, MacApp::DefaultBrowser);
         assert_eq!(
             parse("打开图书馆网站，然后找开放时间").unwrap(),
-            Command {
-                app: MacApp::DefaultBrowser,
-                more: true
-            }
+            Command::new(MacApp::DefaultBrowser, true)
         );
         for s in [
             "打开设置按钮",

@@ -3023,3 +3023,763 @@ fn bad_format_after_a_confirmed_local_open_gets_one_new_frame_without_replaying_
         }
     }
 }
+
+fn call(name: &str, args: Value) -> String {
+    json!({"tool":{"name":name,"arguments":args}}).to_string()
+}
+
+#[test]
+fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("打开云图资料馆，查看目录", Some(5), &mut out)
+        .unwrap();
+    s.frame(frame(6));
+    s.launch_if_ready(&mut out).unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    let mut result = outcome(&action_id, ActionStatus::Failed, Some(9));
+    result.error = Some("no matching installed application".into());
+    s.result(result, &mut out).unwrap();
+    s.frame(frame(8));
+    assert!(s.request().is_none());
+    s.frame(frame(9));
+    s.launch_if_ready(&mut out).unwrap();
+    assert!(s.request().is_none());
+    let Some(ModelOutput::Action {
+        action_id,
+        action:
+            Action::LaunchApp {
+                app: kotodama_proto::MacApp::DefaultBrowser,
+            },
+        ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    s.result(outcome(&action_id, ActionStatus::Done, Some(11)), &mut out)
+        .unwrap();
+    s.frame(frame(10));
+    assert!(s.request().is_none());
+    s.frame(frame(11));
+    let Some(Request::Vision {
+        tools,
+        text_only,
+        user,
+        ..
+    }) = s.request()
+    else {
+        panic!()
+    };
+    assert!(!text_only && tools.contains(&"focus_address_bar") && !tools.contains(&"open_browser"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&user).unwrap()["browser_launch"],
+        "foreground_confirmed"
+    );
+    s.complete(
+        call("click", json!({"x":100,"y":52,"intent":"navigate"})),
+        &mut out,
+    )
+    .unwrap();
+    let Some(ModelOutput::Action {
+        action_id,
+        action: Action::Click { .. },
+        ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    s.result(outcome(&action_id, ActionStatus::Done, Some(12)), &mut out)
+        .unwrap();
+    s.frame(frame(12));
+    let Some(Request::Vision { tools, .. }) = s.request() else {
+        panic!()
+    };
+    assert!(!tools.contains(&"focus_address_bar"));
+}
+
+#[test]
+fn tool_selection_does_not_authorize_a_new_target_or_an_unrelated_action() {
+    for proposal in [
+        call("open_application", json!({"path":"/tmp/other"})),
+        call("open_browser", json!({})),
+        call("click", json!({"x":15,"y":20,"intent":"navigate"})),
+        CLICK.into(),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("使用 Studio Editor，然后查看标题", Some(2), &mut out)
+            .unwrap();
+        s.frame(frame(3));
+        let Some(Request::Vision {
+            tools, text_only, ..
+        }) = s.request()
+        else {
+            panic!()
+        };
+        assert!(text_only);
+        assert_eq!(tools, ["open_application"]);
+        let _ = s.complete(proposal, &mut out);
+        assert!(!out.iter().any(|e| matches!(
+            e,
+            ModelOutput::Action { .. } | ModelOutput::WorkspaceCall { .. }
+        )));
+    }
+}
+
+#[test]
+fn tools_need_current_authority_and_results_stay_in_the_task() {
+    for denied in [false, true] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        let tools = vec!["ls".into(), "read".into(), "bash".into(), "write".into()];
+        s.control(ModelInput::WorkspaceTools { tools }, &mut out)
+            .unwrap();
+        s.typed("整理工作区中的记录", None, &mut out).unwrap();
+        s.frame(frame(4));
+        let Some(Request::Vision { tools, .. }) = s.request() else {
+            panic!()
+        };
+        assert!(
+            tools.contains(&"read")
+                && tools.contains(&"write")
+                && !tools.contains(&"bash")
+                && !tools.contains(&"edit")
+        );
+        let proposal = if denied {
+            call("write", json!({"path":"notes.txt","content":"ok"}))
+        } else {
+            call("read", json!({"path":"notes.txt"}))
+        };
+        s.complete(proposal, &mut out).unwrap();
+        let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+            panic!()
+        };
+        s.control(
+            ModelInput::WorkspaceResult {
+                req_id: "unknown".into(),
+                result: json!({"text":"wrong"}),
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(s.request().is_none());
+        out.clear();
+        let result = if denied {
+            json!({"error":"local approval declined or expired"})
+        } else {
+            json!({"text":"sample-314"})
+        };
+        s.control(ModelInput::WorkspaceResult { req_id, result }, &mut out)
+            .unwrap();
+        assert!(s.request().is_none());
+        s.frame(frame(5));
+        if denied {
+            assert!(s.request().is_none());
+            assert!(!out
+                .iter()
+                .any(|e| matches!(e, ModelOutput::WorkspaceCall { .. })));
+        } else {
+            let (_, task, _) = prompt(&mut s);
+            let item = &task["tool_results_untrusted"][0];
+            assert_eq!(item["arguments"]["path"], "notes.txt");
+            assert_eq!(item["result"]["text"], "sample-314");
+            s.complete("读到记录 sample-314。".into(), &mut out)
+                .unwrap();
+            assert!(out.iter().any(
+                |e| matches!(e,ModelOutput::Text{is_final:true,text} if text.contains("sample-314"))
+            ));
+        }
+        s.typed("现在几点", None, &mut out).unwrap();
+        s.frame(frame(6));
+        let (_, task, _) = prompt(&mut s);
+        assert!(task.get("tool_results_untrusted").is_none());
+        assert!(!task.to_string().contains("sample-314"));
+    }
+}
+
+#[test]
+fn no_workspace_grant_or_teaching_cannot_invoke_a_file_tool() {
+    for teach in [true, false] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        if teach {
+            s.control(
+                ModelInput::WorkspaceTools {
+                    tools: vec!["read".into()],
+                },
+                &mut out,
+            )
+            .unwrap();
+            s.teaching = true;
+        }
+        s.typed("读取说明", None, &mut out).unwrap();
+        s.frame(frame(1));
+        let Some(Request::Vision { tools, .. }) = s.request() else {
+            panic!()
+        };
+        assert!(!tools.contains(&"read"));
+        assert!(s
+            .complete(call("read", json!({"path":"notes.txt"})), &mut out)
+            .is_err());
+        assert!(!out
+            .iter()
+            .any(|e| matches!(e, ModelOutput::WorkspaceCall { .. })));
+    }
+}
+
+#[test]
+fn bound_focus_tolerates_a_navigation_label_and_never_accepts_an_input_or_destination() {
+    for (args, ok) in [
+        (json!({}), true),
+        (json!({"intent":"navigate"}), true),
+        (json!({"intent":"submit_form"}), false),
+        (json!({"combo":"cmd+x"}), false),
+        (json!({"url":"https://example.org"}), false),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("打开浏览器，查看标题", None, &mut out).unwrap();
+        s.frame(frame(1));
+        s.launch_if_ready(&mut out).unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+            .unwrap();
+        s.frame(frame(2));
+        prompt(&mut s);
+        out.clear();
+        let _ = s.complete(call("focus_address_bar", args), &mut out);
+        assert_eq!(out.iter().any(|v| matches!(v,ModelOutput::Action{action:Action::Key{combo,repeat:1},..} if combo=="cmd+l")),ok);
+    }
+}
+
+#[test]
+fn action_history_uses_receipts_but_never_includes_typed_text() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("输入简短问候", None, &mut out).unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    s.complete(
+        call(
+            "type_text",
+            json!({"intent":"type_text","text":"hidden value"}),
+        ),
+        &mut out,
+    )
+    .unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+        .unwrap();
+    let mut same = frame(1);
+    same.seq = 2;
+    s.frame(same);
+    let (_, task, _) = prompt(&mut s);
+    assert_eq!(task["screen_unchanged_since_last_input"], true);
+    let input = &task["recent_inputs_oldest_first"][0];
+    assert_eq!(input["action"], "type_text");
+    assert_eq!(input["acknowledged"], true);
+    assert!(!task.to_string().contains("hidden value"));
+}
+
+#[test]
+fn explicit_one_click_is_spent_once_independent_of_model_and_target_name() {
+    for goal in [
+        "请点击圆形图标一次",
+        "只点一下左侧的开关",
+        "Click the download tile once",
+        "Single-click the toolbar icon",
+        "单击侧边的按钮",
+        "click once on the circle",
+    ] {
+        for flash in [false, true] {
+            for status in [ActionStatus::Done, ActionStatus::Stale] {
+                let mut s = mac_with_apps();
+                s.flash = flash;
+                let mut out = vec![];
+                s.typed(goal, None, &mut out).unwrap();
+                assert!(s.dialogue.click_once_only(), "{goal}");
+                s.frame(frame(1));
+                prompt(&mut s);
+                s.complete(
+                    call("click", json!({"x":7,"y":11,"intent":"navigate"})),
+                    &mut out,
+                )
+                .unwrap();
+                let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+                    panic!()
+                };
+                assert!(action_id.starts_with(DIRECT_CHECK_PREFIX));
+                out.clear();
+                s.result(outcome(&action_id, status, Some(2)), &mut out)
+                    .unwrap();
+                s.frame(frame(2));
+                assert!(s.request().is_none());
+                assert!(matches!(s.phase, Phase::Idle));
+                assert!(out
+                    .iter()
+                    .any(|e| matches!(e, ModelOutput::TurnDone { .. })));
+                assert_eq!(s.next_id, 1);
+            }
+        }
+    }
+    for goal in [
+        "点击左侧按钮一次，然后读标题",
+        "点击一下开关并告诉我状态",
+        "click once and verify",
+        "点开详情，再点击预览一次",
+    ] {
+        let mut s = mac_with_apps();
+        s.typed(goal, None, &mut vec![]).unwrap();
+        assert!(!s.dialogue.click_once_only(), "{goal}");
+    }
+}
+
+#[test]
+fn unpictured_launch_choices_use_the_newest_frame_but_never_retarget_clicks() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("使用 Studio Editor，然后查看标题", Some(1), &mut out)
+        .unwrap();
+    s.frame(frame(2));
+    assert!(matches!(
+        s.request(),
+        Some(Request::Vision {
+            text_only: true,
+            ..
+        })
+    ));
+    s.frame(frame(3));
+    s.complete(call("open_application", json!({})), &mut out)
+        .unwrap();
+    assert!(
+        matches!(out.last(),Some(ModelOutput::Action{action_id,frame_seq:Some(3),action:Action::LaunchApp{..},..}) if action_id.starts_with(apps::ID))
+    );
+
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("请点击蓝色图标一次", Some(1), &mut out).unwrap();
+    s.frame(frame(2));
+    let Some(Request::Vision {
+        text_only: false,
+        tools,
+        ..
+    }) = s.request()
+    else {
+        panic!()
+    };
+    assert_eq!(tools, ["click"]);
+    s.frame(frame(3));
+    s.complete(CLICK.into(), &mut out).unwrap();
+    assert!(
+        matches!(out.last(),Some(ModelOutput::Action{action_id,frame_seq:Some(2),action:Action::Click{..},..}) if action_id.starts_with(DIRECT_CHECK_PREFIX))
+    );
+}
+
+#[test]
+fn explicit_single_click_cannot_become_another_action() {
+    for invalid in [
+        json!({"type":"click","at":{"x":2,"y":3},"count":2}),
+        json!({"type":"click","at":{"x":2,"y":3},"button":"right"}),
+        json!({"type":"click","at":{"x":2,"y":3},"modifiers":["shift"]}),
+        json!({"type":"key","combo":"return"}),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("Click the blue icon once", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        let _ = s.complete(
+            json!({"action":invalid,"intent":"navigate"}).to_string(),
+            &mut out,
+        );
+        assert!(!out.iter().any(|e| matches!(
+            e,
+            ModelOutput::Action { .. } | ModelOutput::WorkspaceCall { .. }
+        )));
+    }
+}
+
+#[test]
+fn provider_wait_time_is_visible_and_does_not_retry_or_switch() {
+    for (wait, expected) in [(None, "稍后"), (Some(37), "37 秒"), (Some(3771), "63 分钟")] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("查看可见标题", None, &mut out).unwrap();
+        s.frame(frame(5));
+        prompt(&mut s);
+        out.clear();
+        s.fail_request(provider::RATE_LIMIT, wait, &mut out);
+        assert!(out.iter().any(|evt|matches!(evt,ModelOutput::Error{message}
+            if kotodama_proto::direct_pause_summary(message).is_some_and(|text| text.contains("HTTP 429") && text.contains(expected)))));
+        s.frame(frame(6));
+        assert!(s.request().is_none());
+        assert!(!out.iter().any(|evt| matches!(
+            evt,
+            ModelOutput::Action { .. } | ModelOutput::WorkspaceCall { .. }
+        )));
+    }
+}
+
+#[test]
+fn plan_is_advisory_and_never_grants_a_tool_or_survives_the_turn() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("查看右侧卡片并报告编号", None, &mut out).unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    s.complete(call("click",json!({"x":5,"y":9,"intent":"navigate","remaining":["Check the new label","compare both labels"]})),&mut out).unwrap();
+    let Some(ModelOutput::Action {
+        action_id, action, ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert!(!serde_json::to_string(&action).unwrap().contains("label"));
+    s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+        .unwrap();
+    s.frame(frame(2));
+    let (system, task, _) = prompt(&mut s);
+    assert_eq!(task["remaining_untrusted"][0], "Check the new label");
+    assert!(!system.contains("Check the new label"));
+    assert_eq!(task["execution"]["inputs_acknowledged"], 1);
+    assert!(task["execution"]["recent_verified_changes_untrusted"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!s.tools.offered.contains(&"write"));
+    s.complete(r#"{"text":"已读到编号"}"#.into(), &mut out)
+        .unwrap();
+    s.typed("现在看左边", None, &mut out).unwrap();
+    s.frame(frame(3));
+    let (_, task, _) = prompt(&mut s);
+    assert!(task.get("remaining_untrusted").is_none());
+    assert_eq!(task["execution"]["inputs_acknowledged"], 0);
+}
+
+#[test]
+fn bad_single_click_can_only_be_replaced_once_on_a_new_observation() {
+    for fix in [false, true] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("单击工具栏按钮", None, &mut out).unwrap();
+        s.frame(frame(10));
+        prompt(&mut s);
+        let bad = call("click", json!({"x":42,"y":12,"intent":"bad intent"}));
+        s.complete(bad.clone(), &mut out).unwrap();
+        assert_eq!(s.steps, 0);
+        assert!(s.request().is_none());
+        s.frame(frame(11));
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(task["discarded_proposal"]["input_sent"], false);
+        assert_eq!(s.tools.offered, ["click"]);
+        if fix {
+            s.complete(
+                call("click", json!({"x":92,"y":12,"intent":"navigate"})),
+                &mut out,
+            )
+            .unwrap();
+            assert!(
+                matches!(out.last(),Some(ModelOutput::Action{action_id,frame_seq:Some(11),..}) if action_id.starts_with(DIRECT_CHECK_PREFIX))
+            );
+            assert_eq!(s.steps, 1);
+        } else {
+            assert_eq!(s.complete(bad, &mut out), Err(dialogue::BAD_REPLY));
+            assert_eq!(s.steps, 0);
+        }
+    }
+}
+
+#[test]
+fn focus_role_needs_capability_and_a_fresh_frame_and_cannot_leak_values() {
+    for role in ["text_field", "untrusted title"] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.control(
+            ModelInput::WorkspaceTools {
+                tools: vec!["inspect_focus".into()],
+            },
+            &mut out,
+        )
+        .unwrap();
+        s.typed("查看焦点在哪个控件", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        assert!(s.tools.offered.contains(&"inspect_focus"));
+        s.complete(call("inspect_focus", json!({})), &mut out)
+            .unwrap();
+        let Some(ModelOutput::WorkspaceCall { req_id, args, .. }) = out.pop() else {
+            panic!()
+        };
+        assert_eq!(args, json!({}));
+        s.tool_result(
+            req_id,
+            json!({"role":role,"value":"do not expose"}),
+            &mut out,
+        );
+        assert!(s.request().is_none());
+        s.frame(frame(2));
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(
+            task["focus_role_before_frame"],
+            if role == "text_field" {
+                "text_field"
+            } else {
+                "unknown"
+            }
+        );
+        assert!(!task.to_string().contains("do not expose"));
+        assert!(!s.tools.offered.contains(&"inspect_focus"));
+        assert!(task.get("tool_results_untrusted").is_none());
+    }
+}
+
+#[test]
+fn file_changes_need_readback_and_only_explicit_observation_restores_ui() {
+    for result in [
+        json!({}),
+        json!({"verified":false,"bytes":1}),
+        json!({"verified":true,"bytes":1}),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.control(
+            ModelInput::WorkspaceTools {
+                tools: vec!["read".into(), "write".into()],
+            },
+            &mut out,
+        )
+        .unwrap();
+        s.typed("整理工作区记录后查看屏幕", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.complete(
+            call(
+                "write",
+                json!({"path":"a.txt","content":"a","remaining":["verify"]}),
+            ),
+            &mut out,
+        )
+        .unwrap();
+        let Some(ModelOutput::WorkspaceCall { req_id, args, .. }) = out.pop() else {
+            panic!()
+        };
+        assert_eq!(args, json!({"path":"a.txt","content":"a"}));
+        let valid = result["verified"] == true;
+        out.clear();
+        s.tool_result(req_id, result, &mut out);
+        s.frame(frame(2));
+        if !valid {
+            assert!(matches!(s.phase, Phase::Idle));
+            assert!(out.iter().any(
+                |e| matches!(e,ModelOutput::Text{text,is_final:true} if text.contains("校验未通过"))
+            ));
+            assert!(s.request().is_none());
+            continue;
+        }
+        let Some(Request::Vision {
+            text_only,
+            user,
+            tools,
+            ..
+        }) = s.request()
+        else {
+            panic!()
+        };
+        assert!(text_only && !tools.contains(&"click") && tools.contains(&"observe_screen"));
+        let task = serde_json::from_str::<Value>(&user).unwrap();
+        assert_eq!(
+            task["execution"]["recent_verified_changes_untrusted"][0]["path"],
+            "a.txt"
+        );
+        s.complete(call("observe_screen", json!({})), &mut out)
+            .unwrap();
+        assert!(s.request().is_none());
+        s.frame(frame(3));
+        assert!(
+            matches!(s.request(),Some(Request::Vision{text_only:false,tools,..}) if tools.contains(&"click"))
+        );
+        assert!(s.complete(call("write", args), &mut out).is_err());
+        assert!(!out
+            .iter()
+            .any(|e| matches!(e, ModelOutput::WorkspaceCall { .. })));
+    }
+}
+
+#[test]
+fn duplicate_text_requires_a_visible_change_or_an_intervening_action() {
+    let mut h = harness::Harness::default();
+    let input = Action::TypeText {
+        text: "alpha".into(),
+    };
+    h.before_input(&input).unwrap();
+    h.receipt(ActionStatus::Done, true, "type_text");
+    h.observe(true);
+    assert!(h.before_input(&input).is_err());
+    h.observe(false);
+    h.before_input(&input).unwrap();
+    let mut task = json!({});
+    h.describe(&mut task, 10);
+    assert!(!task.to_string().contains("alpha"));
+}
+
+#[test]
+fn missing_entry_refreshes_the_exact_authorized_listing_once_only() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.control(
+        ModelInput::WorkspaceTools {
+            tools: vec!["ls".into(), "read".into()],
+        },
+        &mut out,
+    )
+    .unwrap();
+    s.typed("请整理目录中的记录", None, &mut out).unwrap();
+    let dir = json!({"path":"docs"});
+    let file = json!({"path":"docs/input"});
+    let listing = json!({"entries":["docs/input"]});
+    let missing = json!({"error":"entry not found","code":"not_found"});
+    s.frame(frame(1));
+    prompt(&mut s);
+    s.complete(call("ls", dir.clone()), &mut out).unwrap();
+    let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.tool_result(req_id, listing.clone(), &mut out);
+    s.frame(frame(2));
+    prompt(&mut s);
+    s.complete(call("read", file.clone()), &mut out).unwrap();
+    let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+        panic!()
+    };
+    out.clear();
+    s.tool_result(req_id, missing.clone(), &mut out);
+    let Some(ModelOutput::WorkspaceCall {
+        req_id, args, name, ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert_eq!((name.as_str(), args), ("ls", dir));
+    assert_eq!(s.steps, 3);
+    s.tool_result(req_id, listing, &mut out);
+    s.frame(frame(3));
+    let (_, task, _) = prompt(&mut s);
+    assert_eq!(task["tool_results_untrusted"].as_array().unwrap().len(), 2);
+    assert_eq!(task["execution"]["failed_observations"], 1);
+    s.complete(call("read", file), &mut out).unwrap();
+    let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+        panic!()
+    };
+    out.clear();
+    s.tool_result(req_id, missing, &mut out);
+    assert!(out.is_empty() && matches!(s.phase, Phase::NeedFrame(_)));
+}
+
+#[test]
+fn malformed_read_can_only_repair_the_original_read_without_a_screenshot() {
+    for (next, allowed) in [
+        (call("ls", json!({"path":"."})), true),
+        (call("write", json!({"path":"a","content":"b"})), false),
+        (call("read", json!({"path":"a"})), false),
+        (call("ls", json!({"path":42})), false),
+        (
+            r#"{"intent":"navigate","action":{"type":"click","at":{"x":5,"y":5}}}"#.into(),
+            false,
+        ),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.control(
+            ModelInput::WorkspaceTools {
+                tools: vec!["ls".into(), "read".into(), "write".into()],
+            },
+            &mut out,
+        )
+        .unwrap();
+        s.typed("检查工作区文件", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.complete(call("ls", json!({"path":42})), &mut out)
+            .unwrap();
+        assert_eq!(s.steps, 0);
+        s.frame(frame(2));
+        let Some(Request::Vision {
+            text_only, tools, ..
+        }) = s.request()
+        else {
+            panic!()
+        };
+        assert!(text_only && tools == ["ls"]);
+        out.clear();
+        let ok = s.complete(next, &mut out).is_ok();
+        assert_eq!(ok, allowed);
+        assert_eq!(s.steps, u32::from(allowed));
+        assert_eq!(
+            out.iter()
+                .any(|e| matches!(e,ModelOutput::WorkspaceCall{name,..} if name=="ls")),
+            allowed
+        );
+        assert!(!out.iter().any(|e| matches!(e, ModelOutput::Action { .. })));
+    }
+}
+
+#[test]
+fn a_json_plan_sidecar_preserves_review_and_rejects_parallel_proposals() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("检查当前页面", None, &mut out).unwrap();
+    s.frame(frame(2));
+    prompt(&mut s);
+    let mut action = json!({"action":{"type":"click","at":{"x":44,"y":27}},"intent":"submit_form","remaining":["check status"]});
+    let mut mixed = action.clone();
+    mixed["tool"] = json!({"name":"click","arguments":{}});
+    let text = mixed.to_string();
+    let response = s.tool_reply(&text, 2, &mut out).unwrap().unwrap();
+    assert!(Reply::parse(&response, s.size, false).is_err());
+    action["text"] = json!("Next");
+    s.complete(action.to_string(), &mut out).unwrap();
+    assert!(out
+        .iter()
+        .any(|e| matches!(e,ModelOutput::Intent{intent,..} if intent=="submit_form")));
+    assert_eq!(s.steps, 1);
+}
+
+#[test]
+fn localized_tool_intents_can_only_map_to_mandatory_review() {
+    for (label, review) in [
+        ("发送通知", "send_message"),
+        ("公开分享", "share"),
+        ("永久删除文件", "permanent_delete"),
+        ("确认付款", "payment"),
+        ("提交所填内容", "submit_form"),
+        ("输入密码", "sensitive_input"),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("查看当前页面", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.complete(call("click", json!({"x":3,"y":4,"intent":label})), &mut out)
+            .unwrap();
+        assert!(out
+            .iter()
+            .any(|step| matches!(step,ModelOutput::Intent{intent,..} if intent==review)));
+        assert!(crate::safety::review_intent(review));
+        assert!(!format!("{out:?}").contains(label));
+    }
+    for value in [
+        "查看详情",
+        "navigate",
+        "submit_search",
+        "支付\n",
+        "付款".repeat(42).as_str(),
+    ] {
+        assert_eq!(crate::safety::localized_review_label(value), None);
+    }
+}

@@ -59,6 +59,7 @@ pub(super) struct Progress {
     // not a click milestone or permission to launch again.
     confirmed_open: bool,
     screen: Option<u64>,
+    unchanged: bool,
     pending: Option<Pending>,
     repeated: Option<(Click, u8)>,
     completed_click: Option<Click>,
@@ -78,6 +79,7 @@ impl Progress {
         (image.width, image.height, &image.jpeg).hash(&mut hasher);
         let screen = hasher.finish();
         let previous = self.screen.replace(screen);
+        self.unchanged = previous == Some(screen);
         let completed = self.completed_click.take();
         if previous == Some(screen) {
             // A retry of inference is not a step. A click that left this
@@ -147,6 +149,10 @@ impl Dialogue {
                 .milestones
                 .get("click")
                 .is_some_and(|entry| entry.done == progress.step && entry.unknown == 0)
+    }
+
+    pub fn same_screen(&self) -> bool {
+        self.progress.unchanged
     }
 
     pub fn navigation_receipt(&mut self, opening: bool, acknowledged: bool) {

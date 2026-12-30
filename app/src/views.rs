@@ -295,6 +295,18 @@ fn start_prompt(ui: Ui, editor: Editor) -> impl IntoElement {
                             .px(px(9.))
                         })),
                 )
+                .child(safety.workspace.as_ref().map(|folder| {
+                    let access = if folder.write {
+                        "可申请写入"
+                    } else {
+                        "只读"
+                    };
+                    label(format!(
+                        "本次工作区（{access}） · {}。文件内容可发送给当前模型。",
+                        folder.root().display()
+                    ))
+                    .text_color(tone(WARN))
+                }))
                 .child(safety.remote.as_ref().map(|host| {
                     label(format!("文字和会话画面会发送到 {host}。")).text_color(tone(WARN))
                 }))

@@ -414,6 +414,37 @@ impl Requests {
         }
     }
 
+    /// Shares the same cancellation, pending-id and interruption fence as
+    /// workspace requests, without requiring or granting directory access.
+    pub fn inspect(
+        &mut self,
+        id: String,
+        excluded: Vec<u32>,
+        results: tokio::sync::mpsc::UnboundedSender<(String, Value)>,
+    ) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.active = Some((id.clone(), cancelled.clone()));
+        tokio::task::spawn_blocking(move || {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            #[cfg(all(feature = "native", target_os = "macos"))]
+            let role = crate::hand::focus_role(&excluded).unwrap_or_default();
+            #[cfg(not(all(feature = "native", target_os = "macos")))]
+            let role = {
+                let _ = excluded;
+                kotodama_proto::collaboration::FocusRole::Unknown
+            };
+            if !cancelled.load(Ordering::Acquire) {
+                let _ = results.send((id, json!({"role":role})));
+            }
+        });
+        true
+    }
+
     pub fn start(
         &mut self,
         workspace: &Workspace,
@@ -468,6 +499,12 @@ impl Requests {
                 tokio::task::spawn_blocking(move || workspace.run(&name, &args, &cancelled)).await;
             let result = match value {
                 Ok(Ok(data)) => data,
+                Ok(Err(e))
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    json!({"error":"entry not found","code":"not_found"})
+                }
                 Ok(Err(e)) => json!({"error":e.to_string()}),
                 Err(_) => json!({"error":"workspace task failed"}),
             };

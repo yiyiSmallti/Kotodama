@@ -47,6 +47,8 @@ use crate::watch::{Unwatched, Watch};
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub workspace: Option<crate::workspace::Workspace>,
+    /// Opt in only when both capture and input are native and live.
+    pub inspect_focus: bool,
     pub keep_off_pid: Vec<u32>,
     pub gateway_url: String,
     /// Stream frames fit in this long edge...
@@ -81,6 +83,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             workspace: None,
+            inspect_focus: false,
             keep_off_pid: Vec::new(),
             gateway_url: "ws://127.0.0.1:7878".into(),
             max_edge: 1280,
@@ -1048,6 +1051,10 @@ pub async fn run(
         value.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, value);
     }
+    let inspect_focus = cfg!(all(feature = "native", target_os = "macos"))
+        && cfg.inspect_focus
+        && cfg.platform.eq_ignore_ascii_case("macos")
+        && matches!(request.uri().host(), Some("127.0.0.1" | "[::1]"));
     // No Nagle, with or without TLS: latency matters more than throughput.
     let (mut ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true).await?;
 
@@ -1072,10 +1079,16 @@ pub async fn run(
     ws.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
 
-    if let Some(workspace) = &cfg.workspace {
-        let tools = ClientMsg::WorkspaceTools {
-            tools: workspace.names(),
-        };
+    let mut names = cfg
+        .workspace
+        .as_ref()
+        .map(|w| w.names())
+        .unwrap_or_default();
+    if inspect_focus {
+        names.push("inspect_focus".into());
+    }
+    if !names.is_empty() {
+        let tools = ClientMsg::WorkspaceTools { tools: names };
         ws.send(Message::Text(serde_json::to_string(&tools)?.into()))
             .await?;
     }
@@ -1355,6 +1368,12 @@ pub async fn run(
                         }
                         match &m {
                             GatewayMsg::WorkspaceCall { req_id, name, args, .. } => {
+                                if !muted_turn && inspect_focus && name == "inspect_focus"
+                                    && media.strict_frame.load(Ordering::Acquire)
+                                    && args.as_object().is_some_and(|obj|obj.is_empty())
+                                    && requests.inspect(req_id.clone(),cfg.keep_off_pid.clone(),tool_tx.clone()) {
+                                    continue;
+                                }
                                 if muted_turn || !cfg.workspace.as_ref().is_some_and(|w|
                                     requests.start(w,req_id.clone(),name.clone(),args.clone(),tool_tx.clone())) {
                                     send_ctl(ClientMsg::WorkspaceResult {req_id:req_id.clone(),result:serde_json::json!({"error":"tool unavailable"})}).await;
@@ -1579,9 +1598,15 @@ pub async fn run(
                             if std::mem::take(&mut notify_after_local_stop) && receipt.is_none() {
                                 watch.text_after_stop();
                             }
-                            takeover.addressed(true);
+                            takeover.submitted(clock.now_us());
                             takeover.turn(true, clock.now_us());
-                            capture.handle.thread().unpark();
+                            // A capture begun while entering the command cannot
+                            // establish a post-submission handoff.
+                            if media.strict_frame.load(Ordering::Acquire) {
+                                refresh_for_resume();
+                            } else {
+                                capture.handle.thread().unpark();
+                            }
                         }
                         if !send_ctl(ClientMsg::UserText { text, ts_us: clock.now_us(), receipt }).await {
                             break Ok(());

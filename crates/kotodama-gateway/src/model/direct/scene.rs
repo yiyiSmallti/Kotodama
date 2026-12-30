@@ -231,9 +231,10 @@ impl Session {
         // If an interim proposal was revoked, the independently requested
         // replacement click still needs the same dispatch-time frame guard.
         if let Some(action) = &reply.action {
-            if self.single_click() {
+            let speculative = self.single_click();
+            if speculative || self.dialogue.click_once_only() {
                 self.take_latest();
-                if !self.fresh_explanation() {
+                if speculative && !self.fresh_explanation() {
                     return self.reobserve(out);
                 }
                 if !matches!(action, kotodama_proto::Action::Click {
@@ -244,7 +245,7 @@ impl Session {
                     return Err("The request permits only a single left click.");
                 }
                 self.scene.source = None;
-                return self.emit_reply(frame, reply, true, out);
+                return self.emit_reply(frame, reply, self.strict_frame, out);
             }
         }
         if !self.flash

@@ -1731,6 +1731,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_final_launch_distinguishes_send_from_an_intervention() {
+        use crate::takeover::{Detector, Held, InputSample, TakeoverConfig};
+        let hand = Arc::new(Takeover::connected(true));
+        let (ex, log, mut rx, hint) = setup_with(|r, _| r.takeover = hand.clone());
+        let mut detector = Detector::default();
+        let mut poll = |at, held| {
+            detector.poll(
+                InputSample {
+                    theirs: held,
+                    ..Default::default()
+                },
+                at,
+                &hand,
+                false,
+                &TakeoverConfig::default(),
+            );
+        };
+        let launch = Action::LaunchApp {
+            app: MacApp::Installed("Reader".into()),
+        };
+        for (i, input) in [
+            Held {
+                key: true,
+                end: true,
+                ..Held::default()
+            },
+            Held {
+                button: true,
+                ..Held::default()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let now = (i as u64 + 1) * 100;
+            poll(now, input);
+            hand.submitted(now + 1);
+            poll(now + 2, Held::default());
+            // The send gesture still protects other, pixel-based decisions.
+            let any: crate::takeover::InputTarget = Box::new(|_| true);
+            assert!(hand.disturbed(&any, now + 3));
+            ex.submit_strict(
+                format!("direct-check-open-{i}"),
+                launch.clone(),
+                Some(hint.reserve(now + 3)),
+            );
+            assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Done);
+        }
+        ex.submit_strict(
+            "direct-check-open-3".into(),
+            launch.clone(),
+            Some(hint.reserve(200)),
+        );
+        assert_eq!(rx.recv().await.unwrap().status, ActionStatus::Stale);
+        hand.pointer_input((700, 95), None, 205);
+        ex.submit_strict(
+            "direct-check-open-4".into(),
+            launch,
+            Some(hint.reserve(204)),
+        );
+        let r = rx.recv().await.unwrap();
+        assert_eq!(r.status, ActionStatus::Stale);
+        assert_eq!(r.error.as_deref(), Some(USER_INPUT));
+        // A fresh desktop long after the hand went quiet does not
+        // authorize a delayed tool call from the interrupted request.
+        ex.submit_strict(
+            "direct-check-open-5".into(),
+            Action::LaunchApp {
+                app: MacApp::Installed("Reader".into()),
+            },
+            Some(hint.reserve(20_000_000)),
+        );
+        let delayed = rx.recv().await.unwrap();
+        assert_eq!(delayed.status, ActionStatus::Stale);
+        assert_eq!(delayed.error.as_deref(), Some(USER_INPUT));
+        assert_eq!(
+            log.lock().unwrap().log,
+            ["launch_app Reader", "launch_app Reader"]
+        );
+        ex.quit().await;
+    }
+
+    #[tokio::test]
     async fn launch_app_yields_even_to_input_in_another_window() {
         let model = Arc::new(Takeover::connected(true));
         let clock = SessionClock::start();

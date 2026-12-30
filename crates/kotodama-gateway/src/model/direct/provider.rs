@@ -40,16 +40,27 @@ impl fmt::Debug for Config {
 const INVALID_BASE: &str =
     "Use an HTTPS API base or loopback HTTP without credentials, query or fragment";
 const INVALID_KEY: &str = "Invalid KOTODAMA_API_KEY";
+pub(super) const EMPTY_LIMIT: &str = "模型用完输出额度，没有返回操作。";
 const INVALID_REPLY: &str = "The direct model returned an invalid or incomplete response";
 const UNAVAILABLE: &str =
     "Cannot reach the direct model. Check the API base, TLS and server availability.";
-const RATE_LIMIT: &str = "Direct model rate limit reached. Try again later.";
+pub(super) const RATE_LIMIT: &str = "当前模型的额度或请求频率受限（HTTP 429），请稍后再试。";
 const SERVER_ERROR: &str = "Direct model service temporarily unavailable.";
+
+// Only a bounded delta-seconds value may reach the UI. Never echo an
+// arbitrary service header, quota message, account name or endpoint.
+fn retry_seconds(header: &str) -> Option<u32> {
+    let seconds = header.trim();
+    if !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seconds.parse().ok().filter(|s| (1..=604_800).contains(s))
+}
 
 pub(super) fn recoverable(message: &str) -> bool {
     matches!(
         message,
-        INVALID_REPLY | UNAVAILABLE | RATE_LIMIT | SERVER_ERROR
+        INVALID_REPLY | EMPTY_LIMIT | UNAVAILABLE | RATE_LIMIT | SERVER_ERROR
     )
 }
 
@@ -121,6 +132,8 @@ pub(super) fn is_flash(model: &str) -> bool {
 
 pub(super) enum Request {
     Vision {
+        tools: Vec<&'static str>,
+        text_only: bool,
         system: String,
         user: String,
         image: Arc<VideoFrame>,
@@ -148,6 +161,38 @@ fn image_part(frame: &VideoFrame) -> Value {
 }
 
 impl Request {
+    fn functions(&self) -> &[&'static str] {
+        if let Self::Vision { tools, .. } = self {
+            tools
+        } else {
+            &[]
+        }
+    }
+
+    // Older endpoints can carry the same allowlisted proposal inside JSON.
+    // Moving the schema into the user data never changes the session grant.
+    fn json_tools(&mut self) {
+        if let Self::Vision {
+            tools,
+            system,
+            user,
+            ..
+        } = self
+        {
+            if tools.is_empty() {
+                return;
+            }
+            *system = system.replacen(super::tools::PROTOCOL, super::tools::FALLBACK, 1);
+            let mut task = match serde_json::from_str::<Value>(user) {
+                Ok(task @ Value::Object(_)) => task,
+                _ => json!({"goal":user}),
+            };
+            task["available_tools"] =
+                Value::Array(tools.drain(..).map(super::tools::definition).collect());
+            *user = task.to_string();
+        }
+    }
+
     fn encode(
         &self,
         model: &str,
@@ -162,12 +207,13 @@ impl Request {
                 user,
                 image,
                 previous,
+                text_only,
                 tokens,
                 ..
             } => {
                 let mut content = Vec::with_capacity(if previous.is_some() { 5 } else { 2 });
                 content.push(json!({"type":"text","text":user}));
-                if let Some(previous) = previous {
+                if let Some(previous) = previous.as_ref().filter(|_| !*text_only) {
                     // Keep both labels and images together in a single user turn.
                     // A compatibility retry must never drop or swap either frame.
                     content.push(json!({
@@ -180,7 +226,9 @@ impl Request {
                         "text":"\nImage 2: CURRENT screenshot. Read-only comparison."
                     }));
                 }
-                content.push(image_part(image));
+                if !text_only {
+                    content.push(image_part(image));
+                }
                 // GLM counts reasoning against the same completion ceiling
                 // as the action JSON. Leave space for it even on a short turn.
                 let tokens = if is_flash(model) {
@@ -226,7 +274,15 @@ impl Request {
                 return Ok(("audio/transcriptions", content_type, body));
             }
         };
-        if no_tools {
+        if !self.functions().is_empty() {
+            body["tools"] = Value::Array(
+                self.functions()
+                    .iter()
+                    .map(|n| super::tools::definition(n))
+                    .collect(),
+            );
+            body["tool_choice"] = "auto".into();
+        } else if no_tools {
             body["tool_choice"] = "none".into();
         }
         if json_object {
@@ -302,7 +358,8 @@ impl Provider {
         } else {
             return Err("Request cancelled");
         };
-        let text = self.perform_http(
+        let mut retry_after = None;
+        let result = self.perform_http(
             request,
             live,
             usage,
@@ -316,9 +373,21 @@ impl Provider {
                     post = post.header("Authorization", bearer(key)?);
                 }
                 let response = post.send(body).map_err(|_| UNAVAILABLE)?;
-                Ok((response.status().as_u16(), response.into_body()))
+                let status = response.status().as_u16();
+                if status == 429 {
+                    retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(retry_seconds);
+                }
+                Ok((status, response.into_body()))
             },
-        )?;
+        );
+        if let (Err(RATE_LIMIT), Some(seconds)) = (&result, retry_after) {
+            usage.rate_limit(seconds);
+        }
+        let text = result?;
         if key.as_ref().is_some_and(|k| text.contains(k)) {
             return Err(INVALID_REPLY);
         }
@@ -327,7 +396,7 @@ impl Provider {
 
     fn perform_http(
         &self,
-        request: Request,
+        mut request: Request,
         live: &Weak<()>,
         usage: &mut dyn Charges,
         key: Option<&str>,
@@ -350,15 +419,23 @@ impl Provider {
         const JSON_OBJECT: u8 = 16;
         const STREAM: u8 = 32;
         const NO_TOOLS: u8 = 64;
+        const FUNCTIONS: u8 = 128;
         let unsupported = self.unsupported.load(Ordering::Relaxed);
         let mut effort = effort.filter(|_| unsupported & bit == 0);
         let vision = matches!(request, Request::Vision { .. });
-        let mut json_object = vision && unsupported & JSON_OBJECT == 0;
+        if unsupported & FUNCTIONS != 0 {
+            request.json_tools();
+        }
+        let mut functions = !request.functions().is_empty();
+        let mut json_object = vision && !functions && unsupported & JSON_OBJECT == 0;
         // Some compatible routers try to invoke ambient tools even when
-        // no definitions are supplied. Direct vision only consumes text.
-        let mut no_tools = vision && unsupported & NO_TOOLS == 0;
-        let mut stream =
-            vision && is_flash(&self.model) && unsupported & STREAM == 0 && usage.wants_stream();
+        // no definitions are supplied. Allow only explicitly offered tools.
+        let mut no_tools = vision && !functions && unsupported & NO_TOOLS == 0;
+        let mut stream = vision
+            && !functions
+            && is_flash(&self.model)
+            && unsupported & STREAM == 0
+            && usage.wants_stream();
         let mut rejected = 0;
         let text = loop {
             let (path, content_type, body) =
@@ -392,8 +469,18 @@ impl Provider {
                         stream = false;
                         rejected |= STREAM;
                     }
-                    if no_tools && rejects_parameter(&json,"tool_choice") {
-                        no_tools=false;
+                    if functions
+                        && (rejects_parameter(&json, "tools")
+                            || rejects_parameter(&json, "tool_choice"))
+                    {
+                        request.json_tools();
+                        functions = false;
+                        rejected |= FUNCTIONS;
+                        json_object = unsupported & JSON_OBJECT == 0;
+                        no_tools = unsupported & NO_TOOLS == 0;
+                    }
+                    if no_tools && rejects_parameter(&json, "tool_choice") {
+                        no_tools = false;
                         rejected |= NO_TOOLS;
                     }
                     if json_object && rejects_parameter(&json, "response_format") {
@@ -419,6 +506,12 @@ impl Provider {
                 429 => return Err(RATE_LIMIT),
                 500..=599 => return Err(SERVER_ERROR),
                 _ => return Err("Direct model request failed. Check model and media support."),
+            }
+            if functions && empty_limit(&json) {
+                return Err(EMPTY_LIMIT);
+            }
+            if functions && json["choices"][0]["finish_reason"] == "tool_calls" {
+                break function_call(&json, request.functions())?;
             }
             break content(&json, matches!(request, Request::Transcribe(_)))?;
         };
@@ -462,7 +555,10 @@ fn rejects_parameter(body: &Value, parameter: &str) -> bool {
                 .filter_map(Value::as_str)
                 .find(|name| *name != "body")
                 .is_some_and(matches_name)
-        } else if matches!(parameter, "stream" | "response_format" | "tool_choice") {
+        } else if matches!(
+            parameter,
+            "stream" | "response_format" | "tool_choice" | "tools"
+        ) {
             return rejects_option_message(&diagnostic, parameter);
         } else {
             diagnostic.contains(&parameter.replace('_', " "))
@@ -515,6 +611,11 @@ fn rejects_option_message(diagnostic: &str, parameter: &str) -> bool {
             return false;
         };
         (&words[..i], &words[i + 2..])
+    } else if parameter == "tools" {
+        let Some(i) = words.iter().position(|w| *w == "tools") else {
+            return false;
+        };
+        (&words[..i], &words[i + 1..])
     } else if parameter == "response_format" {
         let Some(i) = words.windows(2).position(|w| w == ["response", "format"]) else {
             return false;
@@ -575,14 +676,66 @@ fn bearer(key: &str) -> Result<HeaderValue, &'static str> {
     Ok(value)
 }
 
-// Direct mode never supplies callable tools. Apply the same rule to a
-// complete message as to a delta, even when the server reports "stop".
+// A short commentary accompanying a tool call is discarded, not executed or
+// displayed. Reject competing structured replies and parallel actions. The
+// session independently checks arguments and authority.
+fn function_call(body: &Value, offered: &[&str]) -> Outcome<String> {
+    let [choice] = body["choices"].as_array().ok_or(INVALID_REPLY)?.as_slice() else {
+        return Err(INVALID_REPLY);
+    };
+    let message = &choice["message"];
+    let [call] = message["tool_calls"]
+        .as_array()
+        .ok_or(INVALID_REPLY)?
+        .as_slice()
+    else {
+        return Err(INVALID_REPLY);
+    };
+    if !body["error"].is_null()
+        || choice["finish_reason"] != "tool_calls"
+        || message["role"] != "assistant"
+        || !message["function_call"].is_null()
+        || !(message["content"].is_null()
+            || message["content"].as_str().is_some_and(|s| {
+                s.len() <= 512 && !s.contains(['{', '}', '[', ']', '<', '>', '`', '\0'])
+            }))
+        || call["type"] != "function"
+    {
+        return Err(INVALID_REPLY);
+    }
+    let function = &call["function"];
+    let name = function["name"]
+        .as_str()
+        .filter(|n| offered.contains(n))
+        .ok_or(INVALID_REPLY)?;
+    let raw = function["arguments"]
+        .as_str()
+        .filter(|s| s.len() <= MAX_CONTENT_BYTES)
+        .ok_or(INVALID_REPLY)?;
+    let args: Value = serde_json::from_str(raw).map_err(|_| INVALID_REPLY)?;
+    if !args.is_object() {
+        return Err(INVALID_REPLY);
+    }
+    Ok(json!({"tool":{"name":name,"arguments":args}}).to_string())
+}
+
+// Text-only responses and streaming deltas must not contain tool calls.
 fn assistant_message(message: &Value) -> bool {
     message.is_object()
         && (message["role"].is_null() || message["role"] == "assistant")
         && message["function_call"].is_null()
         && (message["tool_calls"].is_null()
             || message["tool_calls"].as_array().is_some_and(Vec::is_empty))
+}
+
+fn empty_limit(body: &Value) -> bool {
+    let first = &body["choices"][0];
+    let msg = &first["message"];
+    body["error"].is_null()
+        && body["choices"].as_array().is_some_and(|a| a.len() == 1)
+        && first["finish_reason"] == "length"
+        && assistant_message(msg)
+        && (msg["content"].is_null() || msg["content"].as_str().is_some_and(str::is_empty))
 }
 
 fn content(body: &Value, transcription: bool) -> Result<String, &'static str> {
@@ -635,8 +788,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rate_limit_advice_only_uses_bounded_seconds() {
+        assert_eq!(retry_seconds(" 3771 "), Some(3771));
+        for invalid in [
+            "",
+            "0",
+            "-1",
+            "+20",
+            "604801",
+            "3600; token",
+            "12\nheader",
+            "a date",
+        ] {
+            assert_eq!(retry_seconds(invalid), None);
+        }
+    }
+
     fn vision(speed: ModelSpeed) -> Request {
         Request::Vision {
+            tools: vec![],
+            text_only: false,
             system: "standing".into(),
             user: "看这里".into(),
             previous: None,
@@ -654,6 +826,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_clean_empty_length_stop_can_request_more_room() {
+        let mut body = json!({"choices":[{"finish_reason":"length","message":{"role":"assistant","content":""}}]});
+        assert!(empty_limit(&body));
+        body["choices"][0]["message"]["content"] = json!("partial input");
+        assert!(!empty_limit(&body));
+        body["choices"][0]["message"]["content"] = Value::Null;
+        body["choices"][0]["message"]["tool_calls"] = json!([{"type":"function"}]);
+        assert!(!empty_limit(&body));
+        body["choices"][0]["message"]["tool_calls"] = Value::Null;
+        body["choices"][0]["finish_reason"] = json!("stop");
+        assert!(!empty_limit(&body));
+    }
+
+    #[test]
+    fn launch_choice_is_text_only_with_one_constrained_function_and_compatible_fallback() {
+        let provider = Provider::new(&config("https://example.test/v1")).unwrap();
+        let live = Arc::new(());
+        let mut usage = vec![];
+        let mut attempts = 0;
+        for _ in 0..2 {
+            let mut request = vision(ModelSpeed::Balanced);
+            let Request::Vision {
+                tools,
+                text_only,
+                previous,
+                image,
+                ..
+            } = &mut request
+            else {
+                panic!()
+            };
+            tools.push("open_browser");
+            *text_only = true;
+            *previous = Some(image.clone());
+            let result=provider.perform(request,&Arc::downgrade(&live),&mut usage,|_,_,bytes|{
+                let body:Value=serde_json::from_slice(&bytes).unwrap();
+                attempts+=1;
+                assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(),1);
+                assert!(!body.to_string().contains("image_url"));
+                if attempts==1 {
+                    assert_eq!(body["tools"][0]["function"]["name"],"open_browser");
+                    assert_eq!(body["tool_choice"],"auto");
+                    assert!(body.get("response_format").is_none());
+                    return Ok((422,json!({"error":{"param":"tools","message":"unsupported tools"}})));
+                }
+                assert!(body.get("tools").is_none());
+                assert_eq!(body["tool_choice"],"none");
+                let task:Value=serde_json::from_str(body["messages"][1]["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(task["available_tools"][0]["function"]["name"],"open_browser");
+                Ok((200,json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{}"}}]})))
+            });
+            assert_eq!(result.unwrap(), "{}");
+        }
+        assert_eq!(attempts, 3);
+    }
+    #[test]
+    fn reject_parallel_unavailable_and_mixed_calls() {
+        let call = json!({"type":"function","function":{"name":"open_browser","arguments":"{}"}});
+        let mut body = json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[call]}}]});
+        assert_eq!(function_call(&body, &["click"]), Err(INVALID_REPLY));
+        assert_eq!(
+            serde_json::from_str::<Value>(&function_call(&body, &["open_browser"]).unwrap())
+                .unwrap()["tool"]["name"],
+            "open_browser"
+        );
+        body["choices"][0]["message"]["content"] = json!("正在检查");
+        assert!(function_call(&body, &["open_browser"]).is_ok());
+        body["choices"][0]["message"]["content"] = json!(r#"{"action":{"type":"key"}}"#);
+        assert_eq!(function_call(&body, &["open_browser"]), Err(INVALID_REPLY));
+        body["choices"][0]["message"]["content"] = Value::Null;
+        body["choices"][0]["message"]["tool_calls"] = json!([call, call]);
+        assert_eq!(function_call(&body, &["open_browser"]), Err(INVALID_REPLY));
+    }
     fn sketch(speed: ModelSpeed) -> Request {
         Request::Sketch {
             system: "Return drawing commands".into(),

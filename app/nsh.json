@@ -1,8 +1,8 @@
 {
   "name": "Kotodama",
   "id": "dev.kotodama.app",
-  "version": "0.1.26",
-  "build": 15,
+  "version": "0.1.27",
+  "build": 16,
   "nsh": "=0.11.0",
   "icon": "icon.svg",
   "rust": ".",

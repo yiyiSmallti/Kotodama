@@ -66,8 +66,65 @@ impl Programs {
     }
 }
 
+/// A folder explicitly chosen in the app. Never read it from a project config.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkspaceFolder {
+    root: PathBuf,
+    pub write: bool,
+}
+
+impl WorkspaceFolder {
+    pub fn select(path: &Path) -> Result<Self, &'static str> {
+        let root = path.canonicalize().map_err(|_| "无法访问所选文件夹。")?;
+        if !root.is_dir()
+            || root.parent().is_none()
+            || env::home_dir()
+                .and_then(|home| home.canonicalize().ok())
+                .is_some_and(|home| home.starts_with(&root))
+        {
+            return Err("请选择一个具体项目文件夹，不能选择整个个人目录或磁盘。");
+        }
+        Ok(Self { root, write: false })
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+pub struct WorkspaceGrant {
+    pub folder: WorkspaceFolder,
+    pub reviewed: Arc<Settings>,
+}
+
+impl WorkspaceGrant {
+    fn check(&self, settings: &Settings, mode: Mode) -> Result<(), Failure> {
+        let g = settings.gateway();
+        if mode != Mode::Live
+            || !settings.client().live
+            || g.model != "direct"
+            || g.unsafe_allow_all
+            || g.teaching
+            || self.reviewed.gateway() != g
+            || self.reviewed.client() != settings.client()
+            || self.folder.root.canonicalize().as_ref().ok() != Some(&self.folder.root)
+            || !self.folder.root.is_dir()
+        {
+            return Err(Failure::Fatal(
+                "工作区或会话设置有变化，请重新选择文件夹。".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn configure(&self, cmd: &mut Program) {
+        cmd.arg("--workspace").arg(&self.folder.root);
+        if self.folder.write {
+            cmd.arg("--workspace-write");
+        }
+    }
+}
+
 enum Request {
-    Start(Mode),
+    Start(Mode, Option<WorkspaceGrant>),
     Send(Command),
     MissedDraft { id: u64 },
     Continue { id: u64, listen: bool },
@@ -111,7 +168,11 @@ impl Session {
     }
 
     pub fn start(&self, mode: Mode) {
-        let _ = self.requests.send(Request::Start(mode));
+        self.start_with_workspace(mode, None);
+    }
+
+    pub fn start_with_workspace(&self, mode: Mode, workspace: Option<WorkspaceGrant>) {
+        let _ = self.requests.send(Request::Start(mode, workspace));
     }
 
     /// End the whole session. Command::Stop only interrupts the current action.
@@ -193,6 +254,8 @@ enum Failure {
 }
 
 struct Attempt {
+    workspace: Option<WorkspaceGrant>,
+    pinned: Option<tempfile::TempPath>,
     mode: Mode,
     reconnect: bool,
     // Remember the source even after mute, shutdown or an edit to the file.
@@ -244,18 +307,20 @@ impl Worker {
     async fn run(mut self) {
         while let Some(request) = self.input.recv().await {
             match request {
-                Request::Start(mode) => self.supervise(mode).await,
+                Request::Start(mode, workspace) => self.supervise(mode, workspace).await,
                 Request::Send(Command::Quit) => self.update(|s| s.end(None)),
                 _ => {}
             }
         }
     }
 
-    async fn supervise(&mut self, requested: Mode) {
+    async fn supervise(&mut self, requested: Mode, mut workspace: Option<WorkspaceGrant>) {
         let mut retry = 0;
         let mut mode = self.update(|s| s.starting(requested, retry));
         loop {
             let mut attempt = Attempt {
+                workspace: workspace.take(),
+                pinned: None,
                 mode,
                 reconnect: retry > 0,
                 audio: false,
@@ -282,7 +347,8 @@ impl Worker {
                 // Reconnecting starts a new allowance. Never do that on behalf
                 // of someone who has yet to decide whether to continue.
                 Err(Failure::Lost(reason))
-                    if retry < RETRIES
+                    if attempt.workspace.is_none()
+                        && retry < RETRIES
                         && (attempt.connected.is_some() || retry > 0)
                         && !self.state.lock().unwrap().budget_paused() =>
                 {
@@ -317,6 +383,14 @@ impl Worker {
     async fn attempt(&mut self, attempt: &mut Attempt) -> Result<(), Failure> {
         let settings = Settings::for_session(&self.config)
             .map_err(|e| Failure::Fatal(format!("configuration: {e}")))?;
+        if let Some(grant) = &attempt.workspace {
+            grant.check(&settings, attempt.mode)?;
+            attempt.pinned = Some(
+                settings
+                    .pinned_copy()
+                    .map_err(|e| Failure::Fatal(format!("工作区设置无法锁定 · {e}")))?,
+            );
+        }
         attempt.audio = has_audio(&settings);
         if attempt.reconnect && attempt.audio {
             return Err(Failure::Fatal(AUDIO_RESTART.into()));
@@ -332,7 +406,13 @@ impl Worker {
         let (tx, mut rx) = channel::channel(64);
         let mut gateway = Program::new(&self.programs.gateway);
         gateway.args(["--listen", "127.0.0.1:0"]);
-        let mut gateway = spawn(gateway, GATEWAY, &self.config, &secrets, &tx)?;
+        let mut gateway = spawn(
+            gateway,
+            GATEWAY,
+            attempt.pinned.as_deref().unwrap_or(&self.config),
+            &secrets,
+            &tx,
+        )?;
         let mut client = None;
         let result = self
             .drive(attempt, &mut client, &secrets, &tx, &mut rx)
@@ -386,7 +466,7 @@ impl Worker {
                 request = self.input.recv() => {
                     match request {
                         None | Some(Request::Send(Command::Quit)) => return Ok(None),
-                        Some(Request::Start(_)) => {}
+                        Some(Request::Start(..)) => {}
                         Some(request) if attempt.connected.is_some() => self.write(client.as_mut().unwrap(), request).await?,
                         Some(request @ Request::Send(Command::Say { .. })) => pending.push(request),
                         _ => {}
@@ -426,7 +506,14 @@ impl Worker {
                     if attempt.reconnect {
                         snapshot = Some(reconnect_config(&self.config)?);
                     }
-                    let path = snapshot.as_deref().unwrap_or(&self.config);
+                    if let Some(grant) = &attempt.workspace {
+                        grant.check(&grant.reviewed, attempt.mode)?;
+                        grant.configure(&mut cmd);
+                    }
+                    let path = snapshot
+                        .as_deref()
+                        .or(attempt.pinned.as_deref())
+                        .unwrap_or(&self.config);
                     *client = Some(spawn(cmd, CLIENT, path, secrets, tx)?);
                     deadline = Instant::now() + START;
                 }
@@ -501,7 +588,7 @@ impl Worker {
         request: Request,
     ) -> Result<(), Failure> {
         let (command, resume_mic) = match request {
-            Request::Start(_) => return Ok(()),
+            Request::Start(..) => return Ok(()),
             Request::MissedDraft { id } => {
                 self.update(|s| {
                     if s.resume_id == id {
@@ -754,6 +841,49 @@ async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_is_bound_to_the_reviewed_model_and_never_implies_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = dir.path().join("kotodama.toml");
+        let cfg="[client]\nscreen='native'\nlive=true\n[gateway]\nmodel='direct'\napi_model='test-vision'\n";
+        std::fs::write(&path, cfg).unwrap();
+        let settings = Arc::new(Settings::load(&path).unwrap());
+        let mut grant = WorkspaceGrant {
+            folder: WorkspaceFolder::select(&project).unwrap(),
+            reviewed: settings.clone(),
+        };
+        assert!(WorkspaceFolder::select(&path).is_err());
+        assert!(WorkspaceFolder::select(project.ancestors().last().unwrap()).is_err());
+        if let Some(home) = env::home_dir() {
+            assert!(WorkspaceFolder::select(&home).is_err());
+        }
+        assert!(grant.check(&settings, Mode::Live).is_ok());
+        assert!(grant.check(&settings, Mode::DryRun).is_err());
+        for write in [false, true] {
+            grant.folder.write = write;
+            let mut cmd = Program::new("client");
+            grant.configure(&mut cmd);
+            let args: Vec<_> = cmd.as_std().get_args().collect();
+            assert_eq!(args[0], "--workspace");
+            assert_eq!(args[1], project.canonicalize().unwrap());
+            assert_eq!(args.len(), 2 + usize::from(write));
+            if write {
+                assert_eq!(args[2], "--workspace-write");
+            }
+        }
+        let pinned = settings.pinned_copy().unwrap();
+        std::fs::write(&path, cfg.replace("test-vision", "different")).unwrap();
+        assert_eq!(std::fs::read_to_string(&pinned).unwrap(), cfg);
+        assert!(settings.pinned_copy().is_err());
+        assert!(grant
+            .check(&Settings::load(&path).unwrap(), Mode::Live)
+            .is_err());
+        std::fs::remove_dir(project).unwrap();
+        assert!(grant.check(&settings, Mode::Live).is_err());
+    }
 
     fn connected() -> (Worker, Session) {
         let (requests, input) = channel::unbounded_channel();

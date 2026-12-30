@@ -208,6 +208,25 @@ pub(crate) fn review_intent(intent: &str) -> bool {
     intent_risk(intent).is_some()
 }
 
+/// Preserve an already recognized review on a localized tool label.
+/// Neither an unclassified proposal nor a literal search exemption can
+/// become an authorized action through this path. Never forward the label.
+pub(crate) fn localized_review_label(intent: &str) -> Option<&'static str> {
+    if intent.is_ascii() || intent.chars().count() > 64 || intent.chars().any(char::is_control) {
+        return None;
+    }
+    let label = match intent_risk(intent)? {
+        Risk::Send => "send_message",
+        Risk::Share => "share",
+        Risk::Delete => "permanent_delete",
+        Risk::Payment => "payment",
+        Risk::Submit => "submit_form",
+        Risk::Sensitive => "sensitive_input",
+        Risk::Search => return None,
+    };
+    Some(label)
+}
+
 fn intent_risk(intent: &str) -> Option<Risk> {
     let lower = intent.trim().to_ascii_lowercase();
     match lower.as_str() {

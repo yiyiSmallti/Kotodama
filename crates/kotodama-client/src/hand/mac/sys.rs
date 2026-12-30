@@ -137,6 +137,54 @@ pub fn keyboard() -> Option<(u32, Option<u32>)> {
     Some((app, owner("AXFocusedUIElement")))
 }
 
+/// Only query the current foreground control. Do not ask for permission,
+/// read its value/title, traverse siblings, or expose app-specific strings.
+pub(crate) fn focus_role(excluded: &[u32]) -> Option<kotodama_proto::collaboration::FocusRole> {
+    use kotodama_proto::collaboration::FocusRole as Role;
+    if secret() || unsafe { AXIsProcessTrustedWithOptions(None) } == 0 {
+        return None;
+    }
+    let pid = front()?;
+    if pid <= 0 || excluded.contains(&(pid as u32)) {
+        return None;
+    }
+    let app = program(pid)?;
+    let bound = |part: &Part| unsafe { AXUIElementSetMessagingTimeout(part, 0.10) == 0 };
+    if !bound(&app) {
+        return None;
+    }
+    let element = get(&app, "AXFocusedUIElement")?;
+    let mut owner = 0;
+    if !bound(&element) || unsafe { AXUIElementGetPid(&element, &mut owner) } != 0 || owner != pid {
+        return None;
+    }
+    let attr = |name| {
+        Some(
+            get(&element, name)?
+                .downcast::<CFString>()
+                .ok()?
+                .to_string(),
+        )
+    };
+    let role = match attr("AXRole")?.as_str() {
+        "AXTextField" => match attr("AXSubrole").as_deref() {
+            Some("AXSecureTextField") => return None,
+            Some("AXSearchField") => Role::SearchField,
+            _ => Role::TextField,
+        },
+        "AXTextArea" => Role::TextArea,
+        "AXComboBox" => Role::ComboBox,
+        "AXButton" => Role::Button,
+        "AXLink" => Role::Link,
+        "AXWebArea" => Role::WebArea,
+        "AXList" => Role::List,
+        "AXTable" => Role::Table,
+        "AXCheckBox" => Role::CheckBox,
+        _ => return None,
+    };
+    (!secret() && front() == Some(pid)).then_some(role)
+}
+
 fn number(window: &Part) -> Option<u32> {
     let mut id = 0;
     let r = unsafe { _AXUIElementGetWindow(window, &mut id) };
