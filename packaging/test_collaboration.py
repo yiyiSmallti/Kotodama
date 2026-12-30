@@ -490,7 +490,10 @@ api_model = "smoke-vision"
                     step = client.expect("action", action=expected)
                     check(step["action_id"].startswith("direct-check-"), "Unprotected search action")
                     client.expect("action_result", action_id=step["action_id"], status="done")
-                model.request(goal, fast=True, progress=True)(intent="submit_form", action=enter)
+                # A provider can use the offered tool spelling inside an
+                # action envelope. It must still go through form review.
+                model.request(goal, fast=True, progress=True)(
+                    intent="submit_form", action={"type": "press_key", "combo": "return"})
                 client.expect("model_text", final=False, text="Preparing a key press")
                 review = client.expect("confirm", action=enter)
                 client.send("confirm", action_id=review["action_id"], approved=False)

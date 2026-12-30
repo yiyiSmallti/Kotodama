@@ -227,6 +227,46 @@ struct Call {
     arguments: Value,
 }
 
+// Some services express an offered function in the JSON action envelope.
+// Convert only unambiguous desktop spellings. No function selection by
+// resemblance, dropped fields, default intent, or changes to the wire Action.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inline {
+    action: InlineAction,
+    intent: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum InlineAction {
+    PressKey { combo: String },
+    Click { x: u32, y: u32 },
+}
+
+fn inline_action(raw: &str, offered: &[&str]) -> Option<String> {
+    let Inline {
+        action,
+        intent,
+        text,
+    } = serde_json::from_str(dialogue::json_body(raw).ok()?).ok()?;
+    if intent.is_empty() {
+        return None;
+    }
+    let action = match action {
+        InlineAction::PressKey { combo } if offered.contains(&"press_key") => {
+            json!({"type":"key","combo":combo})
+        }
+        InlineAction::Click { x, y } if offered.contains(&"click") => {
+            json!({"type":"click","at":{"x":x,"y":y}})
+        }
+        _ => return None,
+    };
+    Some(json!({"text":text,"intent":intent,"action":action}).to_string())
+}
+
 fn valid_args(name: &str, args: &Value) -> bool {
     let Some(obj) = args.as_object() else {
         return false;
@@ -411,6 +451,15 @@ impl Session {
             },
         }) = serde_json::from_str::<Envelope>(dialogue::json_body(raw).unwrap_or(""))
         else {
+            if !self.tools.offered.is_empty()
+                && !self.teaching
+                && !self.dialogue.guidance
+                && !self.speech.speaking()
+            {
+                if let Some(action) = inline_action(raw, &self.tools.offered) {
+                    return Ok(Some(Cow::Owned(action)));
+                }
+            }
             if !self.tools.results.is_empty() && !self.tools.offered.is_empty() {
                 if let Some(answer) = workspace_answer(raw.trim()) {
                     return Ok(Some(Cow::Owned(answer)));
@@ -613,5 +662,42 @@ impl Session {
             .push_back(json!({"tool":name,"arguments":input,"result":result}));
         self.fresh_only();
         self.need_frame();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inline_tools_preserve_intent_and_reject_ambiguous_or_unoffered_actions() {
+        let raw = r#"{"text":"Next","intent":"submit_form","action":{"type":"press_key","combo":"enter"}}"#;
+        assert!(inline_action(raw, &["click"]).is_none());
+        let normalized = inline_action(raw, DESKTOP).unwrap();
+        let size = kotodama_proto::Size {
+            width: 100,
+            height: 100,
+        };
+        let reply = Reply::parse(&normalized, size, false).unwrap();
+        assert_eq!(reply.intent.as_deref(), Some("submit_form"));
+        assert_eq!(reply.text, "Next");
+        assert!(matches!(reply.action,Some(Action::Key{combo,repeat:1}) if combo=="enter"));
+        for raw in [
+            r#"{"intent":"navigate","action":{"type":"press_key","combo":"a","repeat":2}}"#,
+            r#"{"intent":"navigate","action":{"type":"click","x":1,"y":3,"at":{"x":3,"y":3}}}"#,
+            r#"{"intent":"navigate","action":{"type":"click","x":1,"y":3},"tool":{}}"#,
+            r#"{"action":{"type":"press_key","combo":"enter"}}"#,
+            r#"{"intent":"navigate","action":{"type":"open_browser"}}"#,
+        ] {
+            assert!(inline_action(raw, DESKTOP).is_none(), "{raw}");
+        }
+        let outside = inline_action(
+            r#"{"intent":"navigate","action":{"type":"click","x":100,"y":3}}"#,
+            DESKTOP,
+        )
+        .unwrap();
+        assert!(matches!(
+            Reply::parse(&outside, size, false),
+            Err(dialogue::OUTSIDE_CLICK)
+        ));
     }
 }
