@@ -280,12 +280,16 @@ def exercise(client, model, check_budget):
 
     # The first review is triggered by model intent, the second by the user's goal.
     ask("Review draft A", action=CLICK, intent="send_message")
+    if sys.platform == "darwin":
+        client.expect("model_text", final=False, text="Preparing to click")
     denied = client.confirmation()
     client.send("confirm", action_id=denied, approved=False)
     client.expect("settled", action_id=denied)
     client.expect("turn_done")
 
     ask("Send draft B", action=CLICK, intent="navigate")
+    if sys.platform == "darwin":
+        client.expect("model_text", final=False, text="Preparing to click")
     approved = client.confirmation()
     check(approved != denied, "Reused the denied action ID")
     client.send("confirm", action_id=approved, approved=True)
@@ -315,6 +319,8 @@ def exercise(client, model, check_budget):
 
     if check_budget:
         ask("Check allowance", action=CLICK, intent="purchase")
+        if sys.platform == "darwin":
+            client.expect("model_text", final=False, text="Preparing to click")
         pending = client.confirmation()
         print("Waiting for the one-minute session limit...", flush=True)
         client.expect("settled", timeout=60 + TIMEOUT, action_id=pending)
@@ -485,6 +491,7 @@ api_model = "smoke-vision"
                     check(step["action_id"].startswith("direct-check-"), "Unprotected search action")
                     client.expect("action_result", action_id=step["action_id"], status="done")
                 model.request(goal, fast=True, progress=True)(intent="submit_form", action=enter)
+                client.expect("model_text", final=False, text="Preparing a key press")
                 review = client.expect("confirm", action=enter)
                 client.send("confirm", action_id=review["action_id"], approved=False)
                 client.expect("settled", action_id=review["action_id"])
