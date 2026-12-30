@@ -40,6 +40,7 @@ impl fmt::Debug for Config {
 const INVALID_BASE: &str =
     "Use an HTTPS API base or loopback HTTP without credentials, query or fragment";
 const INVALID_KEY: &str = "Invalid KOTODAMA_API_KEY";
+pub(super) const EMPTY_LIMIT: &str = "模型用完输出额度，没有返回操作。";
 const INVALID_REPLY: &str = "The direct model returned an invalid or incomplete response";
 const UNAVAILABLE: &str =
     "Cannot reach the direct model. Check the API base, TLS and server availability.";
@@ -59,7 +60,7 @@ fn retry_seconds(header: &str) -> Option<u32> {
 pub(super) fn recoverable(message: &str) -> bool {
     matches!(
         message,
-        INVALID_REPLY | UNAVAILABLE | RATE_LIMIT | SERVER_ERROR
+        INVALID_REPLY | EMPTY_LIMIT | UNAVAILABLE | RATE_LIMIT | SERVER_ERROR
     )
 }
 
@@ -506,6 +507,9 @@ impl Provider {
                 500..=599 => return Err(SERVER_ERROR),
                 _ => return Err("Direct model request failed. Check model and media support."),
             }
+            if functions && empty_limit(&json) {
+                return Err(EMPTY_LIMIT);
+            }
             if functions && json["choices"][0]["finish_reason"] == "tool_calls" {
                 break function_call(&json, request.functions())?;
             }
@@ -724,6 +728,16 @@ fn assistant_message(message: &Value) -> bool {
             || message["tool_calls"].as_array().is_some_and(Vec::is_empty))
 }
 
+fn empty_limit(body: &Value) -> bool {
+    let first = &body["choices"][0];
+    let msg = &first["message"];
+    body["error"].is_null()
+        && body["choices"].as_array().is_some_and(|a| a.len() == 1)
+        && first["finish_reason"] == "length"
+        && assistant_message(msg)
+        && (msg["content"].is_null() || msg["content"].as_str().is_some_and(str::is_empty))
+}
+
 fn content(body: &Value, transcription: bool) -> Result<String, &'static str> {
     let text = if transcription {
         &body["text"]
@@ -810,6 +824,20 @@ mod tests {
                 jpeg: vec![255, 216, 255, 217],
             }),
         }
+    }
+
+    #[test]
+    fn only_a_clean_empty_length_stop_can_request_more_room() {
+        let mut body = json!({"choices":[{"finish_reason":"length","message":{"role":"assistant","content":""}}]});
+        assert!(empty_limit(&body));
+        body["choices"][0]["message"]["content"] = json!("partial input");
+        assert!(!empty_limit(&body));
+        body["choices"][0]["message"]["content"] = Value::Null;
+        body["choices"][0]["message"]["tool_calls"] = json!([{"type":"function"}]);
+        assert!(!empty_limit(&body));
+        body["choices"][0]["message"]["tool_calls"] = Value::Null;
+        body["choices"][0]["finish_reason"] = json!("stop");
+        assert!(!empty_limit(&body));
     }
 
     #[test]

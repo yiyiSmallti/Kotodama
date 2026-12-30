@@ -611,11 +611,17 @@ impl Session {
 Read only the current visible count. Return just {"text":"the count and its unit"} in the user's language. No bare number, marks or inputs. If unclear, say so in "text". Do not infer the count from actions."#,
                         );
                     }
-                    if self.correcting_reply {
+                    if self.correcting_reply && self.tools.repair_read.is_none() {
                         dialogue::add_hint(system, "\nYour previous proposal was discarded. An action caption lacked its action, the intent was null or contained a destination name, a mark was incomplete, the format was invalid or a selection label included an exclusion. No input was sent. Do not repeat exclusions or plans in action captions. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent. For a click solely to browse a page or view a picture, use exactly \"navigate\" without any other words. Never relabel another operation.");
                     }
                 }
                 self.offer_tools(&mut request);
+                if self.tools.harness.repair == Some("empty_output_limit") {
+                    if let Request::Vision { tokens, speed, .. } = &mut request {
+                        *tokens = (*tokens).saturating_mul(2).min(2048);
+                        *speed = self.speed;
+                    }
+                }
                 Some(request)
             }
             _ => None,
@@ -1237,6 +1243,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return false;
         }
+        if self.tools.repair_read.is_some()
+            && error == dialogue::BAD_REPLY
+            && !self.dialogue.guidance
+        {
+            return true;
+        }
         if self.app_lookup
             && self.strict_frame
             && !self.dialogue.guidance
@@ -1325,6 +1337,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
             return Err(error);
         }
         self.tools.harness.repair = Some(match error {
+            _ if self.tools.repair_read.is_some() => "invalid_read_only_parameters",
             dialogue::NULL_INTENT => "missing_action_intent",
             dialogue::OUTSIDE_CLICK => "outside_current_image",
             _ if self.can_repair_click() => {
@@ -1382,7 +1395,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
-        if (self.opening.is_some() || self.tools.harness.files_only)
+        if (self.opening.is_some()
+            || self.tools.harness.files_only
+            || self.tools.repair_read.is_some())
             && (reply.action.is_some() || !reply.annotations.is_empty())
         {
             return self.reject_proposal(dialogue::BAD_REPLY);
@@ -1957,6 +1972,13 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     let transcribing = accepted && matches!(session.phase, Phase::Transcribing);
                     let result = if draft && accepted && reply.is_err() {
                         session.need_frame();
+                        Ok(None)
+                    } else if accepted && matches!(reply,Err(provider::EMPTY_LIMIT))
+                        && matches!(session.phase, Phase::Thinking(_)) && !session.tools.offered.is_empty()
+                        && session.can_recheck(dialogue::BAD_REPLY)
+                    {
+                        session.tools.harness.repair=Some("empty_output_limit");
+                        session.reobserve_proposal();
                         Ok(None)
                     } else if accepted {
                         reply.and_then(|response| match response {

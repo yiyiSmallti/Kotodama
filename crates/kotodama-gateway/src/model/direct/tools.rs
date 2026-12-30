@@ -20,6 +20,7 @@ pub(super) const FALLBACK: &str = r#"For one available tool use {"tool":{"name":
 #[derive(Default)]
 pub(super) struct Tools {
     refreshed_listing: bool,
+    pub(super) repair_read: Option<&'static str>,
     inspect_focus: bool,
     focus: Option<kotodama_proto::collaboration::FocusRole>,
     workspace: Vec<&'static str>,
@@ -38,6 +39,7 @@ impl Tools {
     pub(super) fn reset(&mut self) {
         self.focus = None;
         self.refreshed_listing = false;
+        self.repair_read = None;
         self.harness = Default::default();
         self.offered.clear();
         self.results.clear();
@@ -269,6 +271,18 @@ fn inline_action(raw: &str, offered: &[&str]) -> Option<String> {
     Some(json!({"text":text,"intent":intent,"action":action}).to_string())
 }
 
+// A checklist may accompany a JSON desktop action as well. Never
+// silently discard competing branches or translate a file/launcher action.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlannedAction {
+    #[serde(default)]
+    text: String,
+    intent: String,
+    action: Value,
+    remaining: Vec<String>,
+}
+
 fn valid_args(name: &str, args: &Value) -> bool {
     let Some(obj) = args.as_object() else {
         return false;
@@ -381,6 +395,9 @@ impl Session {
                 tools.push("observe_screen");
             }
         }
+        if let Some(name) = self.tools.repair_read {
+            tools.retain(|n| *n == name);
+        }
         if tools.is_empty() {
             return;
         }
@@ -401,6 +418,10 @@ impl Session {
             );
             task = json!({"goal":self.dialogue.latest_request()});
             task["bound_application"] = json!(cmd.app.name());
+        }
+        if self.tools.repair_read.is_some() {
+            *text_only = true;
+            dialogue::add_hint(system,"\nThe proposed read-only call did not run. Use only the listed function with its exact argument schema or finish in text. No desktop input is permitted. No image is attached.");
         }
         if self.tools.harness.files_only {
             *text_only = true;
@@ -458,6 +479,26 @@ impl Session {
                 && !self.dialogue.guidance
                 && !self.speech.speaking()
             {
+                if let Ok(planned) =
+                    serde_json::from_str::<PlannedAction>(dialogue::json_body(raw).unwrap_or(""))
+                {
+                    let kind = planned.action["type"].as_str().ok_or(dialogue::BAD_REPLY)?;
+                    let tool = if kind == "key" { "press_key" } else { kind };
+                    if planned.intent.is_empty()
+                        || !DESKTOP.contains(&tool)
+                        || !self.tools.offered.contains(&tool)
+                    {
+                        return Err(dialogue::BAD_REPLY);
+                    }
+                    let mut metadata = json!({"remaining":planned.remaining});
+                    let items = harness::Harness::checklist(&mut metadata, &self.dialogue)
+                        .ok_or(dialogue::BAD_REPLY)?;
+                    let body=json!({"text":planned.text,"intent":planned.intent,"action":planned.action}).to_string();
+                    let action = inline_action(&body, &self.tools.offered).unwrap_or(body);
+                    Self::check_navigation_fields(&action)?;
+                    self.tools.harness.plan(Some(items));
+                    return Ok(Some(Cow::Owned(action)));
+                }
                 if let Some(action) = inline_action(raw, &self.tools.offered) {
                     return Ok(Some(Cow::Owned(action)));
                 }
@@ -482,8 +523,22 @@ impl Session {
             || self.teaching
             || self.dialogue.guidance
             || self.speech.speaking()
-            || !valid_args(&name, &args)
         {
+            return Err(bad);
+        }
+        if !valid_args(&name, &args) {
+            if !self.correcting_reply
+                && matches!(name.as_str(), "ls" | "read" | "find" | "grep")
+                && self.search == Default::default()
+                && !self.dialogue.quotes_instructions(&args.to_string())
+            {
+                self.tools.repair_read = self
+                    .tools
+                    .workspace
+                    .iter()
+                    .copied()
+                    .find(|&item| item == name);
+            }
             return Err(bad);
         }
         self.tools.harness.plan(plan);
@@ -550,12 +605,13 @@ impl Session {
         let file = name.as_str();
         let inspect = file == "inspect_focus";
         if self.steps >= self.step_limit()
-            || self.correcting_reply
+            || (self.correcting_reply && self.tools.repair_read != Some(file))
             || self.search != Default::default()
             || self.dialogue.quotes_instructions(&args.to_string())
         {
             return Err(dialogue::BAD_REPLY);
         }
+        self.tools.repair_read = None;
         if !inspect {
             self.tools.harness.file_call(file, &args)?;
         } else if !self.tools.inspect_focus || !self.app_lookup || !self.strict_frame {

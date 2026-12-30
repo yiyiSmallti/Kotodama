@@ -3680,3 +3680,72 @@ fn missing_entry_refreshes_the_exact_authorized_listing_once_only() {
     s.tool_result(req_id, missing, &mut out);
     assert!(out.is_empty() && matches!(s.phase, Phase::NeedFrame(_)));
 }
+
+#[test]
+fn malformed_read_can_only_repair_the_original_read_without_a_screenshot() {
+    for (next, allowed) in [
+        (call("ls", json!({"path":"."})), true),
+        (call("write", json!({"path":"a","content":"b"})), false),
+        (call("read", json!({"path":"a"})), false),
+        (call("ls", json!({"path":42})), false),
+        (
+            r#"{"intent":"navigate","action":{"type":"click","at":{"x":5,"y":5}}}"#.into(),
+            false,
+        ),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.control(
+            ModelInput::WorkspaceTools {
+                tools: vec!["ls".into(), "read".into(), "write".into()],
+            },
+            &mut out,
+        )
+        .unwrap();
+        s.typed("检查工作区文件", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.complete(call("ls", json!({"path":42})), &mut out)
+            .unwrap();
+        assert_eq!(s.steps, 0);
+        s.frame(frame(2));
+        let Some(Request::Vision {
+            text_only, tools, ..
+        }) = s.request()
+        else {
+            panic!()
+        };
+        assert!(text_only && tools == ["ls"]);
+        out.clear();
+        let ok = s.complete(next, &mut out).is_ok();
+        assert_eq!(ok, allowed);
+        assert_eq!(s.steps, u32::from(allowed));
+        assert_eq!(
+            out.iter()
+                .any(|e| matches!(e,ModelOutput::WorkspaceCall{name,..} if name=="ls")),
+            allowed
+        );
+        assert!(!out.iter().any(|e| matches!(e, ModelOutput::Action { .. })));
+    }
+}
+
+#[test]
+fn a_json_plan_sidecar_preserves_review_and_rejects_parallel_proposals() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("检查当前页面", None, &mut out).unwrap();
+    s.frame(frame(2));
+    prompt(&mut s);
+    let mut action = json!({"action":{"type":"click","at":{"x":44,"y":27}},"intent":"submit_form","remaining":["check status"]});
+    let mut mixed = action.clone();
+    mixed["tool"] = json!({"name":"click","arguments":{}});
+    let text = mixed.to_string();
+    let response = s.tool_reply(&text, 2, &mut out).unwrap().unwrap();
+    assert!(Reply::parse(&response, s.size, false).is_err());
+    action["text"] = json!("Next");
+    s.complete(action.to_string(), &mut out).unwrap();
+    assert!(out
+        .iter()
+        .any(|e| matches!(e,ModelOutput::Intent{intent,..} if intent=="submit_form")));
+    assert_eq!(s.steps, 1);
+}
