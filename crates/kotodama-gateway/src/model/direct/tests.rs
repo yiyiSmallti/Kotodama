@@ -3627,3 +3627,56 @@ fn duplicate_text_requires_a_visible_change_or_an_intervening_action() {
     h.describe(&mut task, 10);
     assert!(!task.to_string().contains("alpha"));
 }
+
+#[test]
+fn missing_entry_refreshes_the_exact_authorized_listing_once_only() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.control(
+        ModelInput::WorkspaceTools {
+            tools: vec!["ls".into(), "read".into()],
+        },
+        &mut out,
+    )
+    .unwrap();
+    s.typed("请整理目录中的记录", None, &mut out).unwrap();
+    let dir = json!({"path":"docs"});
+    let file = json!({"path":"docs/input"});
+    let listing = json!({"entries":["docs/input"]});
+    let missing = json!({"error":"entry not found","code":"not_found"});
+    s.frame(frame(1));
+    prompt(&mut s);
+    s.complete(call("ls", dir.clone()), &mut out).unwrap();
+    let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.tool_result(req_id, listing.clone(), &mut out);
+    s.frame(frame(2));
+    prompt(&mut s);
+    s.complete(call("read", file.clone()), &mut out).unwrap();
+    let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+        panic!()
+    };
+    out.clear();
+    s.tool_result(req_id, missing.clone(), &mut out);
+    let Some(ModelOutput::WorkspaceCall {
+        req_id, args, name, ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert_eq!((name.as_str(), args), ("ls", dir));
+    assert_eq!(s.steps, 3);
+    s.tool_result(req_id, listing, &mut out);
+    s.frame(frame(3));
+    let (_, task, _) = prompt(&mut s);
+    assert_eq!(task["tool_results_untrusted"].as_array().unwrap().len(), 2);
+    assert_eq!(task["execution"]["failed_observations"], 1);
+    s.complete(call("read", file), &mut out).unwrap();
+    let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+        panic!()
+    };
+    out.clear();
+    s.tool_result(req_id, missing, &mut out);
+    assert!(out.is_empty() && matches!(s.phase, Phase::NeedFrame(_)));
+}

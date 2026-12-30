@@ -19,6 +19,7 @@ pub(super) const FALLBACK: &str = r#"For one available tool use {"tool":{"name":
 
 #[derive(Default)]
 pub(super) struct Tools {
+    refreshed_listing: bool,
     inspect_focus: bool,
     focus: Option<kotodama_proto::collaboration::FocusRole>,
     workspace: Vec<&'static str>,
@@ -36,6 +37,7 @@ pub(super) struct Tools {
 impl Tools {
     pub(super) fn reset(&mut self) {
         self.focus = None;
+        self.refreshed_listing = false;
         self.harness = Default::default();
         self.offered.clear();
         self.results.clear();
@@ -529,61 +531,7 @@ impl Session {
             }
             "wait" => json!({"type":"wait","duration_ms":args["duration_ms"]}),
             file if file == "inspect_focus" || self.tools.workspace.contains(&file) => {
-                let inspect = file == "inspect_focus";
-                if self.steps >= self.step_limit()
-                    || self.correcting_reply
-                    || self.search != Default::default()
-                    || self.dialogue.quotes_instructions(&args.to_string())
-                {
-                    return Err(bad);
-                }
-                if !inspect {
-                    self.tools.harness.file_call(file, &args)?;
-                } else if !self.tools.inspect_focus || !self.app_lookup || !self.strict_frame {
-                    return Err(bad);
-                }
-                self.steps += 1;
-                self.next_id += 1;
-                self.opening = None;
-                self.tools.browser = false;
-                self.reset_continuation();
-                let req_id = format!("direct-workspace-{}", self.next_id);
-                // Keep the path and search criteria with the receipt, without
-                // duplicating the data supplied to a write or edit.
-                let mut input = args.clone();
-                if let Some(fields) = input.as_object_mut() {
-                    fields.retain(|key, _| matches!(key.as_str(), "path" | "pattern" | "offset"));
-                }
-                if !inspect {
-                    self.dialogue.sensitive_step();
-                }
-                self.perception.reset();
-                self.phase = Phase::Tool {
-                    id: req_id.clone(),
-                    input,
-                    name: name.clone(),
-                    until: Instant::now() + Duration::from_secs(if inspect { 3 } else { 60 }),
-                };
-                out.push(ModelOutput::Text {
-                    text: match name.as_str() {
-                        "inspect_focus" => "核对键盘焦点",
-                        "ls" => "列出工作区文件",
-                        "find" => "查找文件",
-                        "grep" => "搜索文件内容",
-                        "read" => "读取工作区文件",
-                        "write" => "申请写入文件",
-                        "edit" => "申请修改文件",
-                        _ => unreachable!(),
-                    }
-                    .into(),
-                    is_final: false,
-                });
-                out.push(ModelOutput::WorkspaceCall {
-                    req_id,
-                    name,
-                    args,
-                    after_interrupt: self.interrupt,
-                });
+                self.dispatch_local(name, args, out)?;
                 return Ok(None);
             }
             _ => return Err(bad),
@@ -591,6 +539,93 @@ impl Session {
         Ok(Some(Cow::Owned(
             json!({"action":action,"intent":intent}).to_string(),
         )))
+    }
+
+    fn dispatch_local(
+        &mut self,
+        name: String,
+        args: Value,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<()> {
+        let file = name.as_str();
+        let inspect = file == "inspect_focus";
+        if self.steps >= self.step_limit()
+            || self.correcting_reply
+            || self.search != Default::default()
+            || self.dialogue.quotes_instructions(&args.to_string())
+        {
+            return Err(dialogue::BAD_REPLY);
+        }
+        if !inspect {
+            self.tools.harness.file_call(file, &args)?;
+        } else if !self.tools.inspect_focus || !self.app_lookup || !self.strict_frame {
+            return Err(dialogue::BAD_REPLY);
+        }
+        self.steps += 1;
+        self.next_id += 1;
+        self.opening = None;
+        self.tools.browser = false;
+        self.reset_continuation();
+        let req_id = format!("direct-workspace-{}", self.next_id);
+        // Keep the path and search criteria with the receipt, without
+        // duplicating the data supplied to a write or edit.
+        let mut input = args.clone();
+        if let Some(fields) = input.as_object_mut() {
+            fields.retain(|key, _| matches!(key.as_str(), "path" | "pattern" | "offset"));
+        }
+        if !inspect {
+            self.dialogue.sensitive_step();
+        }
+        self.perception.reset();
+        self.phase = Phase::Tool {
+            id: req_id.clone(),
+            input,
+            name: name.clone(),
+            until: Instant::now() + Duration::from_secs(if inspect { 3 } else { 60 }),
+        };
+        out.push(ModelOutput::Text {
+            text: match name.as_str() {
+                "inspect_focus" => "核对键盘焦点",
+                "ls" => "列出工作区文件",
+                "find" => "查找文件",
+                "grep" => "搜索文件内容",
+                "read" => "读取工作区文件",
+                "write" => "申请写入文件",
+                "edit" => "申请修改文件",
+                _ => unreachable!(),
+            }
+            .into(),
+            is_final: false,
+        });
+        out.push(ModelOutput::WorkspaceCall {
+            req_id,
+            name,
+            args,
+            after_interrupt: self.interrupt,
+        });
+        Ok(())
+    }
+
+    // A file may move between discovery and read. Refresh only a listing
+    // that actually contained this exact path. No inferred parent, write,
+    // recursive search, permission error or unbounded automatic retry.
+    fn refresh_listing(&mut self, path: &str) -> Option<Value> {
+        if self.tools.refreshed_listing
+            || !self.tools.workspace.contains(&"ls")
+            || !self.tools.offered.contains(&"ls")
+            || self.steps >= self.step_limit()
+        {
+            return None;
+        }
+        let index = self.tools.results.iter().rposition(|r| {
+            r["tool"] == "ls"
+                && r["result"]["entries"]
+                    .as_array()
+                    .is_some_and(|files| files.iter().any(|entry| entry == path))
+        })?;
+        self.tools.refreshed_listing = true;
+        let obsolete = self.tools.results.remove(index)?;
+        Some(obsolete["arguments"].clone())
     }
 
     pub(super) fn tool_result(
@@ -654,12 +689,26 @@ impl Session {
                 is_final: false,
             });
         }
+        let missing =
+            if name == "read" && result["code"] == "not_found" && result.get("error").is_some() {
+                input["path"].as_str().map(str::to_owned)
+            } else {
+                None
+            };
+        let record = json!({"tool":name,"arguments":input,"result":result});
+        let refresh = missing
+            .as_deref()
+            .and_then(|path| self.refresh_listing(path));
         if self.tools.results.len() >= 4 {
             self.tools.results.pop_front();
         }
-        self.tools
-            .results
-            .push_back(json!({"tool":name,"arguments":input,"result":result}));
+        self.tools.results.push_back(record);
+        if let Some(args) = refresh {
+            if let Err(reason) = self.dispatch_local("ls".into(), args, out) {
+                self.stop(reason, out);
+            }
+            return;
+        }
         self.fresh_only();
         self.need_frame();
     }

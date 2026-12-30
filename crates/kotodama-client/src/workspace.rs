@@ -499,6 +499,12 @@ impl Requests {
                 tokio::task::spawn_blocking(move || workspace.run(&name, &args, &cancelled)).await;
             let result = match value {
                 Ok(Ok(data)) => data,
+                Ok(Err(e))
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    json!({"error":"entry not found","code":"not_found"})
+                }
                 Ok(Err(e)) => json!({"error":e.to_string()}),
                 Err(_) => json!({"error":"workspace task failed"}),
             };
