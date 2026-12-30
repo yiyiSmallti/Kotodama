@@ -466,6 +466,20 @@ api_model = "smoke-vision"
                 client.done("Title checked")
                 check(model.calls.empty(), "A tool repeated the launch")
 
+                # A recognized localized commitment in a native call
+                # must reach the same mandatory review before any input.
+                client.say("Inspect the current page")
+                _, _, raw, reply = receive(model.calls, "localized tool intent")
+                names = [t["function"]["name"] for t in json.loads(raw)["tools"]]
+                check("click" in names, "Click was not offered")
+                reply.put((("click", {"x": 88, "y": 55, "intent": "提交填写内容"}), 0))
+                client.expect("model_text", final=False, text="Preparing to click")
+                review = client.expect("confirm", action=CLICK)
+                check("submit a form" in review["reason"], "Lost localized form review")
+                client.send("confirm", action_id=review["action_id"], approved=False)
+                client.expect("settled", action_id=review["action_id"])
+                client.expect("turn_done")
+
                 # Focus the address bar without a guessed click. Only the
                 # model can propose the actual input on the post-focus frame.
                 # A subsequent form submission still needs review.

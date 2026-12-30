@@ -543,6 +543,13 @@ impl Session {
         }
         self.tools.harness.plan(plan);
         let intent = args["intent"].as_str().unwrap_or(&name);
+        let intent = if matches!(name.as_str(), "click" | "type_text" | "press_key")
+            && !self.dialogue.quotes_instructions(intent)
+        {
+            crate::safety::localized_review_label(intent).unwrap_or(intent)
+        } else {
+            intent
+        };
         let action = match name.as_str() {
             "open_application" | "open_browser" => {
                 let cmd = self

@@ -3749,3 +3749,37 @@ fn a_json_plan_sidecar_preserves_review_and_rejects_parallel_proposals() {
         .any(|e| matches!(e,ModelOutput::Intent{intent,..} if intent=="submit_form")));
     assert_eq!(s.steps, 1);
 }
+
+#[test]
+fn localized_tool_intents_can_only_map_to_mandatory_review() {
+    for (label, review) in [
+        ("发送通知", "send_message"),
+        ("公开分享", "share"),
+        ("永久删除文件", "permanent_delete"),
+        ("确认付款", "payment"),
+        ("提交所填内容", "submit_form"),
+        ("输入密码", "sensitive_input"),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed("查看当前页面", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.complete(call("click", json!({"x":3,"y":4,"intent":label})), &mut out)
+            .unwrap();
+        assert!(out
+            .iter()
+            .any(|step| matches!(step,ModelOutput::Intent{intent,..} if intent==review)));
+        assert!(crate::safety::review_intent(review));
+        assert!(!format!("{out:?}").contains(label));
+    }
+    for value in [
+        "查看详情",
+        "navigate",
+        "submit_search",
+        "支付\n",
+        "付款".repeat(42).as_str(),
+    ] {
+        assert_eq!(crate::safety::localized_review_label(value), None);
+    }
+}
