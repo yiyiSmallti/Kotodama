@@ -1449,6 +1449,19 @@ Read only the current visible count. Return just {"text":"the count and its unit
         self.tools.harness.repair = None;
         let normalized = match self.tool_reply(text, frame, out) {
             Ok(response) => response,
+            // A malformed typing intent is rejected before Reply::parse.
+            // Check focus on this path too, before narrowing the tool list
+            // for the one allowed correction. Keep the literal binding.
+            Err(error)
+                if self.tools.repair_literal.is_some()
+                    && self.can_recheck(error)
+                    && self.check_typing_focus(out)? =>
+            {
+                self.require_frame(frame.wrapping_add(1));
+                self.correcting_reply = true;
+                self.tools.harness.repair = Some("invalid_intent_require_english_snake_case");
+                return Ok(None);
+            }
             Err(error) => return self.reject_proposal(error),
         };
         let Some(text) = normalized.as_deref() else {
@@ -1574,7 +1587,10 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return Err(dialogue::BAD_REPLY);
         }
-        if self.check_typing_focus(&reply, out)? || self.check_repeated_focus(&reply, out)? {
+        if (matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }))
+            && self.check_typing_focus(out)?)
+            || self.check_repeated_focus(&reply, out)?
+        {
             return Ok(None);
         }
         self.present(frame, reply, out)?;

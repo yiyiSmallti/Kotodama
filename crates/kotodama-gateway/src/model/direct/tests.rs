@@ -4345,7 +4345,15 @@ fn click_case_repair_does_not_authorize_risk_or_bad_coordinates() {
 
 #[test]
 fn literal_repair_requires_a_new_unguarded_click_after_approval() {
-    for mode in ["ordinary", "reviewed", "changed", "sensitive", "no_click"] {
+    for mode in [
+        "ordinary",
+        "reviewed",
+        "changed",
+        "unrelated",
+        "no_click",
+        "link",
+        "second_error",
+    ] {
         let mut s = mac_with_apps();
         s.tools.workspace(vec!["inspect_focus".into()]);
         let mut out = vec![];
@@ -4381,7 +4389,7 @@ fn literal_repair_requires_a_new_unguarded_click_after_approval() {
         s.frame(frame(3));
         prompt(&mut s);
         out.clear();
-        let original = if mode == "sensitive" {
+        let original = if mode == "unrelated" {
             "private-other"
         } else {
             "north"
@@ -4390,18 +4398,43 @@ fn literal_repair_requires_a_new_unguarded_click_after_approval() {
             call("type_text", json!({"intent":"填写内容","text":original})),
             &mut out,
         );
-        let eligible = matches!(mode, "ordinary" | "changed");
+        let eligible = matches!(mode, "ordinary" | "changed" | "link" | "second_error");
         assert_eq!(res.is_ok(), eligible, "{mode}");
-        assert!(out.is_empty());
         if !eligible {
+            assert!(out.is_empty());
             continue;
         }
+        let Some(ModelOutput::WorkspaceCall { name, req_id, .. }) = out.pop() else {
+            panic!()
+        };
+        assert_eq!(name, "inspect_focus");
+        assert!(out.iter().all(|e| matches!(
+            e,
+            ModelOutput::Text {
+                is_final: false,
+                ..
+            }
+        )));
+        let role = if mode == "link" { "link" } else { "text_field" };
+        s.tool_result(req_id, json!({"role":role}), &mut out);
+        assert!(s.request().is_none());
         s.frame(frame(4));
-        prompt(&mut s);
-        assert_eq!(s.tools.offered, ["type_text", "finish_task"]);
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(task["focus_role_before_frame"], role);
+        assert_eq!(task["discarded_proposal"]["input_sent"], false);
+        if mode == "link" {
+            assert_eq!(s.tools.offered, ["finish_task"]);
+        } else {
+            assert_eq!(s.tools.offered, ["type_text", "finish_task"]);
+        }
         let again = if mode == "changed" { "south" } else { "north" };
+        let label = if mode == "second_error" {
+            "格式错误"
+        } else {
+            "type_query"
+        };
         let res = s.complete(
-            call("type_text", json!({"intent":"type_query","text":again})),
+            call("type_text", json!({"intent":label,"text":again})),
             &mut out,
         );
         assert_eq!(res.is_ok(), mode == "ordinary");

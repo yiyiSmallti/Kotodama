@@ -1261,16 +1261,10 @@ impl Session {
     // A successful click may have opened a different page. When a client
     // offers focus inspection, discard speculative typing after a click.
     // Read only the role and let the next frame drive a new proposal.
-    pub(super) fn check_typing_focus(
-        &mut self,
-        reply: &Reply,
-        out: &mut Vec<ModelOutput>,
-    ) -> Outcome<bool> {
+    pub(super) fn check_typing_focus(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<bool> {
         if self.tools.offered.contains(&"inspect_focus")
             && self.tools.offered.contains(&"type_text")
             && self.tools.last_click_acknowledged()
-            && matches!(reply.action, Some(Action::TypeText { .. }))
-            && reply.annotations.is_empty()
         {
             self.dispatch_local("inspect_focus".into(), json!({}), out)?;
             self.tools.harness.repair = Some("check_focus_before_typing");
