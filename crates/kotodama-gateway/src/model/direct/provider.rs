@@ -716,6 +716,28 @@ fn bearer(key: &str) -> Result<HeaderValue, &'static str> {
     Ok(value)
 }
 
+// A provider may wrap the same progress caption in a text-only object.
+// Reject extra or duplicate fields and nested proposals, even if empty.
+fn commentary(content: &Value) -> bool {
+    if content.is_null() {
+        return true;
+    }
+    let Some(s) = content.as_str().filter(|s| s.len() <= 512) else {
+        return false;
+    };
+    let plain = |s: &str| !s.contains(['{', '}', '[', ']', '<', '>', '`', '\0']);
+    if plain(s) {
+        return true;
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Caption {
+        text: String,
+    }
+    s.trim_start().starts_with('{')
+        && serde_json::from_str::<Caption>(s).is_ok_and(|c| plain(&c.text))
+}
+
 // A short commentary accompanying a tool call is discarded, not executed or
 // displayed. Reject competing structured replies and parallel actions. The
 // session independently checks arguments and authority.
@@ -735,10 +757,7 @@ fn function_call(body: &Value, offered: &[&str]) -> Outcome<String> {
         || choice["finish_reason"] != "tool_calls"
         || message["role"] != "assistant"
         || !message["function_call"].is_null()
-        || !(message["content"].is_null()
-            || message["content"].as_str().is_some_and(|s| {
-                s.len() <= 512 && !s.contains(['{', '}', '[', ']', '<', '>', '`', '\0'])
-            }))
+        || !commentary(&message["content"])
         || call["type"] != "function"
     {
         return Err(INVALID_REPLY);
@@ -948,6 +967,30 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn structured_caption_is_discarded_and_cannot_add_instructions() {
+        let call =
+            json!({"type":"function","function":{"name":"read","arguments":r#"{"path":"file"}"#}});
+        let mut body = json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":r#"{"text":"working"}"#,"tool_calls":[call]}}]});
+        let reply = function_call(&body, &["read"]).unwrap();
+        assert!(!reply.contains("working"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"tool":{"name":"read","arguments":{"path":"file"}}})
+        );
+        for caption in [
+            r#"{"text":"working","action":null}"#,
+            r#"{"text":"working","tool":{}}"#,
+            r#"{"text":"working","text":"again"}"#,
+            r#"{"text":"{}"}"#,
+            r#"{"text":null}"#,
+            r#"["working"]"#,
+            &"a".repeat(513),
+        ] {
+            body["choices"][0]["message"]["content"] = json!(caption);
+            assert_eq!(function_call(&body, &["read"]), Err(INVALID_REPLY));
+        }
+    }
     #[test]
     fn reject_parallel_unavailable_and_mixed_calls() {
         let call = json!({"type":"function","function":{"name":"open_browser","arguments":"{}"}});

@@ -524,7 +524,7 @@ Mac 客户端可在 `hello` 中声明 `"strict_frame":true`。网关在平台为
 
 Mac 本机客户端还可在 `workspace_tools` 通道声明 `inspect_focus`。仅在真实屏幕、真实操作、回环连接、直连和严格画面检查生效时可用。它接受空参数并且只返回控件类别 `role`，无需工作区目录。未知类别按 `unknown` 处理，结果只供下一帧参考。此能力不提供网页 DOM、控件文本或键盘输入权限。
 
-直连工具提案中的可选 `remaining` 最多包含 5 条短目标。网关先剥离清单再检查工具参数，清单只作为不可信参考。工作区写入的成功回执须有 `verified=true` 和整数 `bytes`。文件结果后的请求省略截图，`observe_screen` 只触发重新观察。工作区根目录、动作 ID、回执和权限均由本机管理。
+直连工具提案中的可选 `remaining` 最多包含 5 条短目标。网关先剥离清单再检查工具参数，清单只作为不可信参考。工作区写入的成功回执须有 `verified=true` 和整数 `bytes`。在已有文件结果且只提供工作区证据的步骤，网关也识别单个 `action.type` 形式的 `ls`、`find`、`grep`、`read` 查询，仍须匹配当轮工具和参数定义。写入、修改和命令无法使用这个兼容格式。文件结果后的请求省略截图，`observe_screen` 只触发重新观察。工作区根目录、动作 ID、回执和权限均由本机管理。
 
 请求 ID 在会话中唯一，`after_interrupt` 必须和当前中断序号相同。一次只允许一个请求，操作桌面、审批和工具调用不应交叠。中断撤销未完成请求，丢弃晚到的结果。失败结果带 `error`。Python 端可通过 `session.workspace_tools` 查看已声明的工具，用 `await session.workspace_call(name, args)` 调用。桥接示例只向 director 模式的 Guide 暴露这些工具。
 

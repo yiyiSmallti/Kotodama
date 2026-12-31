@@ -21,6 +21,7 @@ pub(super) const FALLBACK: &str = r#"For one available tool use {"tool":{"name":
 pub(super) struct Tools {
     refreshed_listing: bool,
     pub(super) repair_read: Option<&'static str>,
+    pub(super) repair_literal: Option<std::ops::Range<usize>>,
     inspect_focus: bool,
     supports_document: bool,
     inspected: bool,
@@ -300,6 +301,7 @@ impl Tools {
         self.change_label = None;
         self.refreshed_listing = false;
         self.repair_read = None;
+        self.repair_literal = None;
         self.harness = Default::default();
         self.offered.clear();
         self.results.clear();
@@ -516,8 +518,8 @@ struct Call {
 // resemblance, dropped fields, default intent, or changes to the wire Action.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Inline {
-    action: InlineAction,
+struct Inline<T> {
+    action: T,
     intent: String,
     #[serde(default)]
     text: String,
@@ -535,7 +537,7 @@ fn inline_action(raw: &str, offered: &[&str]) -> Option<String> {
         action,
         intent,
         text,
-    } = serde_json::from_str(dialogue::json_body(raw).ok()?).ok()?;
+    } = serde_json::from_str::<Inline<InlineAction>>(dialogue::json_body(raw).ok()?).ok()?;
     if intent.is_empty() {
         return None;
     }
@@ -549,6 +551,43 @@ fn inline_action(raw: &str, offered: &[&str]) -> Option<String> {
         _ => return None,
     };
     Some(json!({"text":text,"intent":intent,"action":action}).to_string())
+}
+
+// Some providers switch envelopes after a workspace receipt. A read-only
+// query in that position is still a proposal, never a desktop Action.
+// Keep every argument for the normal offer, schema and workspace checks.
+#[derive(Deserialize)]
+struct Query {
+    #[serde(rename = "type")]
+    name: String,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+
+fn inline_query(body: &str) -> Option<Envelope> {
+    let Inline {
+        action: Query { name, fields },
+        intent,
+        text,
+    } = serde_json::from_str::<Inline<Query>>(body).ok()?;
+    if !matches!(name.as_str(), "ls" | "find" | "grep" | "read")
+        || !intent
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+        || intent.len() > 64
+        || !intent
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || text.len() > 8192
+        || text.contains('\0')
+    {
+        return None;
+    }
+    let arguments = Value::Object(fields);
+    valid_args(&name, &arguments).then_some(Envelope {
+        tool: Call { name, arguments },
+    })
 }
 
 // A checklist may accompany a JSON desktop action as well. Never
@@ -793,6 +832,9 @@ impl Session {
         if let Some(name) = self.tools.repair_read {
             tools.retain(|n| *n == name);
         }
+        if self.tools.repair_literal.is_some() {
+            tools.retain(|n| *n == "type_text");
+        }
         if tools.is_empty() {
             return;
         }
@@ -866,12 +908,20 @@ impl Session {
         frame: u32,
         out: &mut Vec<ModelOutput>,
     ) -> Outcome<Option<Cow<'a, str>>> {
-        let Ok(Envelope {
+        let body = dialogue::json_body(raw).unwrap_or("");
+        let proposal = serde_json::from_str::<Envelope>(body).ok().or_else(|| {
+            if self.tools.harness.files_only && !self.tools.results.is_empty() {
+                inline_query(body)
+            } else {
+                None
+            }
+        });
+        let Some(Envelope {
             tool: Call {
                 name,
                 arguments: mut args,
             },
-        }) = serde_json::from_str::<Envelope>(dialogue::json_body(raw).unwrap_or(""))
+        }) = proposal
         else {
             if !self.tools.offered.is_empty()
                 && !self.teaching
@@ -940,7 +990,6 @@ impl Session {
             }
             return Err(bad);
         }
-        self.tools.harness.plan(plan);
         let intent = args["intent"].as_str().unwrap_or(&name);
         let intent = if matches!(name.as_str(), "click" | "type_text" | "press_key")
             && !self.dialogue.quotes_instructions(intent)
@@ -949,6 +998,26 @@ impl Session {
         } else {
             intent
         };
+        // A localized label that has no mandatory-review mapping cannot
+        // authorize typing. Discard the call and ask for a new proposal only
+        // for a short, non-sensitive literal from the current user request.
+        if name == "type_text" && !intent.is_ascii() {
+            if !self.correcting_reply
+                && self.strict_frame
+                && self.app_lookup
+                && self.tools.workspace.is_empty()
+                && self.search == Default::default()
+                && intent.chars().count() <= 64
+                && !intent.chars().any(char::is_control)
+                && !crate::safety::review_intent(intent)
+            {
+                self.tools.repair_literal = self
+                    .dialogue
+                    .literal_to_recheck(args["text"].as_str().ok_or(bad)?);
+            }
+            return Err(bad);
+        }
+        self.tools.harness.plan(plan);
         let action = match name.as_str() {
             "finish_task" => {
                 let answer = args["text"].as_str().ok_or(bad)?;

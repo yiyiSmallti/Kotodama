@@ -1062,14 +1062,17 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)));
         self.tools.receipt(&result, acknowledged);
         if id.starts_with("direct-doc-") && self.tools.document != tools::Document::Off {
+            let saved = id.starts_with("direct-doc-save-");
             if !acknowledged {
-                self.stop(
-                    "未能核实文稿、焦点或编辑结果。已停手，请检查当前文稿，避免重复写入。",
-                    out,
-                );
+                let message = match (saved && self.tools.document==tools::Document::Edited, self.dialogue.in_english()){
+                    (true,true)=>"The edit was verified, but saving could not be confirmed. I stopped. Check the original document before retrying.",
+                    (true,false)=>"已读回修改后的文稿，但无法确认保存状态。我已停手，请检查原文稿，避免重复修改。",
+                    (false,true)=>"I could not verify the document, focus or edit. I stopped. Check the original document before retrying.",
+                    (false,false)=>"未能核实文稿、焦点或编辑结果。已停手，请检查当前文稿，避免重复写入。",
+                };
+                self.stop(message, out);
                 return Ok(());
             }
-            let saved = id.starts_with("direct-doc-save-");
             if saved || !self.tools.save_requested {
                 // Both edit and save receipts require a successful local
                 // readback. A screenshot taken after replacement cannot prove
@@ -1275,7 +1278,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return false;
         }
-        if self.tools.repair_read.is_some()
+        if (self.tools.repair_read.is_some() || self.tools.repair_literal.is_some())
             && error == dialogue::BAD_REPLY
             && !self.dialogue.guidance
         {
@@ -1376,6 +1379,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         }
         self.tools.harness.repair = Some(match error {
             _ if self.tools.repair_read.is_some() => "invalid_read_only_parameters",
+            _ if self.tools.repair_literal.is_some() => "invalid_intent_require_english_snake_case",
             dialogue::NULL_INTENT => "missing_action_intent",
             dialogue::OUTSIDE_CLICK => "outside_current_image",
             _ if self.can_repair_click() => {
@@ -1433,6 +1437,21 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
+        // A correction cannot switch tools, change the requested string,
+        // or gain permission from a discarded label. All normal input
+        // validation and approval gates remain in force.
+        if let Some(range) = self.tools.repair_literal.take() {
+            let same = match &reply.action {
+                None => true,
+                Some(kotodama_proto::Action::TypeText { text }) => {
+                    self.dialogue.latest_request().get(range) == Some(text.as_str())
+                }
+                _ => false,
+            };
+            if !reply.annotations.is_empty() || !same {
+                return Err(dialogue::BAD_REPLY);
+            }
+        }
         if (self.opening.is_some()
             || self.tools.document != tools::Document::Off
             || self.tools.harness.files_only
