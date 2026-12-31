@@ -3094,24 +3094,54 @@ fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
         serde_json::from_str::<Value>(&user).unwrap()["application_lookup"],
         "not_installed"
     );
-    assert!(!tools.contains(&"focus_address_bar"));
-    assert!(tools.contains(&"type_text"));
-    let mut search = s.search;
-    assert!(!search.advance(
-        s.dialogue.latest_request(),
-        &Action::TypeText {
-            text: "目录".into()
-        },
-        "type_query"
-    ));
-    assert!(!search.advance(
-        s.dialogue.latest_request(),
-        &Action::Key {
-            combo: "enter".into(),
-            repeat: 1
-        },
-        "submit_search"
-    ));
+    assert_eq!(tools, ["type_service_name", "finish_task"]);
+    assert_eq!(s.lookup_name().as_deref(), Some("云图资料馆"));
+    out.clear();
+    // An invented destination is never dispatched, even as a raw action.
+    s.complete(
+        json!({"action":{"type":"type_text","text":"https://untrusted.example"},
+        "intent":"navigate"})
+        .to_string(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty() && s.request().is_none());
+    s.frame(frame(13));
+    prompt(&mut s);
+    let bad = call("type_service_name", json!({"text":"not the user's name"}));
+    assert!(s.tool_reply(&bad, 13, &mut out).is_err());
+    assert!(out.is_empty());
+    s.complete(call("type_service_name", json!({})), &mut out)
+        .unwrap();
+    let Some(ModelOutput::Action {
+        action_id,
+        action: Action::TypeText { text },
+        ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert_eq!(text, "云图资料馆");
+    assert!(action_id.starts_with("direct-check-"));
+    assert_eq!(s.lookup_name(), None);
+    assert!(s.request().is_none());
+    s.result(outcome(&action_id, ActionStatus::Done, Some(14)), &mut out)
+        .unwrap();
+    s.frame(frame(14));
+    prompt(&mut s);
+    assert!(!s.tools.offered.contains(&"type_service_name"));
+    s.complete(
+        call(
+            "press_key",
+            json!({"combo":"enter","intent":"submit_search"}),
+        ),
+        &mut out,
+    )
+    .unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    assert!(!action_id.starts_with(apps::search::ID));
 }
 
 #[test]

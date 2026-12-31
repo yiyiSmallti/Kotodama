@@ -426,6 +426,10 @@ pub(super) fn definition(name: &str) -> Value {
             json!({"intent":{"type":"string","enum":["navigate","open_browser"]}}),
             vec![],
         ),
+        "type_service_name" => (
+            "Enter the original, locally bound service name in the focused browser location field. Does not submit or open a URL.",
+            json!({}),vec![],
+        ),
         "focus_address_bar" => (
             "Focus the active browser location field. Inspect the next frame before entering text.",
             json!({"intent":{"type":"string","enum":["navigate","focus_address_bar"]}}),
@@ -835,6 +839,9 @@ impl Session {
                 tools.push("edit_document");
             }
             tools.push("finish_task");
+        } else if !single && self.lookup_name().is_some() {
+            tools.clear();
+            tools.extend_from_slice(&["type_service_name", "finish_task"]);
         } else if !single
             && self.opening.is_none()
             && self.tools.inspect_focus
@@ -1094,6 +1101,11 @@ impl Session {
                 self.require_frame(frame);
                 self.need_frame();
                 self.launch_if_ready(out)?;
+                return Ok(None);
+            }
+            "type_service_name" => {
+                let name = self.lookup_name().ok_or(bad)?;
+                self.emit_reply(frame, Reply::lookup(name), true, out)?;
                 return Ok(None);
             }
             "focus_address_bar" if self.tools.browser => {

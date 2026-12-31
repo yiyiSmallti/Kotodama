@@ -512,6 +512,25 @@ pub(super) fn problem(result: &ActionResult, acknowledged: bool) -> Option<&'sta
 }
 
 impl Session {
+    // Resolve from the original request again. A provider never supplies
+    // a hostname or additional search terms for the first public lookup.
+    pub(super) fn lookup_name(&self) -> Option<String> {
+        if !self.tools.missing
+            || !self.app_lookup
+            || !self.strict_frame
+            || self.search != search::Search::Focus
+            || self.tools.browser
+            || !self.dialogue.standalone_request()
+        {
+            return None;
+        }
+        let cmd = parse(self.dialogue.latest_request())?;
+        match cmd.app {
+            MacApp::Installed(name) if cmd.allow_web => Some(name),
+            _ => None,
+        }
+    }
+
     pub(super) fn launch_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         let focus = self.search == search::Search::Browser;
         if (self.opening.is_none() && !focus) || !matches!(self.phase, Phase::NeedFrame(_)) {

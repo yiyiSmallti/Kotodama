@@ -1111,6 +1111,10 @@ Read only the current visible count. Return just {"text":"the count and its unit
             None
         };
         if !acknowledged {
+            if self.tools.missing && kind == "type_text" && result.status == ActionStatus::Done {
+                self.stop("输入回执未确认，已停止后续操作。", out);
+                return Ok(());
+            }
             if self.search == apps::search::Search::Focus
                 && matches!(result.status, ActionStatus::Done | ActionStatus::Stale)
             {
@@ -1296,6 +1300,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return true;
         }
+        if error == dialogue::BAD_REPLY
+            && self.lookup_name().is_some()
+            && self.tools.offered.contains(&"type_service_name")
+        {
+            return true;
+        }
         if self.app_lookup
             && self.strict_frame
             && !self.dialogue.guidance
@@ -1471,6 +1481,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
             return self.reject_proposal(dialogue::BAD_REPLY);
         }
         if (self.opening.is_some()
+            || self.lookup_name().is_some()
             || self.tools.document != tools::Document::Off
             || self.tools.harness.files_only
             || self.tools.repair_read.is_some())
