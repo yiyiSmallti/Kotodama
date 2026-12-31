@@ -527,7 +527,8 @@ impl Session {
             // A local launch must be the first step. Do not race it with
             // vision, but still allow transcription of an interruption.
             Phase::NeedFrame(_)
-                if self.opening.as_ref().is_some_and(|c| !c.optional)
+                if self.document_save_pending()
+                    || self.opening.as_ref().is_some_and(|c| !c.optional)
                     || self.search == apps::search::Search::Browser =>
             {
                 None
@@ -1438,6 +1439,15 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return self.reject_proposal(dialogue::BAD_REPLY);
         }
+        if self.tools.document == tools::Document::Ready {
+            // No edit was acknowledged. Never pass a speculative success
+            // report through as the outcome of an unexecuted change.
+            self.local_reply(
+                "本轮尚未修改文稿。请核对目标内容，必要时明确指定要更改的原文。",
+                out,
+            );
+            return Ok(None);
+        }
         if self.recall_frame.is_some() {
             // A historical reference cannot establish a current location,
             // become a permission, or supply coordinates to a later request.
@@ -2118,6 +2128,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
             if !check_budget && waiting_for_budget.is_none() && input.is_empty() {
                 session.launch_if_ready(&mut out)?;
                 session.bind_document_if_ready(&mut out)?;
+                session.save_document_if_ready(&mut out)?;
             }
             Ok(())
         });

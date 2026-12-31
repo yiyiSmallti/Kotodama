@@ -171,6 +171,94 @@ struct Change {
     inserted: String,
     expected: String,
 }
+// A screenshot cannot reliably identify the length of a run of spaces.
+// Fold only repeated ASCII spaces, retaining a byte map to the real text.
+// Never fold tabs, line breaks, punctuation, case, numbers or letters.
+fn spaces(s: &str) -> (String, Vec<usize>) {
+    let mut folded = String::with_capacity(s.len());
+    let mut offsets = Vec::with_capacity(s.len() + 1);
+    for (index, ch) in s.char_indices() {
+        if ch == ' ' && folded.ends_with(' ') {
+            continue;
+        }
+        folded.push(ch);
+        offsets.extend(index..index + ch.len_utf8());
+    }
+    offsets.push(s.len());
+    (folded, offsets)
+}
+fn locate<'a>(before: &'a str, anchor: &str) -> Option<(usize, &'a str)> {
+    if !anchor.contains(' ') || !before.contains("  ") && !anchor.contains("  ") {
+        let start = before.find(anchor)?;
+        return (before.rfind(anchor) == Some(start))
+            .then(|| (start, &before[start..start + anchor.len()]));
+    }
+    let (folded, offsets) = spaces(before);
+    let key = spaces(anchor).0;
+    let i = folded.find(&key)?;
+    if folded.rfind(&key) != Some(i) {
+        return None;
+    }
+    let actual = &before[offsets[i]..offsets[i + key.len()]];
+    if actual != anchor && (anchor.starts_with(' ') || anchor.ends_with(' ')) {
+        return None;
+    }
+    Some((offsets[i], actual))
+}
+
+// Select the minimum changed span so that styles and whitespace around the
+// replacement never get rewritten. Inexact spacing is permitted only in
+// unchanged context. The text removed must still match byte-for-byte.
+fn replacement(
+    start: usize,
+    original: &str,
+    anchor: &str,
+    text: &str,
+) -> Option<(usize, usize, String)> {
+    let shared = |a: &str, b: &str| {
+        a.chars()
+            .zip(b.chars())
+            .take_while(|(x, y)| x == y)
+            .map(|(c, _)| c.len_utf8())
+            .sum::<usize>()
+    };
+    let prefix = shared(anchor, text);
+    let suffix = anchor[prefix..]
+        .chars()
+        .rev()
+        .zip(text[prefix..].chars().rev())
+        .take_while(|(x, y)| x == y)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let old = &anchor[prefix..anchor.len() - suffix];
+    let new = &text[prefix..text.len() - suffix];
+    if new.is_empty() && !old.is_empty() && anchor == original {
+        return Some((start, original.len(), text.to_owned()));
+    }
+    if old == new || new.is_empty() {
+        return None;
+    }
+    let at = if anchor == original {
+        prefix
+    } else {
+        let (norm, offsets) = spaces(original);
+        let left = spaces(&anchor[..prefix]).0;
+        let right = spaces(&anchor[anchor.len() - suffix..]).0;
+        if norm != format!("{left}{old}{right}")
+            || old.contains(' ')
+            || new.contains(' ')
+            || old.is_empty()
+        {
+            return None;
+        }
+        offsets[left.len()]
+    };
+    if !original[at..].starts_with(old) {
+        return None;
+    }
+    Some((start + at, old.len(), new.to_owned()))
+}
+
 fn prepare(before: &str, operation: DocumentOp, anchor: &str, text: &str) -> Option<Change> {
     if anchor.trim().is_empty()
         || anchor.len() > 4096
@@ -182,12 +270,9 @@ fn prepare(before: &str, operation: DocumentOp, anchor: &str, text: &str) -> Opt
     {
         return None;
     }
-    let start = before.find(anchor)?;
-    if before.rfind(anchor) != Some(start) {
-        return None;
-    }
+    let (start, original) = locate(before, anchor)?;
     let (at, len, inserted) = match operation {
-        DocumentOp::Replace => (start, anchor.len(), text.to_owned()),
+        DocumentOp::Replace => replacement(start, original, anchor, text)?,
         DocumentOp::AppendLine => {
             let content = before.trim_end_matches('\n');
             if content.ends_with(text.trim_end_matches('\n')) {
@@ -336,6 +421,35 @@ pub(crate) fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserve_layout_without_fuzzy_replacement() {
+        use DocumentOp::Replace;
+        let change = prepare(
+            "💾列  初稿    完成\n",
+            Replace,
+            "列 初稿 完成",
+            "列 终稿 完成",
+        )
+        .unwrap();
+        assert_eq!(change.expected, "💾列  终稿    完成\n");
+        assert_eq!(
+            change.selection,
+            Range {
+                location: 5,
+                length: 1
+            }
+        );
+        assert_eq!(change.inserted, "终");
+        for body in [
+            "列 初稿 完成\n列  初稿  完成",
+            "列  初稾  完成",
+            "列  初稿\n完成",
+            "列\t初稿 完成",
+        ] {
+            assert!(prepare(body, Replace, "列 初稿 完成", "列 终稿 完成").is_none());
+        }
+        assert!(prepare("a  b  c", Replace, "a b c", "other").is_none());
+    }
     #[test]
     fn only_exact_unambiguous_spans_and_utf16_offsets() {
         use DocumentOp::*;

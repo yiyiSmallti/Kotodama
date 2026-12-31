@@ -118,44 +118,136 @@ fn editing(goal: &str) -> bool {
         "不要操作",
     ])
 }
+// Saving is an independent user commitment. It may be scheduled locally
+// only for a direct, unconditional save clause, never a label or a condition.
 fn save_requested(goal: &str) -> bool {
-    let goal = goal.to_ascii_lowercase();
-    (goal.contains("保存")
-        || goal.contains("存储")
-        || goal
-            .split(|c: char| !c.is_alphabetic())
-            .any(|s| s == "save"))
-        && ![
-            "不保存",
+    let lower = goal.to_ascii_lowercase();
+    if lower.contains(['?', '？'])
+        || [
+            "不要",
+            "不必",
+            "不用",
+            "不需",
+            "不许",
+            "禁止",
+            "无需",
+            "别存",
             "暂不",
-            "不需要保存",
-            "不要存储",
-            "不存储",
-            "别存储",
-            "无需存储",
-            "不必存储",
-            "不要自动保存",
-            "禁止保存",
-            "勿保存",
-            "不用保存",
-            "保存前",
-            "before saving",
-            "别保存",
-            "不要保存",
-            "不必保存",
-            "无需保存",
+            "勿存",
             "先不",
+            "不保存",
+            "不存储",
             "另存",
             "存为",
+            "保存为",
+            "保存前",
+            "等我",
+            "确认后",
+            "先问",
+            "如果",
+            "能否",
+            "是否",
+            "如何",
+            "怎么",
+            "手动",
+            "自动保存",
             "save as",
-            "don\'t",
+            "don't",
+            "don’t",
             "do not",
             "without",
             "never",
             "no save",
+            "before sav",
+            "ask ",
+            "confirm first",
+            "if ",
+            "unless ",
+            "manually",
+            "autosave",
         ]
         .iter()
-        .any(|s| goal.contains(s))
+        .any(|s| lower.contains(s))
+    {
+        return false;
+    }
+    let mut visible = String::new();
+    let mut close = None;
+    for c in lower.chars() {
+        if let Some(end) = close {
+            if c == end {
+                close = None
+            }
+        } else if let Some((_, end)) = [
+            ('“', '”'),
+            ('「', '」'),
+            ('‘', '’'),
+            ('"', '"'),
+            ('《', '》'),
+            ('『', '』'),
+            ('＂', '＂'),
+        ]
+        .iter()
+        .find(|(start, _)| *start == c)
+        {
+            close = Some(*end);
+            visible.push('_');
+        } else {
+            visible.push(c);
+        }
+    }
+    if close.is_some() {
+        return false;
+    }
+    visible
+        .split(['，', ',', '。', '.', '；', ';', '！', '!', '\n'])
+        .any(|clause| {
+            let clause = clause.trim();
+            ["保存", "存储"].iter().any(|verb| {
+                clause.rsplit_once(verb).is_some_and(|(prefix, tail)| {
+                    let verb_position = prefix.is_empty()
+                        || [
+                            "请", "并", "并且", "然后", "再", "后", "直接", "完成", "接着", "最后",
+                        ]
+                        .iter()
+                        .any(|w| prefix.ends_with(w));
+                    verb_position
+                        && (tail.is_empty()
+                            || [
+                                "文稿",
+                                "文档",
+                                "文件",
+                                "更改",
+                                "修改",
+                                "结果",
+                                "并",
+                                "后",
+                                "一下",
+                                "到本地",
+                            ]
+                            .iter()
+                            .any(|w| tail.starts_with(w)))
+                })
+            }) || [
+                clause,
+                clause.rsplit_once(" and ").map_or("", |p| p.1),
+                clause.rsplit_once(" then ").map_or("", |p| p.1),
+            ]
+            .iter()
+            .any(|s| {
+                let s = s.strip_prefix("please ").unwrap_or(s);
+                s == "save"
+                    || [
+                        "save it",
+                        "save the ",
+                        "save changes",
+                        "save and ",
+                        "save this ",
+                    ]
+                    .iter()
+                    .any(|w| s.starts_with(w))
+            })
+        })
 }
 impl Tools {
     pub(super) fn reset(&mut self) {
@@ -317,7 +409,6 @@ pub(super) fn definition(name: &str) -> Value {
             json!({"operation":{"type":"string","enum":["append_line","prepend_line","replace"]},"anchor":string,"text":string}),
             vec!["operation","anchor","text"],
         ),
-        "save_document" => ("Save the verified foreground edit if requested. The client checks the document again and verifies the editor's saved state.",json!({}),vec![]),
         "finish_task" => ("Return the verified result, a blocker or a clarification in the user's language. This ends the turn. Do not report an unverified action as complete.",json!({"text":string}),vec!["text"]),
         "inspect_focus" => (
             "Read only the foreground control role when keyboard focus is ambiguous. No labels, values, URLs or other windows. A hint only. Recheck against the fresh screen.",
@@ -482,6 +573,48 @@ fn workspace_answer(answer: &str) -> Option<String> {
 }
 
 impl Session {
+    // A model can end the task early even after a successful edit.
+    // Require the agreed save and its readback before asking for a report.
+    pub(super) fn document_save_pending(&self) -> bool {
+        self.tools.document == Document::Edited && self.tools.save_requested
+    }
+    pub(super) fn save_document_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
+        if !self.document_save_pending() || !matches!(self.phase, Phase::NeedFrame(_)) {
+            return Ok(());
+        }
+        if self.teaching
+            || self.dialogue.guidance
+            || self.speech.speaking()
+            || !self.strict_frame
+            || !self.app_lookup
+            || !self.tools.supports_document
+            || !save_requested(self.dialogue.latest_request())
+        {
+            self.stop("已核对编辑结果，未能确认保存授权。请检查文稿。", out);
+            return Ok(());
+        }
+        self.take_latest();
+        let Some((image, arrived)) = self.latest.as_ref() else {
+            return Ok(());
+        };
+        if arrived.elapsed() > super::FRAME_TIMEOUT
+            || self
+                .min_seq
+                .is_none_or(|min| !super::at_least(image.seq, min))
+        {
+            return Ok(());
+        }
+        self.emit_reply(
+            image.seq,
+            Reply::document(Action::Key {
+                combo: "cmd+s".into(),
+                repeat: 1,
+            }),
+            false,
+            out,
+        )
+    }
+
     pub(super) fn bind_document_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
         if self.tools.inspected
             || !self.tools.supports_document
@@ -604,9 +737,6 @@ impl Session {
             tools.clear();
             if self.tools.document == Document::Ready {
                 tools.push("edit_document");
-            }
-            if self.tools.document == Document::Edited && self.tools.save_requested {
-                tools.push("save_document");
             }
             tools.push("finish_task");
         } else if !single
@@ -805,20 +935,6 @@ impl Session {
                     text: text.into(),
                 };
                 self.emit_reply(frame, Reply::document(action), false, out)?;
-                return Ok(None);
-            }
-            "save_document"
-                if self.tools.document == Document::Edited && self.tools.save_requested =>
-            {
-                self.emit_reply(
-                    frame,
-                    Reply::document(Action::Key {
-                        combo: "cmd+s".into(),
-                        repeat: 1,
-                    }),
-                    false,
-                    out,
-                )?;
                 return Ok(None);
             }
             "open_application" | "open_browser" => {
@@ -1078,6 +1194,18 @@ mod tests {
             assert!(!editing(t));
         }
         for t in [
+            "Insert text into this document and save.",
+            "请更正文稿，保存并检查。",
+            "改完后保存",
+        ] {
+            assert!(save_requested(t), "{t}");
+        }
+        for t in [
+            "将文稿改为“提交，保存”。",
+            "写完后等我确认后保存",
+            "write a line then ask before saving",
+            "是否保存",
+            "编辑后保存为新文件",
             "修改文稿，不需要保存",
             "先不要自动保存",
             "只更正文稿，别保存",

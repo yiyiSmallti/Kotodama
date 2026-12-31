@@ -488,7 +488,7 @@ Mac 客户端可在 `hello` 中声明 `"strict_frame":true`。网关在平台为
 
 `edit_document` 只用于 Mac 本机直连的前台文稿操作。真实客户端需先声明 `inspect_focus` 和 `inspect_document`，启用真实屏幕、真实操作、应用查找和严格检查。仅网关可发起 `inspect_document`，参数为空对象或包含用户明确给出的文件名 `name`。客户端仅返回 `ready` 布尔值，本地保留短期窗口和内容凭据。不会将辅助功能返回的文稿原文或路径添加到模型输入。
 
-模型可在授权后提议 `edit_document`，包含 `operation`（`append_line`、`prepend_line` 或 `replace`）、唯一原文 `anchor` 和新文字 `text`。客户端按相同前台窗口、文件、完整内容和 UTF-16 选区校验。编辑成功回执要求本机先比对全文。用户要求保存且已收到匹配的新帧回执时，`save_document` 经网关转换成受保护的单次 `cmd+s`。客户端再次检查文稿，确认编辑器的 `AXEdited` 标记已清除。文稿凭据随中断、回合结束或超时失效。外部 WebSocket 模型不能直接调用这些功能。
+模型可在授权后提议 `edit_document`，包含 `operation`（`append_line`、`prepend_line` 或 `replace`）、唯一原文 `anchor` 和新文字 `text`。客户端按相同前台窗口、文件、完整内容和 UTF-16 选区校验。定位允许未改动的上下文中连续半角空格数量不同，歧义、正文差异和换行差异都会导致拒绝。编辑成功回执要求本机先比对全文。用户要求保存且已收到匹配的新帧回执时，`save_document` 由网关本地调度，发送受保护的单次 `cmd+s`。客户端再次检查文稿，确认编辑器的 `AXEdited` 标记已清除。文稿凭据随中断、回合结束或超时失效。外部 WebSocket 模型不能直接调用这些功能。
 
 ## 5. 安全
 

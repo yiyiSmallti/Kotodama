@@ -3836,19 +3836,11 @@ fn document_edits_are_bounded_by_matching_receipts_and_frames() {
         .unwrap();
     s.frame(frame(3));
     assert!(s.request().is_none());
+    s.save_document_if_ready(&mut out).unwrap();
+    assert!(!matches!(s.phase, Phase::Acting { .. }));
     s.frame(frame(4));
-    let Request::Vision { tools, user, .. } = s.request().unwrap() else {
-        panic!()
-    };
-    assert_eq!(tools, ["save_document", "finish_task"]);
-    let state = serde_json::from_str::<Value>(&user).unwrap();
-    assert_eq!(state["document"]["edit_readback_verified"], true);
-    assert_eq!(state["document"]["editor_confirmed_saved"], false);
-    s.complete(
-        r#"{"tool":{"name":"save_document","arguments":{}}}"#.into(),
-        &mut out,
-    )
-    .unwrap();
+    assert!(s.request().is_none());
+    s.save_document_if_ready(&mut out).unwrap();
     let Some(ModelOutput::Action {
         action_id,
         action: Action::Key { combo, repeat: 1 },
