@@ -387,6 +387,23 @@ impl Tools {
         self.observe_input = acknowledged;
     }
 
+    // Two matching complete receipts already provide all the evidence
+    // available from a third identical read. Never coalesce pages, paths,
+    // failed reads or changing data.
+    fn repeated_complete_read(&self, args: &Value) -> bool {
+        let mut recent = self.results.iter().rev();
+        let (Some(last), Some(previous)) = (recent.next(), recent.next()) else {
+            return false;
+        };
+        self.harness.files_only
+            && last == previous
+            && last["tool"] == "read"
+            && last["arguments"] == *args
+            && last["result"]["truncated"] == false
+            && last["result"]["text"].is_string()
+            && last["result"].get("error").is_none()
+    }
+
     pub(super) fn workspace(&mut self, names: Vec<String>) {
         self.supports_document = names.iter().any(|n| n == "inspect_document");
         self.inspect_focus = names.iter().any(|n| n == "inspect_focus");
@@ -829,8 +846,16 @@ impl Session {
         }
         if self.opening.is_none() && !single {
             tools.extend_from_slice(&self.tools.workspace);
-            if self.tools.harness.files_only && self.app_lookup && self.strict_frame {
-                tools.push("observe_screen");
+            if self.tools.harness.files_only {
+                if self.app_lookup && self.strict_frame {
+                    tools.push("observe_screen");
+                }
+                // Text-only work needs an explicit way to answer or explain
+                // a blocker without requesting another workspace operation.
+                tools.push("finish_task");
+                if self.tools.harness.repair == Some("identical_complete_reads") {
+                    tools.retain(|name| *name == "finish_task");
+                }
             }
         }
         if self.tools.document != Document::Off {
@@ -1126,6 +1151,13 @@ impl Session {
                 json!({"type":"scroll","direction":args["direction"],"amount":args["amount"]})
             }
             "wait" => json!({"type":"wait","duration_ms":args["duration_ms"]}),
+            "read" if self.tools.repeated_complete_read(&args) && !self.correcting_reply => {
+                self.tools.harness.repair = Some("identical_complete_reads");
+                self.require_frame(frame.wrapping_add(1));
+                self.fresh_only();
+                self.need_frame();
+                return Ok(None);
+            }
             file if file == "inspect_focus" || self.tools.workspace.contains(&file) => {
                 self.dispatch_local(name, args, out)?;
                 return Ok(None);
@@ -1378,6 +1410,31 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_read_requires_matching_complete_successes() {
+        let mut tools = Tools::default();
+        tools.harness.files_only = true;
+        let args = json!({"path":"a"});
+        let result =
+            json!({"tool":"read","arguments":args,"result":{"text":"data","truncated":false}});
+        tools.results.push_back(result.clone());
+        for invalid in [
+            json!({"text":"data","truncated":true}),
+            json!({"text":"new","truncated":false}),
+            json!({"error":"failed"}),
+        ] {
+            let mut other = result.clone();
+            other["result"] = invalid;
+            tools.results.push_back(other);
+            assert!(!tools.repeated_complete_read(&args));
+            tools.results.pop_back();
+        }
+        tools.results.push_back(result);
+        assert!(!tools.repeated_complete_read(&json!({"path":"b"})));
+        assert!(!tools.repeated_complete_read(&json!({"path":"a","offset":1})));
+        assert!(tools.repeated_complete_read(&args));
+    }
+
     #[test]
     fn document_receipt_displays_only_the_current_short_public_change_once() {
         let change = |before: &str, after: &str| Action::EditDocument {

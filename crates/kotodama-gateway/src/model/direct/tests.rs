@@ -3684,6 +3684,70 @@ fn inline_queries_need_an_existing_workspace_result_and_exact_read_only_grant() 
 }
 
 #[test]
+fn a_third_identical_complete_read_gets_a_text_only_exit_without_more_io() {
+    for terminal in ["answer", "write", "click", "read"] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.control(
+            ModelInput::WorkspaceTools {
+                tools: vec!["read".into(), "write".into()],
+            },
+            &mut out,
+        )
+        .unwrap();
+        s.typed("Check the record", None, &mut out).unwrap();
+        let call_read = || call("read", json!({"path":"record.txt"}));
+        for seq in 1..=2 {
+            s.frame(frame(seq));
+            prompt(&mut s);
+            s.complete(call_read(), &mut out).unwrap();
+            let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+                panic!()
+            };
+            s.tool_result(
+                req_id,
+                json!({"text":"record", "truncated":false, "next_offset":6}),
+                &mut out,
+            );
+        }
+        s.frame(frame(3));
+        prompt(&mut s);
+        assert!(s.tools.offered.contains(&"finish_task"));
+        out.clear();
+        s.complete(call_read(), &mut out).unwrap();
+        assert!(out.is_empty() && s.request().is_none());
+        assert_eq!(s.steps, 2);
+        s.frame(frame(4));
+        let Some(Request::Vision {
+            tools,
+            text_only,
+            user,
+            ..
+        }) = s.request()
+        else {
+            panic!()
+        };
+        assert!(text_only && tools == ["finish_task"]);
+        let task: Value = serde_json::from_str(&user).unwrap();
+        assert_eq!(task["discarded_proposal"]["input_sent"], false);
+        assert_eq!(task["tool_results_untrusted"].as_array().unwrap().len(), 2);
+        let response = match terminal {
+            "answer" => call("finish_task", json!({"text":"The record is present."})),
+            "write" => call("write", json!({"path":"other.txt","content":"copy"})),
+            "click" => CLICK.to_owned(),
+            _ => call_read(),
+        };
+        let result = s.complete(response, &mut out);
+        assert_eq!(result.is_ok(), terminal == "answer");
+        assert_eq!(s.steps, 2);
+        assert!(!out.iter().any(|e| matches!(
+            e,
+            ModelOutput::WorkspaceCall { .. } | ModelOutput::Action { .. }
+        )));
+    }
+}
+
+#[test]
 fn file_changes_need_readback_and_only_explicit_observation_restores_ui() {
     for result in [
         json!({}),
