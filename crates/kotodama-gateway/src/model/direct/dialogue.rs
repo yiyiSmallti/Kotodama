@@ -847,6 +847,12 @@ pub(super) fn json_body(raw: &str) -> Result<&str, &'static str> {
 }
 
 impl Reply {
+    pub(super) fn plain_click(&self) -> bool {
+        matches!(&self.action, Some(Action::Click {
+            at: Some(_), button: kotodama_proto::MouseButton::Left, count: 1, modifiers,
+        }) if modifiers.is_empty())
+    }
+
     pub(super) fn open_app(app: kotodama_proto::MacApp) -> Self {
         Self {
             intent: Some("navigate".into()),
@@ -878,7 +884,7 @@ impl Reply {
         }
     }
 
-    pub(super) fn submit_lookup() -> Self {
+    pub(super) fn reviewed_return() -> Self {
         Self {
             intent: Some("submit_form".into()),
             action: Some(Action::Key {
@@ -1038,15 +1044,15 @@ fn valid_action(action: &Action, size: Size) -> bool {
         Action::Scroll { amount, .. } => (1..=30).contains(amount),
         Action::TypeText { text } => !text.is_empty() && text.chars().count() <= 4000,
         Action::Key { combo, repeat } => {
-            let normalized = crate::safety::normalize_combo(combo);
-            let keys = normalized
-                .split('+')
-                .filter(|k| !matches!(*k, "ctrl" | "alt" | "shift" | "super" | ""))
-                .count();
             combo.len() <= 96
                 && !combo.contains(char::is_control)
-                && keys == 1
                 && (1..=10).contains(repeat)
+                && kotodama_proto::action::parse_combo(combo).is_ok_and(|keys| {
+                    keys.iter()
+                        .filter(|key| !matches!(key.as_str(), "ctrl" | "alt" | "shift" | "super"))
+                        .count()
+                        == 1
+                })
         }
         // Only local commands can activate an application. Never accept a provider launch.
         Action::LaunchApp { .. } | Action::EditDocument { .. } => false,

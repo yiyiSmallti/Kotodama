@@ -1309,7 +1309,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         }
         if error == dialogue::BAD_REPLY
             && ((self.lookup_name().is_some() && self.tools.offered.contains(&"type_service_name"))
-                || (self.tools.lookup_typed && self.tools.offered.contains(&"press_key")))
+                || (self.tools.reviewed_return() && self.tools.offered.contains(&"press_key")))
         {
             return true;
         }
@@ -1482,16 +1482,31 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
+        // No click ran. A result from the page that preceded a discarded
+        // selection cannot establish that its destination was reached.
+        if (self.tools.require_lookup_hit
+            || (self.tools.repair_click && self.tools.lookup_submitted()))
+            && reply.action.is_none()
+            && !reply.text.contains(['?', '？'])
+        {
+            let message = if self.dialogue.in_english() {
+                "The target was not verified. No click was sent."
+            } else {
+                "未能确认目标位置，已停手，本次点击未执行。"
+            };
+            self.stop(message, out);
+            return Ok(None);
+        }
+        if self.recheck_lookup_point(frame, &reply)? {
+            return Ok(None);
+        }
         // A correction cannot switch tools, change the requested string,
         // or gain permission from a discarded label. All normal input
         // validation and approval gates remain in force.
-        if std::mem::take(&mut self.tools.repair_click) {
-            let single_click = matches!(&reply.action, Some(kotodama_proto::Action::Click {
-                at: Some(_), button: kotodama_proto::MouseButton::Left, count: 1, modifiers,
-            }) if modifiers.is_empty());
-            if !reply.annotations.is_empty() || (reply.action.is_some() && !single_click) {
-                return Err(dialogue::BAD_REPLY);
-            }
+        if std::mem::take(&mut self.tools.repair_click)
+            && (!reply.annotations.is_empty() || (reply.action.is_some() && !reply.plain_click()))
+        {
+            return Err(dialogue::BAD_REPLY);
         }
         if let Some(range) = self.tools.repair_literal.take() {
             let same = match &reply.action {
@@ -1517,6 +1532,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
         if (self.opening.is_some()
             || self.lookup_name().is_some()
             || self.tools.lookup_typed
+            || (self.tools.focused_query_typed()
+                && !matches!(reply.action, Some(kotodama_proto::Action::Wait { .. })))
             || self.tools.document != tools::Document::Off
             || self.tools.harness.files_only
             || self.tools.repair_read.is_some())
@@ -1690,6 +1707,11 @@ Read only the current visible count. Return just {"text":"the count and its unit
         out: &mut Vec<ModelOutput>,
     ) -> Outcome<()> {
         let intent = reply.intent.unwrap_or_default();
+        let literal_query = self.strict_frame
+            && self.app_lookup
+            && intent == "type_query"
+            && matches!(&reply.action, Some(kotodama_proto::Action::TypeText { text })
+                if self.dialogue.literal_to_recheck(text, true).is_some());
         if self.dialogue.quotes_instructions(&reply.text)
             || self.dialogue.quotes_instructions(&intent)
             || reply.annotations.iter().any(|mark| {
@@ -1791,7 +1813,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
             }
         }
         if let Some(action) = reply.action {
-            self.tools.record(&action, &intent);
+            self.tools.record(&action, &intent, literal_query);
             if !matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
                 self.opening = None;
             }

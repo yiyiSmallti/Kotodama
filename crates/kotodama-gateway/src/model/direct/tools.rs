@@ -43,6 +43,8 @@ pub(super) struct Tools {
     pub(super) browser: bool,
     pub(super) missing: bool,
     pub(super) lookup_typed: bool,
+    pub(super) lookup_check: Option<super::vision::LookupCheck>,
+    pub(super) require_lookup_hit: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -352,17 +354,36 @@ impl Tools {
         self.browser = false;
         self.missing = false;
         self.lookup_typed = false;
+        self.lookup_check = None;
+        self.require_lookup_hit = false;
     }
 
     // Preserve the effects of recent inputs, even after a partial page
     // change. Omit typed text, arbitrary key sequences and raw errors.
-    pub(super) fn record(&mut self, action: &Action, intent: &str) {
+    pub(super) fn record(&mut self, action: &Action, intent: &str, literal_query: bool) {
         if self.offered.is_empty() && !self.planning {
             return;
         }
         let mut step = json!({"action":action.kind()});
         match action {
             Action::Click { at: Some(at), .. } => step["at"] = json!(at),
+            // An intent alone cannot establish focus. Keep only a flag, not
+            // the literal, for the immediate receipt following this input.
+            Action::TypeText { .. }
+                if literal_query
+                    && self.offered.contains(&"type_text")
+                    && self.last_click_acknowledged()
+                    && (self.focus
+                        == Some(kotodama_proto::collaboration::FocusRole::SearchField)
+                        || (self.focus
+                            == Some(kotodama_proto::collaboration::FocusRole::TextField)
+                            && self
+                                .desktop
+                                .back()
+                                .is_some_and(|s| s["intent"] == "focus_search_box"))) =>
+            {
+                step["focused_query"] = json!(true);
+            }
             Action::Key { combo, repeat: 1 } => {
                 let key = crate::safety::normalize_combo(combo);
                 if self.lookup_typed && key == "return" {
@@ -446,6 +467,16 @@ impl Tools {
             && last["result"].get("error").is_none()
     }
 
+    pub(super) fn focused_query_typed(&self) -> bool {
+        self.desktop
+            .back()
+            .is_some_and(|s| s["focused_query"] == true && s["acknowledged"] == true)
+    }
+
+    pub(super) fn reviewed_return(&self) -> bool {
+        self.lookup_typed || self.focused_query_typed()
+    }
+
     pub(super) fn lookup_submitted(&self) -> bool {
         self.desktop
             .back()
@@ -491,7 +522,64 @@ pub(super) fn progress_label(action: &Action, english: bool) -> Option<&'static 
     Some(if english { en } else { zh })
 }
 
+// Keep native and JSON fallback schemas identical. In a bound Return
+// decision the general shortcut schema would advertise invalid commands.
+pub(super) fn definitions(names: &[&str]) -> Value {
+    let bound = matches!(
+        names,
+        ["press_key", "finish_task"] | ["press_key", "finish_task", "wait"]
+    );
+    Value::Array(
+        names
+            .iter()
+            .map(|name| {
+                let mut tool = definition(name);
+                if *name == "press_key" && bound {
+                    let props = &mut tool["function"]["parameters"]["properties"];
+                    props["combo"]["enum"] = json!(["Return"]);
+                    props["intent"]["enum"] = json!(["submit_search", "submit_form"]);
+                }
+                tool
+            })
+            .collect(),
+    )
+}
+
+// Advertise a finite set of action categories to function-calling
+// providers. Keep accepting the existing snake_case wire format below:
+// older providers must still go through full intent and risk checks,
+// including the mandatory review mapping for localized labels.
 pub(super) fn definition(name: &str) -> Value {
+    let mut tool = wire_definition(name);
+    let mut categories = match name {
+        "click" => vec![
+            "navigate",
+            "select_item",
+            "focus_input",
+            "focus_search_box",
+            "focus_address_bar",
+            "next_page",
+            "toggle_control",
+            "edit",
+            "save",
+        ],
+        "type_text" => vec!["type_text", "type_query"],
+        _ => return tool,
+    };
+    categories.extend([
+        "submit_search",
+        "submit_form",
+        "send_message",
+        "share",
+        "payment",
+        "permanent_delete",
+        "sensitive_input",
+    ]);
+    tool["function"]["parameters"]["properties"]["intent"]["enum"] = json!(categories);
+    tool
+}
+
+fn wire_definition(name: &str) -> Value {
     let string = json!({"type":"string"});
     let int = json!({"type":"integer","minimum":0});
     let intent = json!({"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$","description":"Short English snake_case intent, e.g. navigate, type_query, submit_search, submit_form, send_message, sensitive_input. Describe any commitment accurately."});
@@ -705,7 +793,7 @@ fn valid_args(name: &str, args: &Value) -> bool {
     let Some(obj) = args.as_object() else {
         return false;
     };
-    let schema = &definition(name)["function"]["parameters"];
+    let schema = &wire_definition(name)["function"]["parameters"];
     schema["required"]
         .as_array()
         .unwrap()
@@ -864,7 +952,9 @@ impl Session {
 
     pub(super) fn offer_tools(&mut self, request: &mut Request) {
         self.tools.offered.clear();
+        self.tools.lookup_check = None;
         let Request::Vision {
+            image,
             system,
             user,
             tools,
@@ -938,9 +1028,14 @@ impl Session {
         } else if !single && self.lookup_name().is_some() {
             tools.clear();
             tools.extend_from_slice(&["type_service_name", "finish_task"]);
-        } else if self.tools.lookup_typed {
+        } else if self.tools.reviewed_return() {
             tools.clear();
             tools.extend_from_slice(&["press_key", "finish_task"]);
+            if self.tools.focused_query_typed() {
+                // Live results and suggestions may need observation, not
+                // submission. A wait consumes this one-decision restriction.
+                tools.push("wait");
+            }
         } else if !single
             && self.opening.is_none()
             && self.tools.inspect_focus
@@ -1016,9 +1111,16 @@ impl Session {
         }
         if let Some(role) = self.tools.focus {
             task["focus_role_before_frame"] = json!(role);
+            task["focus_check"] = json!({"editable_role":editable_focus(role),"input_sent":false});
         }
         if self.tools.missing {
             task["application_lookup"] = json!("not_installed");
+        }
+        if self.tools.lookup_submitted() {
+            task["service_lookup"] = json!({"submitted":true,"destination_verified":false});
+        }
+        if self.tools.focused_query_typed() {
+            task["focused_query"] = json!({"input_acknowledged":true,"submitted":false});
         }
         if self.tools.browser {
             task["browser_launch"] = json!("foreground_confirmed");
@@ -1031,6 +1133,19 @@ impl Session {
         }
         if !self.tools.results.is_empty() {
             task["tool_results_untrusted"] = json!(self.tools.results);
+        }
+        if cfg!(target_os = "macos")
+            && self.strict_frame
+            && self.app_lookup
+            && !*text_only
+            && self.tools.lookup_submitted()
+            && tools.contains(&"click")
+        {
+            if let Some(MacApp::Installed(name)) =
+                super::apps::parse(self.dialogue.latest_request()).map(|c| c.app)
+            {
+                self.tools.lookup_check = super::vision::LookupCheck::start(image, name);
+            }
         }
         *user = task.to_string();
         self.tools.offered.clone_from(tools);
@@ -1193,15 +1308,35 @@ impl Session {
             }
             return Err(bad);
         }
+        if name == "finish_task" {
+            let answer = args["text"].as_str().ok_or(bad)?;
+            // A terminal text field is not another tool channel. Do not
+            // display or execute a nested proposal, including fenced JSON.
+            let nested = dialogue::json_body(answer)
+                .ok()
+                .and_then(|body| serde_json::from_str::<Value>(body).ok())
+                .is_some_and(|obj| {
+                    ["action", "tool", "tool_calls", "function_call"]
+                        .iter()
+                        .any(|key| obj.get(*key).is_some_and(|v| !v.is_null()))
+                });
+            if answer.trim().is_empty() || answer.len() > 8192 || nested {
+                return Err(bad);
+            }
+            // A newly supplied nonempty plan contradicts completion.
+            // Reassess once in a bound decision, keeping questions and
+            // allowing an explicit stop on the new frame.
+            if self.tools.reviewed_return()
+                && !self.correcting_reply
+                && plan.is_some_and(|p| !p.is_empty())
+                && !answer.contains(['?', '？'])
+            {
+                return Err(bad);
+            }
+            return Ok(Some(Cow::Owned(json!({"text":answer}).to_string())));
+        }
         self.tools.harness.plan(plan);
         let action = match name.as_str() {
-            "finish_task" => {
-                let answer = args["text"].as_str().ok_or(bad)?;
-                if answer.trim().is_empty() || answer.len() > 8192 {
-                    return Err(bad);
-                }
-                return Ok(Some(Cow::Owned(json!({"text":answer}).to_string())));
-            }
             "edit_document" if self.tools.document == Document::Ready => {
                 let text = args["text"].as_str().ok_or(bad)?;
                 let anchor = args["anchor"].as_str().ok_or(bad)?;
@@ -1253,9 +1388,9 @@ impl Session {
                 self.emit_reply(frame, Reply::lookup(name), true, out)?;
                 return Ok(None);
             }
-            "press_key" if self.tools.lookup_typed => {
-                // Keep the standard keyboard tool. This state can only
-                // request a separately reviewed Return for the bound name.
+            "press_key" if self.tools.reviewed_return() => {
+                // Require an explicit, separately reviewed Return. Never
+                // translate a click into a key or reuse the search exemption.
                 let combo = args["combo"].as_str().ok_or(bad)?;
                 if !self.strict_frame
                     || !self.app_lookup
@@ -1269,7 +1404,7 @@ impl Session {
                 {
                     return Err(bad);
                 }
-                self.emit_reply(frame, Reply::submit_lookup(), true, out)?;
+                self.emit_reply(frame, Reply::reviewed_return(), true, out)?;
                 self.tools.lookup_typed = false;
                 return Ok(None);
             }
@@ -1309,6 +1444,46 @@ impl Session {
         )))
     }
 
+    // OCR can veto an off-target proposal. It cannot move the pointer,
+    // synthesize a click or turn a reviewed action into ordinary input.
+    pub(super) fn recheck_lookup_point(&mut self, frame: u32, reply: &Reply) -> Outcome<bool> {
+        let scan = self.tools.lookup_check.take();
+        let required = std::mem::take(&mut self.tools.require_lookup_hit);
+        let Some(Action::Click { at: Some(at), .. }) = &reply.action else {
+            return Ok(false);
+        };
+        use super::vision::LookupHit;
+        let hit = scan.map_or(LookupHit::Unavailable, |s| s.hit(frame, *at));
+        if hit == LookupHit::Inside || (!required && hit == LookupHit::Unavailable) {
+            return Ok(false);
+        }
+        if required
+            || !reply.plain_click()
+            || self.correcting_reply
+            || self.steps >= self.step_limit()
+            || self.stale != 0
+            || !reply.annotations.is_empty()
+            || reply
+                .intent
+                .as_deref()
+                .is_some_and(crate::safety::review_intent)
+            || crate::safety::review_goal(&reply.text.to_ascii_lowercase())
+            || crate::safety::review_goal(&self.dialogue.latest_request().to_ascii_lowercase())
+        {
+            return Err("无法核对目标名称与点击位置，已停止本次点击。");
+        }
+        self.tools.require_lookup_hit = true;
+        self.tools.repair_click = true;
+        self.tools.harness.plan(Some(vec![]));
+        self.tools.harness.repair = Some(if hit == LookupHit::Pending {
+            "lookup_position_pending"
+        } else {
+            "click_outside_visible_target"
+        });
+        self.reobserve_proposal();
+        Ok(true)
+    }
+
     // A successful click may have opened a different page. When a client
     // offers focus inspection, discard speculative typing after a click.
     // Read only the role and let the next frame drive a new proposal.
@@ -1317,8 +1492,9 @@ impl Session {
             && self.tools.offered.contains(&"type_text")
             && self.tools.last_click_acknowledged()
         {
+            // This is a normal read-only prerequisite, not a failed input.
+            // Only a separate format error should put the turn in repair.
             self.dispatch_local("inspect_focus".into(), json!({}), out)?;
-            self.tools.harness.repair = Some("check_focus_before_typing");
             return Ok(true);
         }
         Ok(false)

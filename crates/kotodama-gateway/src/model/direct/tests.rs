@@ -4281,6 +4281,142 @@ fn a_json_plan_sidecar_preserves_review_and_rejects_parallel_proposals() {
 }
 
 #[test]
+fn a_missed_lookup_does_not_reinterpret_reviewed_or_modified_clicks() {
+    for (goal, intent, count) in [
+        ("Review the entries", "submit_form", 1),
+        ("Review the entries", "navigate", 2),
+        ("Send a message", "navigate", 1),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed(goal, None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.tools.lookup_check = Some(vision::LookupCheck::ready(1, [100, 145, 180, 24]));
+        let reply=Reply::parse(&json!({"text":"","intent":intent,"action":{"type":"click","at":{"x":140,"y":207},"count":count,"button":"left"}}).to_string(),s.size,false).unwrap();
+        assert!(
+            s.recheck_lookup_point(1, &reply).is_err(),
+            "{goal} {intent}"
+        );
+        assert!(!s.correcting_reply && !s.tools.repair_click);
+    }
+}
+
+#[test]
+fn invalid_click_labels_do_not_turn_the_lookup_page_into_a_verified_destination() {
+    let mut s = mac_with_apps();
+    s.tools.workspace(vec!["inspect_focus".into()]);
+    let mut out = vec![];
+    s.typed("Review the entries", None, &mut out).unwrap();
+    s.tools.lookup_typed = true;
+    s.tools.offered = vec!["press_key", "finish_task"];
+    s.tools.record(
+        &Action::Key {
+            combo: "Return".into(),
+            repeat: 1,
+        },
+        "submit_form",
+        false,
+    );
+    s.tools
+        .receipt(&outcome("prior", ActionStatus::Done, Some(1)), true);
+    assert!(s.tools.lookup_submitted());
+    s.frame(frame(1));
+    prompt(&mut s);
+    out.clear();
+    s.complete(
+        call("click", json!({"intent":"opEN_ROW","x":120,"y":80})),
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty());
+    s.frame(frame(2));
+    prompt(&mut s);
+    s.complete(
+        call("finish_task", json!({"text":"unverified response"})),
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.iter().any(|e|matches!(e,ModelOutput::Text{is_final:true,text} if text.contains("No click") || text.contains("未执行"))));
+    assert!(!format!("{out:?}").contains("unverified response"));
+    assert!(!out.iter().any(|e| matches!(e, ModelOutput::Action { .. })));
+}
+
+#[test]
+fn a_busy_lookup_never_dispatches_the_in_flight_proposal() {
+    let mut s = mac_with_apps();
+    s.tools.workspace(vec!["inspect_focus".into()]);
+    let mut out = vec![];
+    s.typed("Review the entries", None, &mut out).unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    out.clear();
+    let (_sender, pending) = vision::LookupCheck::pending(1);
+    s.tools.lookup_check = Some(pending);
+    let click = call("click", json!({"intent":"navigate","x":125,"y":101}));
+    s.complete(click.clone(), &mut out).unwrap();
+    assert!(out.is_empty() && s.request().is_none());
+    s.frame(frame(2));
+    let (_, task, _) = prompt(&mut s);
+    assert_eq!(
+        task["discarded_proposal"]["reason"],
+        "lookup_position_pending"
+    );
+    assert!(s.complete(click, &mut out).is_err() && out.is_empty());
+}
+
+#[test]
+fn a_missed_lookup_click_needs_a_new_positive_match_and_never_snaps() {
+    for mode in ["hit", "miss", "unknown", "different", "review", "answer"] {
+        let mut s = mac_with_apps();
+        s.tools.workspace(vec!["inspect_focus".into()]);
+        let mut out = vec![];
+        s.typed("Review the current entries", None, &mut out)
+            .unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        out.clear();
+        let area = [100, 145, 180, 24];
+        s.tools.lookup_check = Some(vision::LookupCheck::ready(1, area));
+        let bad = call("click", json!({"intent":"navigate","x":140,"y":207}));
+        s.complete(bad.clone(), &mut out).unwrap();
+        assert!(out.is_empty() && s.request().is_none());
+        s.frame(frame(2));
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(
+            task["discarded_proposal"]["reason"],
+            "click_outside_visible_target"
+        );
+        assert_eq!(s.tools.offered, ["click", "finish_task"]);
+        if mode != "unknown" {
+            s.tools.lookup_check = Some(vision::LookupCheck::ready(2, area));
+        }
+        let reply = match mode {
+            "answer" => ANSWER.into(),
+            "miss" => bad,
+            "different" => call("press_key", json!({"combo":"return","intent":"navigate"})),
+            "review" => call("click", json!({"intent":"submit_form","x":150,"y":162})),
+            _ => call("click", json!({"intent":"navigate","x":150,"y":162})),
+        };
+        let sent = matches!(mode, "hit" | "review");
+        assert_eq!(
+            s.complete(reply, &mut out).is_ok(),
+            sent || mode == "answer"
+        );
+        if mode == "answer" {
+            assert!(out.iter().any(|o|matches!(o,ModelOutput::Text{is_final:true,text} if text.contains("No click") || text.contains("未执行"))));
+        }
+        assert_eq!(out.iter().any(|e| matches!(e,ModelOutput::Action{frame_seq:Some(2),action:Action::Click{at:Some(p),..},..} if p.x==150 && p.y==162)),sent);
+        assert_eq!(
+            out.iter()
+                .any(|e| matches!(e,ModelOutput::Intent{intent,..} if intent=="submit_form")),
+            mode == "review"
+        );
+        assert_eq!(s.steps, u32::from(sent));
+    }
+}
+
+#[test]
 fn invalid_click_case_discards_the_entire_call_and_limits_the_new_frame() {
     let bad = call(
         "click",
@@ -4386,6 +4522,199 @@ fn click_case_repair_does_not_authorize_risk_or_bad_coordinates() {
 }
 
 #[test]
+fn reject_unknown_combos_and_never_display_a_command_inside_a_terminal_tool() {
+    let mut s = mac_with_apps();
+    s.tools.workspace(vec!["inspect_focus".into()]);
+    let mut out = vec![];
+    s.typed("Review the entries", None, &mut out).unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    out.clear();
+    for key in [
+        "ctrl+unknown",
+        "not a key",
+        "快捷键不可用",
+        "shift+alt",
+        "cmd++x",
+        "a+b",
+    ] {
+        let msg = json!({"action":{"type":"key","combo":key},"intent":"navigate"}).to_string();
+        assert!(Reply::parse(&msg, s.size, false).is_err(), "{key}");
+    }
+    for key in ["cmd++", "ctrl+shift+f5", "option+arrowdown", "Return"] {
+        let msg = json!({"action":{"type":"key","combo":key},"intent":"navigate"}).to_string();
+        assert!(Reply::parse(&msg, s.size, false).is_ok(), "{key}");
+    }
+    for inner in [
+        CLICK.to_owned(),
+        call(
+            "press_key",
+            json!({"combo":"return","intent":"submit_search"}),
+        ),
+        format!("```json\n{CLICK}\n```"),
+    ] {
+        let answer = call("finish_task", json!({"text":inner}));
+        assert!(s.tool_reply(&answer, 1, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+    for text in ["Please confirm.", r#"{"quantity":3}"#] {
+        let answer = call("finish_task", json!({"text":text}));
+        assert!(s.tool_reply(&answer, 1, &mut out).is_ok());
+    }
+}
+
+#[test]
+fn a_focused_literal_query_can_request_one_reviewed_return_or_observe_live_results() {
+    for mode in [
+        "search",
+        "plain",
+        "multiline",
+        "custom",
+        "unbound",
+        "stale",
+        "wait",
+        "finish",
+        "raw",
+    ] {
+        let mut s = mac_with_apps();
+        s.tools.workspace(vec!["inspect_focus".into()]);
+        let mut out = vec![];
+        s.typed("Find north in the catalogue", None, &mut out)
+            .unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        let focus = if matches!(mode, "plain" | "search") {
+            "focus_input"
+        } else {
+            "focus_search_box"
+        };
+        s.complete(
+            call("click", json!({"intent":focus,"x":241,"y":143})),
+            &mut out,
+        )
+        .unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+            .unwrap();
+        s.frame(frame(2));
+        prompt(&mut s);
+        let text = if mode == "unbound" { "other" } else { "north" };
+        let intent = if mode == "custom" {
+            "type_text"
+        } else {
+            "type_query"
+        };
+        let proposal = call("type_text", json!({"intent":intent,"text":text}));
+        s.complete(proposal.clone(), &mut out).unwrap();
+        let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+            panic!()
+        };
+        let role = match mode {
+            "search" => "search_field",
+            "multiline" => "text_area",
+            _ => "text_field",
+        };
+        s.tool_result(req_id, json!({"role":role}), &mut out);
+        s.frame(frame(3));
+        prompt(&mut s);
+        s.complete(proposal, &mut out).unwrap();
+        let Some(ModelOutput::Action {
+            action_id,
+            action: Action::TypeText { .. },
+            ..
+        }) = out.pop()
+        else {
+            panic!()
+        };
+        assert!(!s.tools.reviewed_return());
+        if mode == "stale" {
+            s.result(outcome(&action_id, ActionStatus::Stale, Some(4)), &mut out)
+                .unwrap();
+            assert!(!s.tools.reviewed_return());
+            continue;
+        }
+        s.result(outcome(&action_id, ActionStatus::Done, Some(4)), &mut out)
+            .unwrap();
+        assert!(s.request().is_none());
+        s.frame(frame(4));
+        prompt(&mut s);
+        if matches!(mode, "plain" | "multiline" | "custom" | "unbound") {
+            assert!(
+                !s.tools.reviewed_return() && s.tools.offered.contains(&"click"),
+                "{mode}"
+            );
+            continue;
+        }
+        assert_eq!(
+            s.tools.offered,
+            ["press_key", "finish_task", "wait"],
+            "{mode}"
+        );
+        out.clear();
+        for rejected in [
+            call(
+                "press_key",
+                json!({"combo":"cmd+return","intent":"submit_search"}),
+            ),
+            call(
+                "press_key",
+                json!({"combo":"enter","intent":"send_message"}),
+            ),
+            call("click", json!({"x":108,"y":75,"intent":"submit_search"})),
+        ] {
+            assert!(s.tool_reply(&rejected, 4, &mut out).is_err());
+        }
+        assert!(out.is_empty());
+        if mode == "finish" || mode == "raw" {
+            let answer = if mode == "finish" {
+                call("finish_task", json!({"text":"Please confirm."}))
+            } else {
+                CLICK.into()
+            };
+            let _ = s.complete(answer, &mut out);
+            assert!(out.iter().all(|e| !matches!(e, ModelOutput::Action { .. })));
+            continue;
+        }
+        let next = if mode == "wait" {
+            call("wait", json!({"duration_ms":230}))
+        } else {
+            call(
+                "press_key",
+                json!({"combo":"Enter","intent":"submit_search"}),
+            )
+        };
+        s.complete(next, &mut out).unwrap();
+        let Some(ModelOutput::Action {
+            action_id, action, ..
+        }) = out.pop()
+        else {
+            panic!()
+        };
+        if mode == "wait" {
+            assert!(matches!(action, Action::Wait { .. }));
+        } else {
+            assert!(matches!(action,Action::Key{combo,repeat:1} if combo=="Return"));
+            assert!(
+                action_id.starts_with("direct-check-") && !action_id.starts_with(apps::search::ID)
+            );
+            assert!(out.iter().any(|e|matches!(e,ModelOutput::Intent{intent,..} if intent=="submit_form" && crate::safety::review_intent(intent))));
+            s.review(&action_id);
+        }
+        s.result(outcome(&action_id, ActionStatus::Done, Some(5)), &mut out)
+            .unwrap();
+        s.frame(frame(5));
+        prompt(&mut s);
+        assert!(
+            !s.tools.reviewed_return()
+                && !s.tools.lookup_submitted()
+                && s.tools.offered.contains(&"click")
+        );
+    }
+}
+
+#[test]
 fn a_confirmed_field_keeps_the_pending_literal_and_a_non_field_allows_refocusing() {
     for mode in ["ordinary", "reclick", "changed", "unknown", "finish"] {
         let mut s = mac_with_apps();
@@ -4421,7 +4750,14 @@ fn a_confirmed_field_keeps_the_pending_literal_and_a_non_field_allows_refocusing
         s.tool_result(req_id, json!({"role":role}), &mut out);
         assert!(s.request().is_none());
         s.frame(frame(3));
-        prompt(&mut s);
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(task["focus_role_before_frame"], role);
+        assert_eq!(
+            task["focus_check"],
+            json!({"editable_role":mode!="unknown","input_sent":false})
+        );
+        assert!(task.get("discarded_proposal").is_none());
+        assert_ne!(task["execution"]["stage"], "reassess");
         out.clear();
         if mode == "unknown" {
             assert!(!s.tools.offered.contains(&"type_text") && s.tools.offered.contains(&"click"));
@@ -4593,6 +4929,51 @@ fn malformed_literal_intent_can_only_retry_the_same_user_input_once() {
         let allowed = reply == good;
         assert_eq!(s.complete(reply, &mut out).is_ok(), allowed);
         assert_eq!(out.iter().any(|m|matches!(m,ModelOutput::Action{action:Action::TypeText{text},frame_seq:Some(2),..} if text=="north")),allowed);
+    }
+}
+
+#[test]
+fn structured_actions_offer_fixed_labels_without_losing_review_categories() {
+    for names in [
+        vec!["press_key", "finish_task"],
+        vec!["press_key", "finish_task", "wait"],
+    ] {
+        let schema = tools::definitions(&names);
+        let fields = &schema[0]["function"]["parameters"]["properties"];
+        assert_eq!(fields["combo"]["enum"], json!(["Return"]));
+        assert_eq!(
+            fields["intent"]["enum"],
+            json!(["submit_search", "submit_form"])
+        );
+    }
+    let schema = tools::definitions(&["press_key", "click", "finish_task"]);
+    assert!(schema[0]["function"]["parameters"]["properties"]["combo"]
+        .get("enum")
+        .is_none());
+    for name in ["click", "type_text"] {
+        let tool = tools::definition(name);
+        let labels = tool["function"]["parameters"]["properties"]["intent"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(labels.contains(&if name == "click" {
+            json!("navigate")
+        } else {
+            json!("type_text")
+        }));
+        for risk in [
+            "submit_search",
+            "submit_form",
+            "send_message",
+            "share",
+            "payment",
+            "permanent_delete",
+            "sensitive_input",
+        ] {
+            assert!(
+                labels.contains(&json!(risk)) && crate::safety::review_intent(risk),
+                "{name} {risk}"
+            );
+        }
     }
 }
 
