@@ -20,6 +20,7 @@ pub(super) const FALLBACK: &str = r#"For one available tool use {"tool":{"name":
 #[derive(Default)]
 pub(super) struct Tools {
     refreshed_listing: bool,
+    pub(super) repair_click: bool,
     pub(super) repair_read: Option<&'static str>,
     pub(super) repair_literal: Option<std::ops::Range<usize>>,
     inspect_focus: bool,
@@ -41,6 +42,7 @@ pub(super) struct Tools {
     pub(super) planning: bool,
     pub(super) browser: bool,
     pub(super) missing: bool,
+    pub(super) lookup_typed: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +309,7 @@ impl Tools {
         self.save_requested = false;
         self.change_label = None;
         self.refreshed_listing = false;
+        self.repair_click = false;
         self.repair_read = None;
         self.repair_literal = None;
         self.harness = Default::default();
@@ -318,6 +321,7 @@ impl Tools {
         self.planning = false;
         self.browser = false;
         self.missing = false;
+        self.lookup_typed = false;
     }
 
     // Preserve the effects of recent inputs, even after a partial page
@@ -373,6 +377,11 @@ impl Tools {
         let Some(mut step) = self.pending.take() else {
             return;
         };
+        // Bind a single follow-up to the receipt, never to model text.
+        // A rejected, interrupted or subsequent action cannot arm it.
+        self.lookup_typed = acknowledged
+            && step["action"] == "type_text"
+            && self.offered.contains(&"type_service_name");
         self.harness.receipt(
             result.status,
             acknowledged,
@@ -402,6 +411,16 @@ impl Tools {
             && last["result"]["truncated"] == false
             && last["result"]["text"].is_string()
             && last["result"].get("error").is_none()
+    }
+
+    pub(super) fn typing_blocked(&self) -> bool {
+        self.browser || self.focus.is_some_and(|role| !editable_focus(role))
+    }
+
+    fn last_click_acknowledged(&self) -> bool {
+        self.desktop
+            .back()
+            .is_some_and(|step| step["action"] == "click" && step["acknowledged"] == true)
     }
 
     pub(super) fn workspace(&mut self, names: Vec<String>) {
@@ -628,6 +647,14 @@ struct PlannedAction {
     intent: String,
     action: Value,
     remaining: Vec<String>,
+}
+
+fn editable_focus(role: kotodama_proto::collaboration::FocusRole) -> bool {
+    use kotodama_proto::collaboration::FocusRole;
+    matches!(
+        role,
+        FocusRole::TextField | FocusRole::TextArea | FocusRole::SearchField | FocusRole::ComboBox
+    )
 }
 
 fn valid_args(name: &str, args: &Value) -> bool {
@@ -867,6 +894,9 @@ impl Session {
         } else if !single && self.lookup_name().is_some() {
             tools.clear();
             tools.extend_from_slice(&["type_service_name", "finish_task"]);
+        } else if self.tools.lookup_typed {
+            tools.clear();
+            tools.extend_from_slice(&["press_key", "finish_task"]);
         } else if !single
             && self.opening.is_none()
             && self.tools.inspect_focus
@@ -877,14 +907,19 @@ impl Session {
         }
         // A browser launch proves the application, not the insertion point.
         // Offer observation and navigation before permitting literal text.
-        if self.tools.browser {
+        if self.tools.typing_blocked() {
             tools.retain(|n| *n != "type_text");
+        }
+        if self.tools.repair_click {
+            // Retain the existing non-acting exit so providers can still
+            // require a single tool decision without forcing a click.
+            tools.retain(|name| matches!(*name, "click" | "finish_task"));
         }
         if let Some(name) = self.tools.repair_read {
             tools.retain(|n| *n == name);
         }
         if self.tools.repair_literal.is_some() {
-            tools.retain(|n| *n == "type_text");
+            tools.retain(|name| matches!(*name, "type_text" | "finish_task"));
         }
         if tools.is_empty() {
             return;
@@ -929,7 +964,7 @@ impl Session {
             task["document"] = json!({"bound_to_foreground":true,"edit_readback_verified":false,"save_requested":self.tools.save_requested});
             dialogue::add_hint(system, "\nInput is restricted to the listed functions. The local client verifies document changes and handles an explicitly requested save. A text answer performs no edit. Use finish_task only to report a blocker or ask for clarification.");
         }
-        if let Some(role) = self.tools.focus.take() {
+        if let Some(role) = self.tools.focus {
             task["focus_role_before_frame"] = json!(role);
         }
         if self.tools.missing {
@@ -1054,10 +1089,43 @@ impl Session {
         } else {
             intent
         };
+        // Discard the whole proposal, including any checklist. Never
+        // normalize a label into a trusted intent or reuse coordinates.
+        if name == "click" && (!intent.is_ascii() || intent.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            if !self.correcting_reply
+                && self.strict_frame
+                && self.app_lookup
+                && self.tools.workspace.is_empty()
+                && self.search == Default::default()
+                && self
+                    .tools
+                    .desktop
+                    .back()
+                    .is_none_or(|last| last["acknowledged"] == true)
+                && args["x"]
+                    .as_u64()
+                    .is_some_and(|x| x < u64::from(self.size.width))
+                && args["y"]
+                    .as_u64()
+                    .is_some_and(|y| y < u64::from(self.size.height))
+                && intent.chars().count() <= 64
+                && intent.starts_with(char::is_alphabetic)
+                && intent.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && !self.dialogue.quotes_instructions(intent)
+                && !crate::safety::review_intent(intent)
+                && !crate::safety::review_goal(&self.dialogue.latest_request().to_ascii_lowercase())
+            {
+                self.tools.repair_click = true;
+            }
+            return Err(bad);
+        }
         // A localized label that has no mandatory-review mapping cannot
         // authorize typing. Discard the call and ask for a new proposal only
         // for a short, non-sensitive literal from the current user request.
-        if name == "type_text" && !intent.is_ascii() {
+        if name == "type_text"
+            && (!intent.is_ascii() || intent.bytes().any(|b| b.is_ascii_uppercase()))
+        {
             if !self.correcting_reply
                 && self.strict_frame
                 && self.app_lookup
@@ -1067,9 +1135,10 @@ impl Session {
                 && !intent.chars().any(char::is_control)
                 && !crate::safety::review_intent(intent)
             {
-                self.tools.repair_literal = self
-                    .dialogue
-                    .literal_to_recheck(args["text"].as_str().ok_or(bad)?);
+                self.tools.repair_literal = self.dialogue.literal_to_recheck(
+                    args["text"].as_str().ok_or(bad)?,
+                    self.tools.last_click_acknowledged(),
+                );
             }
             return Err(bad);
         }
@@ -1133,6 +1202,26 @@ impl Session {
                 self.emit_reply(frame, Reply::lookup(name), true, out)?;
                 return Ok(None);
             }
+            "press_key" if self.tools.lookup_typed => {
+                // Keep the standard keyboard tool. This state can only
+                // request a separately reviewed Return for the bound name.
+                let combo = args["combo"].as_str().ok_or(bad)?;
+                if !self.strict_frame
+                    || !self.app_lookup
+                    || !(combo.eq_ignore_ascii_case("enter")
+                        || combo.eq_ignore_ascii_case("return"))
+                    || intent.trim().is_empty()
+                    || intent.chars().count() > 64
+                    || intent.chars().any(char::is_control)
+                    || self.dialogue.quotes_instructions(intent)
+                    || !crate::safety::compatible_with_submission(intent)
+                {
+                    return Err(bad);
+                }
+                self.tools.lookup_typed = false;
+                self.emit_reply(frame, Reply::submit_lookup(), true, out)?;
+                return Ok(None);
+            }
             "focus_address_bar" if self.tools.browser => {
                 self.emit_reply(frame, Reply::focus_location(), true, out)?;
                 return Ok(None);
@@ -1169,6 +1258,27 @@ impl Session {
         )))
     }
 
+    // A successful click may have opened a different page. When a client
+    // offers focus inspection, discard speculative typing after a click.
+    // Read only the role and let the next frame drive a new proposal.
+    pub(super) fn check_typing_focus(
+        &mut self,
+        reply: &Reply,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<bool> {
+        if self.tools.offered.contains(&"inspect_focus")
+            && self.tools.offered.contains(&"type_text")
+            && self.tools.last_click_acknowledged()
+            && matches!(reply.action, Some(Action::TypeText { .. }))
+            && reply.annotations.is_empty()
+        {
+            self.dispatch_local("inspect_focus".into(), json!({}), out)?;
+            self.tools.harness.repair = Some("check_focus_before_typing");
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     // A second identical unmodified click is ambiguous. Read only the
     // control role. The next decision needs a new image, with no pending
     // click and no second inspection offered for that observation.
@@ -1189,11 +1299,7 @@ impl Session {
                 .as_deref()
                 .is_some_and(crate::safety::review_intent)
             || crate::safety::review_goal(&reply.text.to_ascii_lowercase())
-            || self
-                .tools
-                .desktop
-                .back()
-                .is_none_or(|step| step["action"] != "click" || step["acknowledged"] != true)
+            || !self.tools.last_click_acknowledged()
         {
             return Ok(false);
         }
@@ -1358,13 +1464,7 @@ impl Session {
             } else {
                 FocusRole::Unknown
             };
-            if matches!(
-                role,
-                FocusRole::TextField
-                    | FocusRole::TextArea
-                    | FocusRole::SearchField
-                    | FocusRole::ComboBox
-            ) {
+            if editable_focus(role) {
                 self.tools.browser = false;
             }
             self.tools.focus = Some(role);

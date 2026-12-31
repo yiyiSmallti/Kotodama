@@ -208,6 +208,15 @@ pub(crate) fn review_intent(intent: &str) -> bool {
     intent_risk(intent).is_some()
 }
 
+/// A bound service lookup always requests submission review, even if the
+/// proposed label is ordinary. Never replace another category of review.
+pub(crate) fn compatible_with_submission(intent: &str) -> bool {
+    matches!(
+        intent_risk(intent),
+        None | Some(Risk::Search | Risk::Submit)
+    )
+}
+
 /// Preserve an already recognized review on a localized tool label.
 /// Neither an unclassified proposal nor a literal search exemption can
 /// become an authorized action through this path. Never forward the label.

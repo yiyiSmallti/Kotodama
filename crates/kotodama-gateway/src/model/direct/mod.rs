@@ -613,7 +613,11 @@ impl Session {
 Read only the current visible count. Return just {"text":"the count and its unit"} in the user's language. No bare number, marks or inputs. If unclear, say so in "text". Do not infer the count from actions."#,
                         );
                     }
-                    if self.correcting_reply && self.tools.repair_read.is_none() {
+                    if self.correcting_reply
+                        && self.tools.repair_read.is_none()
+                        && !self.tools.repair_click
+                        && self.tools.repair_literal.is_none()
+                    {
                         dialogue::add_hint(system, "\nYour previous proposal was discarded. An action caption lacked its action, the intent was null or contained a destination name, a mark was incomplete, the format was invalid or a selection label included an exclusion. No input was sent. Do not repeat exclusions or plans in action captions. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent. For a click solely to browse a page or view a picture, use exactly \"navigate\" without any other words. Never relabel another operation.");
                     }
                 }
@@ -1294,15 +1298,17 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return false;
         }
-        if (self.tools.repair_read.is_some() || self.tools.repair_literal.is_some())
+        if (self.tools.repair_click
+            || self.tools.repair_read.is_some()
+            || self.tools.repair_literal.is_some())
             && error == dialogue::BAD_REPLY
             && !self.dialogue.guidance
         {
             return true;
         }
         if error == dialogue::BAD_REPLY
-            && self.lookup_name().is_some()
-            && self.tools.offered.contains(&"type_service_name")
+            && ((self.lookup_name().is_some() && self.tools.offered.contains(&"type_service_name"))
+                || (self.tools.lookup_typed && self.tools.offered.contains(&"press_key")))
         {
             return true;
         }
@@ -1401,7 +1407,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
         }
         self.tools.harness.repair = Some(match error {
             _ if self.tools.repair_read.is_some() => "invalid_read_only_parameters",
-            _ if self.tools.repair_literal.is_some() => "invalid_intent_require_english_snake_case",
+            _ if self.tools.repair_click || self.tools.repair_literal.is_some() => {
+                "invalid_intent_require_english_snake_case"
+            }
             dialogue::NULL_INTENT => "missing_action_intent",
             dialogue::OUTSIDE_CLICK => "outside_current_image",
             _ if self.can_repair_click() => {
@@ -1462,6 +1470,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
         // A correction cannot switch tools, change the requested string,
         // or gain permission from a discarded label. All normal input
         // validation and approval gates remain in force.
+        if std::mem::take(&mut self.tools.repair_click) {
+            let single_click = matches!(&reply.action, Some(kotodama_proto::Action::Click {
+                at: Some(_), button: kotodama_proto::MouseButton::Left, count: 1, modifiers,
+            }) if modifiers.is_empty());
+            if !reply.annotations.is_empty() || (reply.action.is_some() && !single_click) {
+                return Err(dialogue::BAD_REPLY);
+            }
+        }
         if let Some(range) = self.tools.repair_literal.take() {
             let same = match &reply.action {
                 None => true,
@@ -1475,13 +1491,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
             }
         }
         // Enforce the same rule for JSON desktop proposals as for functions.
-        if self.tools.browser
+        if self.tools.typing_blocked()
             && matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }))
         {
             return self.reject_proposal(dialogue::BAD_REPLY);
         }
         if (self.opening.is_some()
             || self.lookup_name().is_some()
+            || self.tools.lookup_typed
             || self.tools.document != tools::Document::Off
             || self.tools.harness.files_only
             || self.tools.repair_read.is_some())
@@ -1557,7 +1574,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return Err(dialogue::BAD_REPLY);
         }
-        if self.check_repeated_focus(&reply, out)? {
+        if self.check_typing_focus(&reply, out)? || self.check_repeated_focus(&reply, out)? {
             return Ok(None);
         }
         self.present(frame, reply, out)?;
