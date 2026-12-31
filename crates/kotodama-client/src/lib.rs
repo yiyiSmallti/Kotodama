@@ -11,6 +11,8 @@ pub mod executor;
 #[cfg(feature = "native")]
 pub mod hand;
 pub mod input;
+#[cfg(all(feature = "native", target_os = "macos"))]
+mod jpeg;
 pub mod keep_off;
 pub mod playback;
 pub mod settings;

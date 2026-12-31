@@ -251,9 +251,18 @@ fn a_watcher_stops_it(d: &mut Desk) {
     d.click(FIELD);
     d.hands("wait 300; key escape");
     let all = MODEL.repeat(40);
-    let done = d.model().act(text(&all));
+    let result = d.model().submit(text(&all), None);
     d.join();
-    check(done.is_err(), "Esc stops the model");
+    let trip = d.model().trips.try_recv().ok();
+    println!(
+        "  typing ended with {:?} {:?}, trip {trip:?}",
+        result.status, result.error
+    );
+    check(
+        result.status == ActionStatus::Cancelled,
+        "Esc stops the model",
+    );
+    check(trip == Some(Trip::Escape), "the local kill switch saw Esc");
     check(!d.page.has("key escape"), "its window hears of no Esc");
     check(!d.note.has("key escape"), "nor does the user's");
 }
@@ -791,7 +800,7 @@ struct Model {
     executor: Executor,
     done: UnboundedReceiver<ActionResult>,
     stop: Arc<AtomicBool>,
-    _trips: UnboundedReceiver<Trip>,
+    trips: UnboundedReceiver<Trip>,
     n: usize,
 }
 
@@ -843,7 +852,7 @@ impl Model {
             executor,
             done,
             stop,
-            _trips: trips,
+            trips,
             n: 0,
         }
     }

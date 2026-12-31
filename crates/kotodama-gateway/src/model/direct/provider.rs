@@ -41,6 +41,7 @@ const INVALID_BASE: &str =
     "Use an HTTPS API base or loopback HTTP without credentials, query or fragment";
 const INVALID_KEY: &str = "Invalid KOTODAMA_API_KEY";
 pub(super) const EMPTY_LIMIT: &str = "模型用完输出额度，没有返回操作。";
+pub(super) const INCOMPLETE_STEP: &str = "模型的单步回复未完成，未发送操作。";
 const INVALID_REPLY: &str = "The direct model returned an invalid or incomplete response";
 const UNAVAILABLE: &str =
     "Cannot reach the direct model. Check the API base, TLS and server availability.";
@@ -60,7 +61,7 @@ fn retry_seconds(header: &str) -> Option<u32> {
 pub(super) fn recoverable(message: &str) -> bool {
     matches!(
         message,
-        INVALID_REPLY | EMPTY_LIMIT | UNAVAILABLE | RATE_LIMIT | SERVER_ERROR
+        INVALID_REPLY | INCOMPLETE_STEP | EMPTY_LIMIT | UNAVAILABLE | RATE_LIMIT | SERVER_ERROR
     )
 }
 
@@ -201,6 +202,18 @@ impl Request {
         stream: bool,
         no_tools: bool,
     ) -> Result<(&'static str, &'static str, Vec<u8>), &'static str> {
+        self.encode_options(model, effort, json_object, stream, no_tools, true)
+    }
+
+    fn encode_options(
+        &self,
+        model: &str,
+        effort: Option<&str>,
+        json_object: bool,
+        stream: bool,
+        no_tools: bool,
+        serial: bool,
+    ) -> Result<(&'static str, &'static str, Vec<u8>), &'static str> {
         let (mut body, encode_error) = match self {
             Self::Vision {
                 system,
@@ -282,6 +295,9 @@ impl Request {
                     .collect(),
             );
             body["tool_choice"] = "auto".into();
+            if serial && self.functions().contains(&"finish_task") {
+                body["parallel_tool_calls"] = false.into();
+            }
         } else if no_tools {
             body["tool_choice"] = "none".into();
         }
@@ -436,10 +452,14 @@ impl Provider {
             && is_flash(&self.model)
             && unsupported & STREAM == 0
             && usage.wants_stream();
+        let mut serial = request.functions().contains(&"finish_task");
         let mut rejected = 0;
         let text = loop {
-            let (path, content_type, body) =
-                request.encode(&self.model, effort, json_object, stream, no_tools)?;
+            let (path, content_type, body) = if serial {
+                request.encode(&self.model, effort, json_object, stream, no_tools)?
+            } else {
+                request.encode_options(&self.model, effort, json_object, stream, no_tools, false)?
+            };
             // An interrupt also prevents queued work and compatibility retries.
             if live.strong_count() == 0 {
                 return Err("Request cancelled");
@@ -463,6 +483,10 @@ impl Provider {
                 200..=299 => (),
                 400 | 422 => {
                     let before = rejected;
+                    if functions && serial && rejects_parameter(&json,"parallel_tool_calls"){
+                        serial=false;
+                        continue;
+                    }
                     // Keep usage reporting on the fallback request too. Don't
                     // retry a stream without its optional usage trailer.
                     if stream && rejects_parameter(&json, "stream") {
@@ -509,6 +533,14 @@ impl Provider {
             }
             if functions && empty_limit(&json) {
                 return Err(EMPTY_LIMIT);
+            }
+            if functions
+                && request.functions().contains(&"finish_task")
+                && json["error"].is_null()
+                && json["choices"].as_array().is_some_and(|a| a.len() == 1)
+                && json["choices"][0]["finish_reason"] == "length"
+            {
+                return Err(INCOMPLETE_STEP);
             }
             if functions && json["choices"][0]["finish_reason"] == "tool_calls" {
                 break function_call(&json, request.functions())?;
@@ -557,7 +589,7 @@ fn rejects_parameter(body: &Value, parameter: &str) -> bool {
                 .is_some_and(matches_name)
         } else if matches!(
             parameter,
-            "stream" | "response_format" | "tool_choice" | "tools"
+            "stream" | "response_format" | "tool_choice" | "tools" | "parallel_tool_calls"
         ) {
             return rejects_option_message(&diagnostic, parameter);
         } else {
@@ -606,7 +638,15 @@ fn rejects_option_message(diagnostic: &str, parameter: &str) -> bool {
         .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || c == '：')
         .filter(|s| !s.is_empty())
         .collect();
-    let (before, after) = if parameter == "tool_choice" {
+    let (before, after) = if parameter == "parallel_tool_calls" {
+        let Some(i) = words
+            .windows(3)
+            .position(|w| w == ["parallel", "tool", "calls"])
+        else {
+            return false;
+        };
+        (&words[..i], &words[i + 3..])
+    } else if parameter == "tool_choice" {
         let Some(i) = words.windows(2).position(|w| w == ["tool", "choice"]) else {
             return false;
         };
@@ -676,6 +716,53 @@ fn bearer(key: &str) -> Result<HeaderValue, &'static str> {
     Ok(value)
 }
 
+// A compatibility endpoint may serialize its internal notes as a single
+// leading block. Discard the entire block. Never extract or carry forward
+// an action, a tool call or a caption from inside it.
+fn visible_part(raw: &str) -> Option<&str> {
+    let text = raw.trim();
+    if text.len() > MAX_CONTENT_BYTES {
+        return None;
+    }
+    let Some(rest) = text.strip_prefix("<think>") else {
+        return (!text.contains("<think>") && !text.contains("</think>")).then_some(text);
+    };
+    let (notes, visible) = rest.split_once("</think>")?;
+    if notes.contains(['<', '>', '{', '}', '[', ']', '\0', '`'])
+        || visible.contains("<think>")
+        || visible.contains("</think>")
+    {
+        return None;
+    }
+    Some(visible.trim())
+}
+
+// A provider may wrap the same progress caption in a text-only object.
+// Reject extra or duplicate fields and nested proposals, even if empty.
+fn commentary(content: &Value) -> bool {
+    if content.is_null() {
+        return true;
+    }
+    let Some(s) = content
+        .as_str()
+        .and_then(visible_part)
+        .filter(|s| s.len() <= 512)
+    else {
+        return false;
+    };
+    let plain = |s: &str| !s.contains(['{', '}', '[', ']', '<', '>', '`', '\0']);
+    if plain(s) {
+        return true;
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Caption {
+        text: String,
+    }
+    s.trim_start().starts_with('{')
+        && serde_json::from_str::<Caption>(s).is_ok_and(|c| plain(&c.text))
+}
+
 // A short commentary accompanying a tool call is discarded, not executed or
 // displayed. Reject competing structured replies and parallel actions. The
 // session independently checks arguments and authority.
@@ -695,10 +782,7 @@ fn function_call(body: &Value, offered: &[&str]) -> Outcome<String> {
         || choice["finish_reason"] != "tool_calls"
         || message["role"] != "assistant"
         || !message["function_call"].is_null()
-        || !(message["content"].is_null()
-            || message["content"].as_str().is_some_and(|s| {
-                s.len() <= 512 && !s.contains(['{', '}', '[', ']', '<', '>', '`', '\0'])
-            }))
+        || !commentary(&message["content"])
         || call["type"] != "function"
     {
         return Err(INVALID_REPLY);
@@ -752,7 +836,13 @@ fn content(body: &Value, transcription: bool) -> Result<String, &'static str> {
         &choice["message"]["content"]
     };
     text.as_str()
-        .map(str::trim)
+        .and_then(|s| {
+            if transcription {
+                Some(s.trim())
+            } else {
+                visible_part(s)
+            }
+        })
         .filter(|s| !s.is_empty() && s.len() <= MAX_CONTENT_BYTES)
         .map(str::to_owned)
         .ok_or(INVALID_REPLY)
@@ -881,6 +971,75 @@ mod tests {
             assert_eq!(result.unwrap(), "{}");
         }
         assert_eq!(attempts, 3);
+    }
+    #[test]
+    fn serial_desktop_calls_negotiate_only_explicit_rejections() {
+        let mut req = vision(ModelSpeed::Balanced);
+        if let Request::Vision { tools, .. } = &mut req {
+            *tools = vec!["click", "finish_task"];
+        }
+        let encode = |serial| {
+            serde_json::from_slice::<Value>(
+                &req.encode_options("any", None, false, false, false, serial)
+                    .unwrap()
+                    .2,
+            )
+            .unwrap()
+        };
+        assert_eq!(encode(true)["parallel_tool_calls"], false);
+        assert!(encode(false).get("parallel_tool_calls").is_none());
+        assert!(rejects_parameter(
+            &json!({"error":{"message":"Unknown parameter: parallel_tool_calls"}}),
+            "parallel_tool_calls"
+        ));
+        assert!(!rejects_parameter(
+            &json!({"error":{"message":"Invalid image in request with parallel_tool_calls"}}),
+            "parallel_tool_calls"
+        ));
+    }
+
+    #[test]
+    fn only_one_closed_plain_prefix_can_be_discarded() {
+        let plain = "\n<think>internal</think>\n";
+        assert!(commentary(&json!(plain)));
+        let value = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":format!(r#"{plain}{{"text":"visible"}}"#)}}]});
+        assert_eq!(content(&value, false).unwrap(), r#"{"text":"visible"}"#);
+        for invalid in [
+            "<think>unfinished",
+            "</think>",
+            "<think><think></think></think>",
+            "prefix<think>note</think>",
+            "<think></think><think></think>",
+            r#"<think>{"action":{}}</think>"#,
+            r#"<think>note</think>{"action":{}}"#,
+        ] {
+            assert!(!commentary(&json!(invalid)));
+        }
+        assert!(content(&json!({"choices":[{"message":{"content":plain}}]}), false).is_err());
+    }
+    #[test]
+    fn structured_caption_is_discarded_and_cannot_add_instructions() {
+        let call =
+            json!({"type":"function","function":{"name":"read","arguments":r#"{"path":"file"}"#}});
+        let mut body = json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":r#"{"text":"working"}"#,"tool_calls":[call]}}]});
+        let reply = function_call(&body, &["read"]).unwrap();
+        assert!(!reply.contains("working"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"tool":{"name":"read","arguments":{"path":"file"}}})
+        );
+        for caption in [
+            r#"{"text":"working","action":null}"#,
+            r#"{"text":"working","tool":{}}"#,
+            r#"{"text":"working","text":"again"}"#,
+            r#"{"text":"{}"}"#,
+            r#"{"text":null}"#,
+            r#"["working"]"#,
+            &"a".repeat(513),
+        ] {
+            body["choices"][0]["message"]["content"] = json!(caption);
+            assert_eq!(function_call(&body, &["read"]), Err(INVALID_REPLY));
+        }
     }
     #[test]
     fn reject_parallel_unavailable_and_mixed_calls() {

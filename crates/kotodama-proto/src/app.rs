@@ -36,6 +36,7 @@ pub fn step_label(action: &Action) -> &'static str {
             ScrollDirection::Left => "向左滚动",
             ScrollDirection::Right => "向右滚动",
         },
+        Action::EditDocument { .. } => "编辑并校验文稿",
         Action::TypeText { .. } => "输入文字",
         Action::Key { combo, .. } => match combo.to_ascii_lowercase().as_str() {
             "cmd+space" | "command+space" => "⌘ 空格",

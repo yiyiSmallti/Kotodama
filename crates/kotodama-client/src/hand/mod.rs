@@ -44,7 +44,7 @@ mod x11;
 #[cfg(target_os = "macos")]
 use kotodama_proto::MacApp;
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{focus_role, launch_app, System};
+pub(crate) use mac::{document, focus_role, launch_app, System};
 #[cfg(windows)]
 pub(crate) use win::{move_to, System};
 #[cfg(target_os = "linux")]
@@ -787,7 +787,10 @@ impl<S: Seat> Borrow<S> {
                 self.stopped = true;
                 Caught::Esc
             }
-            Caught::Esc => Caught::Something,
+            Caught::Esc => {
+                debug!(stops, busy = self.busy, "leaving Esc with the user");
+                Caught::Something
+            }
             c => c,
         })
     }
@@ -1355,6 +1358,21 @@ impl<S: Seat> InputDriver for Borrow<S> {
 
     fn stopped(&mut self) -> bool {
         std::mem::take(&mut self.stopped)
+    }
+
+    fn discard_stop_key(&mut self) {
+        // The poller and the worker see the same press independently. A
+        // cancellation can arrive before begin(), or during a wait, when
+        // end() has no active keyboard loan to finish. Do not arm a latch:
+        // the next key after cancellation must still belong to the user.
+        if !self.busy && self.kept {
+            if let Err(e) = self.seat.caught().and_then(|key| match key {
+                Caught::Esc => self.seat.forget(),
+                _ => Ok(()),
+            }) {
+                warn!("discarding the stop key: {e:#}");
+            }
+        }
     }
 
     fn leave(&mut self) {
@@ -2603,6 +2621,43 @@ mod tests {
             seat.0.borrow_mut().holds = false;
             Ok(())
         });
+    }
+
+    #[test]
+    fn a_poller_stop_between_actions_does_not_replay_or_steal_a_later_escape() {
+        let idle = User {
+            stops: false,
+            ..WATCHES
+        };
+        let (mut d, seat) = driver();
+        act(&mut d, WATCHES, click);
+        seat.log();
+        seat.user_types("esc");
+        // The poller cancelled before the next begin. No turn remains.
+        d.end();
+        d.discard_stop_key();
+        rest(&mut d, idle);
+        assert!(seat.log().is_empty());
+        assert!(!d.stopped());
+        d.discard_stop_key();
+        seat.user_types("esc");
+        rest(&mut d, idle);
+        assert_eq!(seat.log(), ["user's esc in 1"]);
+    }
+
+    #[test]
+    fn cancelling_input_keeps_other_buffered_keys_and_a_writers_escape() {
+        for (user, key) in [(WATCHES, "x"), (BUSY, "esc")] {
+            let (mut d, seat) = driver();
+            act(&mut d, WATCHES, click);
+            seat.log();
+            assert!(d.begin(user).unwrap());
+            seat.user_types(key);
+            d.discard_stop_key();
+            d.end();
+            assert_eq!(seat.log(), [format!("user's {key} in 1")]);
+            assert!(!d.stopped());
+        }
     }
 
     #[test]

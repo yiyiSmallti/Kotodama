@@ -111,6 +111,7 @@ class Model(ThreadingHTTPServer):
             task = json.loads(body["messages"][1]["content"][0]["text"])
             if task.get("browser_launch") == "foreground_confirmed":
                 expected_tools.insert(0, "focus_address_bar")
+                expected_tools.remove("type_text")
             check(body.get("tool_choice") == "auto" and names == expected_tools, f"Wrong tool set {names}")
             check("No callable tools" not in system and "response_format" not in body, "Conflicting tool protocol")
         else:

@@ -25,7 +25,7 @@ struct Serial {
 }
 
 /// Part of another program, as screen readers see it.
-type Part = CFType;
+pub(super) type Part = CFType;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C-unwind" {
@@ -36,16 +36,16 @@ unsafe extern "C-unwind" {
     fn AXIsProcessTrustedWithOptions(options: Option<&CFDictionary>) -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> Option<NonNull<Part>>;
     fn AXUIElementCreateSystemWide() -> Option<NonNull<Part>>;
-    fn AXUIElementGetPid(of: &Part, to: *mut i32) -> i32;
-    fn AXUIElementSetMessagingTimeout(of: &Part, seconds: f32) -> i32;
+    pub(super) fn AXUIElementGetPid(of: &Part, to: *mut i32) -> i32;
+    pub(super) fn AXUIElementSetMessagingTimeout(of: &Part, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(
         of: &Part,
         name: &CFString,
         to: *mut Option<NonNull<CFType>>,
     ) -> i32;
-    fn AXUIElementSetAttributeValue(of: &Part, name: &CFString, value: &CFType) -> i32;
+    pub(super) fn AXUIElementSetAttributeValue(of: &Part, name: &CFString, value: &CFType) -> i32;
     fn AXUIElementPerformAction(on: &Part, name: &CFString) -> i32;
-    fn _AXUIElementGetWindow(of: &Part, to: *mut u32) -> i32;
+    pub(super) fn _AXUIElementGetWindow(of: &Part, to: *mut u32) -> i32;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -110,12 +110,12 @@ pub fn front() -> Option<i32> {
     ok.then_some(pid)
 }
 
-fn program(pid: i32) -> Option<CFRetained<Part>> {
+pub(super) fn program(pid: i32) -> Option<CFRetained<Part>> {
     let p = unsafe { AXUIElementCreateApplication(pid) }?;
     Some(unsafe { CFRetained::from_raw(p) })
 }
 
-fn get(of: &Part, name: &'static str) -> Option<CFRetained<CFType>> {
+pub(super) fn get(of: &Part, name: &'static str) -> Option<CFRetained<CFType>> {
     let mut v = None;
     let name = CFString::from_static_str(name);
     let r = unsafe { AXUIElementCopyAttributeValue(of, &name, &mut v) };
@@ -185,7 +185,7 @@ pub(crate) fn focus_role(excluded: &[u32]) -> Option<kotodama_proto::collaborati
     (!secret() && front() == Some(pid)).then_some(role)
 }
 
-fn number(window: &Part) -> Option<u32> {
+pub(super) fn number(window: &Part) -> Option<u32> {
     let mut id = 0;
     let r = unsafe { _AXUIElementGetWindow(window, &mut id) };
     (r == 0 && id != 0).then_some(id)

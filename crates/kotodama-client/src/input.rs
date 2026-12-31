@@ -353,6 +353,9 @@ pub trait InputDriver {
     }
     /// Gives back what was borrowed from the user.
     fn leave(&mut self) {}
+    /// The poller already stopped the model. Discard only a still-buffered
+    /// stop key before the next idle pass can replay it to another window.
+    fn discard_stop_key(&mut self) {}
     /// Whether the user has pressed Esc to stop the model since this was asked last. It keeps such
     /// a one from every program.
     fn stopped(&mut self) -> bool {

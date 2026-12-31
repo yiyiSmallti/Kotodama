@@ -21,7 +21,15 @@ pub(super) const FALLBACK: &str = r#"For one available tool use {"tool":{"name":
 pub(super) struct Tools {
     refreshed_listing: bool,
     pub(super) repair_read: Option<&'static str>,
+    pub(super) repair_literal: Option<std::ops::Range<usize>>,
     inspect_focus: bool,
+    supports_document: bool,
+    inspected: bool,
+    pub(super) document: Document,
+    pub(super) save_requested: bool,
+    // Brief display-only receipt. Never put before/after literals into
+    // model history, planning, voice output, or a later request.
+    change_label: Option<String>,
     focus: Option<kotodama_proto::collaboration::FocusRole>,
     workspace: Vec<&'static str>,
     pub(super) harness: harness::Harness,
@@ -35,11 +43,265 @@ pub(super) struct Tools {
     pub(super) missing: bool,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Document {
+    #[default]
+    Off,
+    Ready,
+    Edited,
+}
+
+// Classify only explicit editing requests. The client independently
+// requires a fully visible, editable file-backed area, and a unique anchor.
+fn editing(goal: &str) -> bool {
+    let goal = goal.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| goal.contains(w));
+    has(&[
+        "文稿",
+        "文档",
+        "文檔",
+        "正文",
+        "文末",
+        "文首",
+        "末尾",
+        "一行",
+        "段落",
+        "文本",
+        "document",
+        "paragraph",
+        " line",
+        "editor",
+        "draft",
+        "text file",
+        "note ",
+    ]) && has(&[
+        "写入",
+        "写上",
+        "写到",
+        "补完",
+        "补全",
+        "插入",
+        "添加",
+        "加上",
+        "追加",
+        "加到",
+        "放到",
+        "改成",
+        "改为",
+        "修改",
+        "替换",
+        "更正",
+        "纠正",
+        "编辑正文",
+        "append",
+        "prepend",
+        "insert",
+        "replace",
+        "rewrite",
+        "correct",
+        "update",
+        "add ",
+        "write ",
+        "change ",
+        "edit ",
+    ]) && !has(&[
+        "只读",
+        "只看",
+        "不要修改",
+        "不要编辑",
+        "不修改",
+        "不做修改",
+        "不要动",
+        "do not edit",
+        "don\'t edit",
+        "read only",
+        "read-only",
+        "只告诉",
+        "只解释",
+        "不要操作",
+    ])
+}
+// Saving is an independent user commitment. It may be scheduled locally
+// only for a direct, unconditional save clause, never a label or a condition.
+fn save_requested(goal: &str) -> bool {
+    let lower = goal.to_ascii_lowercase();
+    if lower.contains(['?', '？'])
+        || [
+            "不要",
+            "不必",
+            "不用",
+            "不需",
+            "不许",
+            "禁止",
+            "无需",
+            "别存",
+            "暂不",
+            "勿存",
+            "先不",
+            "不保存",
+            "不存储",
+            "另存",
+            "存为",
+            "保存为",
+            "保存前",
+            "等我",
+            "确认后",
+            "先问",
+            "如果",
+            "能否",
+            "是否",
+            "如何",
+            "怎么",
+            "手动",
+            "自动保存",
+            "save as",
+            "don't",
+            "don’t",
+            "do not",
+            "without",
+            "never",
+            "no save",
+            "before sav",
+            "ask ",
+            "confirm first",
+            "if ",
+            "unless ",
+            "manually",
+            "autosave",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        return false;
+    }
+    let mut visible = String::new();
+    let mut close = None;
+    for c in lower.chars() {
+        if let Some(end) = close {
+            if c == end {
+                close = None
+            }
+        } else if let Some((_, end)) = [
+            ('“', '”'),
+            ('「', '」'),
+            ('‘', '’'),
+            ('"', '"'),
+            ('《', '》'),
+            ('『', '』'),
+            ('＂', '＂'),
+        ]
+        .iter()
+        .find(|(start, _)| *start == c)
+        {
+            close = Some(*end);
+            visible.push('_');
+        } else {
+            visible.push(c);
+        }
+    }
+    if close.is_some() {
+        return false;
+    }
+    visible
+        .split(['，', ',', '。', '.', '；', ';', '！', '!', '\n'])
+        .any(|clause| {
+            let clause = clause.trim();
+            ["保存", "存储"].iter().any(|verb| {
+                clause.rsplit_once(verb).is_some_and(|(prefix, tail)| {
+                    let verb_position = prefix.is_empty()
+                        || [
+                            "请", "并", "并且", "然后", "再", "后", "直接", "完成", "接着", "最后",
+                        ]
+                        .iter()
+                        .any(|w| prefix.ends_with(w));
+                    verb_position
+                        && (tail.is_empty()
+                            || [
+                                "文稿",
+                                "文档",
+                                "文件",
+                                "更改",
+                                "修改",
+                                "结果",
+                                "并",
+                                "后",
+                                "一下",
+                                "到本地",
+                            ]
+                            .iter()
+                            .any(|w| tail.starts_with(w)))
+                })
+            }) || [
+                clause,
+                clause.rsplit_once(" and ").map_or("", |p| p.1),
+                clause.rsplit_once(" then ").map_or("", |p| p.1),
+            ]
+            .iter()
+            .any(|s| {
+                let s = s.strip_prefix("please ").unwrap_or(s);
+                s == "save"
+                    || [
+                        "save it",
+                        "save the ",
+                        "save changes",
+                        "save and ",
+                        "save this ",
+                    ]
+                    .iter()
+                    .any(|w| s.starts_with(w))
+            })
+        })
+}
 impl Tools {
+    fn label_change(&mut self, action: &Action, english: bool) {
+        use kotodama_proto::DocumentOp::*;
+        self.change_label = None;
+        let Action::EditDocument {
+            operation,
+            anchor,
+            text,
+        } = action
+        else {
+            return;
+        };
+        let brief = |s: &str| {
+            s.chars().count() <= 100
+                && !s.contains(char::is_control)
+                && !super::context::private(s)
+                && !crate::safety::review_goal(&s.to_ascii_lowercase())
+        };
+        if !brief(text) || !brief(anchor) {
+            return;
+        }
+        self.change_label = Some(match (operation, english) {
+            (Replace, true) => format!("Changed “{anchor}” to “{text}”. "),
+            (AppendLine, true) => format!("Appended “{text}”. "),
+            (PrependLine, true) => format!("Inserted “{text}” at the start. "),
+            (Replace, false) => format!("已将“{anchor}”改为“{text}”。"),
+            (AppendLine, false) => format!("已在文末追加“{text}”。"),
+            (PrependLine, false) => format!("已在文首插入“{text}”。"),
+        });
+    }
+    pub(super) fn verified_document_result(&mut self, saved: bool, english: bool) -> String {
+        let mut result = self.change_label.take().unwrap_or_default();
+        result.push_str(match (saved, english) {
+            (true, true) => "Verified the edited text and the editor’s saved state.",
+            (false, true) => "Verified the edited text. No save command was sent.",
+            (true, false) => "已读回全文并核对保存状态。",
+            (false, false) => "已读回全文，未发出保存指令。",
+        });
+        result
+    }
+
     pub(super) fn reset(&mut self) {
         self.focus = None;
+        self.inspected = false;
+        self.document = Document::Off;
+        self.save_requested = false;
+        self.change_label = None;
         self.refreshed_listing = false;
         self.repair_read = None;
+        self.repair_literal = None;
         self.harness = Default::default();
         self.offered.clear();
         self.results.clear();
@@ -62,7 +324,19 @@ impl Tools {
             Action::Click { at: Some(at), .. } => step["at"] = json!(at),
             Action::Key { combo, repeat: 1 } => {
                 let key = crate::safety::normalize_combo(combo);
-                if matches!(key.as_str(), "super+l" | "return" | "tab" | "escape") {
+                if matches!(
+                    key.as_str(),
+                    "super+l"
+                        | "return"
+                        | "tab"
+                        | "escape"
+                        | "super+space"
+                        | "super+tab"
+                        | "super+s"
+                        | "super+a"
+                        | "super+f"
+                        | "super+end"
+                ) {
                     step["key"] = json!(key);
                 }
             }
@@ -107,6 +381,7 @@ impl Tools {
     }
 
     pub(super) fn workspace(&mut self, names: Vec<String>) {
+        self.supports_document = names.iter().any(|n| n == "inspect_document");
         self.inspect_focus = names.iter().any(|n| n == "inspect_focus");
         self.workspace = FILES
             .iter()
@@ -120,6 +395,7 @@ pub(super) fn progress_label(action: &Action, english: bool) -> Option<&'static 
     let (zh, en) = match action {
         Action::Click { .. } => ("准备点击", "Preparing to click"),
         Action::Key { .. } => ("准备按键", "Preparing a key press"),
+        Action::EditDocument { .. } => ("正在编辑并读回文稿", "Editing and checking the document"),
         Action::TypeText { .. } => ("准备输入文字", "Preparing text input"),
         Action::Scroll { .. } => ("正在滚动", "Scrolling"),
         Action::Wait { .. } => ("等待画面更新", "Waiting for a screen update"),
@@ -173,6 +449,12 @@ pub(super) fn definition(name: &str) -> Value {
             json!({"duration_ms":{"type":"integer","minimum":1,"maximum":5000}}),
             vec!["duration_ms"],
         ),
+        "edit_document" => (
+            "Edit the verified foreground document directly. append_line / prepend_line insert a separate line at the end / start. For replace, anchor must be the exact unique old text to replace, including any errors. For insertion, anchor is any short unique literal from the visible document to confirm identity. Supply only the new text, not the whole document. The local client verifies the entire result.",
+            json!({"operation":{"type":"string","enum":["append_line","prepend_line","replace"]},"anchor":string,"text":string}),
+            vec!["operation","anchor","text"],
+        ),
+        "finish_task" => ("Return the verified result, a blocker or a clarification in the user's language. This ends the turn. Do not report an unverified action as complete.",json!({"text":string}),vec!["text"]),
         "inspect_focus" => (
             "Read only the foreground control role when keyboard focus is ambiguous. No labels, values, URLs or other windows. A hint only. Recheck against the fresh screen.",
             json!({}),vec![],
@@ -236,8 +518,8 @@ struct Call {
 // resemblance, dropped fields, default intent, or changes to the wire Action.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Inline {
-    action: InlineAction,
+struct Inline<T> {
+    action: T,
     intent: String,
     #[serde(default)]
     text: String,
@@ -255,7 +537,7 @@ fn inline_action(raw: &str, offered: &[&str]) -> Option<String> {
         action,
         intent,
         text,
-    } = serde_json::from_str(dialogue::json_body(raw).ok()?).ok()?;
+    } = serde_json::from_str::<Inline<InlineAction>>(dialogue::json_body(raw).ok()?).ok()?;
     if intent.is_empty() {
         return None;
     }
@@ -269,6 +551,43 @@ fn inline_action(raw: &str, offered: &[&str]) -> Option<String> {
         _ => return None,
     };
     Some(json!({"text":text,"intent":intent,"action":action}).to_string())
+}
+
+// Some providers switch envelopes after a workspace receipt. A read-only
+// query in that position is still a proposal, never a desktop Action.
+// Keep every argument for the normal offer, schema and workspace checks.
+#[derive(Deserialize)]
+struct Query {
+    #[serde(rename = "type")]
+    name: String,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+
+fn inline_query(body: &str) -> Option<Envelope> {
+    let Inline {
+        action: Query { name, fields },
+        intent,
+        text,
+    } = serde_json::from_str::<Inline<Query>>(body).ok()?;
+    if !matches!(name.as_str(), "ls" | "find" | "grep" | "read")
+        || !intent
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+        || intent.len() > 64
+        || !intent
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || text.len() > 8192
+        || text.contains('\0')
+    {
+        return None;
+    }
+    let arguments = Value::Object(fields);
+    valid_args(&name, &arguments).then_some(Envelope {
+        tool: Call { name, arguments },
+    })
 }
 
 // A checklist may accompany a JSON desktop action as well. Never
@@ -336,6 +655,114 @@ fn workspace_answer(answer: &str) -> Option<String> {
 }
 
 impl Session {
+    // A model can end the task early even after a successful edit.
+    // Require the agreed save and its readback before reporting success.
+    pub(super) fn document_save_pending(&self) -> bool {
+        self.tools.document == Document::Edited && self.tools.save_requested
+    }
+    pub(super) fn save_document_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
+        if !self.document_save_pending() || !matches!(self.phase, Phase::NeedFrame(_)) {
+            return Ok(());
+        }
+        if self.teaching
+            || self.dialogue.guidance
+            || self.speech.speaking()
+            || !self.strict_frame
+            || !self.app_lookup
+            || !self.tools.supports_document
+            || !save_requested(self.dialogue.latest_request())
+        {
+            self.stop("已核对编辑结果，未能确认保存授权。请检查文稿。", out);
+            return Ok(());
+        }
+        self.take_latest();
+        let Some((image, arrived)) = self.latest.as_ref() else {
+            return Ok(());
+        };
+        if arrived.elapsed() > super::FRAME_TIMEOUT
+            || self
+                .min_seq
+                .is_none_or(|min| !super::at_least(image.seq, min))
+        {
+            return Ok(());
+        }
+        self.emit_reply(
+            image.seq,
+            Reply::document(Action::Key {
+                combo: "cmd+s".into(),
+                repeat: 1,
+            }),
+            false,
+            out,
+        )
+    }
+
+    // A new frame can arrive between local dispatch and request(). Both
+    // paths must agree which one owns the next observation.
+    pub(super) fn document_inspection_pending(&self) -> bool {
+        if self.tools.inspected
+            || !self.tools.supports_document
+            || !self.tools.inspect_focus
+            || !self.tools.workspace.is_empty()
+            || !self.app_lookup
+            || !self.strict_frame
+            || self.teaching
+            || self.dialogue.guidance
+            || self.opening.is_some()
+            || self.speech.speaking()
+            || self.tools.browser
+            || self.search != Default::default()
+            || self.list_task()
+            || self.dialogue.click_once_only()
+            || self.recall_frame.is_some()
+            || self.aside.is_some()
+            || !matches!(self.phase, Phase::NeedFrame(_))
+            || !matches!(self.route, super::sequence::Route::Off)
+            || self.pending_checks.is_some()
+            || self.correcting_reply
+            || self.steps > 0 && !self.dialogue.after_local_open()
+            || !self.dialogue.platform.eq_ignore_ascii_case("macos")
+        {
+            return false;
+        }
+        let goal = self.dialogue.latest_request();
+        editing(goal) && !crate::safety::review_goal(&goal.to_ascii_lowercase())
+    }
+
+    pub(super) fn bind_document_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
+        if !self.document_inspection_pending() {
+            return Ok(());
+        }
+        self.take_latest();
+        if !self.latest.as_ref().is_some_and(|(image, arrived)| {
+            arrived.elapsed() <= super::FRAME_TIMEOUT
+                && self.min_seq.is_none_or(|m| super::at_least(image.seq, m))
+        }) {
+            return Ok(());
+        }
+        self.tools.inspected = true;
+        let goal = self.dialogue.latest_request();
+        self.tools.save_requested = save_requested(goal);
+        let mut args = json!({});
+        // A filename explicitly supplied by the user is a constraint,
+        // never a path to open or data that a tool response can override.
+        if let Some(name) = goal
+            .split_once('《')
+            .and_then(|(_, s)| s.split_once('》'))
+            .map(|(s, _)| s.trim())
+            .filter(|s| s.contains('.'))
+        {
+            if name.len() > 255
+                || name.contains(['/', '：', ':'])
+                || goal.matches('《').count() != 1
+            {
+                return Err("请指定一份前台文稿。");
+            }
+            args["name"] = json!(name);
+        }
+        self.dispatch_local("inspect_document".to_owned(), args, out)
+    }
+
     pub(super) fn offer_tools(&mut self, request: &mut Request) {
         self.tools.offered.clear();
         let Request::Vision {
@@ -395,8 +822,30 @@ impl Session {
                 tools.push("observe_screen");
             }
         }
+        if self.tools.document != Document::Off {
+            tools.clear();
+            if self.tools.document == Document::Ready {
+                tools.push("edit_document");
+            }
+            tools.push("finish_task");
+        } else if !single
+            && self.opening.is_none()
+            && self.tools.inspect_focus
+            && tools.contains(&"type_text")
+            && self.tools.workspace.is_empty()
+        {
+            tools.push("finish_task");
+        }
+        // A browser launch proves the application, not the insertion point.
+        // Offer observation and navigation before permitting literal text.
+        if self.tools.browser {
+            tools.retain(|n| *n != "type_text");
+        }
         if let Some(name) = self.tools.repair_read {
             tools.retain(|n| *n == name);
+        }
+        if self.tools.repair_literal.is_some() {
+            tools.retain(|n| *n == "type_text");
         }
         if tools.is_empty() {
             return;
@@ -437,6 +886,10 @@ impl Session {
                 dialogue::add_hint(system, &format!("\n{}", harness::GUIDE));
             }
         }
+        if self.tools.document != Document::Off {
+            task["document"] = json!({"bound_to_foreground":true,"edit_readback_verified":false,"save_requested":self.tools.save_requested});
+            dialogue::add_hint(system, "\nInput is restricted to the listed functions. The local client verifies document changes and handles an explicitly requested save. A text answer performs no edit. Use finish_task only to report a blocker or ask for clarification.");
+        }
         if let Some(role) = self.tools.focus.take() {
             task["focus_role_before_frame"] = json!(role);
         }
@@ -467,12 +920,20 @@ impl Session {
         frame: u32,
         out: &mut Vec<ModelOutput>,
     ) -> Outcome<Option<Cow<'a, str>>> {
-        let Ok(Envelope {
+        let body = dialogue::json_body(raw).unwrap_or("");
+        let proposal = serde_json::from_str::<Envelope>(body).ok().or_else(|| {
+            if self.tools.harness.files_only && !self.tools.results.is_empty() {
+                inline_query(body)
+            } else {
+                None
+            }
+        });
+        let Some(Envelope {
             tool: Call {
                 name,
                 arguments: mut args,
             },
-        }) = serde_json::from_str::<Envelope>(dialogue::json_body(raw).unwrap_or(""))
+        }) = proposal
         else {
             if !self.tools.offered.is_empty()
                 && !self.teaching
@@ -541,7 +1002,6 @@ impl Session {
             }
             return Err(bad);
         }
-        self.tools.harness.plan(plan);
         let intent = args["intent"].as_str().unwrap_or(&name);
         let intent = if matches!(name.as_str(), "click" | "type_text" | "press_key")
             && !self.dialogue.quotes_instructions(intent)
@@ -550,7 +1010,58 @@ impl Session {
         } else {
             intent
         };
+        // A localized label that has no mandatory-review mapping cannot
+        // authorize typing. Discard the call and ask for a new proposal only
+        // for a short, non-sensitive literal from the current user request.
+        if name == "type_text" && !intent.is_ascii() {
+            if !self.correcting_reply
+                && self.strict_frame
+                && self.app_lookup
+                && self.tools.workspace.is_empty()
+                && self.search == Default::default()
+                && intent.chars().count() <= 64
+                && !intent.chars().any(char::is_control)
+                && !crate::safety::review_intent(intent)
+            {
+                self.tools.repair_literal = self
+                    .dialogue
+                    .literal_to_recheck(args["text"].as_str().ok_or(bad)?);
+            }
+            return Err(bad);
+        }
+        self.tools.harness.plan(plan);
         let action = match name.as_str() {
+            "finish_task" => {
+                let answer = args["text"].as_str().ok_or(bad)?;
+                if answer.trim().is_empty() || answer.len() > 8192 {
+                    return Err(bad);
+                }
+                return Ok(Some(Cow::Owned(json!({"text":answer}).to_string())));
+            }
+            "edit_document" if self.tools.document == Document::Ready => {
+                let text = args["text"].as_str().ok_or(bad)?;
+                let anchor = args["anchor"].as_str().ok_or(bad)?;
+                if text.trim().is_empty()
+                    || text.chars().count() > 4000
+                    || anchor.trim().is_empty()
+                    || anchor.len() > 4096
+                    || [anchor, text].iter().any(|s| {
+                        s.chars().any(|c| c.is_control() && c != '\n')
+                            || self.dialogue.quotes_instructions(s)
+                    })
+                {
+                    return Err(bad);
+                }
+                let action = Action::EditDocument {
+                    operation: serde_json::from_value(args["operation"].clone())
+                        .map_err(|_| bad)?,
+                    anchor: anchor.into(),
+                    text: text.into(),
+                };
+                self.tools.label_change(&action, self.dialogue.in_english());
+                self.emit_reply(frame, Reply::document(action), false, out)?;
+                return Ok(None);
+            }
             "open_application" | "open_browser" => {
                 let cmd = self
                     .opening
@@ -574,7 +1085,6 @@ impl Session {
                 return Ok(None);
             }
             "focus_address_bar" if self.tools.browser => {
-                self.tools.browser = false;
                 self.emit_reply(frame, Reply::focus_location(), true, out)?;
                 return Ok(None);
             }
@@ -610,7 +1120,7 @@ impl Session {
         out: &mut Vec<ModelOutput>,
     ) -> Outcome<()> {
         let file = name.as_str();
-        let inspect = file == "inspect_focus";
+        let inspect = matches!(file, "inspect_focus" | "inspect_document");
         if self.steps >= self.step_limit()
             || (self.correcting_reply && self.tools.repair_read != Some(file))
             || self.search != Default::default()
@@ -627,14 +1137,16 @@ impl Session {
         self.steps += 1;
         self.next_id += 1;
         self.opening = None;
-        self.tools.browser = false;
         self.reset_continuation();
         let req_id = format!("direct-workspace-{}", self.next_id);
         // Keep the path and search criteria with the receipt, without
         // duplicating the data supplied to a write or edit.
         let mut input = args.clone();
         if let Some(fields) = input.as_object_mut() {
-            fields.retain(|key, _| matches!(key.as_str(), "path" | "pattern" | "offset"));
+            fields.retain(|key, _| {
+                matches!(key.as_str(), "path" | "pattern" | "offset")
+                    || file == "inspect_document" && key == "name"
+            });
         }
         if !inspect {
             self.dialogue.sensitive_step();
@@ -648,6 +1160,7 @@ impl Session {
         };
         out.push(ModelOutput::Text {
             text: match name.as_str() {
+                "inspect_document" => "核对前台文稿和编辑权限",
                 "inspect_focus" => "核对键盘焦点",
                 "ls" => "列出工作区文件",
                 "find" => "查找文件",
@@ -735,9 +1248,37 @@ impl Session {
             self.stop("工作区返回的内容过大，请缩小范围。", out);
             return;
         }
+        if name == "inspect_document" {
+            if result["ready"] == true {
+                self.tools.document = Document::Ready;
+            } else if input.get("name").is_some() {
+                self.stop(
+                    "未能确认指定文稿已在前台并可完整编辑，未输入。请将目标文稿置前。",
+                    out,
+                );
+                return;
+            }
+            self.fresh_only();
+            self.need_frame();
+            return;
+        }
         if name == "inspect_focus" {
-            self.tools.focus =
-                Some(serde_json::from_value(result["role"].clone()).unwrap_or_default());
+            use kotodama_proto::collaboration::FocusRole;
+            let role = if result.get("error").is_none() {
+                serde_json::from_value(result["role"].clone()).unwrap_or_default()
+            } else {
+                FocusRole::Unknown
+            };
+            if matches!(
+                role,
+                FocusRole::TextField
+                    | FocusRole::TextArea
+                    | FocusRole::SearchField
+                    | FocusRole::ComboBox
+            ) {
+                self.tools.browser = false;
+            }
+            self.tools.focus = Some(role);
             self.fresh_only();
             self.need_frame();
             return;
@@ -780,6 +1321,68 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn document_receipt_displays_only_the_current_short_public_change_once() {
+        let change = |before: &str, after: &str| Action::EditDocument {
+            operation: kotodama_proto::DocumentOp::Replace,
+            anchor: before.into(),
+            text: after.into(),
+        };
+        let mut tools = Tools::default();
+        for unsafe_change in [
+            change("access token", "redacted"),
+            change("old", "api key"),
+            change("old", "two\nlines"),
+            change("old", &"文".repeat(101)),
+        ] {
+            tools.label_change(&change("first", "second"), true);
+            tools.label_change(&unsafe_change, true);
+            assert_eq!(
+                tools.verified_document_result(true, true),
+                "Verified the edited text and the editor’s saved state."
+            );
+        }
+        tools.label_change(&change("old", "new"), false);
+        assert!(tools.verified_document_result(false, false).contains("new"));
+        assert!(!tools.verified_document_result(false, false).contains("new"));
+        tools.label_change(&change("old", "new"), false);
+        tools.reset();
+        assert!(!tools.verified_document_result(false, false).contains("new"));
+    }
+    #[test]
+    fn do_not_infer_mutation_from_review_or_save_from_negations() {
+        for t in [
+            "只看文稿，让我知道如何修改",
+            "不要修改文本",
+            "do not edit this document",
+        ] {
+            assert!(!editing(t));
+        }
+        for t in [
+            "Insert text into this document and save.",
+            "请更正文稿，保存并检查。",
+            "改完后保存",
+        ] {
+            assert!(save_requested(t), "{t}");
+        }
+        for t in [
+            "将文稿改为“提交，保存”。",
+            "写完后等我确认后保存",
+            "write a line then ask before saving",
+            "是否保存",
+            "编辑后保存为新文件",
+            "修改文稿，不需要保存",
+            "先不要自动保存",
+            "只更正文稿，别保存",
+            "另存为文件",
+            "禁止保存",
+            "edit the paragraph without saving",
+            "change text, do not save",
+            "Save As new",
+        ] {
+            assert!(!save_requested(t), "{t}");
+        }
+    }
     #[test]
     fn inline_tools_preserve_intent_and_reject_ambiguous_or_unoffered_actions() {
         let raw = r#"{"text":"Next","intent":"submit_form","action":{"type":"press_key","combo":"enter"}}"#;

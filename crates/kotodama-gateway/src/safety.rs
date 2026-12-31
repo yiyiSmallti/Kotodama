@@ -500,7 +500,7 @@ impl SemanticGuard {
             | Action::MouseMove { .. }
             | Action::MouseUp { .. } => return None,
             Action::Key { combo, .. } | Action::HoldKey { combo, .. } => self.key_risk(combo),
-            Action::TypeText { text } => {
+            Action::TypeText { text } | Action::EditDocument { text, .. } => {
                 if self.sensitive && !text.is_empty() {
                     Some(Risk::Sensitive)
                 } else {
@@ -674,7 +674,7 @@ impl SafetyMonitor {
                     return Decision::confirm(format!("key combo {n} can close or lock things"));
                 }
             }
-            Action::TypeText { text } => {
+            Action::TypeText { text } | Action::EditDocument { text, .. } => {
                 if text.chars().count() > self.policy.max_text_len {
                     return Decision::block(format!(
                         "text longer than {} chars",

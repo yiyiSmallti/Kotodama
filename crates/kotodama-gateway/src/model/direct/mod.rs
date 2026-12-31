@@ -527,7 +527,9 @@ impl Session {
             // A local launch must be the first step. Do not race it with
             // vision, but still allow transcription of an interruption.
             Phase::NeedFrame(_)
-                if self.opening.as_ref().is_some_and(|c| !c.optional)
+                if self.document_save_pending()
+                    || self.document_inspection_pending()
+                    || self.opening.as_ref().is_some_and(|c| !c.optional)
                     || self.search == apps::search::Search::Browser =>
             {
                 None
@@ -616,9 +618,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
                     }
                 }
                 self.offer_tools(&mut request);
+                if let Request::Vision { tokens, tools, .. } = &mut request {
+                    if tools.contains(&"finish_task") {
+                        *tokens = (*tokens).max(2048);
+                    }
+                }
                 if self.tools.harness.repair == Some("empty_output_limit") {
                     if let Request::Vision { tokens, speed, .. } = &mut request {
-                        *tokens = (*tokens).saturating_mul(2).min(2048);
+                        *tokens = (*tokens).saturating_mul(2).min(4096);
                         *speed = self.speed;
                     }
                 }
@@ -1055,6 +1062,38 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 .after_frame_seq
                 .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)));
         self.tools.receipt(&result, acknowledged);
+        if acknowledged && matches!(kind, "click" | "key") {
+            self.tools.browser = false;
+        }
+        if id.starts_with("direct-doc-") && self.tools.document != tools::Document::Off {
+            let saved = id.starts_with("direct-doc-save-");
+            if !acknowledged {
+                let message = match (saved && self.tools.document==tools::Document::Edited, self.dialogue.in_english()){
+                    (true,true)=>"The edit was verified, but saving could not be confirmed. I stopped. Check the original document before retrying.",
+                    (true,false)=>"已读回修改后的文稿，但无法确认保存状态。我已停手，请检查原文稿，避免重复修改。",
+                    (false,true)=>"I could not verify the document, focus or edit. I stopped. Check the original document before retrying.",
+                    (false,false)=>"未能核实文稿、焦点或编辑结果。已停手，请检查当前文稿，避免重复写入。",
+                };
+                self.stop(message, out);
+                return Ok(());
+            }
+            if saved || !self.tools.save_requested {
+                // Both edit and save receipts require a successful local
+                // readback. A screenshot taken after replacement cannot prove
+                // the original wording. Report the acknowledged change once.
+                self.dialogue.action_result(Some(result.status));
+                let message = self
+                    .tools
+                    .verified_document_result(saved, self.dialogue.in_english());
+                self.local_reply(&message, out);
+                return Ok(());
+            }
+            self.tools.document = tools::Document::Edited;
+            out.push(ModelOutput::Text {
+                text: "已读回并核对文稿".into(),
+                is_final: false,
+            });
+        }
         if self.pending_checks.is_some() && result.status == ActionStatus::Done && !acknowledged {
             self.dialogue.action_result(None);
             return self.route_pause(out).map(|_| ());
@@ -1243,7 +1282,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return false;
         }
-        if self.tools.repair_read.is_some()
+        if (self.tools.repair_read.is_some() || self.tools.repair_literal.is_some())
             && error == dialogue::BAD_REPLY
             && !self.dialogue.guidance
         {
@@ -1256,6 +1295,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
             && error == dialogue::BAD_REPLY
             && (self.search.retry(self.dialogue.latest_request(), None)
                 || self.opening.as_ref().is_some_and(|c| c.optional))
+        {
+            return true;
+        }
+        if self.tools.document != tools::Document::Off
+            && error == dialogue::BAD_REPLY
+            && !self.dialogue.guidance
         {
             return true;
         }
@@ -1338,6 +1383,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         }
         self.tools.harness.repair = Some(match error {
             _ if self.tools.repair_read.is_some() => "invalid_read_only_parameters",
+            _ if self.tools.repair_literal.is_some() => "invalid_intent_require_english_snake_case",
             dialogue::NULL_INTENT => "missing_action_intent",
             dialogue::OUTSIDE_CLICK => "outside_current_image",
             _ if self.can_repair_click() => {
@@ -1395,12 +1441,49 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
+        // A correction cannot switch tools, change the requested string,
+        // or gain permission from a discarded label. All normal input
+        // validation and approval gates remain in force.
+        if let Some(range) = self.tools.repair_literal.take() {
+            let same = match &reply.action {
+                None => true,
+                Some(kotodama_proto::Action::TypeText { text }) => {
+                    self.dialogue.latest_request().get(range) == Some(text.as_str())
+                }
+                _ => false,
+            };
+            if !reply.annotations.is_empty() || !same {
+                return Err(dialogue::BAD_REPLY);
+            }
+        }
+        // Enforce the same rule for JSON desktop proposals as for functions.
+        if self.tools.browser
+            && matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }))
+        {
+            return self.reject_proposal(dialogue::BAD_REPLY);
+        }
         if (self.opening.is_some()
+            || self.tools.document != tools::Document::Off
             || self.tools.harness.files_only
             || self.tools.repair_read.is_some())
             && (reply.action.is_some() || !reply.annotations.is_empty())
         {
             return self.reject_proposal(dialogue::BAD_REPLY);
+        }
+        if self.tools.document == tools::Document::Ready {
+            // No edit has been dispatched. A provider can return a final
+            // answer before taking any action. Reassess once on a genuinely
+            // newer frame, without reusing any content from that answer.
+            if self.can_recheck(dialogue::BAD_REPLY) && !reply.text.contains(['?', '？']) {
+                self.tools.harness.repair = Some("no_edit_dispatched");
+                self.reobserve_proposal();
+                return Ok(None);
+            }
+            self.local_reply(
+                "本轮尚未修改文稿。请核对目标内容，必要时明确指定要更改的原文。",
+                out,
+            );
+            return Ok(None);
         }
         if self.recall_frame.is_some() {
             // A historical reference cannot establish a current location,
@@ -1533,6 +1616,13 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 strict && self.list_task(),
             )?;
             if !self.tools.offered.is_empty() {
+                if self.app_lookup && self.dialogue.platform.eq_ignore_ascii_case("macos") {
+                    self.tools.harness.check_launcher(
+                        action,
+                        self.size,
+                        self.dialogue.latest_request(),
+                    )?;
+                }
                 self.tools.harness.before_input(action)?;
             }
             self.dialogue.before_action(action, &intent)?;
@@ -1548,7 +1638,10 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.dialogue.answered(&reply.text);
         } else {
             let typing = matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }));
-            if intent == "sensitive_input"
+            if matches!(
+                reply.action,
+                Some(kotodama_proto::Action::EditDocument { .. })
+            ) || intent == "sensitive_input"
                 || context::private(&reply.text)
                 || typing
                     && !reply
@@ -1606,7 +1699,6 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.tools.record(&action, &intent);
             if !matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
                 self.opening = None;
-                self.tools.browser = false;
             }
             self.steps += 1;
             self.next_id += 1;
@@ -1615,7 +1707,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
             let search_return =
                 self.search
                     .advance(self.dialogue.latest_request(), &action, &intent);
-            let action_id = if search_return {
+            let action_id = if matches!(action, kotodama_proto::Action::EditDocument { .. }) {
+                format!("direct-doc-edit-{}", self.next_id)
+            } else if self.tools.document == tools::Document::Edited
+                && self.tools.save_requested
+                && matches!(&action,kotodama_proto::Action::Key{combo,repeat:1} if combo=="cmd+s")
+            {
+                format!("direct-doc-save-{}", self.next_id)
+            } else if search_return {
                 format!("{}{}", apps::search::ID, self.next_id)
             } else if matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
                 format!("{}{}", apps::ID, self.next_id)
@@ -1973,6 +2072,13 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     let result = if draft && accepted && reply.is_err() {
                         session.need_frame();
                         Ok(None)
+                    } else if accepted && matches!(reply, Err(provider::INCOMPLETE_STEP))
+                        && matches!(session.phase, Phase::Thinking(_)) && session.tools.offered.contains(&"finish_task")
+                        && session.can_recheck(dialogue::BAD_REPLY)
+                    {
+                        session.tools.harness.repair=Some("incomplete_step");
+                        session.reobserve_proposal();
+                        Ok(None)
                     } else if accepted && matches!(reply,Err(provider::EMPTY_LIMIT))
                         && matches!(session.phase, Phase::Thinking(_)) && !session.tools.offered.is_empty()
                         && session.can_recheck(dialogue::BAD_REPLY)
@@ -2057,6 +2163,8 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         let result = result.and_then(|_| {
             if !check_budget && waiting_for_budget.is_none() && input.is_empty() {
                 session.launch_if_ready(&mut out)?;
+                session.bind_document_if_ready(&mut out)?;
+                session.save_document_if_ready(&mut out)?;
             }
             Ok(())
         });

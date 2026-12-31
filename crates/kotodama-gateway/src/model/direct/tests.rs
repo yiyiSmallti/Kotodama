@@ -3073,6 +3073,7 @@ fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
         panic!()
     };
     assert!(!text_only && tools.contains(&"focus_address_bar") && !tools.contains(&"open_browser"));
+    assert!(!tools.contains(&"type_text"));
     assert_eq!(
         serde_json::from_str::<Value>(&user).unwrap()["browser_launch"],
         "foreground_confirmed"
@@ -3097,6 +3098,56 @@ fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
         panic!()
     };
     assert!(!tools.contains(&"focus_address_bar"));
+    assert!(tools.contains(&"type_text"));
+}
+
+#[test]
+fn browser_activation_alone_never_authorizes_typing_on_a_restored_page() {
+    for proposal in [
+        call("type_text", json!({"text":"north","intent":"type_name"})),
+        r#"{"action":{"type":"type_text","text":"north"},"intent":"type_name"}"#.into(),
+        call("wait", json!({"duration_ms":50})),
+        call("focus_address_bar", json!({})),
+        call("inspect_focus", json!({})),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.tools.workspace(vec!["inspect_focus".into()]);
+        s.typed("浏览网页查找 north", None, &mut out).unwrap();
+        s.tools.browser = true;
+        s.frame(frame(1));
+        prompt(&mut s);
+        assert!(!s.tools.offered.contains(&"type_text"));
+        out.clear();
+        let _ = s.complete(proposal, &mut out);
+        assert!(!out.iter().any(|v| matches!(
+            v,
+            ModelOutput::Action {
+                action: Action::TypeText { .. },
+                ..
+            }
+        )));
+        if let Some(last) = out.pop() {
+            match last {
+                ModelOutput::Action {
+                    action_id, action, ..
+                } => {
+                    let status = if matches!(action, Action::Wait { .. }) {
+                        ActionStatus::Done
+                    } else {
+                        ActionStatus::Stale
+                    };
+                    s.result(outcome(&action_id, status, Some(2)), &mut out)
+                        .unwrap();
+                }
+                ModelOutput::WorkspaceCall { req_id, .. } => {
+                    s.tool_result(req_id, json!({"role":"web_area"}), &mut out)
+                }
+                _ => {}
+            }
+        }
+        assert!(s.tools.browser);
+    }
 }
 
 #[test]
@@ -3540,6 +3591,56 @@ fn focus_role_needs_capability_and_a_fresh_frame_and_cannot_leak_values() {
 }
 
 #[test]
+fn inline_queries_need_an_existing_workspace_result_and_exact_read_only_grant() {
+    let inline =
+        |action: Value| json!({"intent":"verify","text":"Checking.","action":action}).to_string();
+    let read = inline(json!({"type":"read","path":"notes","offset":2}));
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.tools.workspace(vec![
+        "ls".into(),
+        "read".into(),
+        "edit".into(),
+        "write".into(),
+    ]);
+    s.typed("Review the files in this workspace.", None, &mut out)
+        .unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    assert!(s.tool_reply(&read, 1, &mut out).unwrap().is_some());
+    s.complete(call("ls", json!({})), &mut out).unwrap();
+    let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.tool_result(req_id, json!({"entries":["notes"]}), &mut out);
+    s.frame(frame(2));
+    assert!(matches!(
+        s.request(),
+        Some(Request::Vision {
+            text_only: true,
+            ..
+        })
+    ));
+    out.clear();
+    for raw in [
+        inline(json!({"type":"write","path":"notes","content":"x"})),
+        inline(json!({"type":"edit","path":"notes","old":"a","new":"b"})),
+        inline(json!({"type":"grep","pattern":"test"})),
+        inline(json!({"type":"read","path":"notes","offset":-1})),
+        inline(json!({"type":"read","path":"notes","command":"ls"})),
+        inline(json!({"type":"read","path":"notes","remaining":[]})),
+        r#"{"action":{"type":"read","path":"notes"},"intent":"verify","tool":{"name":"ls","arguments":{}}}"#.into(),
+    ] {
+        assert!(!matches!(s.tool_reply(&raw,2,&mut out),Ok(None)), "{raw}");
+        assert!(out.is_empty());
+    }
+    s.complete(read, &mut out).unwrap();
+    assert!(
+        matches!(out.last(),Some(ModelOutput::WorkspaceCall{name,args,..}) if name=="read" && args==&json!({"path":"notes","offset":2}))
+    );
+}
+
+#[test]
 fn file_changes_need_readback_and_only_explicit_observation_restores_ui() {
     for result in [
         json!({}),
@@ -3751,6 +3852,41 @@ fn a_json_plan_sidecar_preserves_review_and_rejects_parallel_proposals() {
 }
 
 #[test]
+fn malformed_literal_intent_can_only_retry_the_same_user_input_once() {
+    let bad = call("type_text", json!({"intent":"填写名称","text":"north"}));
+    let good = call("type_text", json!({"intent":"type_name","text":"north"}));
+    for reply in [
+        bad.clone(),
+        CLICK.to_string(),
+        call("type_text", json!({"intent":"type_name","text":"south"})),
+        good.clone(),
+    ] {
+        let mut s = mac_with_apps();
+        s.dialogue.instructions.clear();
+        let mut out = vec![];
+        s.typed("在搜索框里查找 north", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        out.clear();
+        s.complete(bad.clone(), &mut out).unwrap();
+        assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+        assert!(s.request().is_none());
+        s.frame(frame(2));
+        let (_, task, seq) = prompt(&mut s);
+        assert_eq!(seq, 2);
+        assert_eq!(
+            task["discarded_proposal"]["reason"],
+            "invalid_intent_require_english_snake_case"
+        );
+        assert_eq!(s.tools.offered, ["type_text"]);
+        assert!(!task.to_string().contains("填写名称"));
+        let allowed = reply == good;
+        assert_eq!(s.complete(reply, &mut out).is_ok(), allowed);
+        assert_eq!(out.iter().any(|m|matches!(m,ModelOutput::Action{action:Action::TypeText{text},frame_seq:Some(2),..} if text=="north")),allowed);
+    }
+}
+
+#[test]
 fn localized_tool_intents_can_only_map_to_mandatory_review() {
     for (label, review) in [
         ("发送通知", "send_message"),
@@ -3782,4 +3918,236 @@ fn localized_tool_intents_can_only_map_to_mandatory_review() {
     ] {
         assert_eq!(crate::safety::localized_review_label(value), None);
     }
+}
+
+#[test]
+fn a_frame_arriving_between_local_dispatch_and_vision_cannot_skip_document_binding() {
+    for early in [true, false] {
+        let mut s = mac_with_apps();
+        s.tools
+            .workspace(vec!["inspect_focus".into(), "inspect_document".into()]);
+        let mut out = vec![];
+        s.typed(
+            "Open Sample Editor and append a line to the document.",
+            None,
+            &mut out,
+        )
+        .unwrap();
+        s.frame(frame(1));
+        s.launch_if_ready(&mut out).unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        if early {
+            s.frame(frame(2));
+        }
+        s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+            .unwrap();
+        if !early {
+            s.bind_document_if_ready(&mut out).unwrap();
+            s.frame(frame(2));
+        }
+        assert!(s.request().is_none());
+        s.bind_document_if_ready(&mut out).unwrap();
+        let Some(ModelOutput::WorkspaceCall { name, req_id, .. }) = out.pop() else {
+            panic!()
+        };
+        assert_eq!(name, "inspect_document");
+        assert!(s.request().is_none());
+        s.tool_result(req_id, json!({"ready":true}), &mut out);
+        s.frame(frame(3));
+        let Some(Request::Vision { tools, .. }) = s.request() else {
+            panic!()
+        };
+        assert_eq!(tools, ["edit_document", "finish_task"]);
+    }
+}
+
+fn document_session(goal: &str) -> (Session, Vec<ModelOutput>) {
+    let mut s = session();
+    s.dialogue.instructions.clear();
+    s.flash = true;
+    s.app_lookup = true;
+    s.strict_frame = true;
+    s.tools
+        .workspace(vec!["inspect_focus".into(), "inspect_document".into()]);
+    let mut out = vec![];
+    s.control(input(goal), &mut out).unwrap();
+    s.frame(frame(1));
+    s.bind_document_if_ready(&mut out).unwrap();
+    (s, out)
+}
+fn document_bound(goal: &str) -> Session {
+    let (mut s, mut out) = document_session(goal);
+    let Some(ModelOutput::WorkspaceCall { req_id, name, .. }) = out.pop() else {
+        panic!("missing binding request")
+    };
+    assert_eq!(name, "inspect_document");
+    s.tool_result(req_id, json!({"ready":true}), &mut out);
+    assert!(s.request().is_none());
+    s.frame(frame(2));
+    let Request::Vision { tools, tokens, .. } = s.request().unwrap() else {
+        panic!()
+    };
+    assert!(tokens >= 2048);
+    assert_eq!(tools, ["edit_document", "finish_task"]);
+    s
+}
+const DOC_CHANGE: &str = r#"{"tool":{"name":"edit_document","arguments":{"operation":"replace","anchor":"draft","text":"review"}}}"#;
+#[test]
+fn premature_completion_cannot_substitute_for_a_document_receipt() {
+    let mut s = document_bound("Append a line to the foreground document, then save.");
+    let mut out = vec![];
+    for n in 0..=1 {
+        s.complete(r#"{"text":"Done and saved."}"#.into(), &mut out)
+            .unwrap();
+        assert!(s.request().is_none());
+        assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+        assert!(!out
+            .iter()
+            .any(|m| matches!(m,ModelOutput::Text{text,..} if text.contains("Done and saved."))));
+        s.frame(frame(3 + n));
+        if n == 0 {
+            let (.., task, seq) = prompt(&mut s);
+            assert_eq!(seq, 3);
+            assert_eq!(task["discarded_proposal"]["reason"], "no_edit_dispatched");
+        } else {
+            assert!(s.request().is_none());
+            assert!(out
+                .iter()
+                .any(|m| matches!(m, ModelOutput::Text { is_final: true, .. })));
+        }
+    }
+}
+
+#[test]
+fn document_edits_are_bounded_by_matching_receipts_and_frames() {
+    let mut s = document_bound("Replace draft with review in the current document and save.");
+    let mut out = vec![];
+    s.complete(DOC_CHANGE.into(), &mut out).unwrap();
+    let Some(ModelOutput::Action {
+        action_id,
+        action: Action::EditDocument { .. },
+        ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert!(action_id.starts_with("direct-doc-edit-"));
+    s.result(outcome("other", ActionStatus::Done, Some(3)), &mut out)
+        .unwrap();
+    assert!(s.request().is_none());
+    s.result(outcome(&action_id, ActionStatus::Done, Some(4)), &mut out)
+        .unwrap();
+    s.frame(frame(3));
+    assert!(s.request().is_none());
+    s.save_document_if_ready(&mut out).unwrap();
+    assert!(!matches!(s.phase, Phase::Acting { .. }));
+    s.frame(frame(4));
+    assert!(s.request().is_none());
+    s.save_document_if_ready(&mut out).unwrap();
+    let Some(ModelOutput::Action {
+        action_id,
+        action: Action::Key { combo, repeat: 1 },
+        ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert!(action_id.starts_with("direct-doc-save-"));
+    assert_eq!(combo, "cmd+s");
+    s.result(outcome(&action_id, ActionStatus::Done, Some(5)), &mut out)
+        .unwrap();
+    s.frame(frame(5));
+    assert!(s.request().is_none());
+    assert!(out.iter().any(|m|matches!(m,ModelOutput::Text{text,is_final:true} if text.contains("draft")&&text.contains("review")&&text.contains("saved"))));
+    s.control(input("Read the label."), &mut out).unwrap();
+    s.frame(frame(6));
+    let (_, task, _) = prompt(&mut s);
+    assert!(!task.to_string().contains("draft"));
+}
+#[test]
+fn losing_focus_after_a_verified_edit_never_replays_it_or_claims_a_save() {
+    let mut s = document_bound("Replace draft with review in this document and save.");
+    let mut out = vec![];
+    s.complete(DOC_CHANGE.into(), &mut out).unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.result(outcome(&action_id, ActionStatus::Done, Some(3)), &mut out)
+        .unwrap();
+    s.frame(frame(3));
+    s.save_document_if_ready(&mut out).unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    out.clear();
+    s.result(outcome(&action_id, ActionStatus::Failed, Some(4)), &mut out)
+        .unwrap();
+    s.frame(frame(4));
+    s.save_document_if_ready(&mut out).unwrap();
+    assert!(s.request().is_none());
+    assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+    assert!(out.iter().any(|m|matches!(m,ModelOutput::Text{text,is_final:true} if text.contains("saving could not be confirmed") && !text.contains("draft"))));
+}
+
+#[test]
+fn document_scope_excludes_unbound_keys_unconfirmed_edits_and_implicit_saves() {
+    for proposal in [
+        CLICK,
+        r#"{"intent":"edit_document","action":{"type":"edit_document","operation":"replace","anchor":"x","text":"y"}}"#,
+        r#"{"tool":{"name":"save_document","arguments":{}}}"#,
+        r#"{"tool":{"name":"edit_document","arguments":{"operation":"replace","path":"unsafe","anchor":"X","text":"Y"}}}"#,
+    ] {
+        let mut s = document_bound("把文稿中的 draft 替换为 review，先不要保存");
+        let mut out = vec![];
+        let _ = s.complete(proposal.into(), &mut out);
+        assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+    }
+    for status in [
+        ActionStatus::Stale,
+        ActionStatus::Done,
+        ActionStatus::Failed,
+    ] {
+        let mut s = document_bound("在文稿末尾另起一行写入新的说明，保存。");
+        let mut out = vec![];
+        s.complete(DOC_CHANGE.into(), &mut out).unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        s.result(outcome(&action_id, status, Some(2)), &mut out)
+            .unwrap();
+        s.frame(frame(4));
+        assert!(s.request().is_none());
+        assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+    }
+    let mut s = document_bound("把文稿中的 draft 替换为 review，先不要保存");
+    let mut out = vec![];
+    s.complete(DOC_CHANGE.into(), &mut out).unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.result(outcome(&action_id, ActionStatus::Done, Some(3)), &mut out)
+        .unwrap();
+    s.frame(frame(3));
+    assert!(s.request().is_none());
+    assert!(out.iter().any(
+        |m| matches!(m,ModelOutput::Text{text,is_final:true} if text.contains("未发出保存指令"))
+    ));
+}
+#[test]
+fn explicit_document_name_is_local_and_mismatch_cannot_fall_back_to_typing() {
+    let (mut s, mut out) = document_session("在文稿《版本.txt》的文末追加一行备注。");
+    let Some(ModelOutput::WorkspaceCall {
+        req_id, name, args, ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert_eq!(name, "inspect_document");
+    assert_eq!(args, json!({"name":"版本.txt"}));
+    s.tool_result(req_id, json!({"ready":false}), &mut out);
+    s.frame(frame(3));
+    assert!(s.request().is_none());
+    assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
 }

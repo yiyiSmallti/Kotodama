@@ -1667,8 +1667,10 @@ async fn on_client(
         }
         ClientMsg::WorkspaceTools { mut tools } => {
             let focus = st.direct && st.strict_frame && st.app_lookup;
-            tools.retain(|n| n != "inspect_focus" || focus);
-            let limit = 8 + usize::from(tools.iter().any(|n| n == "inspect_focus"));
+            tools.retain(|n| !matches!(n.as_str(), "inspect_focus" | "inspect_document") || focus);
+            let limit = 8
+                + usize::from(tools.iter().any(|n| n == "inspect_focus"))
+                + usize::from(tools.iter().any(|n| n == "inspect_document"));
             if st.workspace_tools.is_empty() && tools.len() <= limit {
                 st.workspace_tools.clone_from(&tools);
                 to_model(
@@ -2189,7 +2191,8 @@ async fn on_model(
                 || st.hearing()
                 || after_interrupt != st.interrupt_id
                 || !st.model_active
-                || name == "inspect_focus" && !(st.direct && st.strict_frame && st.app_lookup)
+                || matches!(name.as_str(), "inspect_focus" | "inspect_document")
+                    && !(st.direct && st.strict_frame && st.app_lookup)
                 || !st.workspace_tools.contains(&name)
                 || req_id.len() > 128
                 || !args.is_object()
@@ -2312,6 +2315,18 @@ async fn on_model(
             let reading = st.direct && action_id.starts_with(crate::model::direct::SCROLL_ID);
             let navigating = st.direct && action_id.starts_with(crate::model::direct::NAV_ID);
             let mut d = st.safety.check(&checked, now);
+            if matches!(checked, Action::EditDocument { .. })
+                && !(st.direct
+                    && st.strict_frame
+                    && st.app_lookup
+                    && st.workspace_tools.iter().any(|s| s == "inspect_document")
+                    && action_id.starts_with("direct-doc-edit-")
+                    && frame_seq.is_some()
+                    && crop.is_none())
+            {
+                d.verdict = Verdict::Block;
+                d.reason = Some("native document editing was not negotiated".into());
+            }
             // Never accept a launch proposal from a provider or an external peer.
             // These exceptions exist only for an explicit, matching local command.
             let opening = st.direct && action_id.starts_with(crate::model::direct::apps::ID);
@@ -2409,7 +2424,10 @@ async fn on_model(
                 && st.direct
                 && matches!(
                     action,
-                    Action::Click { .. } | Action::Key { .. } | Action::TypeText { .. }
+                    Action::Click { .. }
+                        | Action::Key { .. }
+                        | Action::TypeText { .. }
+                        | Action::EditDocument { .. }
                 )
             {
                 to_model(st, model_in, ModelIn::DirectReview(action_id.clone())).await;

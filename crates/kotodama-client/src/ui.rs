@@ -82,7 +82,9 @@ pub fn review_question(a: &Action, reason: &str) -> (String, &'static str, &'sta
         .iter()
         .any(|term| lower.contains(term))
     };
-    if sensitive(reason) || matches!(a, Action::TypeText { text } if sensitive(text)) {
+    if sensitive(reason)
+        || matches!(a, Action::TypeText { text } | Action::EditDocument {text, ..} if sensitive(text))
+    {
         return (
             "这一步可能会输入密码或其他敏感信息，是否允许？".into(),
             "取消",
@@ -119,6 +121,11 @@ pub fn question(a: &Action) -> (String, &'static str, &'static str) {
         },
         Action::Drag { .. } => ("从这里拖走？".into(), "不拖", "拖动"),
         Action::Scroll { .. } => ("滚动这里？".into(), "不滚", "滚动"),
+        Action::EditDocument { text, .. } => (
+            format!("修改当前文稿，写入「{}」？", shorten(text)),
+            "取消",
+            "修改",
+        ),
         Action::TypeText { text } => (format!("输入「{}」？", shorten(text)), "不输", "输入"),
         Action::Key { combo, .. } | Action::HoldKey { combo, .. } => {
             (format!("按 {}？", keys(combo)), "不按", "按下")

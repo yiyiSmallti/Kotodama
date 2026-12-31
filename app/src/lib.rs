@@ -557,6 +557,11 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
+// One launch only. Later reopen events and explicit shortcuts still work.
+fn show_input_on_launch(configured: bool, args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    configured && !args.skip(1).any(|arg| arg == "--background")
+}
+
 #[component]
 pub fn App() -> impl IntoElement {
     let ui = match Ui::new() {
@@ -605,7 +610,7 @@ pub fn App() -> impl IntoElement {
         });
     }
     ask(ui);
-    if prefs.show_input {
+    if show_input_on_launch(prefs.show_input, std::env::args_os()) {
         spawn(async move { quick(ui) });
     }
     #[cfg(target_os = "macos")]
@@ -624,6 +629,17 @@ mod tests {
     use kotodama_app_core::Confirmation;
     use kotodama_app_core::settings::Preferences;
     use nsh_core::desktop::DisplayId;
+
+    #[test]
+    fn background_launch_only_suppresses_the_initial_input_box() {
+        let show = |enabled: bool, flags: &[&str]| {
+            show_input_on_launch(enabled, flags.iter().map(std::ffi::OsString::from))
+        };
+        assert!(!show(true, &["app", "--background"]));
+        assert!(!show(false, &["app"]));
+        assert!(show(true, &["app"]));
+        assert!(show(true, &["--background", "--background-other"]));
+    }
 
     #[component]
     fn RecordingMenu() -> impl IntoElement {

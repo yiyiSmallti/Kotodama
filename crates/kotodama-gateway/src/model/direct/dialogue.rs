@@ -425,6 +425,28 @@ impl Dialogue {
             .any(|p| goal.contains(p))
     }
 
+    // A previous typing step can disable conversation memory. Never
+    // restore it. Only bind the retry to a literal in a standalone goal.
+    pub(super) fn literal_to_recheck(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        if self.private_request
+            || self.guidance
+            || !self.instructions.trim().is_empty()
+            || !self.corrections.is_empty()
+            || !self.earlier.is_empty()
+            || self.previous.is_some()
+            || self.progress.guarded_click
+            || self.tally().1 != 0
+            || crate::safety::review_goal(&self.goal.to_ascii_lowercase())
+            || text.trim().is_empty()
+            || text.len() > 256
+            || text.chars().any(char::is_control)
+            || context::private(text)
+        {
+            return None;
+        }
+        self.goal.find(text).map(|start| start..start + text.len())
+    }
+
     pub(super) fn task_note(&self) -> Option<kotodama_proto::app::TaskNote> {
         use kotodama_proto::app::TaskNote;
         let (done, unknown) = self.tally();
@@ -826,6 +848,21 @@ impl Reply {
         }
     }
 
+    pub(super) fn document(action: Action) -> Self {
+        Self {
+            intent: Some(
+                if matches!(action, Action::Key { .. }) {
+                    "save_document"
+                } else {
+                    "edit_document"
+                }
+                .into(),
+            ),
+            action: Some(action),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn focus_location() -> Self {
         Self {
             intent: Some("focus_address_bar".into()),
@@ -986,7 +1023,7 @@ fn valid_action(action: &Action, size: Size) -> bool {
                 && (1..=10).contains(repeat)
         }
         // Only local commands can activate an application. Never accept a provider launch.
-        Action::LaunchApp { .. } => false,
+        Action::LaunchApp { .. } | Action::EditDocument { .. } => false,
         Action::Wait { duration_ms } => (1..=5000).contains(duration_ms),
         Action::MouseMove { .. } => true,
         // A drag is atomic. Never leave a button or key down on interruption.

@@ -51,6 +51,8 @@ pub(crate) fn launch_app(timing: &ActionTiming, app: MacApp) -> Result<()> {
         .canonicalize()
         .context("application unavailable on this Mac")?;
     timing.check_launch(&app)?;
+    let switching = matches!(app, MacApp::Installed(_) | MacApp::DefaultBrowser)
+        && catalog::frontmost().as_ref() != Some(&expected);
     let mut opener = command.spawn().context("starting the macOS app opener")?;
     let status = wait_for_opener(timing, Duration::from_secs(5), || opener.try_wait())
         .inspect_err(|_| {
@@ -67,6 +69,23 @@ pub(crate) fn launch_app(timing: &ActionTiming, app: MacApp) -> Result<()> {
         wait_for_focus(timing, Duration::from_secs(3), || {
             catalog::frontmost().as_ref() == Some(&expected)
         })?;
+        // Across Spaces, macOS can report the new foreground PID while
+        // the previous desktop is still sliding across the captured frame.
+        // Keep checking focus and the physical hand during the transition.
+        if switching {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(650) {
+                timing.pause(Duration::from_millis(40));
+                if timing.cancelled() {
+                    return Err(interrupted("cancelled after app launch"));
+                }
+                timing.check_user()?;
+                ensure!(
+                    catalog::frontmost().as_ref() == Some(&expected),
+                    "foreground changed after launch"
+                );
+            }
+        }
     }
     Ok(())
 }

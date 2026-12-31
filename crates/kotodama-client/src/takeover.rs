@@ -825,7 +825,7 @@ pub fn spawn_poller(
                         if trip != Trip::Once {
                             state.stopping(PHYSICAL_TAKEOVER);
                             state.hold(now + cfg.hold_ms * 1000);
-                            executor.cancel_all();
+                            executor.cancel_input(trip == Trip::Escape);
                             info!(?trip, "physical takeover: cancelled queued actions");
                         }
                         if trips.send(trip).is_err() {

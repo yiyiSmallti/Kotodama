@@ -21,6 +21,9 @@ pub(super) struct Harness {
     last_read: Option<(u64, u8)>,
     submitted_text: Option<u64>,
     pending_text: Option<u64>,
+    launcher_attempts: u8,
+    launcher_edges: u8,
+    saved_since_edit: bool,
     pub(super) files_only: bool,
     pub(super) repair: Option<&'static str>,
 }
@@ -90,8 +93,75 @@ impl Harness {
         }
     }
 
+    // Unsuccessful attempts to start an app can move and magnify icons.
+    // A repeated-click check based on one exact point misses this loop.
+    pub(super) fn check_launcher(
+        &mut self,
+        action: &Action,
+        size: kotodama_proto::Size,
+        goal: &str,
+    ) -> Outcome<()> {
+        let goal = goal.to_ascii_lowercase();
+        if [
+            "dock",
+            "程序坞",
+            "程式坞",
+            "程序塢",
+            "启动台",
+            "launchpad",
+            "spotlight",
+            "聚焦搜索",
+        ]
+        .iter()
+        .any(|s| goal.contains(s))
+        {
+            return Ok(());
+        }
+        if let Action::Click { at: Some(at), .. } = action {
+            let at_edge = at.y >= size.height as i32 * 9 / 10
+                || at.x <= size.width as i32 / 20
+                || at.x >= size.width as i32 * 19 / 20;
+            if at_edge
+                && (self.launcher_attempts > 0
+                    || ["open app", "launch ", "打开应用", "启动应用", "切换到"]
+                        .iter()
+                        .any(|s| goal.starts_with(s)))
+            {
+                if self.launcher_edges >= 2 {
+                    return Err("已停止在屏幕边缘反复查找应用。请指定完整应用名称。");
+                }
+                self.launcher_edges += 1;
+            } else if !at_edge {
+                self.launcher_edges = 0;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn before_input(&mut self, action: &Action) -> Outcome<()> {
         self.pending_text = None;
+        match action {
+            Action::Key { combo, repeat } => match crate::safety::normalize_combo(combo).as_str() {
+                "super+space" | "super+tab" => {
+                    if self.launcher_attempts >= 2 || *repeat != 1 {
+                        return Err("已停止反复切换应用。请确认应用名称或目标窗口。");
+                    }
+                    self.launcher_attempts += 1;
+                }
+                "super+s" => {
+                    if self.saved_since_edit || *repeat != 1 {
+                        return Err("已尝试保存，尚未检测到新的编辑，已拦截重复保存。");
+                    }
+                    self.saved_since_edit = true;
+                }
+                "backspace" | "delete" | "super+v" | "super+x" | "super+z" => {
+                    self.saved_since_edit = false
+                }
+                _ => {}
+            },
+            Action::TypeText { .. } | Action::EditDocument { .. } => self.saved_since_edit = false,
+            _ => {}
+        }
         if let Action::TypeText { text } = action {
             let key = fingerprint(text);
             if self.submitted_text == Some(key) {
@@ -167,5 +237,37 @@ impl Harness {
         }
         self.files_only = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn limit_app_switches_and_redundant_saves_within_a_turn() {
+        let mut h = Harness::default();
+        let key = |combo: &str| Action::Key {
+            combo: combo.into(),
+            repeat: 1,
+        };
+        h.before_input(&key("cmd+space")).unwrap();
+        h.before_input(&key("cmd+tab")).unwrap();
+        assert!(h.before_input(&key("command+space")).is_err());
+        let click = |x| {
+            serde_json::from_value::<Action>(json!({"type":"click","at":{"x":x,"y":570}})).unwrap()
+        };
+        let size = kotodama_proto::Size::new(800, 600);
+        h.check_launcher(&click(102), size, "find an app").unwrap();
+        h.check_launcher(&click(262), size, "find an app").unwrap();
+        assert!(h.check_launcher(&click(330), size, "find an app").is_err());
+        h.check_launcher(&click(330), size, "inspect the Dock")
+            .unwrap();
+        h.before_input(&key("cmd+s")).unwrap();
+        assert!(h.before_input(&key("super+s")).is_err());
+        h.before_input(&Action::TypeText {
+            text: "change".into(),
+        })
+        .unwrap();
+        h.before_input(&key("super+s")).unwrap();
     }
 }

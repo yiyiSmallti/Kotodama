@@ -369,10 +369,15 @@ fn capture_loop(
     let mut detector = ChangeDetector::new(32, 6);
     let period = sched.poll_interval();
     let mut slow_warned = false;
+    let mut slow_frames = 0u32;
+    // Always perform the capture, native layout observation and freshness
+    // checks. Only reuse encoding after exact RGBA equality in this epoch.
+    let mut encoded: Option<(u64, Vec<u8>)> = None;
     let mut refreshed_after = 0;
     let mut active_until = 0;
     while !stop.load(Ordering::Acquire) {
         let Some(epoch) = media.active() else {
+            encoded = None;
             // The session loop wakes us on resume or shutdown.
             std::thread::park();
             continue;
@@ -396,6 +401,9 @@ fn capture_loop(
                 }
                 let change = detector.observe(&frame);
                 let changed = media.changed(&raw, &frame, !change.is_static());
+                if changed || !media.strict_frame.load(Ordering::Acquire) {
+                    encoded = None;
+                }
                 if changed {
                     hint.mark_any_change();
                 }
@@ -422,13 +430,40 @@ fn capture_loop(
                     if let Some(observe) = hint.observe_windows.get() {
                         observe(seq);
                     }
-                    let rgb = frame.to_rgb_scaled(geometry.stream);
+                    let size = geometry.stream;
+                    let jpeg =
+                        if let Some((_, data)) = encoded.as_ref().filter(|(e, _)| *e == epoch) {
+                            data.clone()
+                        } else {
+                            let rgb = frame.to_rgb_scaled(size);
+                            let data = {
+                                #[cfg(all(target_os = "macos", feature = "native"))]
+                                let native = crate::jpeg::encode(
+                                    rgb.as_raw(),
+                                    size.width,
+                                    size.height,
+                                    cfg.jpeg_quality,
+                                );
+                                #[cfg(all(target_os = "macos", feature = "native"))]
+                                {
+                                    native.unwrap_or_else(|| encode_jpeg(&rgb, cfg.jpeg_quality))
+                                }
+                                #[cfg(not(all(target_os = "macos", feature = "native")))]
+                                {
+                                    encode_jpeg(&rgb, cfg.jpeg_quality)
+                                }
+                            };
+                            if media.strict_frame.load(Ordering::Acquire) {
+                                encoded = Some((epoch, data.clone()));
+                            }
+                            data
+                        };
                     VideoFrame {
                         seq,
                         ts_us: started_us,
-                        width: rgb.width() as u16,
-                        height: rgb.height() as u16,
-                        jpeg: encode_jpeg(&rgb, cfg.jpeg_quality),
+                        width: size.width as u16,
+                        height: size.height as u16,
+                        jpeg,
                     }
                 });
                 let mut latest = raw.lock().unwrap();
@@ -456,6 +491,7 @@ fn capture_loop(
                 }
             }
             Err(e) => {
+                encoded = None;
                 // We cannot vouch for the last image across a gap, even
                 // when the first good image looks exactly like it.
                 if media.strict_frame.load(Ordering::Acquire) && media.active() == Some(epoch) {
@@ -465,7 +501,13 @@ fn capture_loop(
             }
         }
         let spent = t0.elapsed();
-        if spent > period && !slow_warned {
+        // Ignore a startup spike when creating the capture and encoder.
+        slow_frames = if spent > period {
+            slow_frames.saturating_add(1)
+        } else {
+            slow_frames.saturating_sub(1)
+        };
+        if slow_frames >= 3 && !slow_warned {
             warn!("capture+encode takes {spent:?}, above the {period:?} frame period; lower --max-edge or --fps");
             slow_warned = true;
         }
@@ -1086,6 +1128,7 @@ pub async fn run(
         .unwrap_or_default();
     if inspect_focus {
         names.push("inspect_focus".into());
+        names.push("inspect_document".into());
     }
     if !names.is_empty() {
         let tools = ClientMsg::WorkspaceTools { tools: names };
@@ -1308,7 +1351,7 @@ pub async fn run(
                                 raw.lock().unwrap().take();
                                 crops.lock().unwrap().clear();
                                 dismiss();
-                                requests.cancel();
+                                requests.cancel(); hint.forget_document();
                                 executor.cancel_all();
                                 takeover.turn(false, clock.now_us());
                                 voice.hush();
@@ -1329,7 +1372,7 @@ pub async fn run(
                             GatewayMsg::Annotation { annotation } if annotation.validate(geometry.stream).is_err() => continue,
                             GatewayMsg::Cancel { .. } | GatewayMsg::TurnDone => {
                                 voice.turn_ended();
-                                requests.cancel();
+                                requests.cancel(); hint.forget_document();
                                 takeover.turn(false, clock.now_us());
                                 takeover.ask(false);
                             }
@@ -1368,6 +1411,12 @@ pub async fn run(
                         }
                         match &m {
                             GatewayMsg::WorkspaceCall { req_id, name, args, .. } => {
+                                if !muted_turn && inspect_focus && name == "inspect_document"
+                                    && media.strict_frame.load(Ordering::Acquire)
+                                    && args.as_object().is_some_and(|obj|obj.is_empty() || obj.len()==1 && args["name"].as_str().is_some_and(|n|!n.is_empty() && n.len()<=255 && !n.contains(['/', ':']) && !n.contains(char::is_control)))
+                                    && requests.document(req_id.clone(), cfg.keep_off_pid.clone(), hint.clone(),args["name"].as_str().map(str::to_owned), tool_tx.clone()) {
+                                    continue;
+                                }
                                 if !muted_turn && inspect_focus && name == "inspect_focus"
                                     && media.strict_frame.load(Ordering::Acquire)
                                     && args.as_object().is_some_and(|obj|obj.is_empty())
@@ -1589,7 +1638,7 @@ pub async fn run(
                                 }
                             }
                             voice.begin_turn();
-                            requests.cancel();
+                            requests.cancel(); hint.forget_document();
                             muted_turn = false;
                             show_after_cancel = takeover.awaiting_cancel();
                             if !show_after_cancel {
@@ -1665,7 +1714,7 @@ pub async fn run(
                         takeover.stopping(reason.unwrap_or("user_stop"));
                         executor.cancel_all();
                         dismiss();
-                        requests.cancel();
+                        requests.cancel(); hint.forget_document();
                         takeover.turn(false, clock.now_us());
                         voice.hush();
                         if !send_ctl(ClientMsg::Stop { ts_us: clock.now_us(), reason: reason.map(String::from) }).await {
@@ -1687,7 +1736,7 @@ pub async fn run(
                 }
                 warn!(?trip, "user took over: actions stopped");
                 takeover.turn(false, clock.now_us());
-                requests.cancel();
+                requests.cancel(); hint.forget_document();
                 dismiss();
                 watch.tripped(trip);
                 notify_after_local_stop = true;
@@ -1704,6 +1753,7 @@ pub async fn run(
     mic.gate.mute(true);
     dismiss();
     requests.cancel();
+    hint.forget_document();
     drop(capture);
     executor.cancel_all();
     voice.hush();
