@@ -4456,6 +4456,157 @@ fn click_case_repair_does_not_authorize_risk_or_bad_coordinates() {
 }
 
 #[test]
+fn a_focused_literal_query_can_request_one_reviewed_return_or_observe_live_results() {
+    for mode in [
+        "search",
+        "plain",
+        "multiline",
+        "custom",
+        "unbound",
+        "stale",
+        "wait",
+        "finish",
+        "raw",
+    ] {
+        let mut s = mac_with_apps();
+        s.tools.workspace(vec!["inspect_focus".into()]);
+        let mut out = vec![];
+        s.typed("Find north in the catalogue", None, &mut out)
+            .unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        let focus = if matches!(mode, "plain" | "search") {
+            "focus_input"
+        } else {
+            "focus_search_box"
+        };
+        s.complete(
+            call("click", json!({"intent":focus,"x":241,"y":143})),
+            &mut out,
+        )
+        .unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+            .unwrap();
+        s.frame(frame(2));
+        prompt(&mut s);
+        let text = if mode == "unbound" { "other" } else { "north" };
+        let intent = if mode == "custom" {
+            "type_text"
+        } else {
+            "type_query"
+        };
+        let proposal = call("type_text", json!({"intent":intent,"text":text}));
+        s.complete(proposal.clone(), &mut out).unwrap();
+        let Some(ModelOutput::WorkspaceCall { req_id, .. }) = out.pop() else {
+            panic!()
+        };
+        let role = match mode {
+            "search" => "search_field",
+            "multiline" => "text_area",
+            _ => "text_field",
+        };
+        s.tool_result(req_id, json!({"role":role}), &mut out);
+        s.frame(frame(3));
+        prompt(&mut s);
+        s.complete(proposal, &mut out).unwrap();
+        let Some(ModelOutput::Action {
+            action_id,
+            action: Action::TypeText { .. },
+            ..
+        }) = out.pop()
+        else {
+            panic!()
+        };
+        assert!(!s.tools.reviewed_return());
+        if mode == "stale" {
+            s.result(outcome(&action_id, ActionStatus::Stale, Some(4)), &mut out)
+                .unwrap();
+            assert!(!s.tools.reviewed_return());
+            continue;
+        }
+        s.result(outcome(&action_id, ActionStatus::Done, Some(4)), &mut out)
+            .unwrap();
+        assert!(s.request().is_none());
+        s.frame(frame(4));
+        prompt(&mut s);
+        if matches!(mode, "plain" | "multiline" | "custom" | "unbound") {
+            assert!(
+                !s.tools.reviewed_return() && s.tools.offered.contains(&"click"),
+                "{mode}"
+            );
+            continue;
+        }
+        assert_eq!(
+            s.tools.offered,
+            ["press_key", "finish_task", "wait"],
+            "{mode}"
+        );
+        out.clear();
+        for rejected in [
+            call(
+                "press_key",
+                json!({"combo":"cmd+return","intent":"submit_search"}),
+            ),
+            call(
+                "press_key",
+                json!({"combo":"enter","intent":"send_message"}),
+            ),
+            call("click", json!({"x":108,"y":75,"intent":"submit_search"})),
+        ] {
+            assert!(s.tool_reply(&rejected, 4, &mut out).is_err());
+        }
+        assert!(out.is_empty());
+        if mode == "finish" || mode == "raw" {
+            let answer = if mode == "finish" {
+                call("finish_task", json!({"text":"Please confirm."}))
+            } else {
+                CLICK.into()
+            };
+            let _ = s.complete(answer, &mut out);
+            assert!(out.iter().all(|e| !matches!(e, ModelOutput::Action { .. })));
+            continue;
+        }
+        let next = if mode == "wait" {
+            call("wait", json!({"duration_ms":230}))
+        } else {
+            call(
+                "press_key",
+                json!({"combo":"Enter","intent":"submit_search"}),
+            )
+        };
+        s.complete(next, &mut out).unwrap();
+        let Some(ModelOutput::Action {
+            action_id, action, ..
+        }) = out.pop()
+        else {
+            panic!()
+        };
+        if mode == "wait" {
+            assert!(matches!(action, Action::Wait { .. }));
+        } else {
+            assert!(matches!(action,Action::Key{combo,repeat:1} if combo=="Return"));
+            assert!(
+                action_id.starts_with("direct-check-") && !action_id.starts_with(apps::search::ID)
+            );
+            assert!(out.iter().any(|e|matches!(e,ModelOutput::Intent{intent,..} if intent=="submit_form" && crate::safety::review_intent(intent))));
+            s.review(&action_id);
+        }
+        s.result(outcome(&action_id, ActionStatus::Done, Some(5)), &mut out)
+            .unwrap();
+        s.frame(frame(5));
+        prompt(&mut s);
+        assert!(
+            !s.tools.reviewed_return()
+                && !s.tools.lookup_submitted()
+                && s.tools.offered.contains(&"click")
+        );
+    }
+}
+
+#[test]
 fn a_confirmed_field_keeps_the_pending_literal_and_a_non_field_allows_refocusing() {
     for mode in ["ordinary", "reclick", "changed", "unknown", "finish"] {
         let mut s = mac_with_apps();

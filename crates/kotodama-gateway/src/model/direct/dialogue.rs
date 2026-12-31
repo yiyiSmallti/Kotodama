@@ -884,7 +884,7 @@ impl Reply {
         }
     }
 
-    pub(super) fn submit_lookup() -> Self {
+    pub(super) fn reviewed_return() -> Self {
         Self {
             intent: Some("submit_form".into()),
             action: Some(Action::Key {

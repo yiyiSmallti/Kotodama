@@ -360,13 +360,30 @@ impl Tools {
 
     // Preserve the effects of recent inputs, even after a partial page
     // change. Omit typed text, arbitrary key sequences and raw errors.
-    pub(super) fn record(&mut self, action: &Action, intent: &str) {
+    pub(super) fn record(&mut self, action: &Action, intent: &str, literal_query: bool) {
         if self.offered.is_empty() && !self.planning {
             return;
         }
         let mut step = json!({"action":action.kind()});
         match action {
             Action::Click { at: Some(at), .. } => step["at"] = json!(at),
+            // An intent alone cannot establish focus. Keep only a flag, not
+            // the literal, for the immediate receipt following this input.
+            Action::TypeText { .. }
+                if literal_query
+                    && self.offered.contains(&"type_text")
+                    && self.last_click_acknowledged()
+                    && (self.focus
+                        == Some(kotodama_proto::collaboration::FocusRole::SearchField)
+                        || (self.focus
+                            == Some(kotodama_proto::collaboration::FocusRole::TextField)
+                            && self
+                                .desktop
+                                .back()
+                                .is_some_and(|s| s["intent"] == "focus_search_box"))) =>
+            {
+                step["focused_query"] = json!(true);
+            }
             Action::Key { combo, repeat: 1 } => {
                 let key = crate::safety::normalize_combo(combo);
                 if self.lookup_typed && key == "return" {
@@ -448,6 +465,16 @@ impl Tools {
             && last["result"]["truncated"] == false
             && last["result"]["text"].is_string()
             && last["result"].get("error").is_none()
+    }
+
+    pub(super) fn focused_query_typed(&self) -> bool {
+        self.desktop
+            .back()
+            .is_some_and(|s| s["focused_query"] == true && s["acknowledged"] == true)
+    }
+
+    pub(super) fn reviewed_return(&self) -> bool {
+        self.lookup_typed || self.focused_query_typed()
     }
 
     pub(super) fn lookup_submitted(&self) -> bool {
@@ -978,9 +1005,14 @@ impl Session {
         } else if !single && self.lookup_name().is_some() {
             tools.clear();
             tools.extend_from_slice(&["type_service_name", "finish_task"]);
-        } else if self.tools.lookup_typed {
+        } else if self.tools.reviewed_return() {
             tools.clear();
             tools.extend_from_slice(&["press_key", "finish_task"]);
+            if self.tools.focused_query_typed() {
+                // Live results and suggestions may need observation, not
+                // submission. A wait consumes this one-decision restriction.
+                tools.push("wait");
+            }
         } else if !single
             && self.opening.is_none()
             && self.tools.inspect_focus
@@ -1307,9 +1339,9 @@ impl Session {
                 self.emit_reply(frame, Reply::lookup(name), true, out)?;
                 return Ok(None);
             }
-            "press_key" if self.tools.lookup_typed => {
-                // Keep the standard keyboard tool. This state can only
-                // request a separately reviewed Return for the bound name.
+            "press_key" if self.tools.reviewed_return() => {
+                // Require an explicit, separately reviewed Return. Never
+                // translate a click into a key or reuse the search exemption.
                 let combo = args["combo"].as_str().ok_or(bad)?;
                 if !self.strict_frame
                     || !self.app_lookup
@@ -1323,7 +1355,7 @@ impl Session {
                 {
                     return Err(bad);
                 }
-                self.emit_reply(frame, Reply::submit_lookup(), true, out)?;
+                self.emit_reply(frame, Reply::reviewed_return(), true, out)?;
                 self.tools.lookup_typed = false;
                 return Ok(None);
             }
