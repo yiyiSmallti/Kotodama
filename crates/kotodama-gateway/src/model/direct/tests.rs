@@ -4303,6 +4303,29 @@ fn a_missed_lookup_does_not_reinterpret_reviewed_or_modified_clicks() {
 }
 
 #[test]
+fn a_busy_lookup_never_dispatches_the_in_flight_proposal() {
+    let mut s = mac_with_apps();
+    s.tools.workspace(vec!["inspect_focus".into()]);
+    let mut out = vec![];
+    s.typed("Review the entries", None, &mut out).unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    out.clear();
+    let (_sender, pending) = vision::LookupCheck::pending(1);
+    s.tools.lookup_check = Some(pending);
+    let click = call("click", json!({"intent":"navigate","x":125,"y":101}));
+    s.complete(click.clone(), &mut out).unwrap();
+    assert!(out.is_empty() && s.request().is_none());
+    s.frame(frame(2));
+    let (_, task, _) = prompt(&mut s);
+    assert_eq!(
+        task["discarded_proposal"]["reason"],
+        "lookup_position_pending"
+    );
+    assert!(s.complete(click, &mut out).is_err() && out.is_empty());
+}
+
+#[test]
 fn a_missed_lookup_click_needs_a_new_positive_match_and_never_snaps() {
     for mode in ["hit", "miss", "unknown", "different", "review", "answer"] {
         let mut s = mac_with_apps();
@@ -4340,6 +4363,9 @@ fn a_missed_lookup_click_needs_a_new_positive_match_and_never_snaps() {
             s.complete(reply, &mut out).is_ok(),
             sent || mode == "answer"
         );
+        if mode == "answer" {
+            assert!(out.iter().any(|o|matches!(o,ModelOutput::Text{is_final:true,text} if text.contains("No click") || text.contains("未执行"))));
+        }
         assert_eq!(out.iter().any(|e| matches!(e,ModelOutput::Action{frame_seq:Some(2),action:Action::Click{at:Some(p),..},..} if p.x==150 && p.y==162)),sent);
         assert_eq!(
             out.iter()
@@ -4826,6 +4852,22 @@ fn malformed_literal_intent_can_only_retry_the_same_user_input_once() {
 
 #[test]
 fn structured_actions_offer_fixed_labels_without_losing_review_categories() {
+    for names in [
+        vec!["press_key", "finish_task"],
+        vec!["press_key", "finish_task", "wait"],
+    ] {
+        let schema = tools::definitions(&names);
+        let fields = &schema[0]["function"]["parameters"]["properties"];
+        assert_eq!(fields["combo"]["enum"], json!(["Return"]));
+        assert_eq!(
+            fields["intent"]["enum"],
+            json!(["submit_search", "submit_form"])
+        );
+    }
+    let schema = tools::definitions(&["press_key", "click", "finish_task"]);
+    assert!(schema[0]["function"]["parameters"]["properties"]["combo"]
+        .get("enum")
+        .is_none());
     for name in ["click", "type_text"] {
         let tool = tools::definition(name);
         let labels = tool["function"]["parameters"]["properties"]["intent"]["enum"]

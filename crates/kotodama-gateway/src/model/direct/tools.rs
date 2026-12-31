@@ -522,6 +522,29 @@ pub(super) fn progress_label(action: &Action, english: bool) -> Option<&'static 
     Some(if english { en } else { zh })
 }
 
+// Keep native and JSON fallback schemas identical. In a bound Return
+// decision the general shortcut schema would advertise invalid commands.
+pub(super) fn definitions(names: &[&str]) -> Value {
+    let bound = matches!(
+        names,
+        ["press_key", "finish_task"] | ["press_key", "finish_task", "wait"]
+    );
+    Value::Array(
+        names
+            .iter()
+            .map(|name| {
+                let mut tool = definition(name);
+                if *name == "press_key" && bound {
+                    let props = &mut tool["function"]["parameters"]["properties"];
+                    props["combo"]["enum"] = json!(["Return"]);
+                    props["intent"]["enum"] = json!(["submit_search", "submit_form"]);
+                }
+                tool
+            })
+            .collect(),
+    )
+}
+
 // Advertise a finite set of action categories to function-calling
 // providers. Keep accepting the existing snake_case wire format below:
 // older providers must still go through full intent and risk checks,
@@ -1093,6 +1116,12 @@ impl Session {
         if self.tools.missing {
             task["application_lookup"] = json!("not_installed");
         }
+        if self.tools.lookup_submitted() {
+            task["service_lookup"] = json!({"submitted":true,"destination_verified":false});
+        }
+        if self.tools.focused_query_typed() {
+            task["focused_query"] = json!({"input_acknowledged":true,"submitted":false});
+        }
         if self.tools.browser {
             task["browser_launch"] = json!("foreground_confirmed");
         }
@@ -1403,8 +1432,9 @@ impl Session {
         let Some(Action::Click { at: Some(at), .. }) = &reply.action else {
             return Ok(false);
         };
-        let hit = scan.and_then(|s| s.hit(frame, *at));
-        if hit == Some(true) || (!required && hit.is_none()) {
+        use super::vision::LookupHit;
+        let hit = scan.map_or(LookupHit::Unavailable, |s| s.hit(frame, *at));
+        if hit == LookupHit::Inside || (!required && hit == LookupHit::Unavailable) {
             return Ok(false);
         }
         if required
@@ -1425,7 +1455,11 @@ impl Session {
         self.tools.require_lookup_hit = true;
         self.tools.repair_click = true;
         self.tools.harness.plan(Some(vec![]));
-        self.tools.harness.repair = Some("click_outside_visible_target");
+        self.tools.harness.repair = Some(if hit == LookupHit::Pending {
+            "lookup_position_pending"
+        } else {
+            "click_outside_visible_target"
+        });
         self.reobserve_proposal();
         Ok(true)
     }

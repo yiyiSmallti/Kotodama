@@ -105,6 +105,14 @@ fn lookup_box(name: &str, lines: &[Line]) -> Option<[u32; 4]> {
         .then_some([line.x, line.y, line.w, line.h])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LookupHit {
+    Inside,
+    Outside,
+    Pending,
+    Unavailable,
+}
+
 pub(super) struct LookupCheck {
     seq: u32,
     result: mpsc::Receiver<Option<[u32; 4]>>,
@@ -126,19 +134,34 @@ impl LookupCheck {
         Some(Self { seq, result })
     }
 
-    pub(super) fn hit(self, seq: u32, at: kotodama_proto::Point) -> Option<bool> {
+    pub(super) fn hit(self, seq: u32, at: kotodama_proto::Point) -> LookupHit {
         if self.seq != seq {
-            return None;
+            return LookupHit::Unavailable;
         }
-        let [x, y, w, h] = self.result.try_recv().ok()??;
+        let [x, y, w, h] = match self.result.try_recv() {
+            Ok(Some(area)) => area,
+            Err(mpsc::TryRecvError::Empty) => return LookupHit::Pending,
+            _ => return LookupHit::Unavailable,
+        };
         // Include the surrounding padding of a typical text control.
         let pad = (h / 2).clamp(4, 24);
-        Some(
-            (x.saturating_sub(pad)..x.saturating_add(w).saturating_add(pad))
-                .contains(&u32::try_from(at.x).ok()?)
-                && (y.saturating_sub(pad)..y.saturating_add(h).saturating_add(pad))
-                    .contains(&u32::try_from(at.y).ok()?),
-        )
+        let inside = |pos: i32, start: u32, size: u32| {
+            u32::try_from(pos).is_ok_and(|p| {
+                (start.saturating_sub(pad)..start.saturating_add(size).saturating_add(pad))
+                    .contains(&p)
+            })
+        };
+        if inside(at.x, x, w) && inside(at.y, y, h) {
+            LookupHit::Inside
+        } else {
+            LookupHit::Outside
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending(seq: u32) -> (mpsc::SyncSender<Option<[u32; 4]>>, Self) {
+        let (tx, result) = mpsc::sync_channel(1);
+        (tx, Self { seq, result })
     }
 
     #[cfg(test)]
@@ -172,14 +195,26 @@ mod tests {
         assert!(lookup_box("Harbour", &[line("Harbour", f32::NAN)]).is_none());
         assert!(lookup_box("松林", &[line("松林阅读", 1.)]).is_some());
         let at = kotodama_proto::Point::new(143, 116);
-        assert_eq!(LookupCheck::ready(10, area).hit(10, at), Some(true));
-        assert_eq!(LookupCheck::ready(10, area).hit(11, at), None);
+        assert_eq!(LookupCheck::ready(10, area).hit(10, at), LookupHit::Inside);
+        assert_eq!(
+            LookupCheck::ready(10, area).hit(11, at),
+            LookupHit::Unavailable
+        );
         assert_eq!(
             LookupCheck::ready(10, area).hit(10, kotodama_proto::Point::new(143, 167)),
-            Some(false)
+            LookupHit::Outside
         );
         let (_sender, result) = mpsc::sync_channel(1);
-        assert_eq!(LookupCheck { seq: 10, result }.hit(10, at), None);
+        assert_eq!(
+            LookupCheck { seq: 10, result }.hit(10, at),
+            LookupHit::Pending
+        );
+        let (sender, result) = mpsc::sync_channel(1);
+        sender.send(None).unwrap();
+        assert_eq!(
+            LookupCheck { seq: 10, result }.hit(10, at),
+            LookupHit::Unavailable
+        );
     }
 
     fn frame(seq: u32) -> Arc<VideoFrame> {

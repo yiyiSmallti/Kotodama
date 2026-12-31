@@ -188,8 +188,8 @@ impl Request {
                 Ok(task @ Value::Object(_)) => task,
                 _ => json!({"goal":user}),
             };
-            task["available_tools"] =
-                Value::Array(tools.drain(..).map(super::tools::definition).collect());
+            task["available_tools"] = super::tools::definitions(tools);
+            tools.clear();
             *user = task.to_string();
         }
     }
@@ -288,12 +288,7 @@ impl Request {
             }
         };
         if !self.functions().is_empty() {
-            body["tools"] = Value::Array(
-                self.functions()
-                    .iter()
-                    .map(|n| super::tools::definition(n))
-                    .collect(),
-            );
+            body["tools"] = super::tools::definitions(self.functions());
             // Require a structured decision only when a non-acting exit
             // is offered too. Never force the model to take an action.
             if serial && self.functions().contains(&"finish_task") {

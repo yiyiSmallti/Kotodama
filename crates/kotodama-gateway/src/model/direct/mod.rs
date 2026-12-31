@@ -1482,6 +1482,20 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
+        // No click ran. A result from the page that preceded a discarded
+        // selection cannot establish that its destination was reached.
+        if self.tools.require_lookup_hit
+            && reply.action.is_none()
+            && !reply.text.contains(['?', '？'])
+        {
+            let message = if self.dialogue.in_english() {
+                "The target was not verified. No click was sent."
+            } else {
+                "未能确认目标位置，已停手，本次点击未执行。"
+            };
+            self.stop(message, out);
+            return Ok(None);
+        }
         if self.recheck_lookup_point(frame, &reply)? {
             return Ok(None);
         }
