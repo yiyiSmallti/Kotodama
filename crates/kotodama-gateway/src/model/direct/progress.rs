@@ -55,6 +55,9 @@ pub(super) struct Progress {
     // Some review aliases share the generic "click" milestone. The
     // aggregate alone does not establish a history of ordinary clicks.
     pub(super) guarded_click: bool,
+    // A prior approval still protects the whole history. A read-only focus
+    // check compares only the most recent click with the next proposal.
+    pub(super) last_click_guarded: bool,
     // Set only from the receipt of a locally bound first step. This is
     // not a click milestone or permission to launch again.
     confirmed_open: bool,
@@ -170,7 +173,7 @@ impl Dialogue {
         let p = &self.progress;
         modifiers.is_empty()
             && !p.unchanged
-            && !p.guarded_click
+            && !p.last_click_guarded
             && p.transitions.last().is_some_and(|last| {
                 last.click.same_target(&Click {
                     at: *at,
@@ -208,6 +211,7 @@ impl Dialogue {
     /// click, for example when it is inside a protected region.
     pub fn reviewed_click(&mut self) {
         self.progress.guarded_click = true;
+        self.progress.last_click_guarded = true;
     }
 
     /// After validation, before emitting any part of an actionable reply.
@@ -248,8 +252,9 @@ impl Dialogue {
             _ => kind,
         };
         if matches!(action, Action::Click { .. }) {
-            self.progress.guarded_click |= crate::safety::review_intent(intent)
+            self.progress.last_click_guarded = crate::safety::review_intent(intent)
                 || !matches!(&click, Some(c) if c.button == MouseButton::Left && c.count == 1 && c.modifiers.is_empty());
+            self.progress.guarded_click |= self.progress.last_click_guarded;
         }
         self.progress.pending = Some(Pending { kind, label, click });
         Ok(())

@@ -427,14 +427,21 @@ impl Dialogue {
 
     // A previous typing step can disable conversation memory. Never
     // restore it. Only bind the retry to a literal in a standalone goal.
-    pub(super) fn literal_to_recheck(&self, text: &str) -> Option<std::ops::Range<usize>> {
+    pub(super) fn literal_to_recheck(
+        &self,
+        text: &str,
+        acknowledged_click: bool,
+    ) -> Option<std::ops::Range<usize>> {
         if self.private_request
             || self.guidance
             || !self.instructions.trim().is_empty()
             || !self.corrections.is_empty()
             || !self.earlier.is_empty()
             || self.previous.is_some()
-            || self.progress.guarded_click
+            // An earlier approval can precede a new ordinary field click.
+            // Only a confirmed, unguarded latest click can start that retry.
+            || (self.progress.guarded_click
+                && (!acknowledged_click || self.progress.last_click_guarded))
             || self.tally().1 != 0
             || crate::safety::review_goal(&self.goal.to_ascii_lowercase())
             || text.trim().is_empty()
@@ -867,6 +874,17 @@ impl Reply {
         Self {
             intent: Some("type_query".into()),
             action: Some(Action::TypeText { text: name }),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn submit_lookup() -> Self {
+        Self {
+            intent: Some("submit_form".into()),
+            action: Some(Action::Key {
+                combo: "Return".into(),
+                repeat: 1,
+            }),
             ..Self::default()
         }
     }
