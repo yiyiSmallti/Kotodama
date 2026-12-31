@@ -1061,7 +1061,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 .after_frame_seq
                 .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)));
         self.tools.receipt(&result, acknowledged);
-        if id.starts_with("direct-doc-") {
+        if id.starts_with("direct-doc-") && self.tools.document != tools::Document::Off {
             if !acknowledged {
                 self.stop(
                     "未能核实文稿、焦点或编辑结果。已停手，请检查当前文稿，避免重复写入。",
@@ -1070,18 +1070,20 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 return Ok(());
             }
             let saved = id.starts_with("direct-doc-save-");
-            self.tools.document = if saved {
-                tools::Document::Saved
-            } else {
-                tools::Document::Edited
-            };
+            if saved || !self.tools.save_requested {
+                // Both edit and save receipts require a successful local
+                // readback. A screenshot taken after replacement cannot prove
+                // the original wording. Report the acknowledged change once.
+                self.dialogue.action_result(Some(result.status));
+                let message = self
+                    .tools
+                    .verified_document_result(saved, self.dialogue.in_english());
+                self.local_reply(&message, out);
+                return Ok(());
+            }
+            self.tools.document = tools::Document::Edited;
             out.push(ModelOutput::Text {
-                text: if saved {
-                    "已核对编辑结果和保存状态"
-                } else {
-                    "已读回并核对文稿"
-                }
-                .into(),
+                text: "已读回并核对文稿".into(),
                 is_final: false,
             });
         }

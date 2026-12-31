@@ -3880,22 +3880,12 @@ fn document_edits_are_bounded_by_matching_receipts_and_frames() {
     s.result(outcome(&action_id, ActionStatus::Done, Some(5)), &mut out)
         .unwrap();
     s.frame(frame(5));
-    let Request::Vision { tools, user, .. } = s.request().unwrap() else {
-        panic!()
-    };
-    assert_eq!(tools, ["finish_task"]);
-    assert_eq!(
-        serde_json::from_str::<Value>(&user).unwrap()["document"]["editor_confirmed_saved"],
-        true
-    );
-    s.complete(
-        r#"{"tool":{"name":"finish_task","arguments":{"text":"Saved."}}}"#.into(),
-        &mut out,
-    )
-    .unwrap();
-    assert!(out
-        .iter()
-        .any(|m| matches!(m,ModelOutput::Text{text,is_final:true} if text=="Saved.")));
+    assert!(s.request().is_none());
+    assert!(out.iter().any(|m|matches!(m,ModelOutput::Text{text,is_final:true} if text.contains("draft")&&text.contains("review")&&text.contains("saved"))));
+    s.control(input("Read the label."), &mut out).unwrap();
+    s.frame(frame(6));
+    let (_, task, _) = prompt(&mut s);
+    assert!(!task.to_string().contains("draft"));
 }
 #[test]
 fn document_scope_excludes_unbound_keys_unconfirmed_edits_and_implicit_saves() {
@@ -3936,10 +3926,10 @@ fn document_scope_excludes_unbound_keys_unconfirmed_edits_and_implicit_saves() {
     s.result(outcome(&action_id, ActionStatus::Done, Some(3)), &mut out)
         .unwrap();
     s.frame(frame(3));
-    let Request::Vision { tools, .. } = s.request().unwrap() else {
-        panic!()
-    };
-    assert!(!tools.contains(&"save_document"));
+    assert!(s.request().is_none());
+    assert!(out.iter().any(
+        |m| matches!(m,ModelOutput::Text{text,is_final:true} if text.contains("未发出保存指令"))
+    ));
 }
 #[test]
 fn explicit_document_name_is_local_and_mismatch_cannot_fall_back_to_typing() {

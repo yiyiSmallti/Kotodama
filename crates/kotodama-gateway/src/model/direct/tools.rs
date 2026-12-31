@@ -26,6 +26,9 @@ pub(super) struct Tools {
     inspected: bool,
     pub(super) document: Document,
     pub(super) save_requested: bool,
+    // Brief display-only receipt. Never put before/after literals into
+    // model history, planning, voice output, or a later request.
+    change_label: Option<String>,
     focus: Option<kotodama_proto::collaboration::FocusRole>,
     workspace: Vec<&'static str>,
     pub(super) harness: harness::Harness,
@@ -45,7 +48,6 @@ pub(super) enum Document {
     Off,
     Ready,
     Edited,
-    Saved,
 }
 
 // Classify only explicit editing requests. The client independently
@@ -250,11 +252,52 @@ fn save_requested(goal: &str) -> bool {
         })
 }
 impl Tools {
+    fn label_change(&mut self, action: &Action, english: bool) {
+        use kotodama_proto::DocumentOp::*;
+        self.change_label = None;
+        let Action::EditDocument {
+            operation,
+            anchor,
+            text,
+        } = action
+        else {
+            return;
+        };
+        let brief = |s: &str| {
+            s.chars().count() <= 100
+                && !s.contains(char::is_control)
+                && !super::context::private(s)
+                && !crate::safety::review_goal(&s.to_ascii_lowercase())
+        };
+        if !brief(text) || !brief(anchor) {
+            return;
+        }
+        self.change_label = Some(match (operation, english) {
+            (Replace, true) => format!("Changed “{anchor}” to “{text}”. "),
+            (AppendLine, true) => format!("Appended “{text}”. "),
+            (PrependLine, true) => format!("Inserted “{text}” at the start. "),
+            (Replace, false) => format!("已将“{anchor}”改为“{text}”。"),
+            (AppendLine, false) => format!("已在文末追加“{text}”。"),
+            (PrependLine, false) => format!("已在文首插入“{text}”。"),
+        });
+    }
+    pub(super) fn verified_document_result(&mut self, saved: bool, english: bool) -> String {
+        let mut result = self.change_label.take().unwrap_or_default();
+        result.push_str(match (saved, english) {
+            (true, true) => "Verified the edited text and the editor’s saved state.",
+            (false, true) => "Verified the edited text. No save command was sent.",
+            (true, false) => "已读回全文并核对保存状态。",
+            (false, false) => "已读回全文，未发出保存指令。",
+        });
+        result
+    }
+
     pub(super) fn reset(&mut self) {
         self.focus = None;
         self.inspected = false;
         self.document = Document::Off;
         self.save_requested = false;
+        self.change_label = None;
         self.refreshed_listing = false;
         self.repair_read = None;
         self.harness = Default::default();
@@ -574,7 +617,7 @@ fn workspace_answer(answer: &str) -> Option<String> {
 
 impl Session {
     // A model can end the task early even after a successful edit.
-    // Require the agreed save and its readback before asking for a report.
+    // Require the agreed save and its readback before reporting success.
     pub(super) fn document_save_pending(&self) -> bool {
         self.tools.document == Document::Edited && self.tools.save_requested
     }
@@ -790,8 +833,8 @@ impl Session {
             }
         }
         if self.tools.document != Document::Off {
-            task["document"] = json!({"bound_to_foreground":true,"edit_readback_verified":self.tools.document!=Document::Ready,"save_requested":self.tools.save_requested,"editor_confirmed_saved":self.tools.document==Document::Saved});
-            dialogue::add_hint(system, "\nThe current input scope is restricted to the listed functions. Use the native document function for edits. Check the document receipt and current image. Only a confirmed save proves the save step. Use finish_task for the final answer or a blocker.");
+            task["document"] = json!({"bound_to_foreground":true,"edit_readback_verified":false,"save_requested":self.tools.save_requested});
+            dialogue::add_hint(system, "\nInput is restricted to the listed functions. The local client verifies document changes and handles an explicitly requested save. A text answer performs no edit. Use finish_task only to report a blocker or ask for clarification.");
         }
         if let Some(role) = self.tools.focus.take() {
             task["focus_role_before_frame"] = json!(role);
@@ -934,6 +977,7 @@ impl Session {
                     anchor: anchor.into(),
                     text: text.into(),
                 };
+                self.tools.label_change(&action, self.dialogue.in_english());
                 self.emit_reply(frame, Reply::document(action), false, out)?;
                 return Ok(None);
             }
@@ -1184,6 +1228,34 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn document_receipt_displays_only_the_current_short_public_change_once() {
+        let change = |before: &str, after: &str| Action::EditDocument {
+            operation: kotodama_proto::DocumentOp::Replace,
+            anchor: before.into(),
+            text: after.into(),
+        };
+        let mut tools = Tools::default();
+        for unsafe_change in [
+            change("access token", "redacted"),
+            change("old", "api key"),
+            change("old", "two\nlines"),
+            change("old", &"文".repeat(101)),
+        ] {
+            tools.label_change(&change("first", "second"), true);
+            tools.label_change(&unsafe_change, true);
+            assert_eq!(
+                tools.verified_document_result(true, true),
+                "Verified the edited text and the editor’s saved state."
+            );
+        }
+        tools.label_change(&change("old", "new"), false);
+        assert!(tools.verified_document_result(false, false).contains("new"));
+        assert!(!tools.verified_document_result(false, false).contains("new"));
+        tools.label_change(&change("old", "new"), false);
+        tools.reset();
+        assert!(!tools.verified_document_result(false, false).contains("new"));
+    }
     #[test]
     fn do_not_infer_mutation_from_review_or_save_from_negations() {
         for t in [
