@@ -528,6 +528,7 @@ impl Session {
             // vision, but still allow transcription of an interruption.
             Phase::NeedFrame(_)
                 if self.document_save_pending()
+                    || self.document_inspection_pending()
                     || self.opening.as_ref().is_some_and(|c| !c.optional)
                     || self.search == apps::search::Search::Browser =>
             {

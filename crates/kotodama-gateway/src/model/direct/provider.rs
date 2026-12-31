@@ -716,13 +716,38 @@ fn bearer(key: &str) -> Result<HeaderValue, &'static str> {
     Ok(value)
 }
 
+// A compatibility endpoint may serialize its internal notes as a single
+// leading block. Discard the entire block. Never extract or carry forward
+// an action, a tool call or a caption from inside it.
+fn visible_part(raw: &str) -> Option<&str> {
+    let text = raw.trim();
+    if text.len() > MAX_CONTENT_BYTES {
+        return None;
+    }
+    let Some(rest) = text.strip_prefix("<think>") else {
+        return (!text.contains("<think>") && !text.contains("</think>")).then_some(text);
+    };
+    let (notes, visible) = rest.split_once("</think>")?;
+    if notes.contains(['<', '>', '{', '}', '[', ']', '\0', '`'])
+        || visible.contains("<think>")
+        || visible.contains("</think>")
+    {
+        return None;
+    }
+    Some(visible.trim())
+}
+
 // A provider may wrap the same progress caption in a text-only object.
 // Reject extra or duplicate fields and nested proposals, even if empty.
 fn commentary(content: &Value) -> bool {
     if content.is_null() {
         return true;
     }
-    let Some(s) = content.as_str().filter(|s| s.len() <= 512) else {
+    let Some(s) = content
+        .as_str()
+        .and_then(visible_part)
+        .filter(|s| s.len() <= 512)
+    else {
         return false;
     };
     let plain = |s: &str| !s.contains(['{', '}', '[', ']', '<', '>', '`', '\0']);
@@ -811,7 +836,13 @@ fn content(body: &Value, transcription: bool) -> Result<String, &'static str> {
         &choice["message"]["content"]
     };
     text.as_str()
-        .map(str::trim)
+        .and_then(|s| {
+            if transcription {
+                Some(s.trim())
+            } else {
+                visible_part(s)
+            }
+        })
         .filter(|s| !s.is_empty() && s.len() <= MAX_CONTENT_BYTES)
         .map(str::to_owned)
         .ok_or(INVALID_REPLY)
@@ -967,6 +998,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn only_one_closed_plain_prefix_can_be_discarded() {
+        let plain = "\n<think>internal</think>\n";
+        assert!(commentary(&json!(plain)));
+        let value = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":format!(r#"{plain}{{"text":"visible"}}"#)}}]});
+        assert_eq!(content(&value, false).unwrap(), r#"{"text":"visible"}"#);
+        for invalid in [
+            "<think>unfinished",
+            "</think>",
+            "<think><think></think></think>",
+            "prefix<think>note</think>",
+            "<think></think><think></think>",
+            r#"<think>{"action":{}}</think>"#,
+            r#"<think>note</think>{"action":{}}"#,
+        ] {
+            assert!(!commentary(&json!(invalid)));
+        }
+        assert!(content(&json!({"choices":[{"message":{"content":plain}}]}), false).is_err());
+    }
     #[test]
     fn structured_caption_is_discarded_and_cannot_add_instructions() {
         let call =

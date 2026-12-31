@@ -697,7 +697,9 @@ impl Session {
         )
     }
 
-    pub(super) fn bind_document_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
+    // A new frame can arrive between local dispatch and request(). Both
+    // paths must agree which one owns the next observation.
+    pub(super) fn document_inspection_pending(&self) -> bool {
         if self.tools.inspected
             || !self.tools.supports_document
             || !self.tools.inspect_focus
@@ -721,6 +723,14 @@ impl Session {
             || self.steps > 0 && !self.dialogue.after_local_open()
             || !self.dialogue.platform.eq_ignore_ascii_case("macos")
         {
+            return false;
+        }
+        let goal = self.dialogue.latest_request();
+        editing(goal) && !crate::safety::review_goal(&goal.to_ascii_lowercase())
+    }
+
+    pub(super) fn bind_document_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
+        if !self.document_inspection_pending() {
             return Ok(());
         }
         self.take_latest();
@@ -732,9 +742,6 @@ impl Session {
         }
         self.tools.inspected = true;
         let goal = self.dialogue.latest_request();
-        if !editing(goal) || crate::safety::review_goal(&goal.to_ascii_lowercase()) {
-            return Ok(());
-        }
         self.tools.save_requested = save_requested(goal);
         let mut args = json!({});
         // A filename explicitly supplied by the user is a constraint,

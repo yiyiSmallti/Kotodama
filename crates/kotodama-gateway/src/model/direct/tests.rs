@@ -3869,6 +3869,49 @@ fn localized_tool_intents_can_only_map_to_mandatory_review() {
     }
 }
 
+#[test]
+fn a_frame_arriving_between_local_dispatch_and_vision_cannot_skip_document_binding() {
+    for early in [true, false] {
+        let mut s = mac_with_apps();
+        s.tools
+            .workspace(vec!["inspect_focus".into(), "inspect_document".into()]);
+        let mut out = vec![];
+        s.typed(
+            "Open Sample Editor and append a line to the document.",
+            None,
+            &mut out,
+        )
+        .unwrap();
+        s.frame(frame(1));
+        s.launch_if_ready(&mut out).unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        if early {
+            s.frame(frame(2));
+        }
+        s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+            .unwrap();
+        if !early {
+            s.bind_document_if_ready(&mut out).unwrap();
+            s.frame(frame(2));
+        }
+        assert!(s.request().is_none());
+        s.bind_document_if_ready(&mut out).unwrap();
+        let Some(ModelOutput::WorkspaceCall { name, req_id, .. }) = out.pop() else {
+            panic!()
+        };
+        assert_eq!(name, "inspect_document");
+        assert!(s.request().is_none());
+        s.tool_result(req_id, json!({"ready":true}), &mut out);
+        s.frame(frame(3));
+        let Some(Request::Vision { tools, .. }) = s.request() else {
+            panic!()
+        };
+        assert_eq!(tools, ["edit_document", "finish_task"]);
+    }
+}
+
 fn document_session(goal: &str) -> (Session, Vec<ModelOutput>) {
     let mut s = session();
     s.dialogue.instructions.clear();
