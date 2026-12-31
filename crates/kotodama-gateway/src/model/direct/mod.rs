@@ -1447,6 +1447,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
         let Phase::Thinking(frame) = self.phase else {
             return Ok(None);
         };
+        let repeated_field = self.tools.repeated_field();
         self.tools.harness.repair = None;
         let normalized = match self.tool_reply(text, frame, out) {
             Ok(response) => response,
@@ -1505,6 +1506,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
             }
         }
         // Enforce the same rule for JSON desktop proposals as for functions.
+        if repeated_field && matches!(reply.action, Some(kotodama_proto::Action::Click { .. })) {
+            return Err(dialogue::BAD_REPLY);
+        }
         if self.tools.typing_blocked()
             && matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }))
         {

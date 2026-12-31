@@ -4126,6 +4126,19 @@ fn a_repeated_click_after_a_change_checks_focus_before_another_input() {
         let (_, task, seq) = prompt(&mut s);
         assert_eq!(seq, 3);
         assert_eq!(task["focus_role_before_frame"], "search_field");
+        assert!(!s.tools.offered.contains(&"click") && s.tools.offered.contains(&"type_text"));
+        if x == 222 {
+            out.clear();
+            assert!(s
+                .complete(
+                    r#"{"intent":"navigate","action":{"type":"click","at":{"x":280,"y":175}}}"#
+                        .into(),
+                    &mut out
+                )
+                .is_err());
+            assert!(out.is_empty());
+            continue;
+        }
         assert_eq!(task["execution"]["inputs_acknowledged"], 1);
         assert_eq!(task["discarded_proposal"]["input_sent"], false);
         assert!(!s.tools.offered.contains(&"inspect_focus"));

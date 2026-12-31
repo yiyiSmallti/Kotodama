@@ -254,6 +254,23 @@ fn save_requested(goal: &str) -> bool {
             })
         })
 }
+// A provider can quote several lines for a unique replacement. Only
+// summarize a single changed line when all surrounding lines and line
+// boundaries match. Never include that surrounding context in the label.
+fn replacement_lines<'a>(before: &'a str, after: &'a str) -> Option<(&'a str, &'a str)> {
+    let mut old = before.split('\n');
+    let mut new = after.split('\n');
+    let mut changed = None;
+    loop {
+        match (old.next(), new.next()) {
+            (Some(a), Some(b)) if a == b => (),
+            (Some(a), Some(b)) if changed.is_none() => changed = Some((a, b)),
+            (None, None) => return changed,
+            _ => return None,
+        }
+    }
+}
+
 impl Tools {
     fn label_change(&mut self, action: &Action, english: bool) {
         use kotodama_proto::DocumentOp::*;
@@ -276,7 +293,20 @@ impl Tools {
         // may also include that separator in the payload or the context
         // used for a line insertion. Match the client's verified content.
         let (anchor, text) = match operation {
-            Replace => (anchor.as_str(), text.as_str()),
+            Replace => {
+                // Check sensitive material in the full proposal as well as
+                // the isolated line. A neighboring line can label a secret.
+                if [anchor, text].iter().any(|s| {
+                    super::context::private(s)
+                        || crate::safety::review_goal(&s.to_ascii_lowercase())
+                }) {
+                    return;
+                }
+                let Some(lines) = replacement_lines(anchor, text) else {
+                    return;
+                };
+                lines
+            }
             AppendLine | PrependLine => (anchor.trim_matches('\n'), text.trim_matches('\n')),
         };
         if !brief(text) || !brief(anchor) || text.is_empty() || anchor.is_empty() {
@@ -420,6 +450,11 @@ impl Tools {
         self.desktop
             .back()
             .is_some_and(|step| step["service_lookup"] == true && step["acknowledged"] == true)
+    }
+
+    pub(super) fn repeated_field(&self) -> bool {
+        self.harness.repair == Some("repeated_click_after_visible_change")
+            && self.focus.is_some_and(editable_focus)
     }
 
     pub(super) fn typing_blocked(&self) -> bool {
@@ -918,6 +953,12 @@ impl Session {
         // Offer observation and navigation before permitting literal text.
         if self.tools.typing_blocked() {
             tools.retain(|n| *n != "type_text");
+        }
+        // A second focus request was already replaced by a positive
+        // read-only check. Exclude another click for this decision even
+        // if the model picks a different pixel within the same field.
+        if self.tools.repeated_field() {
+            tools.retain(|name| *name != "click");
         }
         if self.tools.repair_click {
             // Retain the existing non-acting exit so providers can still
@@ -1555,6 +1596,10 @@ mod tests {
             change("access token", "redacted"),
             change("old", "api key"),
             change("old", "two\nlines"),
+            change("first\nsecond", "third\nfourth"),
+            change("token\nold", "token\nnew"),
+            change("title\nold", "title\nnew\n"),
+            change("old\nprivate", "new\nprivate"),
             change("old", &"文".repeat(101)),
         ] {
             tools.label_change(&change("first", "second"), true);
@@ -1564,6 +1609,13 @@ mod tests {
                 "Verified the edited text and the editor’s saved state."
             );
         }
+        tools.label_change(
+            &change("heading\nold\nfooter", "heading\nnew\nfooter"),
+            true,
+        );
+        let receipt = tools.verified_document_result(true, true);
+        assert!(receipt.contains("old") && receipt.contains("new"));
+        assert!(!receipt.contains("heading") && !receipt.contains("footer"));
         tools.label_change(&change("old", "new"), false);
         assert!(tools.verified_document_result(false, false).contains("new"));
         assert!(!tools.verified_document_result(false, false).contains("new"));
