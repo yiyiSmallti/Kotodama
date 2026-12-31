@@ -1062,6 +1062,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 .after_frame_seq
                 .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)));
         self.tools.receipt(&result, acknowledged);
+        if acknowledged && matches!(kind, "click" | "key") {
+            self.tools.browser = false;
+        }
         if id.starts_with("direct-doc-") && self.tools.document != tools::Document::Off {
             let saved = id.starts_with("direct-doc-save-");
             if !acknowledged {
@@ -1453,6 +1456,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 return Err(dialogue::BAD_REPLY);
             }
         }
+        // Enforce the same rule for JSON desktop proposals as for functions.
+        if self.tools.browser
+            && matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }))
+        {
+            return self.reject_proposal(dialogue::BAD_REPLY);
+        }
         if (self.opening.is_some()
             || self.tools.document != tools::Document::Off
             || self.tools.harness.files_only
@@ -1690,7 +1699,6 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.tools.record(&action, &intent);
             if !matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
                 self.opening = None;
-                self.tools.browser = false;
             }
             self.steps += 1;
             self.next_id += 1;

@@ -3073,6 +3073,7 @@ fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
         panic!()
     };
     assert!(!text_only && tools.contains(&"focus_address_bar") && !tools.contains(&"open_browser"));
+    assert!(!tools.contains(&"type_text"));
     assert_eq!(
         serde_json::from_str::<Value>(&user).unwrap()["browser_launch"],
         "foreground_confirmed"
@@ -3097,6 +3098,56 @@ fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
         panic!()
     };
     assert!(!tools.contains(&"focus_address_bar"));
+    assert!(tools.contains(&"type_text"));
+}
+
+#[test]
+fn browser_activation_alone_never_authorizes_typing_on_a_restored_page() {
+    for proposal in [
+        call("type_text", json!({"text":"north","intent":"type_name"})),
+        r#"{"action":{"type":"type_text","text":"north"},"intent":"type_name"}"#.into(),
+        call("wait", json!({"duration_ms":50})),
+        call("focus_address_bar", json!({})),
+        call("inspect_focus", json!({})),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.tools.workspace(vec!["inspect_focus".into()]);
+        s.typed("浏览网页查找 north", None, &mut out).unwrap();
+        s.tools.browser = true;
+        s.frame(frame(1));
+        prompt(&mut s);
+        assert!(!s.tools.offered.contains(&"type_text"));
+        out.clear();
+        let _ = s.complete(proposal, &mut out);
+        assert!(!out.iter().any(|v| matches!(
+            v,
+            ModelOutput::Action {
+                action: Action::TypeText { .. },
+                ..
+            }
+        )));
+        if let Some(last) = out.pop() {
+            match last {
+                ModelOutput::Action {
+                    action_id, action, ..
+                } => {
+                    let status = if matches!(action, Action::Wait { .. }) {
+                        ActionStatus::Done
+                    } else {
+                        ActionStatus::Stale
+                    };
+                    s.result(outcome(&action_id, status, Some(2)), &mut out)
+                        .unwrap();
+                }
+                ModelOutput::WorkspaceCall { req_id, .. } => {
+                    s.tool_result(req_id, json!({"role":"web_area"}), &mut out)
+                }
+                _ => {}
+            }
+        }
+        assert!(s.tools.browser);
+    }
 }
 
 #[test]

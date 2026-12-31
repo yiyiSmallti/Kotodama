@@ -836,6 +836,11 @@ impl Session {
         {
             tools.push("finish_task");
         }
+        // A browser launch proves the application, not the insertion point.
+        // Offer observation and navigation before permitting literal text.
+        if self.tools.browser {
+            tools.retain(|n| *n != "type_text");
+        }
         if let Some(name) = self.tools.repair_read {
             tools.retain(|n| *n == name);
         }
@@ -1080,7 +1085,6 @@ impl Session {
                 return Ok(None);
             }
             "focus_address_bar" if self.tools.browser => {
-                self.tools.browser = false;
                 self.emit_reply(frame, Reply::focus_location(), true, out)?;
                 return Ok(None);
             }
@@ -1133,7 +1137,6 @@ impl Session {
         self.steps += 1;
         self.next_id += 1;
         self.opening = None;
-        self.tools.browser = false;
         self.reset_continuation();
         let req_id = format!("direct-workspace-{}", self.next_id);
         // Keep the path and search criteria with the receipt, without
@@ -1260,8 +1263,22 @@ impl Session {
             return;
         }
         if name == "inspect_focus" {
-            self.tools.focus =
-                Some(serde_json::from_value(result["role"].clone()).unwrap_or_default());
+            use kotodama_proto::collaboration::FocusRole;
+            let role = if result.get("error").is_none() {
+                serde_json::from_value(result["role"].clone()).unwrap_or_default()
+            } else {
+                FocusRole::Unknown
+            };
+            if matches!(
+                role,
+                FocusRole::TextField
+                    | FocusRole::TextArea
+                    | FocusRole::SearchField
+                    | FocusRole::ComboBox
+            ) {
+                self.tools.browser = false;
+            }
+            self.tools.focus = Some(role);
             self.fresh_only();
             self.need_frame();
             return;
