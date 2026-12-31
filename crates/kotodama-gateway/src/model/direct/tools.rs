@@ -270,7 +270,14 @@ impl Tools {
                 && !super::context::private(s)
                 && !crate::safety::review_goal(&s.to_ascii_lowercase())
         };
-        if !brief(text) || !brief(anchor) {
+        // The native editor supplies its own line separator. A provider
+        // may also include that separator in the payload or the context
+        // used for a line insertion. Match the client's verified content.
+        let (anchor, text) = match operation {
+            Replace => (anchor.as_str(), text.as_str()),
+            AppendLine | PrependLine => (anchor.trim_matches('\n'), text.trim_matches('\n')),
+        };
+        if !brief(text) || !brief(anchor) || text.is_empty() || anchor.is_empty() {
             return;
         }
         self.change_label = Some(match (operation, english) {
@@ -952,8 +959,13 @@ impl Session {
                         return Err(dialogue::BAD_REPLY);
                     }
                     let mut metadata = json!({"remaining":planned.remaining});
+                    // A filtered checklist (e.g. a private future step) must
+                    // not invalidate an otherwise independent proposal. As
+                    // with native calls, never keep unsafe plan text. The
+                    // envelope still requires an array of strings, and all
+                    // action fields and review labels are validated below.
                     let items = harness::Harness::checklist(&mut metadata, &self.dialogue)
-                        .ok_or(dialogue::BAD_REPLY)?;
+                        .unwrap_or_default();
                     let body=json!({"text":planned.text,"intent":planned.intent,"action":planned.action}).to_string();
                     let action = inline_action(&body, &self.tools.offered).unwrap_or(body);
                     Self::check_navigation_fields(&action)?;
@@ -1111,6 +1123,39 @@ impl Session {
         Ok(Some(Cow::Owned(
             json!({"action":action,"intent":intent}).to_string(),
         )))
+    }
+
+    // A second identical unmodified click is ambiguous. Read only the
+    // control role. The next decision needs a new image, with no pending
+    // click and no second inspection offered for that observation.
+    pub(super) fn check_repeated_focus(
+        &mut self,
+        reply: &Reply,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<bool> {
+        if !self.tools.offered.contains(&"inspect_focus")
+            || !self.tools.offered.contains(&"click")
+            || !reply.annotations.is_empty()
+            || !reply
+                .action
+                .as_ref()
+                .is_some_and(|a| self.dialogue.repeated_after_change(a))
+            || reply
+                .intent
+                .as_deref()
+                .is_some_and(crate::safety::review_intent)
+            || crate::safety::review_goal(&reply.text.to_ascii_lowercase())
+            || self
+                .tools
+                .desktop
+                .back()
+                .is_none_or(|step| step["action"] != "click" || step["acknowledged"] != true)
+        {
+            return Ok(false);
+        }
+        self.dispatch_local("inspect_focus".into(), json!({}), out)?;
+        self.tools.harness.repair = Some("repeated_click_after_visible_change");
+        Ok(true)
     }
 
     fn dispatch_local(
@@ -1349,6 +1394,29 @@ mod tests {
         tools.reset();
         assert!(!tools.verified_document_result(false, false).contains("new"));
     }
+    #[test]
+    fn insertion_receipts_match_native_line_boundaries_without_disclosing_private_text() {
+        use kotodama_proto::DocumentOp::{AppendLine, PrependLine};
+        for operation in [AppendLine, PrependLine] {
+            let mut tools = Tools::default();
+            for (text, shown) in [
+                ("\npublic line\n", true),
+                ("private token\n", false),
+                ("two\nlines", false),
+            ] {
+                let change = Action::EditDocument {
+                    operation,
+                    anchor: "\nHeading\n".into(),
+                    text: text.into(),
+                };
+                tools.label_change(&change, true);
+                let summary = tools.verified_document_result(true, true);
+                assert_eq!(summary.contains("public line"), shown);
+                assert!(!summary.contains(['\n']) && !summary.contains("token"));
+            }
+        }
+    }
+
     #[test]
     fn do_not_infer_mutation_from_review_or_save_from_negations() {
         for t in [

@@ -3,7 +3,7 @@
 use std::{
     fmt,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU16, Ordering},
         Arc, Weak,
     },
     time::Duration,
@@ -294,9 +294,13 @@ impl Request {
                     .map(|n| super::tools::definition(n))
                     .collect(),
             );
-            body["tool_choice"] = "auto".into();
+            // Require a structured decision only when a non-acting exit
+            // is offered too. Never force the model to take an action.
             if serial && self.functions().contains(&"finish_task") {
+                body["tool_choice"] = "required".into();
                 body["parallel_tool_calls"] = false.into();
+            } else {
+                body["tool_choice"] = "auto".into();
             }
         } else if no_tools {
             body["tool_choice"] = "none".into();
@@ -319,7 +323,7 @@ pub(super) struct Provider {
     base: String,
     model: String,
     agent: Agent,
-    unsupported: AtomicU8,
+    unsupported: AtomicU16,
 }
 
 impl Provider {
@@ -343,7 +347,7 @@ impl Provider {
             base,
             model: config.model.clone(),
             agent,
-            unsupported: AtomicU8::new(0),
+            unsupported: AtomicU16::new(0),
         })
     }
 
@@ -432,10 +436,11 @@ impl Provider {
         // A desktop decision needs a JSON object regardless of the model name.
         // Negotiate inline on the real request, independently of SSE and effort.
         // Only a successful fallback teaches this connection to omit the option.
-        const JSON_OBJECT: u8 = 16;
-        const STREAM: u8 = 32;
-        const NO_TOOLS: u8 = 64;
-        const FUNCTIONS: u8 = 128;
+        const JSON_OBJECT: u16 = 16;
+        const STREAM: u16 = 32;
+        const NO_TOOLS: u16 = 64;
+        const FUNCTIONS: u16 = 128;
+        const SERIAL_TOOLS: u16 = 256;
         let unsupported = self.unsupported.load(Ordering::Relaxed);
         let mut effort = effort.filter(|_| unsupported & bit == 0);
         let vision = matches!(request, Request::Vision { .. });
@@ -452,7 +457,8 @@ impl Provider {
             && is_flash(&self.model)
             && unsupported & STREAM == 0
             && usage.wants_stream();
-        let mut serial = request.functions().contains(&"finish_task");
+        let mut serial =
+            unsupported & SERIAL_TOOLS == 0 && request.functions().contains(&"finish_task");
         let mut rejected = 0;
         let text = loop {
             let (path, content_type, body) = if serial {
@@ -483,8 +489,11 @@ impl Provider {
                 200..=299 => (),
                 400 | 422 => {
                     let before = rejected;
-                    if functions && serial && rejects_parameter(&json,"parallel_tool_calls"){
+                    if functions && serial
+                        && (rejects_parameter(&json,"parallel_tool_calls")
+                            || rejects_parameter(&json,"tool_choice")) {
                         serial=false;
+                        rejected |= SERIAL_TOOLS;
                         continue;
                     }
                     // Keep usage reporting on the fallback request too. Don't
@@ -973,6 +982,34 @@ mod tests {
         assert_eq!(attempts, 3);
     }
     #[test]
+    fn structured_decisions_can_fall_back_without_losing_the_tool_list() {
+        for field in ["tool_choice", "parallel_tool_calls"] {
+            let provider = Provider::new(&config("https://example.test/v1")).unwrap();
+            let live = Arc::new(());
+            let mut attempts = 0;
+            for _ in 0..2 {
+                let mut request = vision(ModelSpeed::Balanced);
+                if let Request::Vision { tools, .. } = &mut request {
+                    *tools = vec!["edit_document", "finish_task"];
+                }
+                provider.perform(request, &Arc::downgrade(&live), &mut vec![], |_,_,bytes| {
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    attempts += 1;
+                    assert_eq!(body["tools"][1]["function"]["name"], "finish_task");
+                    if attempts == 1 {
+                        assert_eq!(body["tool_choice"], "required");
+                        return Ok((422, json!({"error":{"param":field,"code":"unsupported_parameter"}})));
+                    }
+                    assert_eq!(body["tool_choice"], "auto");
+                    assert!(body.get("parallel_tool_calls").is_none());
+                    Ok((200, json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{}"}}]})))
+                }).unwrap();
+            }
+            assert_eq!(attempts, 3);
+        }
+    }
+
+    #[test]
     fn serial_desktop_calls_negotiate_only_explicit_rejections() {
         let mut req = vision(ModelSpeed::Balanced);
         if let Request::Vision { tools, .. } = &mut req {
@@ -986,6 +1023,8 @@ mod tests {
             )
             .unwrap()
         };
+        assert_eq!(encode(true)["tool_choice"], "required");
+        assert_eq!(encode(false)["tool_choice"], "auto");
         assert_eq!(encode(true)["parallel_tool_calls"], false);
         assert!(encode(false).get("parallel_tool_calls").is_none());
         assert!(rejects_parameter(

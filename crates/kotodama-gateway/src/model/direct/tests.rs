@@ -3063,42 +3063,55 @@ fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
     s.frame(frame(10));
     assert!(s.request().is_none());
     s.frame(frame(11));
-    let Some(Request::Vision {
-        tools,
-        text_only,
-        user,
-        ..
-    }) = s.request()
-    else {
-        panic!()
-    };
-    assert!(!text_only && tools.contains(&"focus_address_bar") && !tools.contains(&"open_browser"));
-    assert!(!tools.contains(&"type_text"));
-    assert_eq!(
-        serde_json::from_str::<Value>(&user).unwrap()["browser_launch"],
-        "foreground_confirmed"
-    );
-    s.complete(
-        call("click", json!({"x":100,"y":52,"intent":"navigate"})),
-        &mut out,
-    )
-    .unwrap();
+    assert!(s.request().is_none());
+    s.launch_if_ready(&mut out).unwrap();
     let Some(ModelOutput::Action {
         action_id,
-        action: Action::Click { .. },
+        action: Action::Key { combo, repeat: 1 },
         ..
     }) = out.pop()
     else {
         panic!()
     };
+    assert_eq!(combo, "cmd+l");
+    assert!(action_id.starts_with("direct-check-"));
+    assert!(s.request().is_none());
     s.result(outcome(&action_id, ActionStatus::Done, Some(12)), &mut out)
         .unwrap();
+    assert!(s.request().is_none());
     s.frame(frame(12));
-    let Some(Request::Vision { tools, .. }) = s.request() else {
+    let Some(Request::Vision {
+        tools,
+        user,
+        text_only,
+        ..
+    }) = s.request()
+    else {
         panic!()
     };
+    assert!(!text_only && !tools.contains(&"open_browser"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&user).unwrap()["application_lookup"],
+        "not_installed"
+    );
     assert!(!tools.contains(&"focus_address_bar"));
     assert!(tools.contains(&"type_text"));
+    let mut search = s.search;
+    assert!(!search.advance(
+        s.dialogue.latest_request(),
+        &Action::TypeText {
+            text: "目录".into()
+        },
+        "type_query"
+    ));
+    assert!(!search.advance(
+        s.dialogue.latest_request(),
+        &Action::Key {
+            combo: "enter".into(),
+            repeat: 1
+        },
+        "submit_search"
+    ));
 }
 
 #[test]
@@ -3826,6 +3839,123 @@ fn malformed_read_can_only_repair_the_original_read_without_a_screenshot() {
                 .any(|e| matches!(e,ModelOutput::WorkspaceCall{name,..} if name=="ls")),
             allowed
         );
+        assert!(!out.iter().any(|e| matches!(e, ModelOutput::Action { .. })));
+    }
+}
+
+#[test]
+fn a_filtered_plan_cannot_break_a_valid_step_or_change_its_review_label() {
+    let mut s = mac_with_apps();
+    let mut out = vec![];
+    s.typed("Check the page", None, &mut out).unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    let mut next = json!({"action":{"type":"click","at":{"x":42,"y":39}},
+        "intent":"submit_form","text":"Next","remaining":["确认结果", "private draft"]});
+    for bad in [json!([{"type":"click"}]), json!([["check"]])] {
+        let mut other = next.clone();
+        other["remaining"] = bad;
+        let raw = other.to_string();
+        let normalized = s.tool_reply(&raw, 1, &mut out).unwrap().unwrap();
+        assert!(Reply::parse(&normalized, s.size, false).is_err());
+    }
+    next["action"]["at"]["hidden"] = json!(true);
+    assert!(s.tool_reply(&next.to_string(), 1, &mut out).is_err());
+    next["action"]["at"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hidden");
+    out.clear();
+    s.complete(next.to_string(), &mut out).unwrap();
+    assert!(out
+        .iter()
+        .any(|e| matches!(e,ModelOutput::Intent{intent,..} if intent=="submit_form")));
+    assert!(!format!("{out:?}").contains("private draft"));
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+        .unwrap();
+    s.frame(frame(2));
+    let (sys, task, _) = prompt(&mut s);
+    assert!(task.get("remaining_untrusted").is_none());
+    assert!(!sys.contains("private draft"));
+}
+
+#[test]
+fn a_repeated_click_after_a_change_checks_focus_before_another_input() {
+    for (cap, x, intent, inspect) in [
+        (true, 220, "navigate", true),
+        (true, 222, "navigate", true),
+        (true, 235, "navigate", false),
+        (true, 220, "submit_form", false),
+        (false, 220, "navigate", false),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        if cap {
+            s.control(
+                ModelInput::WorkspaceTools {
+                    tools: vec!["inspect_focus".into()],
+                },
+                &mut out,
+            )
+            .unwrap();
+        }
+        s.typed("查看当前页面的内容", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.complete(
+            call("click", json!({"intent":"navigate","x":220,"y":175})),
+            &mut out,
+        )
+        .unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+            .unwrap();
+        s.frame(frame(2));
+        prompt(&mut s);
+        out.clear();
+        s.complete(
+            call("click", json!({"intent":intent,"x":x,"y":175})),
+            &mut out,
+        )
+        .unwrap();
+        let sent = out.iter().any(|e| matches!(e, ModelOutput::Action { .. }));
+        assert_ne!(sent, inspect, "{cap} {x} {intent}");
+        if !inspect {
+            assert!(!out
+                .iter()
+                .any(|e| matches!(e, ModelOutput::WorkspaceCall { .. })));
+            continue;
+        }
+        let Some(ModelOutput::WorkspaceCall {
+            name, req_id, args, ..
+        }) = out.pop()
+        else {
+            panic!()
+        };
+        assert_eq!(name, "inspect_focus");
+        assert_eq!(args, json!({}));
+        assert!(s.request().is_none());
+        s.tool_result(
+            req_id,
+            json!({"role":"search_field","value":"untrusted"}),
+            &mut out,
+        );
+        assert!(s.request().is_none());
+        s.frame(frame(3));
+        let (_, task, seq) = prompt(&mut s);
+        assert_eq!(seq, 3);
+        assert_eq!(task["focus_role_before_frame"], "search_field");
+        assert_eq!(task["execution"]["inputs_acknowledged"], 1);
+        assert_eq!(task["discarded_proposal"]["input_sent"], false);
+        assert!(!s.tools.offered.contains(&"inspect_focus"));
+        assert!(!task.to_string().contains("\"untrusted\""));
+        out.clear();
+        s.complete(ANSWER.into(), &mut out).unwrap();
         assert!(!out.iter().any(|e| matches!(e, ModelOutput::Action { .. })));
     }
 }

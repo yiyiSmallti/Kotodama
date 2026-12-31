@@ -1123,7 +1123,15 @@ Read only the current visible count. Return just {"text":"the count and its unit
             .is_some_and(|c| c.more && c.app == kotodama_proto::MacApp::DefaultBrowser)
             && self.dialogue.standalone_request()
         {
-            self.search = apps::search::Search::begin(self.dialogue.latest_request());
+            // A locally verified missing app with an authorized public
+            // lookup has no known page. Focus the location bar once. This
+            // never supplies a query or qualifies for the literal-search
+            // submission exemption in Search::advance.
+            self.search = if self.tools.missing {
+                apps::search::Search::Browser
+            } else {
+                apps::search::Search::begin(self.dialogue.latest_request())
+            };
         }
         let planned = matches!(self.route, sequence::Route::Running(_));
         self.route.receipt(id, &result);
@@ -1537,6 +1545,9 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 .retry(self.dialogue.latest_request(), reply.action.as_ref())
         {
             return Err(dialogue::BAD_REPLY);
+        }
+        if self.check_repeated_focus(&reply, out)? {
+            return Ok(None);
         }
         self.present(frame, reply, out)?;
         self.correcting_reply = false;
