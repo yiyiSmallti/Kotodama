@@ -1140,6 +1140,7 @@ impl Session {
                 && self.app_lookup
                 && self.tools.workspace.is_empty()
                 && self.search == Default::default()
+                && self.tools.repair_literal.is_none()
                 && intent.chars().count() <= 64
                 && !intent.chars().any(char::is_control)
                 && !crate::safety::review_intent(intent)
@@ -1469,6 +1470,10 @@ impl Session {
             };
             if editable_focus(role) {
                 self.tools.browser = false;
+            } else if !self.correcting_reply {
+                // A normal focus probe found no editable target. Permit
+                // refocusing on the new image, but keep typing disabled.
+                self.tools.repair_literal = None;
             }
             self.tools.focus = Some(role);
             self.fresh_only();

@@ -4373,6 +4373,82 @@ fn click_case_repair_does_not_authorize_risk_or_bad_coordinates() {
 }
 
 #[test]
+fn a_confirmed_field_keeps_the_pending_literal_and_a_non_field_allows_refocusing() {
+    for mode in ["ordinary", "reclick", "changed", "unknown", "finish"] {
+        let mut s = mac_with_apps();
+        s.tools.workspace(vec!["inspect_focus".into()]);
+        let mut out = vec![];
+        s.typed("Check north then south", None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.complete(
+            call("click", json!({"intent":"navigate","x":322,"y":185})),
+            &mut out,
+        )
+        .unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        s.result(outcome(&action_id, ActionStatus::Done, Some(2)), &mut out)
+            .unwrap();
+        s.frame(frame(2));
+        prompt(&mut s);
+        out.clear();
+        let typed = call("type_text", json!({"intent":"type_query","text":"north"}));
+        s.complete(typed.clone(), &mut out).unwrap();
+        let Some(ModelOutput::WorkspaceCall { name, req_id, .. }) = out.pop() else {
+            panic!()
+        };
+        assert_eq!(name, "inspect_focus");
+        let role = if mode == "unknown" {
+            "unknown"
+        } else {
+            "search_field"
+        };
+        s.tool_result(req_id, json!({"role":role}), &mut out);
+        assert!(s.request().is_none());
+        s.frame(frame(3));
+        prompt(&mut s);
+        out.clear();
+        if mode == "unknown" {
+            assert!(!s.tools.offered.contains(&"type_text") && s.tools.offered.contains(&"click"));
+        } else {
+            assert_eq!(s.tools.offered, ["type_text", "finish_task"]);
+        }
+        let next = match mode {
+            "unknown" | "reclick" => {
+                r#"{"action":{"type":"click","at":{"x":283,"y":182}},"intent":"navigate"}"#
+                    .to_owned()
+            }
+            "changed" => call("type_text", json!({"text":"south","intent":"type_query"})),
+            "finish" => call("finish_task", json!({"text":"Unable to continue."})),
+            _ => typed,
+        };
+        let _ = s.complete(next, &mut out);
+        assert_eq!(out.iter().any(|m|matches!(m,ModelOutput::Action{action:Action::TypeText{text},frame_seq:Some(3),..} if text=="north")),mode=="ordinary");
+        assert_eq!(
+            out.iter().any(|m| matches!(
+                m,
+                ModelOutput::Action {
+                    action: Action::Click { .. },
+                    ..
+                }
+            )),
+            mode == "unknown"
+        );
+        assert_eq!(
+            out.iter().any(|m| matches!(m, ModelOutput::Action { .. })),
+            matches!(mode, "ordinary" | "unknown")
+        );
+        assert_eq!(
+            out.iter()
+                .any(|m| matches!(m, ModelOutput::Text { is_final: true, .. })),
+            mode == "finish"
+        );
+    }
+}
+
+#[test]
 fn literal_repair_requires_a_new_unguarded_click_after_approval() {
     for mode in [
         "ordinary",

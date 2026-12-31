@@ -1611,10 +1611,22 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return Err(dialogue::BAD_REPLY);
         }
-        if (matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }))
-            && self.check_typing_focus(out)?)
-            || self.check_repeated_focus(&reply, out)?
-        {
+        if let Some(kotodama_proto::Action::TypeText { text }) = &reply.action {
+            if self.check_typing_focus(out)? {
+                // Keep only the range of a short, non-sensitive literal.
+                // If focus is confirmed, asking again must not turn into
+                // a second click or a different string.
+                if !reply
+                    .intent
+                    .as_deref()
+                    .is_some_and(crate::safety::review_intent)
+                {
+                    self.tools.repair_literal = self.dialogue.literal_to_recheck(text, true);
+                }
+                return Ok(None);
+            }
+        }
+        if self.check_repeated_focus(&reply, out)? {
             return Ok(None);
         }
         self.present(frame, reply, out)?;
