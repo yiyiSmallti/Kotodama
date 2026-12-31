@@ -4303,6 +4303,46 @@ fn a_missed_lookup_does_not_reinterpret_reviewed_or_modified_clicks() {
 }
 
 #[test]
+fn invalid_click_labels_do_not_turn_the_lookup_page_into_a_verified_destination() {
+    let mut s = mac_with_apps();
+    s.tools.workspace(vec!["inspect_focus".into()]);
+    let mut out = vec![];
+    s.typed("Review the entries", None, &mut out).unwrap();
+    s.tools.lookup_typed = true;
+    s.tools.offered = vec!["press_key", "finish_task"];
+    s.tools.record(
+        &Action::Key {
+            combo: "Return".into(),
+            repeat: 1,
+        },
+        "submit_form",
+        false,
+    );
+    s.tools
+        .receipt(&outcome("prior", ActionStatus::Done, Some(1)), true);
+    assert!(s.tools.lookup_submitted());
+    s.frame(frame(1));
+    prompt(&mut s);
+    out.clear();
+    s.complete(
+        call("click", json!({"intent":"opEN_ROW","x":120,"y":80})),
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty());
+    s.frame(frame(2));
+    prompt(&mut s);
+    s.complete(
+        call("finish_task", json!({"text":"unverified response"})),
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.iter().any(|e|matches!(e,ModelOutput::Text{is_final:true,text} if text.contains("No click") || text.contains("未执行"))));
+    assert!(!format!("{out:?}").contains("unverified response"));
+    assert!(!out.iter().any(|e| matches!(e, ModelOutput::Action { .. })));
+}
+
+#[test]
 fn a_busy_lookup_never_dispatches_the_in_flight_proposal() {
     let mut s = mac_with_apps();
     s.tools.workspace(vec!["inspect_focus".into()]);

@@ -1484,7 +1484,8 @@ Read only the current visible count. Return just {"text":"the count and its unit
         };
         // No click ran. A result from the page that preceded a discarded
         // selection cannot establish that its destination was reached.
-        if self.tools.require_lookup_hit
+        if (self.tools.require_lookup_hit
+            || (self.tools.repair_click && self.tools.lookup_submitted()))
             && reply.action.is_none()
             && !reply.text.contains(['?', '？'])
         {
