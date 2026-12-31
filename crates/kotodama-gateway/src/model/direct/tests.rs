@@ -3816,6 +3816,32 @@ fn document_bound(goal: &str) -> Session {
 }
 const DOC_CHANGE: &str = r#"{"tool":{"name":"edit_document","arguments":{"operation":"replace","anchor":"draft","text":"review"}}}"#;
 #[test]
+fn premature_completion_cannot_substitute_for_a_document_receipt() {
+    let mut s = document_bound("Append a line to the foreground document, then save.");
+    let mut out = vec![];
+    for n in 0..=1 {
+        s.complete(r#"{"text":"Done and saved."}"#.into(), &mut out)
+            .unwrap();
+        assert!(s.request().is_none());
+        assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+        assert!(!out
+            .iter()
+            .any(|m| matches!(m,ModelOutput::Text{text,..} if text.contains("Done and saved."))));
+        s.frame(frame(3 + n));
+        if n == 0 {
+            let (.., task, seq) = prompt(&mut s);
+            assert_eq!(seq, 3);
+            assert_eq!(task["discarded_proposal"]["reason"], "no_edit_dispatched");
+        } else {
+            assert!(s.request().is_none());
+            assert!(out
+                .iter()
+                .any(|m| matches!(m, ModelOutput::Text { is_final: true, .. })));
+        }
+    }
+}
+
+#[test]
 fn document_edits_are_bounded_by_matching_receipts_and_frames() {
     let mut s = document_bound("Replace draft with review in the current document and save.");
     let mut out = vec![];

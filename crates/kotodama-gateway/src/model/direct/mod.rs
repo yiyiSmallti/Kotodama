@@ -1440,8 +1440,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
             return self.reject_proposal(dialogue::BAD_REPLY);
         }
         if self.tools.document == tools::Document::Ready {
-            // No edit was acknowledged. Never pass a speculative success
-            // report through as the outcome of an unexecuted change.
+            // No edit has been dispatched. A provider can return a final
+            // answer before taking any action. Reassess once on a genuinely
+            // newer frame, without reusing any content from that answer.
+            if self.can_recheck(dialogue::BAD_REPLY) && !reply.text.contains(['?', '？']) {
+                self.tools.harness.repair = Some("no_edit_dispatched");
+                self.reobserve_proposal();
+                return Ok(None);
+            }
             self.local_reply(
                 "本轮尚未修改文稿。请核对目标内容，必要时明确指定要更改的原文。",
                 out,
