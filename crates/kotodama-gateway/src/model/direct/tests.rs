@@ -3031,6 +3031,7 @@ fn call(name: &str, args: Value) -> String {
 #[test]
 fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
     let mut s = mac_with_apps();
+    s.tools.workspace(vec!["inspect_focus".into()]);
     let mut out = vec![];
     s.typed("打开云图资料馆，查看目录", Some(5), &mut out)
         .unwrap();
@@ -3195,6 +3196,34 @@ fn missing_app_opens_only_the_bound_browser_and_continue_on_a_new_frame() {
     s.frame(frame(16));
     prompt(&mut s);
     assert!(!s.tools.lookup_typed && s.tools.offered.contains(&"click"));
+    assert!(s.tools.lookup_submitted());
+    out.clear();
+    s.frame(frame(17));
+    s.complete(
+        call("finish_task", json!({"text":"unverified-first-result"})),
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty() && s.request().is_none());
+    s.frame(frame(18));
+    let (_, task, seq) = prompt(&mut s);
+    assert_eq!(seq, 18);
+    assert!(!task.to_string().contains("unverified-first-result"));
+    assert_eq!(
+        task["discarded_proposal"]["reason"],
+        "service_lookup_only_destination_unverified"
+    );
+    assert!(s.tools.offered.contains(&"finish_task"));
+    s.complete(
+        call(
+            "finish_task",
+            json!({"text":"No matching destination is visible."}),
+        ),
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.iter().any(|e| matches!(e,ModelOutput::Text{text,is_final:true} if text=="No matching destination is visible.")));
+    assert!(!out.iter().any(|e| matches!(e, ModelOutput::Action { .. })));
 }
 
 #[test]

@@ -335,6 +335,9 @@ impl Tools {
             Action::Click { at: Some(at), .. } => step["at"] = json!(at),
             Action::Key { combo, repeat: 1 } => {
                 let key = crate::safety::normalize_combo(combo);
+                if self.lookup_typed && key == "return" {
+                    step["service_lookup"] = json!(true);
+                }
                 if matches!(
                     key.as_str(),
                     "super+l"
@@ -411,6 +414,12 @@ impl Tools {
             && last["result"]["truncated"] == false
             && last["result"]["text"].is_string()
             && last["result"].get("error").is_none()
+    }
+
+    pub(super) fn lookup_submitted(&self) -> bool {
+        self.desktop
+            .back()
+            .is_some_and(|step| step["service_lookup"] == true && step["acknowledged"] == true)
     }
 
     pub(super) fn typing_blocked(&self) -> bool {
@@ -1218,8 +1227,8 @@ impl Session {
                 {
                     return Err(bad);
                 }
-                self.tools.lookup_typed = false;
                 self.emit_reply(frame, Reply::submit_lookup(), true, out)?;
+                self.tools.lookup_typed = false;
                 return Ok(None);
             }
             "focus_address_bar" if self.tools.browser => {

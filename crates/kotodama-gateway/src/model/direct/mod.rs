@@ -617,6 +617,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
                         && self.tools.repair_read.is_none()
                         && !self.tools.repair_click
                         && self.tools.repair_literal.is_none()
+                        && !self.tools.lookup_submitted()
                     {
                         dialogue::add_hint(system, "\nYour previous proposal was discarded. An action caption lacked its action, the intent was null or contained a destination name, a mark was incomplete, the format was invalid or a selection label included an exclusion. No input was sent. Do not repeat exclusions or plans in action captions. Reassess this new image. Return one valid JSON object using only the specified fields. For an action, omit annotations and provide a specific non-null string intent. For a click solely to browse a page or view a picture, use exactly \"navigate\" without any other words. Never relabel another operation.");
                     }
@@ -1518,6 +1519,29 @@ Read only the current visible count. Return just {"text":"the count and its unit
             && (reply.action.is_some() || !reply.annotations.is_empty())
         {
             return self.reject_proposal(dialogue::BAD_REPLY);
+        }
+        // A successful lookup submission does not establish that the
+        // destination opened. When the request also has follow-up work,
+        // check an immediate completion once on a newer frame. Do not
+        // replay the submission, carry over the answer or force a click.
+        if self.tools.lookup_submitted()
+            && !self.correcting_reply
+            && self.strict_frame
+            && self.app_lookup
+            && self.steps < self.step_limit()
+            && self.stale == 0
+            && self.recall_frame.is_none()
+            && !self.teaching
+            && !self.dialogue.guidance
+            && reply.action.is_none()
+            && reply.annotations.is_empty()
+            && !reply.text.trim().is_empty()
+            && !reply.text.contains(['?', '？'])
+            && apps::parse(self.dialogue.latest_request()).is_some_and(|cmd| cmd.more)
+        {
+            self.tools.harness.repair = Some("service_lookup_only_destination_unverified");
+            self.reobserve_proposal();
+            return Ok(None);
         }
         if self.tools.document == tools::Document::Ready {
             // No edit has been dispatched. A provider can return a final
