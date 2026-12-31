@@ -4491,7 +4491,14 @@ fn a_confirmed_field_keeps_the_pending_literal_and_a_non_field_allows_refocusing
         s.tool_result(req_id, json!({"role":role}), &mut out);
         assert!(s.request().is_none());
         s.frame(frame(3));
-        prompt(&mut s);
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(task["focus_role_before_frame"], role);
+        assert_eq!(
+            task["focus_check"],
+            json!({"editable_role":mode!="unknown","input_sent":false})
+        );
+        assert!(task.get("discarded_proposal").is_none());
+        assert_ne!(task["execution"]["stage"], "reassess");
         out.clear();
         if mode == "unknown" {
             assert!(!s.tools.offered.contains(&"type_text") && s.tools.offered.contains(&"click"));
@@ -4663,6 +4670,35 @@ fn malformed_literal_intent_can_only_retry_the_same_user_input_once() {
         let allowed = reply == good;
         assert_eq!(s.complete(reply, &mut out).is_ok(), allowed);
         assert_eq!(out.iter().any(|m|matches!(m,ModelOutput::Action{action:Action::TypeText{text},frame_seq:Some(2),..} if text=="north")),allowed);
+    }
+}
+
+#[test]
+fn structured_actions_offer_fixed_labels_without_losing_review_categories() {
+    for name in ["click", "type_text"] {
+        let tool = tools::definition(name);
+        let labels = tool["function"]["parameters"]["properties"]["intent"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(labels.contains(&if name == "click" {
+            json!("navigate")
+        } else {
+            json!("type_text")
+        }));
+        for risk in [
+            "submit_search",
+            "submit_form",
+            "send_message",
+            "share",
+            "payment",
+            "permanent_delete",
+            "sensitive_input",
+        ] {
+            assert!(
+                labels.contains(&json!(risk)) && crate::safety::review_intent(risk),
+                "{name} {risk}"
+            );
+        }
     }
 }
 

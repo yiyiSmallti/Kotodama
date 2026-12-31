@@ -495,7 +495,41 @@ pub(super) fn progress_label(action: &Action, english: bool) -> Option<&'static 
     Some(if english { en } else { zh })
 }
 
+// Advertise a finite set of action categories to function-calling
+// providers. Keep accepting the existing snake_case wire format below:
+// older providers must still go through full intent and risk checks,
+// including the mandatory review mapping for localized labels.
 pub(super) fn definition(name: &str) -> Value {
+    let mut tool = wire_definition(name);
+    let mut categories = match name {
+        "click" => vec![
+            "navigate",
+            "select_item",
+            "focus_input",
+            "focus_search_box",
+            "focus_address_bar",
+            "next_page",
+            "toggle_control",
+            "edit",
+            "save",
+        ],
+        "type_text" => vec!["type_text", "type_query"],
+        _ => return tool,
+    };
+    categories.extend([
+        "submit_search",
+        "submit_form",
+        "send_message",
+        "share",
+        "payment",
+        "permanent_delete",
+        "sensitive_input",
+    ]);
+    tool["function"]["parameters"]["properties"]["intent"]["enum"] = json!(categories);
+    tool
+}
+
+fn wire_definition(name: &str) -> Value {
     let string = json!({"type":"string"});
     let int = json!({"type":"integer","minimum":0});
     let intent = json!({"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$","description":"Short English snake_case intent, e.g. navigate, type_query, submit_search, submit_form, send_message, sensitive_input. Describe any commitment accurately."});
@@ -709,7 +743,7 @@ fn valid_args(name: &str, args: &Value) -> bool {
     let Some(obj) = args.as_object() else {
         return false;
     };
-    let schema = &definition(name)["function"]["parameters"];
+    let schema = &wire_definition(name)["function"]["parameters"];
     schema["required"]
         .as_array()
         .unwrap()
@@ -1022,6 +1056,7 @@ impl Session {
         }
         if let Some(role) = self.tools.focus {
             task["focus_role_before_frame"] = json!(role);
+            task["focus_check"] = json!({"editable_role":editable_focus(role),"input_sent":false});
         }
         if self.tools.missing {
             task["application_lookup"] = json!("not_installed");
@@ -1371,8 +1406,9 @@ impl Session {
             && self.tools.offered.contains(&"type_text")
             && self.tools.last_click_acknowledged()
         {
+            // This is a normal read-only prerequisite, not a failed input.
+            // Only a separate format error should put the turn in repair.
             self.dispatch_local("inspect_focus".into(), json!({}), out)?;
-            self.tools.harness.repair = Some("check_focus_before_typing");
             return Ok(true);
         }
         Ok(false)
