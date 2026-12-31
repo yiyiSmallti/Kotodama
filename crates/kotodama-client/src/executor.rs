@@ -174,7 +174,9 @@ fn map_point(geometry: StreamGeometry, crop: Option<&CropInfo>, p: Point) -> Poi
 enum Order {
     Run(Job),
     /// Release what the model still holds.
-    LetGo,
+    LetGo {
+        escape: bool,
+    },
     /// End, and say when everything has been given back.
     Quit(oneshot::Sender<()>),
 }
@@ -1452,7 +1454,10 @@ impl Executor {
                     nap = Some(LOOK);
                     let job = match order {
                         Some(Order::Run(job)) => job,
-                        Some(Order::LetGo) => {
+                        Some(Order::LetGo { escape }) => {
+                            if escape {
+                                hands.driver.inner.discard_stop_key();
+                            }
                             hands.let_go();
                             continue;
                         }
@@ -1549,9 +1554,13 @@ impl Executor {
 
     /// Cancels everything queued or running.
     pub fn cancel_all(&self) {
+        self.cancel_input(false);
+    }
+
+    pub(crate) fn cancel_input(&self, escape: bool) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.worker.unpark();
-        let _ = self.tx.send(Order::LetGo);
+        let _ = self.tx.send(Order::LetGo { escape });
     }
 
     /// Ends the thread. Afterwards no key or button is down any more, and the user has their
