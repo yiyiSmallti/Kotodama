@@ -4482,6 +4482,48 @@ fn click_case_repair_does_not_authorize_risk_or_bad_coordinates() {
 }
 
 #[test]
+fn reject_unknown_combos_and_never_display_a_command_inside_a_terminal_tool() {
+    let mut s = mac_with_apps();
+    s.tools.workspace(vec!["inspect_focus".into()]);
+    let mut out = vec![];
+    s.typed("Review the entries", None, &mut out).unwrap();
+    s.frame(frame(1));
+    prompt(&mut s);
+    out.clear();
+    for key in [
+        "ctrl+unknown",
+        "not a key",
+        "快捷键不可用",
+        "shift+alt",
+        "cmd++x",
+        "a+b",
+    ] {
+        let msg = json!({"action":{"type":"key","combo":key},"intent":"navigate"}).to_string();
+        assert!(Reply::parse(&msg, s.size, false).is_err(), "{key}");
+    }
+    for key in ["cmd++", "ctrl+shift+f5", "option+arrowdown", "Return"] {
+        let msg = json!({"action":{"type":"key","combo":key},"intent":"navigate"}).to_string();
+        assert!(Reply::parse(&msg, s.size, false).is_ok(), "{key}");
+    }
+    for inner in [
+        CLICK.to_owned(),
+        call(
+            "press_key",
+            json!({"combo":"return","intent":"submit_search"}),
+        ),
+        format!("```json\n{CLICK}\n```"),
+    ] {
+        let answer = call("finish_task", json!({"text":inner}));
+        assert!(s.tool_reply(&answer, 1, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+    for text in ["Please confirm.", r#"{"quantity":3}"#] {
+        let answer = call("finish_task", json!({"text":text}));
+        assert!(s.tool_reply(&answer, 1, &mut out).is_ok());
+    }
+}
+
+#[test]
 fn a_focused_literal_query_can_request_one_reviewed_return_or_observe_live_results() {
     for mode in [
         "search",

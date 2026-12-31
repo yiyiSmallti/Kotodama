@@ -16,90 +16,10 @@ pub enum Dir {
     Click,
 }
 
-/// Canonical key names accepted in combos. Single characters are also accepted.
-pub const NAMED_KEYS: &[&str] = &[
-    "ctrl",
-    "alt",
-    "shift",
-    "super",
-    "return",
-    "tab",
-    "space",
-    "backspace",
-    "delete",
-    "escape",
-    "home",
-    "end",
-    "pageup",
-    "pagedown",
-    "up",
-    "down",
-    "left",
-    "right",
-    "capslock",
-    "insert",
-    "printscreen",
-    "f1",
-    "f2",
-    "f3",
-    "f4",
-    "f5",
-    "f6",
-    "f7",
-    "f8",
-    "f9",
-    "f10",
-    "f11",
-    "f12",
-];
+pub use kotodama_proto::action::NAMED_KEYS;
 
-/// Parses `"ctrl+Shift+T"` into canonical names `["ctrl", "shift", "t"]`.
 pub fn parse_combo(combo: &str) -> anyhow::Result<Vec<String>> {
-    let mut out = Vec::new();
-    // "ctrl++" means ctrl and plus
-    let parts: Vec<&str> = if let Some(head) = combo.strip_suffix("++") {
-        let mut v: Vec<&str> = head.split('+').collect();
-        v.push("+");
-        v
-    } else if combo == "+" {
-        vec!["+"]
-    } else {
-        combo.split('+').collect()
-    };
-    for raw in parts {
-        let p = raw.trim();
-        if p.is_empty() {
-            anyhow::bail!("empty key in combo {combo:?}");
-        }
-        let lower = p.to_ascii_lowercase();
-        let name = match lower.as_str() {
-            "control" | "ctl" | "ctrl_l" | "control_l" => "ctrl",
-            "cmd" | "command" | "meta" | "win" | "windows" | "super_l" => "super",
-            "option" | "opt" | "alt_l" => "alt",
-            "shift_l" => "shift",
-            "enter" | "kp_enter" => "return",
-            "esc" => "escape",
-            "del" => "delete",
-            "back_space" | "bksp" => "backspace",
-            "page_up" | "prior" => "pageup",
-            "page_down" | "next" => "pagedown",
-            "arrowup" => "up",
-            "arrowdown" => "down",
-            "arrowleft" => "left",
-            "arrowright" => "right",
-            "print" | "prtsc" => "printscreen",
-            "plus" => "+",
-            "minus" => "-",
-            other => other,
-        };
-        if NAMED_KEYS.contains(&name) || name.chars().count() == 1 {
-            // Single characters keep their case-insensitive form; shift is explicit.
-            out.push(name.to_string());
-        } else {
-            anyhow::bail!("unknown key {p:?} in combo {combo:?}");
-        }
-    }
-    Ok(out)
+    kotodama_proto::action::parse_combo(combo).map_err(anyhow::Error::msg)
 }
 
 pub fn is_modifier(k: &str) -> bool {

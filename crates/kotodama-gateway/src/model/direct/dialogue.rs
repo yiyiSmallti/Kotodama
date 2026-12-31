@@ -1044,15 +1044,15 @@ fn valid_action(action: &Action, size: Size) -> bool {
         Action::Scroll { amount, .. } => (1..=30).contains(amount),
         Action::TypeText { text } => !text.is_empty() && text.chars().count() <= 4000,
         Action::Key { combo, repeat } => {
-            let normalized = crate::safety::normalize_combo(combo);
-            let keys = normalized
-                .split('+')
-                .filter(|k| !matches!(*k, "ctrl" | "alt" | "shift" | "super" | ""))
-                .count();
             combo.len() <= 96
                 && !combo.contains(char::is_control)
-                && keys == 1
                 && (1..=10).contains(repeat)
+                && kotodama_proto::action::parse_combo(combo).is_ok_and(|keys| {
+                    keys.iter()
+                        .filter(|key| !matches!(key.as_str(), "ctrl" | "alt" | "shift" | "super"))
+                        .count()
+                        == 1
+                })
         }
         // Only local commands can activate an application. Never accept a provider launch.
         Action::LaunchApp { .. } | Action::EditDocument { .. } => false,

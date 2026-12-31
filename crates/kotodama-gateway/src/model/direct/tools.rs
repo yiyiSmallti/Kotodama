@@ -1308,15 +1308,35 @@ impl Session {
             }
             return Err(bad);
         }
+        if name == "finish_task" {
+            let answer = args["text"].as_str().ok_or(bad)?;
+            // A terminal text field is not another tool channel. Do not
+            // display or execute a nested proposal, including fenced JSON.
+            let nested = dialogue::json_body(answer)
+                .ok()
+                .and_then(|body| serde_json::from_str::<Value>(body).ok())
+                .is_some_and(|obj| {
+                    ["action", "tool", "tool_calls", "function_call"]
+                        .iter()
+                        .any(|key| obj.get(*key).is_some_and(|v| !v.is_null()))
+                });
+            if answer.trim().is_empty() || answer.len() > 8192 || nested {
+                return Err(bad);
+            }
+            // A newly supplied nonempty plan contradicts completion.
+            // Reassess once in a bound decision, keeping questions and
+            // allowing an explicit stop on the new frame.
+            if self.tools.reviewed_return()
+                && !self.correcting_reply
+                && plan.is_some_and(|p| !p.is_empty())
+                && !answer.contains(['?', '？'])
+            {
+                return Err(bad);
+            }
+            return Ok(Some(Cow::Owned(json!({"text":answer}).to_string())));
+        }
         self.tools.harness.plan(plan);
         let action = match name.as_str() {
-            "finish_task" => {
-                let answer = args["text"].as_str().ok_or(bad)?;
-                if answer.trim().is_empty() || answer.len() > 8192 {
-                    return Err(bad);
-                }
-                return Ok(Some(Cow::Owned(json!({"text":answer}).to_string())));
-            }
             "edit_document" if self.tools.document == Document::Ready => {
                 let text = args["text"].as_str().ok_or(bad)?;
                 let anchor = args["anchor"].as_str().ok_or(bad)?;
