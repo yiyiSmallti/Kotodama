@@ -1482,16 +1482,16 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Err(error) => return self.reject_proposal(error),
             Ok(reply) => reply,
         };
+        if self.recheck_lookup_point(frame, &reply)? {
+            return Ok(None);
+        }
         // A correction cannot switch tools, change the requested string,
         // or gain permission from a discarded label. All normal input
         // validation and approval gates remain in force.
-        if std::mem::take(&mut self.tools.repair_click) {
-            let single_click = matches!(&reply.action, Some(kotodama_proto::Action::Click {
-                at: Some(_), button: kotodama_proto::MouseButton::Left, count: 1, modifiers,
-            }) if modifiers.is_empty());
-            if !reply.annotations.is_empty() || (reply.action.is_some() && !single_click) {
-                return Err(dialogue::BAD_REPLY);
-            }
+        if std::mem::take(&mut self.tools.repair_click)
+            && (!reply.annotations.is_empty() || (reply.action.is_some() && !reply.plain_click()))
+        {
+            return Err(dialogue::BAD_REPLY);
         }
         if let Some(range) = self.tools.repair_literal.take() {
             let same = match &reply.action {

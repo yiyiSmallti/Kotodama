@@ -847,6 +847,12 @@ pub(super) fn json_body(raw: &str) -> Result<&str, &'static str> {
 }
 
 impl Reply {
+    pub(super) fn plain_click(&self) -> bool {
+        matches!(&self.action, Some(Action::Click {
+            at: Some(_), button: kotodama_proto::MouseButton::Left, count: 1, modifiers,
+        }) if modifiers.is_empty())
+    }
+
     pub(super) fn open_app(app: kotodama_proto::MacApp) -> Self {
         Self {
             intent: Some("navigate".into()),

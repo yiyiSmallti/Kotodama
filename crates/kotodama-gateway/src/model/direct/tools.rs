@@ -43,6 +43,8 @@ pub(super) struct Tools {
     pub(super) browser: bool,
     pub(super) missing: bool,
     pub(super) lookup_typed: bool,
+    pub(super) lookup_check: Option<super::vision::LookupCheck>,
+    pub(super) require_lookup_hit: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +354,8 @@ impl Tools {
         self.browser = false;
         self.missing = false;
         self.lookup_typed = false;
+        self.lookup_check = None;
+        self.require_lookup_hit = false;
     }
 
     // Preserve the effects of recent inputs, even after a partial page
@@ -864,7 +868,9 @@ impl Session {
 
     pub(super) fn offer_tools(&mut self, request: &mut Request) {
         self.tools.offered.clear();
+        self.tools.lookup_check = None;
         let Request::Vision {
+            image,
             system,
             user,
             tools,
@@ -1031,6 +1037,19 @@ impl Session {
         }
         if !self.tools.results.is_empty() {
             task["tool_results_untrusted"] = json!(self.tools.results);
+        }
+        if cfg!(target_os = "macos")
+            && self.strict_frame
+            && self.app_lookup
+            && !*text_only
+            && self.tools.lookup_submitted()
+            && tools.contains(&"click")
+        {
+            if let Some(MacApp::Installed(name)) =
+                super::apps::parse(self.dialogue.latest_request()).map(|c| c.app)
+            {
+                self.tools.lookup_check = super::vision::LookupCheck::start(image, name);
+            }
         }
         *user = task.to_string();
         self.tools.offered.clone_from(tools);
@@ -1307,6 +1326,41 @@ impl Session {
         Ok(Some(Cow::Owned(
             json!({"action":action,"intent":intent}).to_string(),
         )))
+    }
+
+    // OCR can veto an off-target proposal. It cannot move the pointer,
+    // synthesize a click or turn a reviewed action into ordinary input.
+    pub(super) fn recheck_lookup_point(&mut self, frame: u32, reply: &Reply) -> Outcome<bool> {
+        let scan = self.tools.lookup_check.take();
+        let required = std::mem::take(&mut self.tools.require_lookup_hit);
+        let Some(Action::Click { at: Some(at), .. }) = &reply.action else {
+            return Ok(false);
+        };
+        let hit = scan.and_then(|s| s.hit(frame, *at));
+        if hit == Some(true) || (!required && hit.is_none()) {
+            return Ok(false);
+        }
+        if required
+            || !reply.plain_click()
+            || self.correcting_reply
+            || self.steps >= self.step_limit()
+            || self.stale != 0
+            || !reply.annotations.is_empty()
+            || reply
+                .intent
+                .as_deref()
+                .is_some_and(crate::safety::review_intent)
+            || crate::safety::review_goal(&reply.text.to_ascii_lowercase())
+            || crate::safety::review_goal(&self.dialogue.latest_request().to_ascii_lowercase())
+        {
+            return Err("无法核对目标名称与点击位置，已停止本次点击。");
+        }
+        self.tools.require_lookup_hit = true;
+        self.tools.repair_click = true;
+        self.tools.harness.plan(Some(vec![]));
+        self.tools.harness.repair = Some("click_outside_visible_target");
+        self.reobserve_proposal();
+        Ok(true)
     }
 
     // A successful click may have opened a different page. When a client

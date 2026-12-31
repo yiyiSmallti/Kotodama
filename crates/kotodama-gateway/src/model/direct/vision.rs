@@ -81,9 +81,106 @@ impl Labels {
     }
 }
 
+// A lookup matches a user-supplied service name, never model-supplied
+// text. Return just one rectangle. No OCR content crosses the worker.
+fn lookup_box(name: &str, lines: &[Line]) -> Option<[u32; 4]> {
+    let name = name.trim().to_lowercase();
+    if !(2..=80).contains(&name.chars().count()) {
+        return None;
+    }
+    let mut candidates = lines.iter().filter(|line| {
+        if !(0.9..=1.0).contains(&line.confidence) || line.h == 0 || line.w == 0 {
+            return false;
+        }
+        let text = line.text.trim().to_lowercase();
+        text.strip_prefix(&name).is_some_and(|rest| {
+            !(name.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+    });
+    let line = candidates.next()?;
+    candidates
+        .next()
+        .is_none()
+        .then_some([line.x, line.y, line.w, line.h])
+}
+
+pub(super) struct LookupCheck {
+    seq: u32,
+    result: mpsc::Receiver<Option<[u32; 4]>>,
+}
+
+impl LookupCheck {
+    // Run beside inference. A busy worker, a late result or a new
+    // observation cannot delay a decision or affect a different image.
+    pub(super) fn start(image: &Arc<VideoFrame>, name: String) -> Option<Self> {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let seq = image.seq;
+        let frame = image.clone();
+        let result = start_scan(&SLOT, move || {
+            let lines =
+                kotodama_ocr::recognize(&frame.jpeg, frame.width.into(), frame.height.into())
+                    .ok()?;
+            lookup_box(&name, &lines)
+        })?;
+        Some(Self { seq, result })
+    }
+
+    pub(super) fn hit(self, seq: u32, at: kotodama_proto::Point) -> Option<bool> {
+        if self.seq != seq {
+            return None;
+        }
+        let [x, y, w, h] = self.result.try_recv().ok()??;
+        // Include the surrounding padding of a typical text control.
+        let pad = (h / 2).clamp(4, 24);
+        Some(
+            (x.saturating_sub(pad)..x.saturating_add(w).saturating_add(pad))
+                .contains(&u32::try_from(at.x).ok()?)
+                && (y.saturating_sub(pad)..y.saturating_add(h).saturating_add(pad))
+                    .contains(&u32::try_from(at.y).ok()?),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn ready(seq: u32, area: [u32; 4]) -> Self {
+        let (tx, result) = mpsc::sync_channel(1);
+        tx.send(Some(area)).unwrap();
+        Self { seq, result }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_requires_one_confident_label_and_never_reuses_a_different_frame() {
+        let line = |name: &str, confidence| Line {
+            text: name.into(),
+            confidence,
+            x: 114,
+            y: 105,
+            w: 164,
+            h: 22,
+        };
+        let strong = line("Harbour – index", 0.98);
+        let labels = [strong.clone(), line("Harbours", 1.0), line("Harbour", 0.3)];
+        let area = lookup_box("harbour", &labels).unwrap();
+        assert_eq!(area, [114, 105, 164, 22]);
+        assert!(lookup_box("Harbour", &[strong.clone(), strong]).is_none());
+        assert!(lookup_box("x", &[line("X", 1.)]).is_none());
+        assert!(lookup_box("Harbour", &[line("Harbour", f32::NAN)]).is_none());
+        assert!(lookup_box("松林", &[line("松林阅读", 1.)]).is_some());
+        let at = kotodama_proto::Point::new(143, 116);
+        assert_eq!(LookupCheck::ready(10, area).hit(10, at), Some(true));
+        assert_eq!(LookupCheck::ready(10, area).hit(11, at), None);
+        assert_eq!(
+            LookupCheck::ready(10, area).hit(10, kotodama_proto::Point::new(143, 167)),
+            Some(false)
+        );
+        let (_sender, result) = mpsc::sync_channel(1);
+        assert_eq!(LookupCheck { seq: 10, result }.hit(10, at), None);
+    }
 
     fn frame(seq: u32) -> Arc<VideoFrame> {
         Arc::new(VideoFrame {

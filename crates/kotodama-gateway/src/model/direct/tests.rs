@@ -4281,6 +4281,76 @@ fn a_json_plan_sidecar_preserves_review_and_rejects_parallel_proposals() {
 }
 
 #[test]
+fn a_missed_lookup_does_not_reinterpret_reviewed_or_modified_clicks() {
+    for (goal, intent, count) in [
+        ("Review the entries", "submit_form", 1),
+        ("Review the entries", "navigate", 2),
+        ("Send a message", "navigate", 1),
+    ] {
+        let mut s = mac_with_apps();
+        let mut out = vec![];
+        s.typed(goal, None, &mut out).unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        s.tools.lookup_check = Some(vision::LookupCheck::ready(1, [100, 145, 180, 24]));
+        let reply=Reply::parse(&json!({"text":"","intent":intent,"action":{"type":"click","at":{"x":140,"y":207},"count":count,"button":"left"}}).to_string(),s.size,false).unwrap();
+        assert!(
+            s.recheck_lookup_point(1, &reply).is_err(),
+            "{goal} {intent}"
+        );
+        assert!(!s.correcting_reply && !s.tools.repair_click);
+    }
+}
+
+#[test]
+fn a_missed_lookup_click_needs_a_new_positive_match_and_never_snaps() {
+    for mode in ["hit", "miss", "unknown", "different", "review", "answer"] {
+        let mut s = mac_with_apps();
+        s.tools.workspace(vec!["inspect_focus".into()]);
+        let mut out = vec![];
+        s.typed("Review the current entries", None, &mut out)
+            .unwrap();
+        s.frame(frame(1));
+        prompt(&mut s);
+        out.clear();
+        let area = [100, 145, 180, 24];
+        s.tools.lookup_check = Some(vision::LookupCheck::ready(1, area));
+        let bad = call("click", json!({"intent":"navigate","x":140,"y":207}));
+        s.complete(bad.clone(), &mut out).unwrap();
+        assert!(out.is_empty() && s.request().is_none());
+        s.frame(frame(2));
+        let (_, task, _) = prompt(&mut s);
+        assert_eq!(
+            task["discarded_proposal"]["reason"],
+            "click_outside_visible_target"
+        );
+        assert_eq!(s.tools.offered, ["click", "finish_task"]);
+        if mode != "unknown" {
+            s.tools.lookup_check = Some(vision::LookupCheck::ready(2, area));
+        }
+        let reply = match mode {
+            "answer" => ANSWER.into(),
+            "miss" => bad,
+            "different" => call("press_key", json!({"combo":"return","intent":"navigate"})),
+            "review" => call("click", json!({"intent":"submit_form","x":150,"y":162})),
+            _ => call("click", json!({"intent":"navigate","x":150,"y":162})),
+        };
+        let sent = matches!(mode, "hit" | "review");
+        assert_eq!(
+            s.complete(reply, &mut out).is_ok(),
+            sent || mode == "answer"
+        );
+        assert_eq!(out.iter().any(|e| matches!(e,ModelOutput::Action{frame_seq:Some(2),action:Action::Click{at:Some(p),..},..} if p.x==150 && p.y==162)),sent);
+        assert_eq!(
+            out.iter()
+                .any(|e| matches!(e,ModelOutput::Intent{intent,..} if intent=="submit_form")),
+            mode == "review"
+        );
+        assert_eq!(s.steps, u32::from(sent));
+    }
+}
+
+#[test]
 fn invalid_click_case_discards_the_entire_call_and_limits_the_new_frame() {
     let bad = call(
         "click",
