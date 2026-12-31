@@ -155,6 +155,32 @@ impl Dialogue {
         self.progress.unchanged
     }
 
+    /// A focus ring or caret can change the pixels after a click. The
+    /// unchanged-image guard cannot distinguish that from a page change.
+    pub fn repeated_after_change(&self, action: &Action) -> bool {
+        let Action::Click {
+            at: Some(at),
+            button: MouseButton::Left,
+            count: 1,
+            modifiers,
+        } = action
+        else {
+            return false;
+        };
+        let p = &self.progress;
+        modifiers.is_empty()
+            && !p.unchanged
+            && !p.guarded_click
+            && p.transitions.last().is_some_and(|last| {
+                last.click.same_target(&Click {
+                    at: *at,
+                    button: MouseButton::Left,
+                    count: 1,
+                    modifiers: vec![],
+                })
+            })
+    }
+
     pub fn navigation_receipt(&mut self, opening: bool, acknowledged: bool) {
         self.progress.confirmed_open = acknowledged && (self.progress.confirmed_open || opening);
     }

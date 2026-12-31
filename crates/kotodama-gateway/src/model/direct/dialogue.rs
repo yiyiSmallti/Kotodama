@@ -863,6 +863,14 @@ impl Reply {
         }
     }
 
+    pub(super) fn lookup(name: String) -> Self {
+        Self {
+            intent: Some("type_query".into()),
+            action: Some(Action::TypeText { text: name }),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn focus_location() -> Self {
         Self {
             intent: Some("focus_address_bar".into()),

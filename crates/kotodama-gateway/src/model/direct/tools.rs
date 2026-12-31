@@ -270,7 +270,14 @@ impl Tools {
                 && !super::context::private(s)
                 && !crate::safety::review_goal(&s.to_ascii_lowercase())
         };
-        if !brief(text) || !brief(anchor) {
+        // The native editor supplies its own line separator. A provider
+        // may also include that separator in the payload or the context
+        // used for a line insertion. Match the client's verified content.
+        let (anchor, text) = match operation {
+            Replace => (anchor.as_str(), text.as_str()),
+            AppendLine | PrependLine => (anchor.trim_matches('\n'), text.trim_matches('\n')),
+        };
+        if !brief(text) || !brief(anchor) || text.is_empty() || anchor.is_empty() {
             return;
         }
         self.change_label = Some(match (operation, english) {
@@ -380,6 +387,23 @@ impl Tools {
         self.observe_input = acknowledged;
     }
 
+    // Two matching complete receipts already provide all the evidence
+    // available from a third identical read. Never coalesce pages, paths,
+    // failed reads or changing data.
+    fn repeated_complete_read(&self, args: &Value) -> bool {
+        let mut recent = self.results.iter().rev();
+        let (Some(last), Some(previous)) = (recent.next(), recent.next()) else {
+            return false;
+        };
+        self.harness.files_only
+            && last == previous
+            && last["tool"] == "read"
+            && last["arguments"] == *args
+            && last["result"]["truncated"] == false
+            && last["result"]["text"].is_string()
+            && last["result"].get("error").is_none()
+    }
+
     pub(super) fn workspace(&mut self, names: Vec<String>) {
         self.supports_document = names.iter().any(|n| n == "inspect_document");
         self.inspect_focus = names.iter().any(|n| n == "inspect_focus");
@@ -418,6 +442,10 @@ pub(super) fn definition(name: &str) -> Value {
             "Activate the default web browser to continue the user's web task. No URL is sent.",
             json!({"intent":{"type":"string","enum":["navigate","open_browser"]}}),
             vec![],
+        ),
+        "type_service_name" => (
+            "Enter the original, locally bound service name in the focused browser location field. Does not submit or open a URL.",
+            json!({}),vec![],
         ),
         "focus_address_bar" => (
             "Focus the active browser location field. Inspect the next frame before entering text.",
@@ -818,8 +846,16 @@ impl Session {
         }
         if self.opening.is_none() && !single {
             tools.extend_from_slice(&self.tools.workspace);
-            if self.tools.harness.files_only && self.app_lookup && self.strict_frame {
-                tools.push("observe_screen");
+            if self.tools.harness.files_only {
+                if self.app_lookup && self.strict_frame {
+                    tools.push("observe_screen");
+                }
+                // Text-only work needs an explicit way to answer or explain
+                // a blocker without requesting another workspace operation.
+                tools.push("finish_task");
+                if self.tools.harness.repair == Some("identical_complete_reads") {
+                    tools.retain(|name| *name == "finish_task");
+                }
             }
         }
         if self.tools.document != Document::Off {
@@ -828,6 +864,9 @@ impl Session {
                 tools.push("edit_document");
             }
             tools.push("finish_task");
+        } else if !single && self.lookup_name().is_some() {
+            tools.clear();
+            tools.extend_from_slice(&["type_service_name", "finish_task"]);
         } else if !single
             && self.opening.is_none()
             && self.tools.inspect_focus
@@ -952,8 +991,13 @@ impl Session {
                         return Err(dialogue::BAD_REPLY);
                     }
                     let mut metadata = json!({"remaining":planned.remaining});
+                    // A filtered checklist (e.g. a private future step) must
+                    // not invalidate an otherwise independent proposal. As
+                    // with native calls, never keep unsafe plan text. The
+                    // envelope still requires an array of strings, and all
+                    // action fields and review labels are validated below.
                     let items = harness::Harness::checklist(&mut metadata, &self.dialogue)
-                        .ok_or(dialogue::BAD_REPLY)?;
+                        .unwrap_or_default();
                     let body=json!({"text":planned.text,"intent":planned.intent,"action":planned.action}).to_string();
                     let action = inline_action(&body, &self.tools.offered).unwrap_or(body);
                     Self::check_navigation_fields(&action)?;
@@ -1084,6 +1128,11 @@ impl Session {
                 self.launch_if_ready(out)?;
                 return Ok(None);
             }
+            "type_service_name" => {
+                let name = self.lookup_name().ok_or(bad)?;
+                self.emit_reply(frame, Reply::lookup(name), true, out)?;
+                return Ok(None);
+            }
             "focus_address_bar" if self.tools.browser => {
                 self.emit_reply(frame, Reply::focus_location(), true, out)?;
                 return Ok(None);
@@ -1102,6 +1151,13 @@ impl Session {
                 json!({"type":"scroll","direction":args["direction"],"amount":args["amount"]})
             }
             "wait" => json!({"type":"wait","duration_ms":args["duration_ms"]}),
+            "read" if self.tools.repeated_complete_read(&args) && !self.correcting_reply => {
+                self.tools.harness.repair = Some("identical_complete_reads");
+                self.require_frame(frame.wrapping_add(1));
+                self.fresh_only();
+                self.need_frame();
+                return Ok(None);
+            }
             file if file == "inspect_focus" || self.tools.workspace.contains(&file) => {
                 self.dispatch_local(name, args, out)?;
                 return Ok(None);
@@ -1111,6 +1167,39 @@ impl Session {
         Ok(Some(Cow::Owned(
             json!({"action":action,"intent":intent}).to_string(),
         )))
+    }
+
+    // A second identical unmodified click is ambiguous. Read only the
+    // control role. The next decision needs a new image, with no pending
+    // click and no second inspection offered for that observation.
+    pub(super) fn check_repeated_focus(
+        &mut self,
+        reply: &Reply,
+        out: &mut Vec<ModelOutput>,
+    ) -> Outcome<bool> {
+        if !self.tools.offered.contains(&"inspect_focus")
+            || !self.tools.offered.contains(&"click")
+            || !reply.annotations.is_empty()
+            || !reply
+                .action
+                .as_ref()
+                .is_some_and(|a| self.dialogue.repeated_after_change(a))
+            || reply
+                .intent
+                .as_deref()
+                .is_some_and(crate::safety::review_intent)
+            || crate::safety::review_goal(&reply.text.to_ascii_lowercase())
+            || self
+                .tools
+                .desktop
+                .back()
+                .is_none_or(|step| step["action"] != "click" || step["acknowledged"] != true)
+        {
+            return Ok(false);
+        }
+        self.dispatch_local("inspect_focus".into(), json!({}), out)?;
+        self.tools.harness.repair = Some("repeated_click_after_visible_change");
+        Ok(true)
     }
 
     fn dispatch_local(
@@ -1322,6 +1411,31 @@ impl Session {
 mod tests {
     use super::*;
     #[test]
+    fn repeated_read_requires_matching_complete_successes() {
+        let mut tools = Tools::default();
+        tools.harness.files_only = true;
+        let args = json!({"path":"a"});
+        let result =
+            json!({"tool":"read","arguments":args,"result":{"text":"data","truncated":false}});
+        tools.results.push_back(result.clone());
+        for invalid in [
+            json!({"text":"data","truncated":true}),
+            json!({"text":"new","truncated":false}),
+            json!({"error":"failed"}),
+        ] {
+            let mut other = result.clone();
+            other["result"] = invalid;
+            tools.results.push_back(other);
+            assert!(!tools.repeated_complete_read(&args));
+            tools.results.pop_back();
+        }
+        tools.results.push_back(result);
+        assert!(!tools.repeated_complete_read(&json!({"path":"b"})));
+        assert!(!tools.repeated_complete_read(&json!({"path":"a","offset":1})));
+        assert!(tools.repeated_complete_read(&args));
+    }
+
+    #[test]
     fn document_receipt_displays_only_the_current_short_public_change_once() {
         let change = |before: &str, after: &str| Action::EditDocument {
             operation: kotodama_proto::DocumentOp::Replace,
@@ -1349,6 +1463,29 @@ mod tests {
         tools.reset();
         assert!(!tools.verified_document_result(false, false).contains("new"));
     }
+    #[test]
+    fn insertion_receipts_match_native_line_boundaries_without_disclosing_private_text() {
+        use kotodama_proto::DocumentOp::{AppendLine, PrependLine};
+        for operation in [AppendLine, PrependLine] {
+            let mut tools = Tools::default();
+            for (text, shown) in [
+                ("\npublic line\n", true),
+                ("private token\n", false),
+                ("two\nlines", false),
+            ] {
+                let change = Action::EditDocument {
+                    operation,
+                    anchor: "\nHeading\n".into(),
+                    text: text.into(),
+                };
+                tools.label_change(&change, true);
+                let summary = tools.verified_document_result(true, true);
+                assert_eq!(summary.contains("public line"), shown);
+                assert!(!summary.contains(['\n']) && !summary.contains("token"));
+            }
+        }
+    }
+
     #[test]
     fn do_not_infer_mutation_from_review_or_save_from_negations() {
         for t in [
