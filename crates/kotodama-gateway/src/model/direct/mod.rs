@@ -616,9 +616,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
                     }
                 }
                 self.offer_tools(&mut request);
+                if let Request::Vision { tokens, tools, .. } = &mut request {
+                    if tools.contains(&"finish_task") {
+                        *tokens = (*tokens).max(2048);
+                    }
+                }
                 if self.tools.harness.repair == Some("empty_output_limit") {
                     if let Request::Vision { tokens, speed, .. } = &mut request {
-                        *tokens = (*tokens).saturating_mul(2).min(2048);
+                        *tokens = (*tokens).saturating_mul(2).min(4096);
                         *speed = self.speed;
                     }
                 }
@@ -1055,6 +1060,30 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 .after_frame_seq
                 .is_some_and(|seq| at_least(seq, frame.wrapping_add(1)));
         self.tools.receipt(&result, acknowledged);
+        if id.starts_with("direct-doc-") {
+            if !acknowledged {
+                self.stop(
+                    "未能核实文稿、焦点或编辑结果。已停手，请检查当前文稿，避免重复写入。",
+                    out,
+                );
+                return Ok(());
+            }
+            let saved = id.starts_with("direct-doc-save-");
+            self.tools.document = if saved {
+                tools::Document::Saved
+            } else {
+                tools::Document::Edited
+            };
+            out.push(ModelOutput::Text {
+                text: if saved {
+                    "已核对编辑结果和保存状态"
+                } else {
+                    "已读回并核对文稿"
+                }
+                .into(),
+                is_final: false,
+            });
+        }
         if self.pending_checks.is_some() && result.status == ActionStatus::Done && !acknowledged {
             self.dialogue.action_result(None);
             return self.route_pause(out).map(|_| ());
@@ -1259,6 +1288,12 @@ Read only the current visible count. Return just {"text":"the count and its unit
         {
             return true;
         }
+        if self.tools.document != tools::Document::Off
+            && error == dialogue::BAD_REPLY
+            && !self.dialogue.guidance
+        {
+            return true;
+        }
         if !self.dialogue.can_recheck_format() {
             return false;
         }
@@ -1396,6 +1431,7 @@ Read only the current visible count. Return just {"text":"the count and its unit
             Ok(reply) => reply,
         };
         if (self.opening.is_some()
+            || self.tools.document != tools::Document::Off
             || self.tools.harness.files_only
             || self.tools.repair_read.is_some())
             && (reply.action.is_some() || !reply.annotations.is_empty())
@@ -1533,6 +1569,13 @@ Read only the current visible count. Return just {"text":"the count and its unit
                 strict && self.list_task(),
             )?;
             if !self.tools.offered.is_empty() {
+                if self.app_lookup && self.dialogue.platform.eq_ignore_ascii_case("macos") {
+                    self.tools.harness.check_launcher(
+                        action,
+                        self.size,
+                        self.dialogue.latest_request(),
+                    )?;
+                }
                 self.tools.harness.before_input(action)?;
             }
             self.dialogue.before_action(action, &intent)?;
@@ -1548,7 +1591,10 @@ Read only the current visible count. Return just {"text":"the count and its unit
             self.dialogue.answered(&reply.text);
         } else {
             let typing = matches!(reply.action, Some(kotodama_proto::Action::TypeText { .. }));
-            if intent == "sensitive_input"
+            if matches!(
+                reply.action,
+                Some(kotodama_proto::Action::EditDocument { .. })
+            ) || intent == "sensitive_input"
                 || context::private(&reply.text)
                 || typing
                     && !reply
@@ -1615,7 +1661,14 @@ Read only the current visible count. Return just {"text":"the count and its unit
             let search_return =
                 self.search
                     .advance(self.dialogue.latest_request(), &action, &intent);
-            let action_id = if search_return {
+            let action_id = if matches!(action, kotodama_proto::Action::EditDocument { .. }) {
+                format!("direct-doc-edit-{}", self.next_id)
+            } else if self.tools.document == tools::Document::Edited
+                && self.tools.save_requested
+                && matches!(&action,kotodama_proto::Action::Key{combo,repeat:1} if combo=="cmd+s")
+            {
+                format!("direct-doc-save-{}", self.next_id)
+            } else if search_return {
                 format!("{}{}", apps::search::ID, self.next_id)
             } else if matches!(action, kotodama_proto::Action::LaunchApp { .. }) {
                 format!("{}{}", apps::ID, self.next_id)
@@ -1973,6 +2026,13 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
                     let result = if draft && accepted && reply.is_err() {
                         session.need_frame();
                         Ok(None)
+                    } else if accepted && matches!(reply, Err(provider::INCOMPLETE_STEP))
+                        && matches!(session.phase, Phase::Thinking(_)) && session.tools.offered.contains(&"finish_task")
+                        && session.can_recheck(dialogue::BAD_REPLY)
+                    {
+                        session.tools.harness.repair=Some("incomplete_step");
+                        session.reobserve_proposal();
+                        Ok(None)
                     } else if accepted && matches!(reply,Err(provider::EMPTY_LIMIT))
                         && matches!(session.phase, Phase::Thinking(_)) && !session.tools.offered.is_empty()
                         && session.can_recheck(dialogue::BAD_REPLY)
@@ -2057,6 +2117,7 @@ async fn run(mut session: Session, end: BackendEnd, service: Service) {
         let result = result.and_then(|_| {
             if !check_budget && waiting_for_budget.is_none() && input.is_empty() {
                 session.launch_if_ready(&mut out)?;
+                session.bind_document_if_ready(&mut out)?;
             }
             Ok(())
         });

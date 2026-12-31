@@ -21,6 +21,7 @@ native = [
     "dep:objc2-foundation",
     "dep:objc2-app-kit",
     "dep:objc2-core-graphics",
+    "dep:objc2-image-io",
     "dep:windows-sys",
     "dep:x11rb",
     "dep:zbus",
@@ -80,8 +81,12 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
     "CFRunLoop",
     "CFString",
 ], optional = true }
+objc2-image-io = { version = "0.3", default-features = false, features = ["std", "CGImageDestination", "objc2-core-graphics"], optional = true }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
+    "CGColorSpace",
+    "CGDataProvider",
+    "CGImage",
     "CGEvent",
     "CGEventSource",
     "CGEventTypes",

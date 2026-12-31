@@ -522,6 +522,12 @@ pub fn action(action: &Action) -> String {
             };
             format!("在{}向{dir}滚动 {amount} 格", place(*at))
         }
+        Action::EditDocument { operation, .. } => match operation {
+            kotodama_proto::DocumentOp::AppendLine => "在文末追加并读回核对",
+            kotodama_proto::DocumentOp::PrependLine => "在文首插入并读回核对",
+            kotodama_proto::DocumentOp::Replace => "替换唯一匹配的文字并读回核对",
+        }
+        .into(),
         Action::TypeText { text } => format!("输入「{text}」"),
         Action::Key { combo, repeat } => format!("按 {combo} {repeat} 次"),
         Action::HoldKey { combo, duration_ms } => format!("按住 {combo} {duration_ms} 毫秒"),

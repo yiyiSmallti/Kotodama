@@ -445,6 +445,38 @@ impl Requests {
         true
     }
 
+    pub(crate) fn document(
+        &mut self,
+        id: String,
+        excluded: Vec<u32>,
+        hint: Arc<crate::executor::FrameHint>,
+        requested: Option<String>,
+        results: tokio::sync::mpsc::UnboundedSender<(String, Value)>,
+    ) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.active = Some((id.clone(), cancelled.clone()));
+        tokio::task::spawn_blocking(move || {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            #[cfg(all(feature = "native", target_os = "macos"))]
+            let ready =
+                crate::hand::document::bind(&hint, &excluded, &cancelled, requested.as_deref());
+            #[cfg(not(all(feature = "native", target_os = "macos")))]
+            let ready = {
+                let _ = (hint, excluded, requested);
+                false
+            };
+            if !cancelled.load(Ordering::Acquire) {
+                let _ = results.send((id, json!({"ready":ready})));
+            }
+        });
+        true
+    }
+
     pub fn start(
         &mut self,
         workspace: &Workspace,

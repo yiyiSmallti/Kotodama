@@ -220,6 +220,53 @@ fn screen_object(name: &str) -> bool {
         )
 }
 
+// A locative clause can explicitly identify an application just like
+// "open". Require a delimiter and a following task. Never turn a path,
+// a web host, a desktop object or an ambiguous list into a launch.
+fn in_app(text: &str) -> Option<(&str, &str)> {
+    let (name, task) = if let Some(rest) = take(text, &["在", "到"]) {
+        ["的《", "里的", "中的", "里", "裡", "中", "内", "內"]
+            .into_iter()
+            .filter_map(|sep| rest.split_once(sep))
+            .filter(|(n, _)| !n.trim().is_empty())
+            .min_by_key(|(n, _)| n.len())?
+    } else {
+        take(text, &["in"])?.split_once(',')?
+    };
+    let name = name.trim();
+    let task = task.trim_start_matches(['，', ',', ' ']);
+    let lower = name.to_ascii_lowercase();
+    if task.is_empty()
+        || task.starts_with(['别', '不', '没'])
+        || name.contains(['或', '和', '、', '，', ',', '。', '的', '《', '》'])
+        || [
+            " and ", " or ", "my ", "the ", "your ", "当前", "桌面", "屏幕", "文稿", "本地",
+            "这里", "现在", "最近", "电脑", "系统", "菜单", "窗口", "应用", "网页",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        || [
+            "here",
+            "there",
+            "it",
+            "front",
+            "foreground",
+            "background",
+            "place",
+            "this",
+            "desktop",
+            "screen",
+        ]
+        .contains(&lower.as_str())
+        || web_target(name)
+        || screen_object(&lower)
+        || !MacApp::valid_name(name)
+    {
+        return None;
+    }
+    Some((name, task))
+}
+
 pub(crate) fn parse(text: &str) -> Option<Command> {
     let text = text.trim();
     if text.len() > 2048
@@ -246,9 +293,11 @@ pub(crate) fn parse(text: &str) -> Option<Command> {
     let via = take(text, &["使用", "用", "use", "using"]);
     let launch = take(text, &["启动", "啟動", "launch"]);
     let open = take(text, &["打开", "打開", "open"]);
+    let location = in_app(text);
     let rest = launch
         .or(open)
         .or(via)
+        .or(location.map(|_| text))
         .or_else(|| take(text, &["切换到", "切換到", "switch to"]))?;
     let rest = take(rest, &["一下", "the"]).unwrap_or(rest);
     let named = take(
@@ -289,7 +338,7 @@ pub(crate) fn parse(text: &str) -> Option<Command> {
     {
         return None;
     }
-    let (name, tail) = object(rest)?;
+    let (name, tail) = location.or_else(|| object(rest))?;
     let tail = tail.trim_matches(['，', ',', '。', ' ']);
     if tail.starts_with(['不', '别']) {
         return None;
@@ -496,6 +545,29 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_location_can_name_an_app_but_never_a_path_or_a_referent() {
+        for text in [
+            "请在写作板的《稿件》里核对长度",
+            "在写作板中核对文稿",
+            "In Sample Editor, check the paragraph",
+        ] {
+            let cmd = parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert!(matches!(cmd.app, MacApp::Installed(_)) && cmd.more && !cmd.allow_web);
+        }
+        for text in [
+            "在当前窗口里查找文字",
+            "在文件夹内搜索",
+            "在 /tmp/etc 里查看",
+            "在甲或乙中查看",
+            "在 foo.com 中查看",
+            "请在页面中查看",
+            "In this window, look for text",
+            "在应用里查看",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
     #[test]
     fn a_missing_application_is_not_general_browser_permission() {
         let mut result = ActionResult {

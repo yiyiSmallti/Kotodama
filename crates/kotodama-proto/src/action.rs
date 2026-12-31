@@ -24,6 +24,16 @@ pub enum ScrollDirection {
     Right,
 }
 
+/// A bounded, literal change to the previously observed foreground document.
+/// No file path, window identifier or keystrokes can be supplied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentOp {
+    AppendLine,
+    PrependLine,
+    Replace,
+}
+
 /// Early speech uses fixed system bundles. Only a completed command may
 /// request a local lookup. A name is never a path, shell command or URL.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +158,12 @@ pub enum Action {
         /// Wheel clicks.
         amount: u32,
     },
+    /// Requires the negotiated, locally bound document capability.
+    EditDocument {
+        operation: DocumentOp,
+        anchor: String,
+        text: String,
+    },
     /// Type literal text at the keyboard focus.
     TypeText {
         text: String,
@@ -182,6 +198,7 @@ impl Action {
             Action::MouseUp { .. } => "mouse_up",
             Action::Drag { .. } => "drag",
             Action::Scroll { .. } => "scroll",
+            Action::EditDocument { .. } => "edit_document",
             Action::TypeText { .. } => "type_text",
             Action::Key { .. } => "key",
             Action::HoldKey { .. } => "hold_key",

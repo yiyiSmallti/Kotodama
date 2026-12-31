@@ -826,6 +826,21 @@ impl Reply {
         }
     }
 
+    pub(super) fn document(action: Action) -> Self {
+        Self {
+            intent: Some(
+                if matches!(action, Action::Key { .. }) {
+                    "save_document"
+                } else {
+                    "edit_document"
+                }
+                .into(),
+            ),
+            action: Some(action),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn focus_location() -> Self {
         Self {
             intent: Some("focus_address_bar".into()),
@@ -986,7 +1001,7 @@ fn valid_action(action: &Action, size: Size) -> bool {
                 && (1..=10).contains(repeat)
         }
         // Only local commands can activate an application. Never accept a provider launch.
-        Action::LaunchApp { .. } => false,
+        Action::LaunchApp { .. } | Action::EditDocument { .. } => false,
         Action::Wait { duration_ms } => (1..=5000).contains(duration_ms),
         Action::MouseMove { .. } => true,
         // A drag is atomic. Never leave a button or key down on interruption.

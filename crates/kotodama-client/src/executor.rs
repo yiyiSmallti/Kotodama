@@ -54,10 +54,18 @@ pub struct FrameHint {
     // Capture *starts*, including unchanged images. Do not use receipt time
     // or the time JPEG encoding finished as evidence that a hand had rested.
     captures: Mutex<VecDeque<(u32, u64)>>,
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) document: Mutex<Option<crate::hand::document::Stamp>>,
     pub(crate) observe_windows: OnceLock<Box<dyn Fn(u32) + Send + Sync>>,
 }
 
 impl FrameHint {
+    pub(crate) fn forget_document(&self) {
+        #[cfg(all(feature = "native", target_os = "macos"))]
+        {
+            self.document.lock().unwrap().take();
+        }
+    }
     pub(crate) fn reserve(&self, started_us: u64) -> u32 {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let mut captures = self.captures.lock().unwrap();
@@ -801,6 +809,32 @@ impl Ctx<'_> {
                     Ok(())
                 })
             }
+            Action::EditDocument {
+                operation,
+                anchor,
+                text,
+            } => {
+                #[cfg(all(feature = "native", target_os = "macos"))]
+                {
+                    self.my_turn()?;
+                    self.rig.keep_off.keyboard()?;
+                    self.check()?;
+                    self.rig.watch.typed();
+                    crate::hand::document::edit(
+                        &self.rig.hint,
+                        *operation,
+                        anchor,
+                        text,
+                        self.timing,
+                        &self.rig.keep_off,
+                    )
+                }
+                #[cfg(not(all(feature = "native", target_os = "macos")))]
+                {
+                    let _ = (operation, anchor, text);
+                    anyhow::bail!("native document unavailable")
+                }
+            }
             Action::TypeText { text } => {
                 self.keyboard()?;
                 #[cfg(all(feature = "native", target_os = "linux"))]
@@ -1057,6 +1091,31 @@ struct Hands {
 
 impl Hands {
     fn plan(&mut self, job: &Job) -> anyhow::Result<()> {
+        if matches!(job.action, Action::EditDocument { .. }) || job.id.starts_with("direct-doc-") {
+            let prefix = match &job.action {
+                Action::EditDocument { .. } => "direct-doc-edit-",
+                Action::Key { combo, repeat: 1 } if combo == "cmd+s" => "direct-doc-save-",
+                _ => {
+                    return Err(
+                        Refused(ActionStatus::Blocked, "invalid document action".into()).into(),
+                    )
+                }
+            };
+            if self.down.is_some()
+                || job.frame_seq.is_none()
+                || job.crop.is_some()
+                || !job
+                    .id
+                    .strip_prefix(prefix)
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(Refused(
+                    ActionStatus::Blocked,
+                    "document action requires a local binding".into(),
+                )
+                .into());
+            }
+        }
         if let Action::LaunchApp { app } = &job.action {
             // The gateway verifies the named request. This client only
             // accepts its dedicated route, never an ordinary model action.
@@ -1202,7 +1261,17 @@ impl Hands {
 
     fn run(&mut self, job: &Job) -> (ActionStatus, Option<String>) {
         let idle = matches!(job.action, Action::Wait { .. });
-        let strict = job.strict_frame && !idle && !matches!(job.action, Action::MouseUp { .. });
+        // A final, exact application lookup has no screen coordinates.
+        // Keep the frame, takeover, dispatch and substantial change checks,
+        // but allow a blinking caret. Provisional launches remain pixel strict.
+        let by_name = matches!(
+            &job.action,
+            Action::LaunchApp {
+                app: MacApp::Installed(_) | MacApp::DefaultBrowser
+            }
+        ) && job.id.starts_with("direct-check-open-");
+        let strict =
+            job.strict_frame && !idle && !by_name && !matches!(job.action, Action::MouseUp { .. });
         self.timing.my_epoch = job.epoch;
         self.timing.authorized_app = None;
         self.timing.sharing = self.down.as_ref().and_then(|b| b.sharing.clone());
@@ -1243,6 +1312,20 @@ impl Hands {
             // If there is only one pointer, the user has to be done with it before it moves.
             if !idle && !self.rig.takeover.apart() {
                 ctx.my_turn()?;
+            }
+            #[cfg(all(feature = "native", target_os = "macos"))]
+            if job.id.starts_with("direct-doc-save-") {
+                let proof = crate::hand::document::before_save(&ctx.rig.hint)?;
+                ctx.keyboard()?;
+                ctx.rig.keep_off.keyboard()?;
+                ctx.check()?;
+                proof.check()?;
+                ctx.rig.watch.typed();
+                anyhow::ensure!(
+                    ctx.driver.chord(&["super".into()], &["s".into()])?,
+                    "document save interrupted"
+                );
+                return proof.saved(ctx.timing);
             }
             ctx.run(&job.action)
         })();

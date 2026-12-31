@@ -29,6 +29,7 @@ use crate::takeover::InputTarget;
 use guard::Guard;
 use keys::{kind, layout, modifier, named, shifted, IDLE, RETURN, TAB};
 
+pub(crate) mod document;
 mod guard;
 mod keys;
 mod launch;

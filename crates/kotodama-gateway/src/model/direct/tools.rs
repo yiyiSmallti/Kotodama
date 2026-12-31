@@ -22,6 +22,10 @@ pub(super) struct Tools {
     refreshed_listing: bool,
     pub(super) repair_read: Option<&'static str>,
     inspect_focus: bool,
+    supports_document: bool,
+    inspected: bool,
+    pub(super) document: Document,
+    pub(super) save_requested: bool,
     focus: Option<kotodama_proto::collaboration::FocusRole>,
     workspace: Vec<&'static str>,
     pub(super) harness: harness::Harness,
@@ -35,9 +39,130 @@ pub(super) struct Tools {
     pub(super) missing: bool,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Document {
+    #[default]
+    Off,
+    Ready,
+    Edited,
+    Saved,
+}
+
+// Classify only explicit editing requests. The client independently
+// requires a fully visible, editable file-backed area, and a unique anchor.
+fn editing(goal: &str) -> bool {
+    let goal = goal.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| goal.contains(w));
+    has(&[
+        "文稿",
+        "文档",
+        "文檔",
+        "正文",
+        "文末",
+        "文首",
+        "末尾",
+        "一行",
+        "段落",
+        "文本",
+        "document",
+        "paragraph",
+        " line",
+        "editor",
+        "draft",
+        "text file",
+        "note ",
+    ]) && has(&[
+        "写入",
+        "写上",
+        "写到",
+        "补完",
+        "补全",
+        "插入",
+        "添加",
+        "加上",
+        "追加",
+        "加到",
+        "放到",
+        "改成",
+        "改为",
+        "修改",
+        "替换",
+        "更正",
+        "纠正",
+        "编辑正文",
+        "append",
+        "prepend",
+        "insert",
+        "replace",
+        "rewrite",
+        "correct",
+        "update",
+        "add ",
+        "write ",
+        "change ",
+        "edit ",
+    ]) && !has(&[
+        "只读",
+        "只看",
+        "不要修改",
+        "不要编辑",
+        "不修改",
+        "不做修改",
+        "不要动",
+        "do not edit",
+        "don\'t edit",
+        "read only",
+        "read-only",
+        "只告诉",
+        "只解释",
+        "不要操作",
+    ])
+}
+fn save_requested(goal: &str) -> bool {
+    let goal = goal.to_ascii_lowercase();
+    (goal.contains("保存")
+        || goal.contains("存储")
+        || goal
+            .split(|c: char| !c.is_alphabetic())
+            .any(|s| s == "save"))
+        && ![
+            "不保存",
+            "暂不",
+            "不需要保存",
+            "不要存储",
+            "不存储",
+            "别存储",
+            "无需存储",
+            "不必存储",
+            "不要自动保存",
+            "禁止保存",
+            "勿保存",
+            "不用保存",
+            "保存前",
+            "before saving",
+            "别保存",
+            "不要保存",
+            "不必保存",
+            "无需保存",
+            "先不",
+            "另存",
+            "存为",
+            "save as",
+            "don\'t",
+            "do not",
+            "without",
+            "never",
+            "no save",
+        ]
+        .iter()
+        .any(|s| goal.contains(s))
+}
 impl Tools {
     pub(super) fn reset(&mut self) {
         self.focus = None;
+        self.inspected = false;
+        self.document = Document::Off;
+        self.save_requested = false;
         self.refreshed_listing = false;
         self.repair_read = None;
         self.harness = Default::default();
@@ -62,7 +187,19 @@ impl Tools {
             Action::Click { at: Some(at), .. } => step["at"] = json!(at),
             Action::Key { combo, repeat: 1 } => {
                 let key = crate::safety::normalize_combo(combo);
-                if matches!(key.as_str(), "super+l" | "return" | "tab" | "escape") {
+                if matches!(
+                    key.as_str(),
+                    "super+l"
+                        | "return"
+                        | "tab"
+                        | "escape"
+                        | "super+space"
+                        | "super+tab"
+                        | "super+s"
+                        | "super+a"
+                        | "super+f"
+                        | "super+end"
+                ) {
                     step["key"] = json!(key);
                 }
             }
@@ -107,6 +244,7 @@ impl Tools {
     }
 
     pub(super) fn workspace(&mut self, names: Vec<String>) {
+        self.supports_document = names.iter().any(|n| n == "inspect_document");
         self.inspect_focus = names.iter().any(|n| n == "inspect_focus");
         self.workspace = FILES
             .iter()
@@ -120,6 +258,7 @@ pub(super) fn progress_label(action: &Action, english: bool) -> Option<&'static 
     let (zh, en) = match action {
         Action::Click { .. } => ("准备点击", "Preparing to click"),
         Action::Key { .. } => ("准备按键", "Preparing a key press"),
+        Action::EditDocument { .. } => ("正在编辑并读回文稿", "Editing and checking the document"),
         Action::TypeText { .. } => ("准备输入文字", "Preparing text input"),
         Action::Scroll { .. } => ("正在滚动", "Scrolling"),
         Action::Wait { .. } => ("等待画面更新", "Waiting for a screen update"),
@@ -173,6 +312,13 @@ pub(super) fn definition(name: &str) -> Value {
             json!({"duration_ms":{"type":"integer","minimum":1,"maximum":5000}}),
             vec!["duration_ms"],
         ),
+        "edit_document" => (
+            "Edit the verified foreground document directly. append_line / prepend_line insert a separate line at the end / start. For replace, anchor must be the exact unique old text to replace, including any errors. For insertion, anchor is any short unique literal from the visible document to confirm identity. Supply only the new text, not the whole document. The local client verifies the entire result.",
+            json!({"operation":{"type":"string","enum":["append_line","prepend_line","replace"]},"anchor":string,"text":string}),
+            vec!["operation","anchor","text"],
+        ),
+        "save_document" => ("Save the verified foreground edit if requested. The client checks the document again and verifies the editor's saved state.",json!({}),vec![]),
+        "finish_task" => ("Return the verified result, a blocker or a clarification in the user's language. This ends the turn. Do not report an unverified action as complete.",json!({"text":string}),vec!["text"]),
         "inspect_focus" => (
             "Read only the foreground control role when keyboard focus is ambiguous. No labels, values, URLs or other windows. A hint only. Recheck against the fresh screen.",
             json!({}),vec![],
@@ -336,6 +482,65 @@ fn workspace_answer(answer: &str) -> Option<String> {
 }
 
 impl Session {
+    pub(super) fn bind_document_if_ready(&mut self, out: &mut Vec<ModelOutput>) -> Outcome<()> {
+        if self.tools.inspected
+            || !self.tools.supports_document
+            || !self.tools.inspect_focus
+            || !self.tools.workspace.is_empty()
+            || !self.app_lookup
+            || !self.strict_frame
+            || self.teaching
+            || self.dialogue.guidance
+            || self.opening.is_some()
+            || self.speech.speaking()
+            || self.tools.browser
+            || self.search != Default::default()
+            || self.list_task()
+            || self.dialogue.click_once_only()
+            || self.recall_frame.is_some()
+            || self.aside.is_some()
+            || !matches!(self.phase, Phase::NeedFrame(_))
+            || !matches!(self.route, super::sequence::Route::Off)
+            || self.pending_checks.is_some()
+            || self.correcting_reply
+            || self.steps > 0 && !self.dialogue.after_local_open()
+            || !self.dialogue.platform.eq_ignore_ascii_case("macos")
+        {
+            return Ok(());
+        }
+        self.take_latest();
+        if !self.latest.as_ref().is_some_and(|(image, arrived)| {
+            arrived.elapsed() <= super::FRAME_TIMEOUT
+                && self.min_seq.is_none_or(|m| super::at_least(image.seq, m))
+        }) {
+            return Ok(());
+        }
+        self.tools.inspected = true;
+        let goal = self.dialogue.latest_request();
+        if !editing(goal) || crate::safety::review_goal(&goal.to_ascii_lowercase()) {
+            return Ok(());
+        }
+        self.tools.save_requested = save_requested(goal);
+        let mut args = json!({});
+        // A filename explicitly supplied by the user is a constraint,
+        // never a path to open or data that a tool response can override.
+        if let Some(name) = goal
+            .split_once('《')
+            .and_then(|(_, s)| s.split_once('》'))
+            .map(|(s, _)| s.trim())
+            .filter(|s| s.contains('.'))
+        {
+            if name.len() > 255
+                || name.contains(['/', '：', ':'])
+                || goal.matches('《').count() != 1
+            {
+                return Err("请指定一份前台文稿。");
+            }
+            args["name"] = json!(name);
+        }
+        self.dispatch_local("inspect_document".to_owned(), args, out)
+    }
+
     pub(super) fn offer_tools(&mut self, request: &mut Request) {
         self.tools.offered.clear();
         let Request::Vision {
@@ -395,6 +600,23 @@ impl Session {
                 tools.push("observe_screen");
             }
         }
+        if self.tools.document != Document::Off {
+            tools.clear();
+            if self.tools.document == Document::Ready {
+                tools.push("edit_document");
+            }
+            if self.tools.document == Document::Edited && self.tools.save_requested {
+                tools.push("save_document");
+            }
+            tools.push("finish_task");
+        } else if !single
+            && self.opening.is_none()
+            && self.tools.inspect_focus
+            && tools.contains(&"type_text")
+            && self.tools.workspace.is_empty()
+        {
+            tools.push("finish_task");
+        }
         if let Some(name) = self.tools.repair_read {
             tools.retain(|n| *n == name);
         }
@@ -436,6 +658,10 @@ impl Session {
             if !single {
                 dialogue::add_hint(system, &format!("\n{}", harness::GUIDE));
             }
+        }
+        if self.tools.document != Document::Off {
+            task["document"] = json!({"bound_to_foreground":true,"edit_readback_verified":self.tools.document!=Document::Ready,"save_requested":self.tools.save_requested,"editor_confirmed_saved":self.tools.document==Document::Saved});
+            dialogue::add_hint(system, "\nThe current input scope is restricted to the listed functions. Use the native document function for edits. Check the document receipt and current image. Only a confirmed save proves the save step. Use finish_task for the final answer or a blocker.");
         }
         if let Some(role) = self.tools.focus.take() {
             task["focus_role_before_frame"] = json!(role);
@@ -551,6 +777,50 @@ impl Session {
             intent
         };
         let action = match name.as_str() {
+            "finish_task" => {
+                let answer = args["text"].as_str().ok_or(bad)?;
+                if answer.trim().is_empty() || answer.len() > 8192 {
+                    return Err(bad);
+                }
+                return Ok(Some(Cow::Owned(json!({"text":answer}).to_string())));
+            }
+            "edit_document" if self.tools.document == Document::Ready => {
+                let text = args["text"].as_str().ok_or(bad)?;
+                let anchor = args["anchor"].as_str().ok_or(bad)?;
+                if text.trim().is_empty()
+                    || text.chars().count() > 4000
+                    || anchor.trim().is_empty()
+                    || anchor.len() > 4096
+                    || [anchor, text].iter().any(|s| {
+                        s.chars().any(|c| c.is_control() && c != '\n')
+                            || self.dialogue.quotes_instructions(s)
+                    })
+                {
+                    return Err(bad);
+                }
+                let action = Action::EditDocument {
+                    operation: serde_json::from_value(args["operation"].clone())
+                        .map_err(|_| bad)?,
+                    anchor: anchor.into(),
+                    text: text.into(),
+                };
+                self.emit_reply(frame, Reply::document(action), false, out)?;
+                return Ok(None);
+            }
+            "save_document"
+                if self.tools.document == Document::Edited && self.tools.save_requested =>
+            {
+                self.emit_reply(
+                    frame,
+                    Reply::document(Action::Key {
+                        combo: "cmd+s".into(),
+                        repeat: 1,
+                    }),
+                    false,
+                    out,
+                )?;
+                return Ok(None);
+            }
             "open_application" | "open_browser" => {
                 let cmd = self
                     .opening
@@ -610,7 +880,7 @@ impl Session {
         out: &mut Vec<ModelOutput>,
     ) -> Outcome<()> {
         let file = name.as_str();
-        let inspect = file == "inspect_focus";
+        let inspect = matches!(file, "inspect_focus" | "inspect_document");
         if self.steps >= self.step_limit()
             || (self.correcting_reply && self.tools.repair_read != Some(file))
             || self.search != Default::default()
@@ -634,7 +904,10 @@ impl Session {
         // duplicating the data supplied to a write or edit.
         let mut input = args.clone();
         if let Some(fields) = input.as_object_mut() {
-            fields.retain(|key, _| matches!(key.as_str(), "path" | "pattern" | "offset"));
+            fields.retain(|key, _| {
+                matches!(key.as_str(), "path" | "pattern" | "offset")
+                    || file == "inspect_document" && key == "name"
+            });
         }
         if !inspect {
             self.dialogue.sensitive_step();
@@ -648,6 +921,7 @@ impl Session {
         };
         out.push(ModelOutput::Text {
             text: match name.as_str() {
+                "inspect_document" => "核对前台文稿和编辑权限",
                 "inspect_focus" => "核对键盘焦点",
                 "ls" => "列出工作区文件",
                 "find" => "查找文件",
@@ -735,6 +1009,20 @@ impl Session {
             self.stop("工作区返回的内容过大，请缩小范围。", out);
             return;
         }
+        if name == "inspect_document" {
+            if result["ready"] == true {
+                self.tools.document = Document::Ready;
+            } else if input.get("name").is_some() {
+                self.stop(
+                    "未能确认指定文稿已在前台并可完整编辑，未输入。请将目标文稿置前。",
+                    out,
+                );
+                return;
+            }
+            self.fresh_only();
+            self.need_frame();
+            return;
+        }
         if name == "inspect_focus" {
             self.tools.focus =
                 Some(serde_json::from_value(result["role"].clone()).unwrap_or_default());
@@ -780,6 +1068,28 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn do_not_infer_mutation_from_review_or_save_from_negations() {
+        for t in [
+            "只看文稿，让我知道如何修改",
+            "不要修改文本",
+            "do not edit this document",
+        ] {
+            assert!(!editing(t));
+        }
+        for t in [
+            "修改文稿，不需要保存",
+            "先不要自动保存",
+            "只更正文稿，别保存",
+            "另存为文件",
+            "禁止保存",
+            "edit the paragraph without saving",
+            "change text, do not save",
+            "Save As new",
+        ] {
+            assert!(!save_requested(t), "{t}");
+        }
+    }
     #[test]
     fn inline_tools_preserve_intent_and_reject_ambiguous_or_unoffered_actions() {
         let raw = r#"{"text":"Next","intent":"submit_form","action":{"type":"press_key","combo":"enter"}}"#;

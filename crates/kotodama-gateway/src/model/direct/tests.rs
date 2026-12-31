@@ -3783,3 +3783,159 @@ fn localized_tool_intents_can_only_map_to_mandatory_review() {
         assert_eq!(crate::safety::localized_review_label(value), None);
     }
 }
+
+fn document_session(goal: &str) -> (Session, Vec<ModelOutput>) {
+    let mut s = session();
+    s.dialogue.instructions.clear();
+    s.flash = true;
+    s.app_lookup = true;
+    s.strict_frame = true;
+    s.tools
+        .workspace(vec!["inspect_focus".into(), "inspect_document".into()]);
+    let mut out = vec![];
+    s.control(input(goal), &mut out).unwrap();
+    s.frame(frame(1));
+    s.bind_document_if_ready(&mut out).unwrap();
+    (s, out)
+}
+fn document_bound(goal: &str) -> Session {
+    let (mut s, mut out) = document_session(goal);
+    let Some(ModelOutput::WorkspaceCall { req_id, name, .. }) = out.pop() else {
+        panic!("missing binding request")
+    };
+    assert_eq!(name, "inspect_document");
+    s.tool_result(req_id, json!({"ready":true}), &mut out);
+    assert!(s.request().is_none());
+    s.frame(frame(2));
+    let Request::Vision { tools, tokens, .. } = s.request().unwrap() else {
+        panic!()
+    };
+    assert!(tokens >= 2048);
+    assert_eq!(tools, ["edit_document", "finish_task"]);
+    s
+}
+const DOC_CHANGE: &str = r#"{"tool":{"name":"edit_document","arguments":{"operation":"replace","anchor":"draft","text":"review"}}}"#;
+#[test]
+fn document_edits_are_bounded_by_matching_receipts_and_frames() {
+    let mut s = document_bound("Replace draft with review in the current document and save.");
+    let mut out = vec![];
+    s.complete(DOC_CHANGE.into(), &mut out).unwrap();
+    let Some(ModelOutput::Action {
+        action_id,
+        action: Action::EditDocument { .. },
+        ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert!(action_id.starts_with("direct-doc-edit-"));
+    s.result(outcome("other", ActionStatus::Done, Some(3)), &mut out)
+        .unwrap();
+    assert!(s.request().is_none());
+    s.result(outcome(&action_id, ActionStatus::Done, Some(4)), &mut out)
+        .unwrap();
+    s.frame(frame(3));
+    assert!(s.request().is_none());
+    s.frame(frame(4));
+    let Request::Vision { tools, user, .. } = s.request().unwrap() else {
+        panic!()
+    };
+    assert_eq!(tools, ["save_document", "finish_task"]);
+    let state = serde_json::from_str::<Value>(&user).unwrap();
+    assert_eq!(state["document"]["edit_readback_verified"], true);
+    assert_eq!(state["document"]["editor_confirmed_saved"], false);
+    s.complete(
+        r#"{"tool":{"name":"save_document","arguments":{}}}"#.into(),
+        &mut out,
+    )
+    .unwrap();
+    let Some(ModelOutput::Action {
+        action_id,
+        action: Action::Key { combo, repeat: 1 },
+        ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert!(action_id.starts_with("direct-doc-save-"));
+    assert_eq!(combo, "cmd+s");
+    s.result(outcome(&action_id, ActionStatus::Done, Some(5)), &mut out)
+        .unwrap();
+    s.frame(frame(5));
+    let Request::Vision { tools, user, .. } = s.request().unwrap() else {
+        panic!()
+    };
+    assert_eq!(tools, ["finish_task"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&user).unwrap()["document"]["editor_confirmed_saved"],
+        true
+    );
+    s.complete(
+        r#"{"tool":{"name":"finish_task","arguments":{"text":"Saved."}}}"#.into(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(out
+        .iter()
+        .any(|m| matches!(m,ModelOutput::Text{text,is_final:true} if text=="Saved.")));
+}
+#[test]
+fn document_scope_excludes_unbound_keys_unconfirmed_edits_and_implicit_saves() {
+    for proposal in [
+        CLICK,
+        r#"{"intent":"edit_document","action":{"type":"edit_document","operation":"replace","anchor":"x","text":"y"}}"#,
+        r#"{"tool":{"name":"save_document","arguments":{}}}"#,
+        r#"{"tool":{"name":"edit_document","arguments":{"operation":"replace","path":"unsafe","anchor":"X","text":"Y"}}}"#,
+    ] {
+        let mut s = document_bound("把文稿中的 draft 替换为 review，先不要保存");
+        let mut out = vec![];
+        let _ = s.complete(proposal.into(), &mut out);
+        assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+    }
+    for status in [
+        ActionStatus::Stale,
+        ActionStatus::Done,
+        ActionStatus::Failed,
+    ] {
+        let mut s = document_bound("在文稿末尾另起一行写入新的说明，保存。");
+        let mut out = vec![];
+        s.complete(DOC_CHANGE.into(), &mut out).unwrap();
+        let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+            panic!()
+        };
+        s.result(outcome(&action_id, status, Some(2)), &mut out)
+            .unwrap();
+        s.frame(frame(4));
+        assert!(s.request().is_none());
+        assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+    }
+    let mut s = document_bound("把文稿中的 draft 替换为 review，先不要保存");
+    let mut out = vec![];
+    s.complete(DOC_CHANGE.into(), &mut out).unwrap();
+    let Some(ModelOutput::Action { action_id, .. }) = out.pop() else {
+        panic!()
+    };
+    s.result(outcome(&action_id, ActionStatus::Done, Some(3)), &mut out)
+        .unwrap();
+    s.frame(frame(3));
+    let Request::Vision { tools, .. } = s.request().unwrap() else {
+        panic!()
+    };
+    assert!(!tools.contains(&"save_document"));
+}
+#[test]
+fn explicit_document_name_is_local_and_mismatch_cannot_fall_back_to_typing() {
+    let (mut s, mut out) = document_session("在文稿《版本.txt》的文末追加一行备注。");
+    let Some(ModelOutput::WorkspaceCall {
+        req_id, name, args, ..
+    }) = out.pop()
+    else {
+        panic!()
+    };
+    assert_eq!(name, "inspect_document");
+    assert_eq!(args, json!({"name":"版本.txt"}));
+    s.tool_result(req_id, json!({"ready":false}), &mut out);
+    s.frame(frame(3));
+    assert!(s.request().is_none());
+    assert!(!out.iter().any(|m| matches!(m, ModelOutput::Action { .. })));
+}
